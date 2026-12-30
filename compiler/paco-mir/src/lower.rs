@@ -4826,72 +4826,72 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// `operand?`: the payload of `Ok` or `Some`, or an early return with the
+    /// `Err`, converted by `From` when the types differ, or with `None`.
     fn lower_try(&mut self, expr: &Expr, operand: &Expr) -> Operand {
         let operand_ty = self.type_of(operand);
-        let Type::Enum(_, type_args) = &operand_ty else {
-            panic!("`?` operand is not an enum-typed Result: {operand_ty:?}");
+        let Type::Enum(name, type_args) = &operand_ty else {
+            panic!("`?` operand is not a Result or an Option: {operand_ty:?}");
         };
-        let ok_ty = type_args[0].clone();
-        let src_err_ty = type_args[1].clone();
+        let (kept, returned) = if name == "Option" { ("Some", "None") } else { ("Ok", "Err") };
+        let kept_ty = type_args[0].clone();
 
         let scrutinee_place = self.lower_place(operand);
-        let ok_index = self.variant_tag(&operand_ty, "Ok");
+        let kept_index = self.variant_tag(&operand_ty, kept);
 
         let discriminant_temp = self.declare_local(None, Type::Int(IntWidth::I64), false);
         self.push(Statement::Assign(Place::Local(discriminant_temp), Rvalue::Discriminant(scrutinee_place.clone())));
 
-        let ok_block = self.reserve_block();
-        let err_block = self.reserve_block();
+        let kept_block = self.reserve_block();
+        let return_block = self.reserve_block();
         self.finish_current(Terminator::SwitchInt {
             discriminant: Operand::Copy(Place::Local(discriminant_temp)),
-            targets: vec![(i128::from(ok_index), ok_block)],
-            otherwise: err_block,
+            targets: vec![(i128::from(kept_index), kept_block)],
+            otherwise: return_block,
         });
 
-        self.switch_to(err_block);
-        let err_payload =
-            Place::VariantField { base: Box::new(scrutinee_place.clone()), variant: "Err".to_string(), index: 0 };
-        let err_operand =
-            if self.is_copy(&src_err_ty) { Operand::Copy(err_payload) } else { Operand::Move(err_payload) };
-
+        self.switch_to(return_block);
+        let fields = match type_args.get(1) {
+            Some(src_err_ty) => vec![self.lower_try_error(expr, &scrutinee_place, src_err_ty.clone())],
+            None => Vec::new(),
+        };
         let expected_return = self.expected_return.clone();
-        let Type::Enum(_, return_args) = &expected_return else {
-            panic!("enclosing function's return type is not a Result: {expected_return:?}");
-        };
-        let dst_err_ty = return_args[1].clone();
-
-        let converted_operand = if dst_err_ty == src_err_ty {
-            err_operand
-        } else {
-            let typed = self.typed;
-            let call = typed.trait_call(expr).expect("the type checker found the conversion");
-            let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
-            let callee = self
-                .trait_callee(&dst_err_ty, &call.trait_id, &args, &call.method)
-                .unwrap_or_else(|| panic!("no `From` block converts {src_err_ty:?} to {dst_err_ty:?}"));
-            let (target, slots) = self.instance(&callee, &callee.args);
-            let lowered = [(err_operand, src_err_ty)];
-            let mut call_args = self.hidden_values(callee.owner, callee.function, &slots, &callee.args, &lowered);
-            call_args.extend(lowered.into_iter().map(|(operand, _)| operand));
-            self.emit_call(target, call_args, dst_err_ty)
-        };
-
-        let err_result_local = self.declare_local(None, expected_return.clone(), false);
+        let early_result = self.declare_local(None, expected_return.clone(), false);
         self.push(Statement::Assign(
-            Place::Local(err_result_local),
-            Rvalue::Aggregate {
-                ty: expected_return,
-                variant: Some("Err".to_string()),
-                fields: vec![converted_operand],
-            },
+            Place::Local(early_result),
+            Rvalue::Aggregate { ty: expected_return, variant: Some(returned.to_string()), fields },
         ));
         self.drop_scopes_from(1);
-        self.terminate_and_abandon(Terminator::Return(Operand::Move(Place::Local(err_result_local))));
+        self.terminate_and_abandon(Terminator::Return(Operand::Move(Place::Local(early_result))));
 
-        self.switch_to(ok_block);
-        let ok_payload = Place::VariantField { base: Box::new(scrutinee_place), variant: "Ok".to_string(), index: 0 };
-        let ok_local = self.place_as_local_alias(ok_payload, ok_ty.clone());
-        if self.is_copy(&ok_ty) { Operand::Copy(Place::Local(ok_local)) } else { Operand::Move(Place::Local(ok_local)) }
+        self.switch_to(kept_block);
+        let payload = Place::VariantField { base: Box::new(scrutinee_place), variant: kept.to_string(), index: 0 };
+        let local = self.place_as_local_alias(payload, kept_ty.clone());
+        if self.is_copy(&kept_ty) { Operand::Copy(Place::Local(local)) } else { Operand::Move(Place::Local(local)) }
+    }
+
+    /// The error `?` returns: the operand's own, or what `From` makes of it.
+    fn lower_try_error(&mut self, expr: &Expr, scrutinee: &Place, src_err_ty: Type) -> Operand {
+        let payload = Place::VariantField { base: Box::new(scrutinee.clone()), variant: "Err".to_string(), index: 0 };
+        let error = if self.is_copy(&src_err_ty) { Operand::Copy(payload) } else { Operand::Move(payload) };
+        let Type::Enum(_, return_args) = &self.expected_return else {
+            panic!("enclosing function's return type is not a Result: {:?}", self.expected_return);
+        };
+        let dst_err_ty = return_args[1].clone();
+        if dst_err_ty == src_err_ty {
+            return error;
+        }
+        let typed = self.typed;
+        let call = typed.trait_call(expr).expect("the type checker found the conversion");
+        let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
+        let callee = self
+            .trait_callee(&dst_err_ty, &call.trait_id, &args, &call.method)
+            .unwrap_or_else(|| panic!("no `From` block converts {src_err_ty:?} to {dst_err_ty:?}"));
+        let (target, slots) = self.instance(&callee, &callee.args);
+        let lowered = [(error, src_err_ty)];
+        let mut call_args = self.hidden_values(callee.owner, callee.function, &slots, &callee.args, &lowered);
+        call_args.extend(lowered.into_iter().map(|(operand, _)| operand));
+        self.emit_call(target, call_args, dst_err_ty)
     }
 }
 
