@@ -480,7 +480,10 @@ impl<'p, 'b> Machine<'p, 'b> {
                 Ok((data + index * element_size(&elem, self.layouts), elem))
             }
             Place::Deref { address, ty } => {
-                let address = self.pointer(address)?;
+                let address = match address.as_ref() {
+                    literal @ Operand::Constant(Constant::Str(_)) => self.operand_address(literal)?,
+                    address => self.pointer(address)?,
+                };
                 Ok((address, ty.clone()))
             }
         }
@@ -589,7 +592,11 @@ impl<'p, 'b> Machine<'p, 'b> {
             Operand::Copy(place) | Operand::Move(place) => Ok(self.place_address(place)?.0),
             Operand::Constant(constant) => {
                 let bytes = self.constant(constant)?;
-                let address = self.scratch(bytes.len());
+                // A borrow of a literal string may outlive the frame.
+                let address = match constant {
+                    Constant::Str(_) => self.memory.alloc(bytes.len(), true),
+                    _ => self.scratch(bytes.len()),
+                };
                 self.memory.write(address, &bytes)?;
                 Ok(address)
             }

@@ -344,6 +344,11 @@ prints it.
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).
+- A borrow of a value that no variable owns, such as `&(a + b)`, `&7` or
+  `&(x as f64)`, is an error (`PACO-E0601`) when it is kept past its
+  statement. It compiled, and read freed memory. `&"text"`, or a borrow of a
+  constant string, is now valid for as long as the program runs
+  ([#553](https://github.com/pacolang/paco/issues/553)).
 - A `channel<()>`, and a borrow of any `()`, no longer crash the compiler
   ([#512](https://github.com/pacolang/paco/issues/512)).
 - `let x = None;` takes its type from a later use, an assignment included, as

@@ -1195,6 +1195,17 @@ impl<'a> Lowerer<'a> {
         self.lower_evaluated_const(&const_symbol(&self.registry.own_qualifier, name), ty)
     }
 
+    /// `expr` when it is a string literal or a constant that is one: static
+    /// data, which a borrow of it may point to for as long as the program runs.
+    fn lower_string_const(&mut self, expr: &Expr) -> Option<Operand> {
+        let is_const = match expr {
+            Expr::Literal(Literal::String(_), _) => true,
+            Expr::Ident(name, _) => self.registry.consts.contains_key(name) && self.try_resolve(expr).is_none(),
+            _ => self.typed.const_path(expr).is_some(),
+        };
+        (is_const && self.type_of(expr) == Type::String).then(|| self.lower_operand(expr))
+    }
+
     fn lower_const_path(&mut self, path: &ConstPath, expr: &Expr) -> Operand {
         match path {
             ConstPath::Own(name) => self.lower_const(name),
@@ -4275,6 +4286,10 @@ impl<'a> Lowerer<'a> {
             Expr::Borrow { mutable, expr: inner, .. } => {
                 if let Some(view) = self.lower_subslice(inner) {
                     return view;
+                }
+                if !*mutable && let Some(literal) = self.lower_string_const(inner) {
+                    let place = Place::Deref { address: Box::new(literal), ty: Type::String };
+                    return Rvalue::Ref { mutable: false, place };
                 }
                 let place = self.lower_place(inner);
                 match &place {

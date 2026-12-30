@@ -15,7 +15,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::{TargetFrontendConfig, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
-use cranelift_module::{DataDescription, FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 
 use drop::Glue;
 use paco_mir::glue::{
@@ -990,18 +990,10 @@ fn compile_function_with<M: Module>(
     let locals = local_storage(&mut builder, body, layouts);
     let mut strings = HashMap::new();
     for text in body_strings(body) {
-        if strings.contains_key(text) {
-            continue;
+        if !strings.contains_key(text) {
+            let descriptor = string_constant(module, text);
+            strings.insert(text.to_string(), module.declare_data_in_func(descriptor, builder.func));
         }
-        let data_id = module
-            .declare_anonymous_data(false, false)
-            .unwrap_or_else(|error| panic!("failed to declare a string constant: {error}"));
-        let mut description = DataDescription::new();
-        description.define(text.as_bytes().to_vec().into_boxed_slice());
-        module
-            .define_data(data_id, &description)
-            .unwrap_or_else(|error| panic!("failed to define a string constant: {error}"));
-        strings.insert(text.to_string(), module.declare_data_in_func(data_id, builder.func));
     }
     let flags = ownership_flags(&mut builder, body, glue);
     let glue_refs = glue
@@ -2003,14 +1995,7 @@ fn compile_operand(builder: &mut FunctionBuilder, operand: &Operand, cx: &Ctx) -
             },
             paco_mir::Constant::Bool(value) => builder.ins().iconst(types::I8, i64::from(*value)),
             paco_mir::Constant::Char(value) => builder.ins().iconst(types::I32, i64::from(u32::from(*value))),
-            paco_mir::Constant::Str(text) => {
-                let data = builder.ins().symbol_value(types::I64, cx.strings[text]);
-                let len = builder.ins().iconst(types::I64, text.len() as i64);
-                let descriptor = allocate_stack_slot(builder, 16, 8);
-                builder.ins().store(MEMORY, data, descriptor, SLICE_DATA_OFFSET);
-                builder.ins().store(MEMORY, len, descriptor, SLICE_LEN_OFFSET);
-                descriptor
-            }
+            paco_mir::Constant::Str(text) => builder.ins().symbol_value(types::I64, cx.strings[text]),
             paco_mir::Constant::Unit => panic!("a unit value has no runtime representation"),
             paco_mir::Constant::Type(_) => panic!("a `type` value has no runtime representation"),
         },
@@ -2945,6 +2930,31 @@ fn compile_cell_access<M: Module>(
             None => panic!("unknown shared-cell operation `{other}`"),
         },
     }
+}
+
+/// The descriptor of the string literal `text`. It outlives every frame, as
+/// a borrow of a literal may.
+fn string_constant<M: Module>(module: &mut M, text: &str) -> DataId {
+    let define = |module: &mut M, description: &DataDescription| {
+        let id = module
+            .declare_anonymous_data(false, false)
+            .unwrap_or_else(|error| panic!("failed to declare a string constant: {error}"));
+        module
+            .define_data(id, description)
+            .unwrap_or_else(|error| panic!("failed to define a string constant: {error}"));
+        id
+    };
+    let mut bytes = DataDescription::new();
+    bytes.define(text.as_bytes().to_vec().into_boxed_slice());
+    let bytes = define(module, &bytes);
+    let mut descriptor = DataDescription::new();
+    let mut words = [0; 16];
+    words[SLICE_LEN_OFFSET as usize..].copy_from_slice(&(text.len() as u64).to_le_bytes());
+    descriptor.define(Box::new(words));
+    descriptor.set_align(8);
+    let data = module.declare_data_in_data(bytes, &mut descriptor);
+    descriptor.write_data_addr(SLICE_DATA_OFFSET as u32, data, 0);
+    define(module, &descriptor)
 }
 
 fn body_strings(body: &Body) -> Vec<&str> {

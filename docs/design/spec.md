@@ -761,6 +761,11 @@ owning it:
 - the old value of a place, when an assignment overwrites it;
 - a temporary, at the end of the statement that created it.
 
+A borrow of a temporary can't be kept past that statement: `let r = &(a + b)` and
+`fn f() -> &string { &make() }` are `PACO-E0601`. A string literal, and a
+constant that is one, is not a temporary: it lives as long as the program, so
+`&"text"` may be bound, stored and returned.
+
 A moved-out binding is not dropped, including when the move happened on only
 some paths. Moving a field or a payload out of a binding the function owns
 (`let x = p.a`, `match opt { Some(v) => .. }`, `let (a, b) = t`) moves that

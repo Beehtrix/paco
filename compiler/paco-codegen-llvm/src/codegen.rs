@@ -1300,6 +1300,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
+    /// The descriptor of the string literal `text`. It outlives every frame, as
+    /// a borrow of a literal may.
     fn string_constant(&mut self, text: &str) -> PointerValue<'ctx> {
         if let Some(pointer) = self.strings.get(text) {
             return *pointer;
@@ -1309,6 +1311,12 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         global.set_initializer(&bytes);
         global.set_constant(true);
         global.set_linkage(Linkage::Private);
+        let words = [global.as_pointer_value().into(), self.int(text.len() as i64).into()];
+        let descriptor = self.context.const_struct(&words, false);
+        let global = self.module.add_global(descriptor.get_type(), None, "");
+        global.set_initializer(&descriptor);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
         let pointer = global.as_pointer_value();
         self.strings.insert(text.to_string(), pointer);
         pointer
@@ -1316,12 +1324,12 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
 
     fn operand(&self, frame: &Frame<'ctx, '_>, operand: &Operand) -> BasicValueEnum<'ctx> {
         match operand {
-            Operand::Constant(constant) => self.constant(frame, constant),
+            Operand::Constant(constant) => self.constant(constant),
             Operand::Copy(place) | Operand::Move(place) => self.read_place(frame, place),
         }
     }
 
-    fn constant(&self, frame: &Frame<'ctx, '_>, constant: &Constant) -> BasicValueEnum<'ctx> {
+    fn constant(&self, constant: &Constant) -> BasicValueEnum<'ctx> {
         match constant {
             Constant::Int(value, width) => {
                 self.llvm_ty(&Type::Int(*width)).expect("int").into_int_type().const_int(*value as u64, true).into()
@@ -1337,13 +1345,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             },
             Constant::Bool(value) => self.i8().const_int(u64::from(*value), false).into(),
             Constant::Char(value) => self.context.i32_type().const_int(u64::from(u32::from(*value)), false).into(),
-            Constant::Str(text) => {
-                let data = self.strings[text];
-                let descriptor = self.entry_alloca(frame.entry, 16, 8);
-                self.store(descriptor, i64::from(SLICE_DATA_OFFSET), data.into());
-                self.store(descriptor, i64::from(SLICE_LEN_OFFSET), self.int(text.len() as i64).into());
-                descriptor.into()
-            }
+            Constant::Str(text) => self.strings[text].into(),
             Constant::Unit => panic!("a unit value has no runtime representation"),
             Constant::Type(_) => panic!("a `type` value has no runtime representation"),
         }
