@@ -1,0 +1,28 @@
+module main;
+
+trait Consume {
+    fn into_name(self) -> string;
+}
+
+struct User {
+    name: string,
+
+    fn into_name(self) -> string { self.name }
+    fn rename(&mut self) -> string { self.into_name() }
+}
+
+fn lend(u: &User) -> &User { u }
+
+fn generic<T: Consume>(value: &T) -> string { value.into_name() }
+
+fn payload(value: &Option<string>) -> string { value.unwrap() }
+
+fn main() {
+    let mut u = User { name: "a" + "b" };
+    let shared = &u;
+    let a = shared.into_name();
+    let b = lend(&u).into_name();
+    let c = (&u).into_name();
+    let unique = &mut u;
+    let d = unique.into_name();
+}

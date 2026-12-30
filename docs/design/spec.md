@@ -202,7 +202,8 @@ a struct without the derive, a `string` or a `[]T` is rejected where it is requi
 Only a value the code owns can be moved: a local, a field of one, or a temporary.
 Reading a non-`Copy` value as an owned one out of `*r`, `r.field`, `v[i]`, a
 borrowed `self` or a closure's capture is `PACO-E0504`, and the compiler never
-inserts a clone to make it work:
+inserts a clone to make it work. Calling a method that takes `self` on a borrow,
+`r.into_name()`, reads `*r` the same way:
 
 ```paco
 fn first(names: &Vec<string>) -> string {

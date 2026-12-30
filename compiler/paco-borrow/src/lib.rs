@@ -2313,6 +2313,9 @@ fn check_method_call(
     } else {
         consume_expr_with_temporary_borrows(receiver, &temporaries, program, state, reporter);
     }
+    if !receiver_is_borrowed && signature.is_some() {
+        check_receiver_is_owned(receiver, method, program, state, reporter);
+    }
     check_method_arguments(args, signature, &temporaries, program, state, reporter);
     if borrow_starts_at_call && let Some(root) = receiver_root {
         check_ident_use(root, state, reporter);
@@ -2697,6 +2700,52 @@ fn report_move_out_of_drop_type(base: &Expr, span: Span, reporter: &mut Reporter
             paco_syntax::fmt::format_expr(base)
         ),
     ));
+}
+
+/// A method that takes `self` moves the receiver, so a borrow of a value that is
+/// not `Copy` can't be one. Consuming the receiver reports a place behind a
+/// shared borrow; a borrow itself, and a place behind a `&mut`, are left to here.
+fn check_receiver_is_owned(
+    receiver: &Expr,
+    method: &str,
+    program: &Program,
+    state: &OwnershipState,
+    reporter: &mut Reporter,
+) {
+    if lends_owned_value(receiver, program, state) {
+        report_method_moves_out_of_borrow(receiver, method, reporter);
+    } else if place_root(receiver).is_some()
+        && is_unique_borrow(receiver, program, state)
+        && !expr_is_copy(receiver, program, state)
+    {
+        report_move_out_of_place(receiver, "behind a borrow", reporter);
+    }
+}
+
+/// Whether `receiver` is a borrow of a value that is not `Copy`, which a method
+/// that takes `self` would move out of its owner.
+fn lends_owned_value(receiver: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    let Some(mut ty) = program.expr_types.get(&std::ptr::from_ref(receiver)) else { return false };
+    if !matches!(ty, paco_types::Type::Borrow { .. }) {
+        return false;
+    }
+    while let paco_types::Type::Borrow { ty: inner, .. } = ty {
+        ty = inner;
+    }
+    type_is_copy(ty, &state.copy_names) == Some(false)
+}
+
+fn report_method_moves_out_of_borrow(receiver: &Expr, method: &str, reporter: &mut Reporter) {
+    let (owner, moved) = match receiver {
+        Expr::Borrow { expr, .. } => (expr.as_ref(), ""),
+        _ => (receiver, "*"),
+    };
+    let place = paco_syntax::fmt::format_expr(owner);
+    let message = format!("cannot move out of `{moved}{place}`: it is behind a borrow; borrow it or `clone()` it");
+    reporter.push(
+        Diagnostic::error("PACO-E0504", expr_span(receiver), message)
+            .with_note(format!("`{method}` takes `self` by value; `{place}.clone()` copies it")),
+    );
 }
 
 fn report_move_out_of_place(expr: &Expr, reason: &str, reporter: &mut Reporter) {

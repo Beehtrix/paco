@@ -148,6 +148,10 @@ prints it.
 - Integer patterns work on every integer type, not only `i64`, and may be
   negative, alone or as a range bound (`-10..=-1`)
   ([#358](https://github.com/pacolang/paco/issues/358)).
+- A method that takes `self` can no longer be called on a borrow of a value that
+  is not `Copy`, such as `r.unwrap()` for `r: &Option<string>`. It is
+  `PACO-E0504`; it used to free what the caller still owned, or crash the
+  compiler ([#405](https://github.com/pacolang/paco/issues/405)).
 - An integer literal above `i64::MAX`, or `-9223372036854775808`, no longer
   becomes `0`: `u64` literals work up to `18446744073709551615`, and a literal
   that does not fit its type is `PACO-E0329` with no annotation and in patterns
