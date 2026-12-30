@@ -1,0 +1,9 @@
+true
+false
+Pair { first: 1, second: one }
+true
+Pair { first: Node(2), second: Tagged { name: n, value: v } }
+false
+true
+item
+true

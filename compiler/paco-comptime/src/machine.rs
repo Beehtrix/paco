@@ -1441,7 +1441,16 @@ impl<'p, 'b> Machine<'p, 'b> {
             "type_name" => {
                 let handle = self.pointer(&args[0])?;
                 let ty = self.type_of_handle(handle)?;
-                self.new_string(ty.name().as_bytes())?
+                // A derive sees a generic type before it has arguments.
+                let name = match &ty {
+                    Type::Struct(name, args) | Type::Enum(name, args)
+                        if args.iter().any(|arg| matches!(arg, Type::Generic(_))) =>
+                    {
+                        name.clone()
+                    }
+                    ty => ty.name(),
+                };
+                self.new_string(name.as_bytes())?
             }
             "code_to_string" => {
                 let handle = self.pointer(&args[0])?;

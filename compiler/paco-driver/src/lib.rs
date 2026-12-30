@@ -19,7 +19,7 @@ use clap::{Parser, Subcommand};
 use paco_diag::{Diagnostic, Reporter, Severity};
 use paco_span::{SourceMap, Span};
 use paco_syntax::{
-    ast::{AttributeArg, Expr, FnDecl, Item, Literal, Module, Ty, UsePathKind},
+    ast::{AttributeArg, Expr, FnDecl, GenericParam, GenericParamKind, Item, Literal, Module, Ty, UsePathKind},
     lex::{Token, TokenKind, lex, lex_with_comments},
     parse::{expr_span, parse_module},
 };
@@ -2415,10 +2415,32 @@ pub fn expand_derives(
         .map(|(expanded, _)| expanded)
 }
 
-struct DeriveRequest {
+struct DeriveRequest<'m> {
     function: String,
+    /// The derived trait, as the module being expanded names it.
+    trait_path: Vec<String>,
     ty: paco_types::Type,
+    generics: &'m [GenericParam],
     span: Span,
+}
+
+impl DeriveRequest<'_> {
+    /// Declares the type's own parameters on the `methods` block a derive
+    /// generated for it, each type parameter bounded by the derived trait too:
+    /// `methods<T: Clone> Pair<T> { .. }`.
+    fn declare_generics(&self, item: &mut Item) {
+        let Item::Methods(block) = item else { return };
+        if !block.generics.is_empty() {
+            return;
+        }
+        block.generics = self.generics.to_vec();
+        for param in block.generics.iter_mut().filter(|param| param.kind == GenericParamKind::Type) {
+            let declared = |bound: &Ty| matches!(bound, Ty::Path(path, _) if *path == self.trait_path);
+            if !param.bounds.iter().any(declared) {
+                param.bounds.push(Ty::Path(self.trait_path.clone(), self.span));
+            }
+        }
+    }
 }
 
 fn expand_derives_with_output(
@@ -2430,25 +2452,30 @@ fn expand_derives_with_output(
     // `#[derivable(..)]` most often lives on a prelude trait declaration
     // (e.g. `Display`), not the user's own module, so every import's own
     // traits are scanned too, not just `module`'s.
-    let mut derivable = paco_hir::derivable_traits(module);
+    let mut derivable: HashMap<String, (String, Vec<String>)> = paco_hir::derivable_traits(module)
+        .into_iter()
+        .map(|(trait_name, fn_name)| (trait_name.clone(), (fn_name, vec![trait_name])))
+        .collect();
     for (qualifier, imported) in imports {
         derivable.extend(paco_hir::derivable_traits(imported).into_iter().map(|(trait_name, fn_name)| {
-            let fn_name = if qualifier.is_empty() {
+            let (fn_name, trait_path) = if qualifier.is_empty() {
                 let prefix = imported.name.as_ref().map_or("core", |decl| decl.name.as_str());
-                format!("{prefix}::{fn_name}")
+                (format!("{prefix}::{fn_name}"), vec![trait_name.clone()])
             } else {
-                format!("{qualifier}::{fn_name}")
+                let path = qualifier.split("::").chain([trait_name.as_str()]).map(str::to_string).collect();
+                (format!("{qualifier}::{fn_name}"), path)
             };
-            (trait_name, fn_name)
+            (trait_name, (fn_name, trait_path))
         }));
     }
     let mut requests = Vec::new();
     for item in &module.items {
-        let (attrs, ty) = match item {
-            Item::Struct(decl) => (&decl.attrs, paco_types::Type::Struct(decl.name.clone(), Vec::new())),
-            Item::Enum(decl) => (&decl.attrs, paco_types::Type::Enum(decl.name.clone(), Vec::new())),
+        let (attrs, name, generics, is_enum) = match item {
+            Item::Struct(decl) => (&decl.attrs, &decl.name, &decl.generics, false),
+            Item::Enum(decl) => (&decl.attrs, &decl.name, &decl.generics, true),
             _ => continue,
         };
+        let ty = paco_types::nominal_self_type(name, generics, is_enum);
         for attr in attrs.iter().filter(|attr| attr.name == "derive") {
             for arg in &attr.args {
                 let paco_syntax::ast::AttributeArg::Path(path, span) = arg else { continue };
@@ -2457,9 +2484,13 @@ fn expand_derives_with_output(
                     continue;
                 }
                 match derivable.get(trait_name) {
-                    Some(function) => {
-                        requests.push(DeriveRequest { function: function.clone(), ty: ty.clone(), span: *span })
-                    }
+                    Some((function, trait_path)) => requests.push(DeriveRequest {
+                        function: function.clone(),
+                        trait_path: trait_path.clone(),
+                        ty: ty.clone(),
+                        generics,
+                        span: *span,
+                    }),
                     None => reporter.push(Diagnostic::error(
                         "PACO-E0353",
                         *span,
@@ -2570,7 +2601,10 @@ fn derive_items(
         output.stderr.push_str(&evaluation.stderr);
         match evaluation.value {
             paco_mir::ComptimeValue::Code(body) => match *body {
-                paco_syntax::ast::QuoteBody::Item(item) => items.push(item),
+                paco_syntax::ast::QuoteBody::Item(mut item) => {
+                    request.declare_generics(&mut item);
+                    items.push(item);
+                }
                 _ => {
                     return Err(fail(reporter, format!("`{}` produced an expression, not an item", request.function)));
                 }

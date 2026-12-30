@@ -115,7 +115,8 @@ doesn't compile or that contradicts the design.
 - **Generics**: `fn f<T>(v: T)`, bounds via `T: Trait`. Monomorphized (zero cost).
 - **Metaprogramming**: `comptime` (compile-time execution, type introspection,
   code generation) + special traits (`Add`, `Index`, `Display`, `Iter`...).
-  Derives via attribute: `#[derive(Display, Clone, Eq)]`.
+  Derives via attribute: `#[derive(Display, Clone, Eq)]`. On a
+  generic type, each type parameter is bounded by the derived trait.
 - **Tests**: `#[test]`, `#[bench]`, `#[should_panic]` above the function, in a
   `_test.paco` file. A benchmark takes the `Bencher` the attribute brings into
   scope: `#[bench] fn bench_parse(b: &mut Bencher) { b.iter(|| parse(input)) }`.
