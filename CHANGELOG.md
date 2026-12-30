@@ -267,6 +267,14 @@ prints it.
 
 ### Fixed
 
+- A constant inside a `struct`, `enum` or `methods` block can be read, as
+  `Type::NAME` or `Self::NAME` ([#473](https://github.com/pacolang/paco/issues/473)).
+- A `pub const` can be read from another module, as `module::NAME` or
+  `module::Type::NAME`. An initialiser can call a `comptime fn` directly and name a
+  constant declared further down; one that depends on itself is the new
+  `PACO-E0383` ([#502](https://github.com/pacolang/paco/issues/502)).
+- `Self` works in the body of a method: as a type, in a literal, in a path and in
+  a pattern ([#503](https://github.com/pacolang/paco/issues/503)).
 - The `comptime` block that initialises a `const` can declare locals with `let`,
   `for` and `match`, and is checked for moves and borrows like a function body. A
   `let` in one used to be a name error or crash the compiler

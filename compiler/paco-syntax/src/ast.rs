@@ -501,10 +501,13 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    /// `T::name(args)`, or the path `T::name` when `called` is false: a unit
+    /// variant or a constant.
     AssociatedCall {
         ty: Ty,
         function: String,
         args: Vec<Expr>,
+        called: bool,
         span: Span,
     },
     Binary {

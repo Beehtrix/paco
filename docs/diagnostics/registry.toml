@@ -1255,9 +1255,9 @@ lint = false
 message_template = "const initializer is not evaluable at compile time"
 severity = "error"
 explanation = """
-A `const` is evaluated during compilation and has no address, so its initializer may only use literals, other constants and operators on them."""
-cause = "The initializer calls a function, reads a variable, or uses another construct that needs run time."
-fix = "Use a compile-time expression, or make the value a `let` binding inside a function."
+A `const` is evaluated during compilation and has no address, so its initializer may only use literals, other constants, operators on them, calls of a `comptime fn` and `comptime` blocks."""
+cause = "The initializer calls a function that isn't a `comptime fn`, reads a variable, or uses another construct that needs run time."
+fix = "Put the expression in a `comptime` block, or make the value a `let` binding inside a function."
 spec_ref = "docs/design/spec.md#17-constants-and-compile-time-values"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0008-constants.md"
 introduced_in = "phase-6"
@@ -1543,6 +1543,19 @@ The attribute says that an iterator's `next` hands out each element once, and th
 cause = "A method outside the standard library is marked `#[builtin(detached)]`."
 fix = "Remove the attribute. The compiler works out by itself which iterators lend their items."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
+[E0383]
+message_template = "the value of constant `{name}` depends on itself"
+severity = "error"
+explanation = """
+Constants may be declared in any order, and each one's value is computed from the constants its initializer names. When that chain comes back to where it started, no value satisfies it."""
+cause = "The initializer names the constant itself, or a constant whose value needs it."
+fix = "Give one of the constants in the cycle a value that doesn't use the others."
+spec_ref = "docs/design/spec.md#17-constants-and-compile-time-values"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0008-constants.md"
 introduced_in = "1.0.0"
 status = "active"
 lint = false

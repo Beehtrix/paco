@@ -16,11 +16,11 @@ use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::UnaryOp as AstUnOp;
 use paco_syntax::ast::{
-    BinaryOp, Block, ClosureParam, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam, GenericParamKind, Item,
-    Literal, MatchArm, Module, Pat, SelectArm, Stmt, StructDecl, Ty, Visit, generic_names, walk_expr,
+    BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam, GenericParamKind,
+    Item, Literal, MatchArm, Module, Pat, SelectArm, Stmt, StructDecl, Ty, Visit, generic_names, walk_expr,
 };
 use paco_syntax::parse::expr_span;
-use paco_types::{FloatWidth, IntWidth, Type, TypedModule};
+use paco_types::{ConstPath, FloatWidth, IntWidth, Type, TypedModule};
 
 use crate::body::{
     BasicBlock, BasicBlockId, BinOp, BlockSpans, Body, CallTarget, Constant, Local, LocalDecl, MathOp, Operand, Place,
@@ -183,13 +183,11 @@ impl<'a> TypeRegistry<'a> {
 
     fn collect_module(&mut self, module: &'a Module, qualifier: &str) {
         let key = |name: &str| if qualifier.is_empty() { name.to_string() } else { format!("{qualifier}::{name}") };
+        self.consts.extend(module_constants(module).map(|(name, decl)| (key(&name), &decl.value)));
         for item in &module.items {
             match item {
                 Item::Enum(decl) => {
                     self.enums.insert(key(&decl.name), decl);
-                }
-                Item::Const(decl) => {
-                    self.consts.insert(key(&decl.name), &decl.value);
                 }
                 Item::Struct(decl) => {
                     self.structs.insert(key(&decl.name), decl);
@@ -1096,12 +1094,39 @@ impl<'a> Lowerer<'a> {
             .unwrap_or_default()
     }
 
+    /// A constant of this module, by the name `module_constants` gives it.
     fn lower_const(&mut self, name: &str) -> Operand {
         let init = *self.registry.consts.get(name).unwrap_or_else(|| panic!("unresolved local `{name}`"));
-        match fold_const(init, &self.registry.consts, self.typed) {
-            Some(constant) => Operand::Constant(constant),
-            None => self.lower_operand(init),
+        if let Some(constant) = fold_const(init, &self.registry.consts, self.typed) {
+            return Operand::Constant(constant);
         }
+        let ty = self.typed.type_of_const(init).cloned().unwrap_or(Type::Unknown);
+        self.lower_evaluated_const(&const_symbol(&self.registry.own_qualifier, name), ty)
+    }
+
+    fn lower_const_path(&mut self, path: &ConstPath, expr: &Expr) -> Operand {
+        match path {
+            ConstPath::Own(name) => self.lower_const(name),
+            ConstPath::Imported(path) => self.lower_evaluated_const(&const_symbol("", path), self.type_of(expr)),
+        }
+    }
+
+    /// The value compile-time evaluation gives the initializer whose body is
+    /// `symbol`, lowered in the module that declares it (`lower_const_body`).
+    fn lower_evaluated_const(&mut self, symbol: &str, ty: Type) -> Operand {
+        let key: ComptimeKey = (0, symbol.to_string());
+        if !self.in_comptime {
+            if let Some(value) = self.instantiations.comptime_value(&key) {
+                return self.materialize(&value);
+            }
+            self.instantiations.record_comptime_site(ComptimeSite {
+                name: symbol.to_string(),
+                key,
+                span: self.span,
+                ty: ty.clone(),
+            });
+        }
+        self.emit_call(CallTarget(symbol.to_string()), Vec::new(), ty)
     }
 
     /// The address of a bare `extern "C" fn` item's or foreign function's
@@ -4144,6 +4169,9 @@ impl<'a> Lowerer<'a> {
 
     fn lower_associated_call(&mut self, ty: &Ty, function: &str, args: &[Expr], call_expr: &Expr) -> Operand {
         let typed = self.typed;
+        if let Some(path) = typed.const_path(call_expr) {
+            return self.lower_const_path(path, call_expr);
+        }
         if let Some(call) = typed.trait_call(call_expr) {
             if call.receiver_is_argument {
                 let (receiver, args) = args.split_first().expect("the type checker requires the receiver");
@@ -4837,6 +4865,10 @@ fn fold_const(expr: &Expr, consts: &HashMap<String, &Expr>, typed: &TypedModule<
             lower_literal(literal, &ty)
         }
         Expr::Ident(name, _) => fold_const(consts.get(name.as_str())?, consts, typed)?,
+        Expr::AssociatedCall { .. } => match typed.const_path(expr)? {
+            ConstPath::Own(name) => fold_const(consts.get(name.as_str())?, consts, typed)?,
+            ConstPath::Imported(_) => return None,
+        },
         Expr::Unary { op, expr, .. } => fold_unary(*op, fold_const(expr, consts, typed)?)?,
         Expr::Binary { op, left, right, .. } => {
             fold_binary(*op, fold_const(left, consts, typed)?, fold_const(right, consts, typed)?)?
@@ -4999,6 +5031,52 @@ pub fn lower_function(
         &HashMap::new(),
         &InstantiationRegistry::new(),
     )
+}
+
+/// Each constant `module` declares, a type's by `Type::NAME`.
+pub fn module_constants(module: &Module) -> impl Iterator<Item = (String, &ConstDecl)> {
+    module.items.iter().flat_map(|item| {
+        let (owner, consts) = match item {
+            Item::Const(decl) => (None, std::slice::from_ref(decl)),
+            Item::Struct(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+            Item::Enum(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+            Item::Methods(block) => (block_owner(&block.target), block.consts.as_slice()),
+            _ => (None, &[][..]),
+        };
+        consts.iter().map(move |decl| match &owner {
+            Some(owner) => (format!("{owner}::{}", decl.name), decl),
+            None => (decl.name.clone(), decl),
+        })
+    })
+}
+
+/// The symbol of a constant's initializer, which only compile-time evaluation
+/// runs. No function's symbol has a space.
+pub fn const_symbol(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() { format!("const {name}") } else { format!("const {prefix}::{name}") }
+}
+
+/// The initializer of `decl` as a function without parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_const_body(
+    decl: &ConstDecl,
+    typed: &TypedModule<'_>,
+    registry: &TypeRegistry<'_>,
+    drops: &DropPlan<'_>,
+    layouts: &TypeLayouts<'_>,
+    profile: Profile,
+    instantiations: &InstantiationRegistry,
+    source_text: &HashMap<Span, String>,
+) -> (Body, Vec<(String, Body)>) {
+    let ty = typed.type_of_const(&decl.value).cloned().unwrap_or(Type::Unknown);
+    let substitutions = HashMap::new();
+    let mut lowerer =
+        Lowerer::new(typed, registry, drops, ty.clone(), profile, &substitutions, instantiations, layouts, source_text);
+    lowerer.in_comptime = true;
+    lowerer.span = decl.span;
+    let value = lowerer.lower_operand(&decl.value);
+    lowerer.finish_current(Terminator::Return(value));
+    lowerer.into_body(profile, 0, ty, decl.span)
 }
 
 /// Same as [`lower_function`], but every type read from `typed` (the

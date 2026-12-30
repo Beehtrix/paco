@@ -25,7 +25,7 @@ use paco_span::{SourceMap, Span};
 use paco_syntax::{
     ast::{AttributeArg, Expr, FnDecl, GenericParam, GenericParamKind, Item, Literal, Module, Ty, UsePathKind},
     lex::{Token, TokenKind, lex, lex_with_comments},
-    parse::{expr_span, parse_module},
+    parse::{expr_span, parse_module, parse_written_module},
 };
 use serde_json::json;
 
@@ -2131,7 +2131,7 @@ fn format_file(file: PathBuf, write: bool) -> Result<DriverOutput, String> {
         return Err(emit(&reporter, &sources));
     }
 
-    let module = parse_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
+    let module = parse_written_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
     for span in paco_syntax::doc_comments::misplaced_doc_comments(&module, source_ref, &comments) {
         reporter.push(Diagnostic::error(
             "PACO-E0116",

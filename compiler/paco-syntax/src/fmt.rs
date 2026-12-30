@@ -9,7 +9,7 @@ use crate::ast::{
 use crate::defaults::is_default_block;
 use crate::escape::literal_chars;
 use crate::lex::{Comment, Token, lex, lex_with_comments};
-use crate::parse::{expr_span, is_block_like};
+use crate::parse::is_block_like;
 use paco_diag::Reporter;
 use paco_span::Span;
 
@@ -34,7 +34,7 @@ pub fn format_module_with_comments(module: &Module, source: &str, comments: &[Co
     let file_id = comments.first().map_or(paco_span::FileId::ROOT, |comment| comment.span.file_id());
     let (tokens, output_comments) = lex_with_comments(&first, file_id, &mut check);
     if !check.has_errors()
-        && let Ok(parsed) = crate::parse::parse_module(&tokens, &mut check)
+        && let Ok(parsed) = crate::parse::parse_written_module(&tokens, &mut check)
     {
         let second = inject_comments(&first, &format_module(&parsed, Some(&first)), &output_comments);
         if second != first {
@@ -56,7 +56,7 @@ fn inject_comments(source: &str, formatted: &str, comments: &[Comment]) -> Strin
     }
     let (output_tokens, _) = lex_with_comments(formatted, file_id, &mut ignored);
     let mut parses = Reporter::new();
-    if crate::parse::parse_module(&output_tokens, &mut parses).is_err() || parses.has_errors() {
+    if crate::parse::parse_written_module(&output_tokens, &mut parses).is_err() || parses.has_errors() {
         return source.to_string();
     }
     if comments.is_empty() {
@@ -121,7 +121,7 @@ fn inject_comments(source: &str, formatted: &str, comments: &[Comment]) -> Strin
 /// an argument's label.
 fn same_meaning(source: &[Token], output: &[Token]) -> bool {
     let tree = |tokens: &[Token]| {
-        let module = crate::parse::parse_module(tokens, &mut Reporter::new()).ok()?;
+        let module = crate::parse::parse_written_module(tokens, &mut Reporter::new()).ok()?;
         Some(without_spans(&format!("{module:?}")))
     };
     let words = |tokens: &[Token]| -> Vec<String> {
@@ -1223,7 +1223,9 @@ impl<'a> Formatter<'a> {
                 self.write(method);
                 self.format_call_arguments(type_args, args);
             }
-            Expr::AssociatedCall { ty, function, args, span } => self.format_associated_call(ty, function, args, *span),
+            Expr::AssociatedCall { ty, function, args, called, .. } => {
+                self.format_associated_call(ty, function, args, *called)
+            }
             Expr::Binary { op, left, right, .. } => self.format_binary(op, left, right),
             Expr::Unary { op, expr, .. } => {
                 self.write(unary_op_str(op));
@@ -1372,15 +1374,14 @@ impl<'a> Formatter<'a> {
         self.write(")");
     }
 
-    fn format_associated_call(&mut self, ty: &Ty, function: &str, args: &[Expr], span: Span) {
+    fn format_associated_call(&mut self, ty: &Ty, function: &str, args: &[Expr], called: bool) {
         self.format_ty(ty);
         self.write("::");
         if function == SPLICED_NAME
             && let [name, rest @ ..] = args
         {
-            // `T::#(name)` and `T::#(name)()` differ only in whether the call's span outruns the splice.
             self.format_expr(name);
-            if !rest.is_empty() || span.end() > expr_span(name).end() {
+            if called {
                 self.write("(");
                 for (i, arg) in rest.iter().enumerate() {
                     if i > 0 {
@@ -1403,14 +1404,7 @@ impl<'a> Formatter<'a> {
             }
             self.write(")");
         } else {
-            let has_parens = if let Some(src) = self.source {
-                let end = span.end();
-                if end > 0 && end <= src.len() { src[..end].trim_end().ends_with(')') } else { false }
-            } else {
-                function.chars().next().is_some_and(|c| c.is_lowercase())
-            };
-
-            if has_parens {
+            if called {
                 self.write("()");
             }
         }

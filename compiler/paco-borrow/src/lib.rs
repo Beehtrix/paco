@@ -4664,7 +4664,7 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
         Expr::Tuple(items, span) if !items.is_empty() => {
             Some(Ty::Tuple(items.iter().map(|item| expr_ty(item, program, state)).collect::<Option<Vec<_>>>()?, *span))
         }
-        Expr::AssociatedCall { ty, function, args, span } => {
+        Expr::AssociatedCall { ty, function, args, span, .. } => {
             associated_call_ty(ty, function, args, *span, program, state)
         }
         Expr::MethodCall { receiver, method, args, .. } => method_call_ty(receiver, method, args, program, state),

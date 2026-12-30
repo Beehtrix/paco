@@ -449,7 +449,7 @@ fn expr_to_pat(expr: &Expr) -> Option<Pat> {
         Expr::Ident(name, span) => Pat::Ident(name.clone(), *span),
         Expr::Literal(literal, span) => Pat::Literal(literal.clone(), *span),
         Expr::Tuple(items, span) => Pat::Tuple(items.iter().map(expr_to_pat).collect::<Option<_>>()?, *span),
-        Expr::AssociatedCall { ty: Ty::Path(path, _) | Ty::Generic { path, .. }, function, args, span } => {
+        Expr::AssociatedCall { ty: Ty::Path(path, _) | Ty::Generic { path, .. }, function, args, span, .. } => {
             let mut path = path.clone();
             path.push(function.clone());
             Pat::Enum { path, fields: args.iter().map(expr_to_pat).collect::<Option<_>>()?, span: *span }

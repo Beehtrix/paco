@@ -749,6 +749,10 @@ function call.
 consistent with the method-placement convention in
 [RFC 0003, methods](https://github.com/pacolang/rfcs/blob/main/text/0003-methods.md).
 
+In the body of a method, `Self` names the type the method belongs to: as a type
+(`let next: Self`), in a literal (`Self { .. }`), in a path (`Self::new(..)`,
+`Self::NAME`) and in a pattern (`Self::Variant`).
+
 > See [RFC 0011, collections](https://github.com/pacolang/rfcs/blob/main/text/0011-collections.md), for the full rationale.
 
 ### Iterating with `for`
@@ -2711,13 +2715,18 @@ Rules:
 - **The type annotation is mandatory.** A constant is API surface; its type is
   part of the module's contract and must not depend on how it was computed.
 - **The initialiser must be evaluable at compile time** — a literal, an operation
-  over constants, or a `comptime` call or block (§7). A block may declare
+  over constants, a call of a `comptime fn`, or a `comptime` block (§7). A block may declare
   locals, and they follow the same type, ownership and borrowing rules as those
   of a function body.
 - **A constant has no address and no runtime initialisation.** It is substituted
   at each use site, so using one costs exactly what writing the literal costs.
 - Constants may be declared at module level, or inside a `struct`, `enum`,
-  `trait`, or `methods` block.
+  `trait`, or `methods` block. One inside a type is read as `Type::NAME`, or
+  `Self::NAME` in the type's own methods.
+- **Visibility follows §12.** Another module reads a `pub` constant as
+  `module::NAME` or `module::Type::NAME`; a private one is `PACO-E0333`.
+- **The order of declarations does not matter.** A constant whose value depends
+  on itself is `PACO-E0383`.
 
 ### No mutable global state
 

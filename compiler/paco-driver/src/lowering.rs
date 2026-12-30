@@ -279,9 +279,25 @@ impl<'s, 'm> Session<'s, 'm> {
     }
 
     /// The non-generic function named `name` in any module (a `comptime fn`
-    /// included), lowered with the bodies it outlines.
+    /// or a constant's initializer included), lowered with the bodies it outlines.
     fn lower_named(&self, name: &str) -> Vec<(String, Body)> {
         for context in self.contexts {
+            let constant = paco_mir::module_constants(context.module)
+                .find(|(constant, _)| paco_mir::const_symbol(&context.symbol_prefix, constant) == name);
+            if let Some((_, decl)) = constant {
+                let (body, mut outlined) = paco_mir::lower_const_body(
+                    decl,
+                    &context.typed,
+                    &context.registry,
+                    &context.drops,
+                    self.layouts,
+                    self.profile,
+                    &self.instantiations,
+                    &self.source_text,
+                );
+                outlined.push((name.to_string(), body));
+                return outlined;
+            }
             for (qualified_name, function) in qualified_module_functions(context.module, &context.symbol_prefix) {
                 if qualified_name == name
                     && !function_is_generic(&context.typed, function)
@@ -381,7 +397,12 @@ pub(crate) fn evaluate_sites(
     let mut provider = Provider::new(session, bodies);
     let mut values = HashMap::new();
     let mut failed = false;
+    // Each use of a constant records its own site for the one value.
+    let mut seen = HashSet::new();
     for site in sites {
+        if !seen.insert(site.key.clone()) {
+            continue;
+        }
         match paco_comptime::evaluate(program, &mut provider, &site.name, &[], paco_comptime::Limits::default()) {
             Ok(evaluation) => {
                 output.stdout.push_str(&evaluation.output);
@@ -839,6 +860,10 @@ pub(crate) fn comptime_slice(module: &Module, roots: &HashSet<String>) -> Module
         block.methods.is_empty() || block.methods.iter().any(|method| reached.contains(base_method_name(&method.name)))
     };
     let mut reached = roots.clone();
+    // The slice keeps every constant, so also what their initializers use.
+    let mut names = Names::default();
+    paco_mir::module_constants(module).for_each(|(_, decl)| names.visit_expr(&decl.value));
+    reached.extend(names.0);
     loop {
         let mut names = Names::default();
         for function in functions.iter().filter(|function| reached.contains(base_method_name(&function.name))) {
@@ -880,7 +905,7 @@ pub(crate) fn comptime_slice(module: &Module, roots: &HashSet<String>) -> Module
             Item::Methods(block) => {
                 let mut block = block.clone();
                 block.methods = keep(&block.methods);
-                (!block.methods.is_empty()).then_some(Item::Methods(block))
+                (!block.methods.is_empty() || !block.consts.is_empty()).then_some(Item::Methods(block))
             }
             other => Some(other.clone()),
         })
