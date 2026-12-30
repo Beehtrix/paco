@@ -829,7 +829,9 @@ architecture) is completed to `-musl` or `-gnu` by the link mode; an
 explicit `-musl`/`-gnu` suffix selects the mode. Both code generators
 receive the completed triple. `x86_64` and `aarch64` are supported from
 either host; cross-compiled programs are tested under `qemu-<arch>` when it
-is installed (`paco_test_harness::run_for_target`). Every compiled
+is installed (`paco_test_harness::run_for_target`). A program that starts
+another one of its architecture also needs qemu registered with the kernel
+(`qemu-user-binfmt` on Debian and Ubuntu). Every compiled
 conformance program printed the same output on `aarch64` (static, both
 backends, debug and release, under qemu 10.0) as on `x86_64` when checked
 on 2026-09-24, so no case has a per-target expectation.
