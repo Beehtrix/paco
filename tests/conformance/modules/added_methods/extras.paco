@@ -1,0 +1,45 @@
+module extras;
+
+use shapes;
+
+methods shapes::Sq {
+    pub fn twice(&self) -> i64 {
+        self.n * 2
+    }
+
+    pub fn unit() -> shapes::Sq {
+        shapes::Sq { n: 1 }
+    }
+
+    pub fn tag<U: Clone>(&self, tag: &U) -> U {
+        tag.clone()
+    }
+}
+
+methods shapes::Kind {
+    pub fn size(&self) -> i64 {
+        match self {
+            shapes::Kind::Big(n) => *n,
+            shapes::Kind::Small => 0,
+        }
+    }
+}
+
+methods<T> shapes::Holder<T> {
+    pub fn get(&self) -> &T {
+        &self.value
+    }
+}
+
+methods<T> Option<T> {
+    pub fn count(&self) -> i64 {
+        match self {
+            Option::Some(_) => 1,
+            Option::None => 0,
+        }
+    }
+}
+
+pub fn own_call() -> i64 {
+    shapes::Sq { n: 5 }.twice()
+}

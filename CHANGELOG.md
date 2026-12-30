@@ -238,6 +238,9 @@ prints it.
 
 ### Fixed
 
+- A method that a module adds to another module's type (`methods shapes::Sq { .. }`)
+  or to one of the prelude's can be called from a third module. The call used to
+  crash the compiler ([#461](https://github.com/pacolang/paco/issues/461)).
 - A `&T` passed to another module's `&dyn Trait` parameter becomes one instead
   of crashing the program, and an argument that can't is an error: the parameter
   accepted any value. A trait's signature may name a trait declared after it

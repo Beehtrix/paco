@@ -1,0 +1,14 @@
+module shapes;
+
+pub struct Sq {
+    pub n: i64,
+}
+
+pub enum Kind {
+    Big(i64),
+    Small,
+}
+
+pub struct Holder<T> {
+    pub value: T,
+}
