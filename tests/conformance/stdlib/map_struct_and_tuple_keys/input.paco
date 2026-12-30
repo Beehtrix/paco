@@ -1,0 +1,59 @@
+#[derive(Eq, Hash, Clone)]
+enum Type {
+    Int,
+    Named(string),
+    Applied { name: string, args: Vec<Type> },
+}
+
+#[derive(Eq, Hash)]
+struct Instance {
+    function: string,
+    args: Vec<Type>,
+    owner: Option<Type>,
+}
+
+fn list(argument: Type) -> Type {
+    let mut args: Vec<Type> = Vec::new();
+    args.push(argument);
+    Type::Applied { name: "List", args: args }
+}
+
+fn instance(function: string, argument: Type) -> Instance {
+    let mut args: Vec<Type> = Vec::new();
+    args.push(list(argument));
+    Instance { function: function, args: args, owner: Option::Some(Type::Int) }
+}
+
+fn main() {
+    let mut symbols: Map<(string, i64), i64> = Map::new();
+    for i in 0..200 {
+        symbols.insert(("mod" + (i % 2).to_string(), i / 2), i);
+    }
+    print(symbols.len());
+    for i in 0..200 {
+        symbols.insert(("mod" + (i % 2).to_string(), i / 2), i * 10);
+    }
+    print(symbols.len());
+    print(*symbols.get(&("mod1", 99)).unwrap());
+    print(symbols.contains_key(&("mod2", 0)));
+    print(symbols.remove(&("mod1", 99)).unwrap());
+    print(symbols.contains_key(&("mod1", 99)));
+    print(symbols.len());
+
+    let mut instances: Map<Instance, string> = Map::new();
+    instances.insert(instance("push", Type::Int), "first");
+    instances.insert(instance("push", Type::Named("A")), "second");
+    instances.insert(instance("push", Type::Int), "third");
+    print(instances.len());
+    print(*instances.get(&instance("push", Type::Int)).unwrap());
+    print(instances.contains_key(&instance("pop", Type::Int)));
+
+    let mut seen: Set<(i64, (string, Type))> = Set::new();
+    seen.insert((1, ("a", list(Type::Int))));
+    seen.insert((1, ("a", list(Type::Int))));
+    seen.insert((1, ("a", Type::Int)));
+    print(seen.len());
+    print(seen.contains(&(1, ("a", list(Type::Int)))));
+    print(seen.remove(&(1, ("a", Type::Int))));
+    print(seen.len());
+}

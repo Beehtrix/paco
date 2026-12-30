@@ -2,6 +2,7 @@
 
 mod callee;
 mod closure;
+mod equality;
 mod hash;
 mod named;
 mod overflow;
@@ -2386,6 +2387,9 @@ impl<'a> Lowerer<'a> {
         if matches!(strip_borrow(&self.type_of(left)), Type::Struct(..) | Type::Enum(..)) {
             return self.lower_eq_method(ne, left, right, call_expr);
         }
+        if matches!(strip_borrow(&self.type_of(left)), Type::Tuple(_)) {
+            return self.lower_native_eq(ne, left, right);
+        }
         let (mut left_operand, left_ty) = self.lower_compared(left);
         if has_effects(right) && matches!(left_operand, Operand::Copy(_)) {
             left_operand = self.freeze(left_operand, &left_ty);
@@ -3942,6 +3946,9 @@ impl<'a> Lowerer<'a> {
         {
             return Rvalue::Use(self.lower_eq_method(*op == BinaryOp::Ne, left, right, expr));
         }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && matches!(strip_borrow(&self.type_of(left)), Type::Tuple(_)) {
+            return Rvalue::Use(self.lower_native_eq(*op == BinaryOp::Ne, left, right));
+        }
         if let Some(method) = binary_operator_method_name(*op)
             && type_name_of(&self.type_of(left)).is_some()
         {
@@ -4325,6 +4332,9 @@ impl<'a> Lowerer<'a> {
         });
         if let Some(callee) = block {
             return self.lower_callee(callee, receiver, args, call_expr, borrow_args, result_ty);
+        }
+        if let Some(value) = self.lower_native_trait_method(receiver, &receiver_ty, method, args) {
+            return value;
         }
         if self.is_primitive_intrinsic(&receiver_ty, method) {
             // These read their receiver's value, so a borrow is followed first.

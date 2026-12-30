@@ -1442,9 +1442,10 @@ lint = false
 message_template = "`{type_name}` has no `{method}` method; this operator requires one"
 severity = "error"
 explanation = """
-Operators on user types dispatch to a method of the matching operator trait (`add`, `sub`, `mul`, `div`, `rem`, `neg`, `eq`)."""
-cause = "An operator was applied to a type that does not define the corresponding method."
-fix = "Define the operator's method on the type."
+Operators on user types dispatch to a method of the matching operator trait (`add`, `sub`, `mul`, `div`, `rem`, `neg`, `eq`). Two tuples compare element by \
+element, so each element's type has to satisfy `Eq`."""
+cause = "An operator was applied to a type that does not define the corresponding method, or `==` to a tuple with an element that cannot be compared."
+fix = "Define the operator's method on the type, or derive it: `#[derive(Eq)]`."
 spec_ref = "docs/design/spec.md#7-metaprogramming-special-traits--comptime"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0013-prelude.md"
 introduced_in = "phase-6"

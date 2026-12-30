@@ -688,6 +688,17 @@ pub methods<T: Eq> Vec<T> {
     }
 }
 
+pub methods<T: Hash> Vec<T> {
+    /// A hash of the length and of every element in order.
+    pub fn hash(&self) -> u64 {
+        let mut hash = self.len.hash();
+        for i in 0..self.len {
+            hash = (hash, self.data[i].hash()).hash();
+        }
+        hash
+    }
+}
+
 pub methods<T: Clone> Vec<T> {
     /// A new `Vec` holding a clone of every element.
     pub fn clone(&self) -> Vec<T> {
