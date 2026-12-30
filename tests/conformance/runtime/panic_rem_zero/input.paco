@@ -1,0 +1,8 @@
+fn remainder(a: i64, b: i64) -> i64 {
+    a % b
+}
+
+fn main() {
+    print(remainder(10, 3));
+    print(remainder(1, 0));
+}

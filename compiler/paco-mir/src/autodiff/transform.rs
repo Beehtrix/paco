@@ -1007,7 +1007,7 @@ impl<'j, 'l, 'a> Job<'j, 'l, 'a> {
                     }
                 }
                 let read = match rvalue {
-                    Rvalue::BinaryOp(BinOp::Mul | BinOp::Div, left, right) => vec![left, right],
+                    Rvalue::BinaryOp(BinOp::Mul | BinOp::Div | BinOp::Rem, left, right) => vec![left, right],
                     Rvalue::Math(_, args) => args.iter().collect(),
                     _ => Vec::new(),
                 };
@@ -1988,7 +1988,7 @@ impl Pullback {
         }
     }
 
-    /// The adjoint rules of `left op right` for `+`, `-`, `*` and `/`.
+    /// The adjoint rules of `left op right` for `+`, `-`, `*`, `/` and `%`.
     fn propagate_binary(
         &mut self,
         job: &mut Job<'_, '_, '_>,
@@ -2041,6 +2041,20 @@ impl Pullback {
                     let scaled = this.builder.binary(BinOp::Mul, copy(quotient), a, ty.clone());
                     let over = this.builder.binary(BinOp::Div, copy(scaled), b, ty.clone());
                     let negative = this.builder.temp(ty, Rvalue::UnaryOp(UnOp::Neg, copy(over)));
+                    this.add_to(job, right, width, copy(negative));
+                }
+            }),
+            // `a % b` is `a - b * q`, with `q` the truncated quotient.
+            BinOp::Rem => self.guarded(t, width, |this| {
+                if left_active {
+                    this.add_to(job, left, width, copy(t));
+                }
+                if right_active {
+                    let rest = this.builder.binary(BinOp::Rem, a.clone(), b.clone(), ty.clone());
+                    let multiple = this.builder.binary(BinOp::Sub, a, copy(rest), ty.clone());
+                    let quotient = this.builder.binary(BinOp::Div, copy(multiple), b, ty.clone());
+                    let scaled = this.builder.binary(BinOp::Mul, copy(t), copy(quotient), ty.clone());
+                    let negative = this.builder.temp(ty, Rvalue::UnaryOp(UnOp::Neg, copy(scaled)));
                     this.add_to(job, right, width, copy(negative));
                 }
             }),
