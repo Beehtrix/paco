@@ -1077,6 +1077,12 @@ so concurrent runs never see partial files. Entries unused for 30 days, then
 the least recently used beyond 1 GiB, are pruned; `paco clean --cache` empties
 the cache. Hashes are XXH3-128.
 
+`paco test` keeps its binaries in the same cache, one per test file and one
+more for its benchmarks. The index key also has the backend and where the
+file's imports are looked up. A test file whose inputs are the same isn't
+compiled again, but its tests always run. The filter isn't in the key: a
+binary holds every test of its file and is told which one to run.
+
 The `paco` executable is a small launcher that does not load LLVM: it parses
 `paco run [FILE] [-- ARGS]`, looks the program up in the cache and, on a hit,
 `exec`s the cached binary. Anything else, including a miss, is handed to
