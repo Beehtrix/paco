@@ -1,6 +1,6 @@
 //! `arrays-and-slices` task 4.1: `Expr::Index` lowering shape. `[]T`'s
-//! built-in case becomes `Place::Index` (bounds-checked by codegen); a
-//! structurally-dispatched user `index` method becomes a `Terminator::Call`
+//! built-in case becomes `Place::Index` (bounds-checked by codegen); the
+//! `index` of a user `Index` block becomes a `Terminator::Call`
 //! plus `Place::Deref` of its returned pointer.
 
 use paco_diag::Reporter;
@@ -78,12 +78,20 @@ fn slice_index_assignment_stores_through_place_index() {
 }
 
 #[test]
-fn a_structurally_dispatched_index_method_lowers_to_a_call_and_a_deref_place() {
+fn an_index_block_lowers_to_a_call_and_a_deref_place() {
     let body = lower_main(
         r#"
+        trait Index<Idx> {
+            type Output;
+            fn index(&self, i: Idx) -> &Self::Output;
+        }
+
         struct Bag {
             value: i64,
+        }
 
+        methods Bag: Index<i64> {
+            type Output = i64;
             fn index(&self, i: i64) -> &i64 {
                 &self.value
             }
@@ -99,9 +107,9 @@ fn a_structurally_dispatched_index_method_lowers_to_a_call_and_a_deref_place() {
     let call_count = body
         .blocks
         .iter()
-        .filter(|block| matches!(&block.terminator, Terminator::Call { target, .. } if target == &CallTarget("Bag::index".to_string())))
+        .filter(|block| matches!(&block.terminator, Terminator::Call { target, .. } if target == &CallTarget("Bag::<Index<i64>>::index".to_string())))
         .count();
-    assert_eq!(call_count, 1, "expected exactly one call to `Bag::index`: {body:#?}");
+    assert_eq!(call_count, 1, "expected exactly one call to `Index<i64>::index`: {body:#?}");
 
     let found_deref = assignments(&body).iter().any(|statement| {
         matches!(

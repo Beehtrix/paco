@@ -13,18 +13,20 @@ impl Lowerer<'_> {
         self.uncoerced = outer;
         let concrete = strip_borrow(&self.type_of(expr)).clone();
         let type_name = type_name_of(&concrete).unwrap_or_else(|| concrete.name());
-        let symbolic = nominal_type_args(strip_borrow(&self.symbolic_type_of(expr))).to_vec();
+        let symbolic = strip_borrow(&self.symbolic_type_of(expr)).clone();
         let typed = self.typed;
+        let trait_id = typed.dyn_trait(trait_name).unwrap_or(trait_name);
         let methods = typed
             .dyn_methods(trait_name)
             .iter()
             .map(|method| {
-                let base = self.registry.symbol(&format!("{type_name}::{method}"));
-                let callee = self.registry.find_method_decl(&type_name, method).map(|(decl, _)| decl);
-                let (key, slots) = self.instance_of(Some(&type_name), callee, &symbolic);
+                let callee = self
+                    .trait_callee(&symbolic, trait_id, &[], method)
+                    .unwrap_or_else(|| self.inherent_callee(&symbolic, &type_name, method));
+                let (CallTarget(target), slots) = self.instance(&callee, &callee.args);
                 // The type checker rejects these (`PACO-E0364`): a vtable call passes none.
                 assert!(slots.is_empty(), "`{type_name}::{method}` takes hidden dimension arguments");
-                self.instantiations.record(&base, &key)
+                target
             })
             .collect();
         let address = Type::RawPointer { mutable: false, ty: Box::new(Type::Unit) };

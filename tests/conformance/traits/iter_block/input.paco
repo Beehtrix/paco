@@ -1,0 +1,44 @@
+struct Bag {
+    items: Vec<i64>,
+    next_index: i64,
+}
+
+methods Bag: Iter {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<i64> {
+        if self.next_index == self.items.len() {
+            return Option::None;
+        }
+        self.next_index += 1;
+        Option::Some(self.items[self.next_index - 1])
+    }
+}
+
+fn bag() -> Bag {
+    let mut items: Vec<i64> = Vec::new();
+    items.push(3);
+    items.push(4);
+    Bag { items: items, next_index: 0 }
+}
+
+fn total<I: Iter<Item = i64>>(items: I) -> i64 {
+    let mut sum = 0;
+    for item in items {
+        sum += item;
+    }
+    sum
+}
+
+fn first<I: Iter>(items: I) -> Option<I::Item> {
+    let mut items = items;
+    items.next()
+}
+
+fn main() {
+    for item in bag() {
+        print(item);
+    }
+    print(total(bag()));
+    print(first(bag()).unwrap());
+}

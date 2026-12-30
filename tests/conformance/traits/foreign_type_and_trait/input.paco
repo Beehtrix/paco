@@ -1,0 +1,7 @@
+methods Vec<i64>: Display {
+    fn display(&self) -> string {
+        "numbers"
+    }
+}
+
+fn main() {}

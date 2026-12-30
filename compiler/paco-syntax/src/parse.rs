@@ -22,7 +22,15 @@ pub struct ParseError;
 pub type ParseResult<T> = Result<T, ParseError>;
 
 pub fn parse_module(tokens: &[Token], reporter: &mut Reporter) -> ParseResult<Module> {
-    Parser { tokens, reporter, current: 0, allow_struct_literals: true, allow_existentials: false }.parse_module()
+    Parser {
+        tokens,
+        reporter,
+        current: 0,
+        allow_struct_literals: true,
+        allow_existentials: false,
+        allow_assoc_bindings: false,
+    }
+    .parse_module()
 }
 
 struct Parser<'a, 'reporter> {
@@ -32,6 +40,8 @@ struct Parser<'a, 'reporter> {
     allow_struct_literals: bool,
     /// Inside a return or field type, where `?b` may name a dimension.
     allow_existentials: bool,
+    /// Inside a bound, whose arguments may be `Item = Type`.
+    allow_assoc_bindings: bool,
 }
 
 impl Parser<'_, '_> {
@@ -384,10 +394,15 @@ impl Parser<'_, '_> {
         let mut variants = Vec::new();
         let mut methods = Vec::new();
         let mut consts = Vec::new();
+        let mut assoc_types = Vec::new();
 
         while !self.check(TokenKind::RightBrace) && !self.check(TokenKind::Eof) {
             let member_attrs = self.parse_outer_attributes()?;
             let member_is_pub = self.matches(TokenKind::Pub);
+            if self.matches(TokenKind::Type) {
+                assoc_types.push(self.assoc_type_decl()?);
+                continue;
+            }
             if self.check(TokenKind::Comptime)
                 || self.check(TokenKind::Unsafe)
                 || self.check(TokenKind::Iter)
@@ -427,6 +442,7 @@ impl Parser<'_, '_> {
             variants,
             methods,
             consts,
+            assoc_types,
             is_pub,
             attrs: Vec::new(),
             span: Span::new(right.span.file_id(), start, right.span.end()),
@@ -437,15 +453,45 @@ impl Parser<'_, '_> {
         let start = self.previous().span.start();
         let mut generics = self.generic_params()?;
         let target = self.ty()?;
+        let trait_ref = if self.matches(TokenKind::Colon) { Some(self.ty()?) } else { None };
         self.where_clause(&mut generics)?;
         self.consume(TokenKind::LeftBrace, "expected `{` before methods body")?;
         let mut methods = Vec::new();
         let mut consts = Vec::new();
+        let mut assoc_types = Vec::new();
 
         while !self.check(TokenKind::RightBrace) && !self.check(TokenKind::Eof) {
             let member_attrs = self.parse_outer_attributes()?;
-            let member_is_pub = self.matches(TokenKind::Pub);
-            if self.matches(TokenKind::Const) {
+            let pub_span = self.peek().span;
+            let mut member_is_pub = self.matches(TokenKind::Pub);
+            if trait_ref.is_some() {
+                if member_is_pub {
+                    self.reporter.push(Diagnostic::error(
+                        "PACO-E0110",
+                        pub_span,
+                        "a member of a `methods T: Trait` block is as visible as the trait and takes no `pub`",
+                    ));
+                }
+                member_is_pub = true;
+            }
+            if self.matches(TokenKind::Type) {
+                let assoc = self.assoc_type_decl()?;
+                if trait_ref.is_none() {
+                    self.reporter.push(Diagnostic::error(
+                        "PACO-E0110",
+                        assoc.span,
+                        "an associated type is declared in the type's own body or in a `methods T: Trait` block",
+                    ));
+                }
+                assoc_types.push(assoc);
+            } else if self.matches(TokenKind::Const) {
+                if trait_ref.is_some() {
+                    self.reporter.push(Diagnostic::error(
+                        "PACO-E0110",
+                        self.previous().span,
+                        "a `methods T: Trait` block defines the trait's methods and associated types only",
+                    ));
+                }
                 consts.push(self.const_decl(member_is_pub)?);
             } else {
                 let (is_comptime, is_unsafe, is_iter, extern_abi) = self.function_modifiers()?;
@@ -458,13 +504,17 @@ impl Parser<'_, '_> {
         }
 
         let right = self.consume(TokenKind::RightBrace, "expected `}` after methods body")?;
-        Ok(MethodsBlock {
+        let mut block = MethodsBlock {
             generics,
             target,
+            trait_ref,
             methods,
             consts,
+            assoc_types,
             span: Span::new(right.span.file_id(), start, right.span.end()),
-        })
+        };
+        block.qualify_methods();
+        Ok(block)
     }
 
     fn module_path(&mut self) -> ParseResult<(Vec<String>, UsePathKind)> {
@@ -688,7 +738,10 @@ impl Parser<'_, '_> {
         if self.matches(TokenKind::Question) {
             self.error_here("PACO-E0114", "`?` bounds are not supported yet");
         }
-        self.ty()
+        let outer = std::mem::replace(&mut self.allow_assoc_bindings, true);
+        let bound = self.ty();
+        self.allow_assoc_bindings = outer;
+        bound
     }
 
     /// `where T: A + B, U: C` after a generic parameter list and before the
@@ -730,6 +783,27 @@ impl Parser<'_, '_> {
     /// expression (`768`, `M * 2`, `(N + 1) * 2`).
     fn generic_arg(&mut self) -> ParseResult<Ty> {
         let token = self.peek().clone();
+        // `Item = T` fixes an associated type, in the bound itself and not in
+        // a type nested in it.
+        let allow_assoc_bindings = std::mem::replace(&mut self.allow_assoc_bindings, false);
+        if allow_assoc_bindings
+            && token.kind == TokenKind::Identifier
+            && self.peek_next().is_some_and(|next| next.kind == TokenKind::Equal)
+        {
+            self.advance();
+            self.advance();
+            let ty = self.ty();
+            self.allow_assoc_bindings = allow_assoc_bindings;
+            let ty = ty?;
+            let span = Span::new(token.span.file_id(), token.span.start(), ty_span(&ty).end());
+            return Ok(Ty::AssocBinding(token.lexeme, Box::new(ty), span));
+        }
+        let arg = self.plain_generic_arg(token);
+        self.allow_assoc_bindings = allow_assoc_bindings;
+        arg
+    }
+
+    fn plain_generic_arg(&mut self, token: Token) -> ParseResult<Ty> {
         if token.kind == TokenKind::Identifier
             && token.lexeme == "Dyn"
             && !self.peek_next().is_some_and(|next| matches!(next.kind, TokenKind::ColonColon | TokenKind::Less))
@@ -2665,6 +2739,7 @@ pub fn ty_span(ty: &Ty) -> Span {
         | Ty::Const(_, span)
         | Ty::DynDim(span)
         | Ty::Expand(_, span)
+        | Ty::AssocBinding(_, _, span)
         | Ty::Existential(_, span)
         | Ty::Borrow { span, .. }
         | Ty::RawPointer { span, .. }

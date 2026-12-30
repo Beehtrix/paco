@@ -1,0 +1,20 @@
+struct Guard {
+    name: string,
+}
+
+methods Guard: Drop {
+    fn drop(&mut self) {
+        print("drop " + self.name);
+    }
+}
+
+fn consume(guard: Guard) {
+    print("consume");
+}
+
+fn main() {
+    let first = Guard { name: "first" };
+    let second = Guard { name: "second" };
+    consume(first);
+    print("end");
+}

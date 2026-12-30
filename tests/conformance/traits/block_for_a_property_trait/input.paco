@@ -1,0 +1,7 @@
+struct Money {
+    cents: i64,
+}
+
+methods Money: Copy {}
+
+fn main() {}

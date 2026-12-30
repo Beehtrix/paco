@@ -1,7 +1,3 @@
-trait Add {
-    fn add(&self, other: Self) -> Self;
-}
-
 #[derive(Copy)]
 struct Vec2 {
     x: i64,

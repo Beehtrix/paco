@@ -1,0 +1,15 @@
+struct Money {
+    cents: i64,
+
+    fn display(&self) -> string {
+        self.cents.to_string()
+    }
+}
+
+methods Money: Display {
+    fn display(&self) -> string {
+        "money"
+    }
+}
+
+fn main() {}

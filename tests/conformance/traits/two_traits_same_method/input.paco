@@ -1,0 +1,37 @@
+trait Disk {
+    fn write(&self) -> string;
+}
+
+trait Network {
+    fn write(&self) -> string;
+}
+
+struct Report {
+    name: string,
+}
+
+methods Report: Disk {
+    fn write(&self) -> string {
+        "disk " + self.name
+    }
+}
+
+methods Report: Network {
+    fn write(&self) -> string {
+        "network " + self.name
+    }
+}
+
+fn save<T: Disk>(value: &T) -> string {
+    value.write()
+}
+
+fn main() {
+    let report = Report { name: "may" };
+    let disk: &dyn Disk = &report;
+    let network: &dyn Network = &report;
+    print(disk.write());
+    print(network.write());
+    print(save(&report));
+    print(Network::write(&report));
+}

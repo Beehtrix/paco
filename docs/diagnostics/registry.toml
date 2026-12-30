@@ -36,15 +36,16 @@ status = "active"
 lint = false
 
 [E0355]
-message_template = "`{type_name}` has no `index_mut` method; index assignment requires `fn index_mut(&mut self, i: Idx) -> &mut Output`"
+message_template = "`{type}` does not support index assignment: it does not satisfy `IndexMut`"
 severity = "error"
 explanation = """
-Assigning through `a[i] = v` for a non-slice type calls its `fn index_mut(&mut self, i: Idx) -> &mut \
-Output` method. The type has none -- it may still support reading with `[]` through a separate \
-`index` method, since a type can expose one without the other."""
-cause = "A value whose type defines no `index_mut` method was assigned to with `a[i] = v`."
-fix = "Define `index_mut` on the type, or assign through a method that takes the value directly."
+Assigning through `a[i] = v` on a type that is not a slice calls `index_mut` of the type's \
+`IndexMut<Idx>`. A type satisfies it through a `methods T: IndexMut<Idx>` block. It may still support \
+reading with `[]` through `Index<Idx>`, since the two are separate traits."""
+cause = "A value whose type has no `IndexMut` block for this index type was assigned to with `a[i] = v`."
+fix = "Write a `methods T: IndexMut<Idx>` block, or assign through a method that takes the value directly."
 spec_ref = "docs/design/spec.md#7-metaprogramming-special-traits--comptime"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
 introduced_in = "vec-index-assignment"
 status = "active"
 lint = false
@@ -164,14 +165,62 @@ introduced_in = "dyn-trait"
 status = "active"
 lint = false
 
+[E0367]
+message_template = "neither `{type}` nor `{trait}` is declared in this module"
+severity = "error"
+explanation = """
+A `methods T: Trait` block belongs in the module that declares the type or in the one that declares the \
+trait. Anywhere else, two modules could each write a different block for the same pair, and what a \
+program does would depend on which one it imports."""
+cause = "A `methods T: Trait` block was written in a module that declares neither the type nor the trait."
+fix = "Move the block to the module of the type or of the trait, or wrap the type in a struct of your own."
+spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0003-methods.md"
+introduced_in = "trait-signatures"
+status = "active"
+lint = false
+
+[E0368]
+message_template = "`{block}` overlaps `{other}`"
+severity = "error"
+explanation = """
+At most one implementation of a trait applies to a type. Two `methods T: Trait` blocks overlap when some \
+choice of their type parameters makes their types and trait arguments equal; Paco has no specialisation, \
+so neither is preferred. A block is also rejected when the type already satisfies the trait through its \
+own methods, when the trait is a property the compiler computes (`Copy`, `Numeric`, `Float`), when the \
+block names a reference type, and when it gives `Iter` to a type whose items borrow the iterator."""
+cause = "A `methods T: Trait` block would be a second way to satisfy the trait, or the trait can't be satisfied by a block."
+fix = "Remove one of the two, or make their types or trait arguments distinct."
+spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
+introduced_in = "trait-signatures"
+status = "active"
+lint = false
+
+[E0369]
+message_template = "`{method}` on `{type}` is ambiguous: {traits} each define it"
+severity = "error"
+explanation = """
+A call on a concrete type looks at the type's own methods first and then at its `methods T: Trait` \
+blocks. When several blocks define the name, the argument types choose between instantiations of one \
+generic trait. If none fits, or more than one does, the call has to name the trait."""
+cause = "Several `methods T: Trait` blocks define the method and the arguments do not single one out."
+fix = "Write the call as `Trait<Args>::method(value, args)`."
+spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
+introduced_in = "trait-signatures"
+status = "active"
+lint = false
+
 [E0364]
 message_template = "`{from}` cannot coerce to `{to}`: `{type}` takes its extent `{param}` as a hidden argument"
 severity = "error"
 explanation = """
 A method of a type with a `dim` parameter, or with a `const` parameter bound to `Dyn`, receives \
 that dimension's value as a hidden `i64` argument (spec §9). A call through `dyn Trait` passes only \
-the value's address and the arguments the trait declares, so the method would never receive it."""
-cause = "A `&T` is passed, bound, or returned where `&dyn Trait` is expected, and `T` has a `dim` parameter or a `const` parameter that is not a literal extent."
+the value's address and the arguments the trait declares, so the method would never receive it. \
+A slice is refused for the same reason: a `&[]T` is an address and a length."""
+cause = "A `&T` is passed, bound, or returned where `&dyn Trait` is expected, and `T` is a slice, or has a `dim` parameter or a `const` parameter that is not a literal extent."
 fix = "Give the `const` parameter a literal extent, or use a generic `T: Trait` instead of `dyn`."
 spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
 introduced_in = "dyn-trait"
@@ -422,13 +471,17 @@ message_template = "`{type}` does not satisfy `{trait}`, required by `{param}` i
 severity = "error"
 explanation = """
 A type parameter's trait bound is checked where the item is used. Primitives \
-satisfy the operator traits natively (FP8 has none); other types satisfy a \
-trait by having all of its methods. Two cases need more: `Eq` and `Ord` need \
-`other: &Self` on a type that is not `Copy`, and an iterator whose items borrow \
-the iterator itself never satisfies `Iter`."""
+satisfy the operator traits natively (FP8 has none). Another type satisfies a \
+trait without type parameters when its own methods have the trait's names, \
+receivers, parameter types and return types; methods added by another module, \
+or less visible than the type, do not count. A trait with type parameters, or \
+with no required method, needs a `methods T: Trait` block. `Copy`, `Numeric` \
+and `Float` are computed by the compiler, and an iterator whose items borrow \
+the iterator itself never satisfies `Iter`. The same code reports a \
+`methods T: Trait` block that does not match its trait."""
 cause = "A generic item was used with a type argument that lacks a bound its parameter requires."
-fix = "Use a type that satisfies the bound, or convert the value first."
-spec_ref = "docs/design/spec.md"
+fix = "Give the method the trait's signature, write the `methods T: Trait` block, or use a type that satisfies the bound."
+spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
 introduced_in = "phase-13"
 status = "active"
 lint = false
@@ -1255,9 +1308,11 @@ lint = false
 message_template = "no conversion from {from} to {to} exists"
 severity = "error"
 explanation = """
-When the operand's error type differs from the function's, `?` converts it with `From::from`. No `from` conversion is defined between these two types."""
-cause = "The error types differ and the destination type has no `from` accepting the source type."
-fix = "Add `fn from(e: Source) -> Self` to the destination error type, or map the error before `?`."
+When the operand's error type differs from the function's, `?` converts it with `From::from`. The \
+destination type satisfies `From<Source>` only through a `methods Dest: From<Source>` block, and there \
+is none for this source type. A plain method called `from` does not count."""
+cause = "The error types differ and no `methods Dest: From<Source>` block exists."
+fix = "Write `methods Dest: From<Source> { fn from(e: Source) -> Dest { ... } }`, or map the error before `?`."
 spec_ref = "docs/design/spec.md#4-explicit-errors-and-absence"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0005-error-handling.md"
 introduced_in = "phase-4"
@@ -1354,13 +1409,16 @@ status = "active"
 lint = false
 
 [E0332]
-message_template = "type `{type_name}` does not support indexing"
+message_template = "`{type}` does not support indexing: it does not satisfy `Index`"
 severity = "error"
 explanation = """
-Indexing a non-slice type calls its `fn index(&self, i: Idx) -> &Output` method. The type has none."""
-cause = "A value whose type defines no `index` method was indexed with `[]`."
-fix = "Define `index` on the type, or call a method that returns the element."
+`v[i]` on a type that is not a slice calls `index` of the type's `Index<Idx>`, where `Idx` is the type \
+of `i`. `Index` has a type parameter, so a type satisfies it through a `methods T: Index<Idx>` block; \
+a plain method called `index` does not count."""
+cause = "A value whose type has no `Index` block for this index type was indexed with `[]`."
+fix = "Write `methods T: Index<Idx> { type Output = ...; fn index(&self, i: Idx) -> &Output { ... } }`, or call a method that returns the element."
 spec_ref = "docs/design/spec.md#7-metaprogramming-special-traits--comptime"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
 introduced_in = "phase-6"
 status = "active"
 lint = false

@@ -202,9 +202,11 @@ AssocTypeDecl = "type" Identifier [ ":" TraitBoundList ] [ "=" Type ] ";" ;
 TraitFunctionDecl = "fn" Name [ GenericParams ] Signature
                     ( BlockExpr | ";" ) ;
 
-(* Extend a type defined in another module (RFC 0003, methods).
-   Example:  methods string { fn trim(&self) -> &string { ... } } *)
-MethodsBlock = "methods" [ GenericParams ] Type [ WhereClause ]
+(* Extend a type defined in another module (RFC 0003, methods), or satisfy a
+   trait with a qualified block. The members of a qualified block take no `pub`.
+   Example:  methods string { fn trim(&self) -> &string { ... } }
+   Example:  methods AppError: From<IoError> { fn from(e: IoError) -> AppError { ... } } *)
+MethodsBlock = "methods" [ GenericParams ] Type [ ":" TraitRef ] [ WhereClause ]
                "{" { { OuterAttribute } [ "pub" ] ( FunctionDecl | ConstDecl | TypeAliasDecl ) } "}" ;
 ```
 
@@ -231,7 +233,16 @@ WhereBound = ( Lifetime | Type ) ":" TraitBoundList ;
 
 TraitBoundList = TraitBound { "+" TraitBound } ;
 
-TraitBound = [ "?" ] ( Path | GenericType ) ;
+TraitBound = [ "?" ] ( TraitRef | TypeBound ) ;
+
+TraitRef = Path | GenericType ;
+
+(* A bound that fixes an associated type:  I: Iter<Item = i64>  *)
+TypeBound = TypePath [ "<" AssocBinding { "," AssocBinding } ">" ] ;
+
+TypePath = Path ;
+
+AssocBinding = Identifier "=" Type ;
 ```
 
 ---

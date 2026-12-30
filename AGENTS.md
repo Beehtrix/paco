@@ -103,9 +103,13 @@ doesn't compile or that contradicts the design.
 - **Methods**: defined **inside** the `struct`/`enum` block. Receivers:
   `&self` (reads — the common case), `&mut self` (mutates), `self` (consumes —
   rare). To extend a type defined in another module, use a separate
-  `methods T { ... }` block. **No inheritance** — compose with traits and structs.
-- **Traits + dyn**: **implicit** satisfaction (a type satisfies a trait if it has
-  the methods; no `implements` clause), checked **statically**. Use `&dyn Trait`
+  `methods T { ... }` block; those methods can be called but never satisfy a
+  trait. **No inheritance** — compose with traits and structs.
+- **Traits + dyn**: **implicit** satisfaction, checked **statically**: a type
+  satisfies a trait when its own methods have the trait's full signatures. A
+  trait with type parameters (`From<T>`, `Index<Idx>`) or with no required method
+  takes a block, `methods AppError: From<IoError> { fn from(e: IoError) -> AppError
+  { ... } }`, in the module of the type or of the trait. Use `&dyn Trait`
   or `&mut dyn Trait` for dynamic dispatch (vtable, visible cost): a `&T` coerces
   to one when `T` has the trait's methods with the trait's signatures.
 - **Generics**: `fn f<T>(v: T)`, bounds via `T: Trait`. Monomorphized (zero cost).
@@ -201,7 +205,8 @@ happens to be useful for one type.
   raw pointer crosses only when marked `#[task_safe]`.
 - Don't build inheritance hierarchies; they don't exist. Share behavior via traits.
 - Prefer defining methods inside the `struct`. Use a separate `methods T {}`
-  block **only** to extend a type from another module.
+  block **only** to extend a type from another module, and `methods T: Trait {}`
+  only where the implicit rule can't satisfy the trait.
 - `match` is exhaustive — covering every case is not style, it's a compiler
   requirement. A `match` on `&E` or `&mut E` uses `E`'s patterns and binds each
   payload as a borrow (`&P` or `&mut P`): read a number with `*n`. So does a
