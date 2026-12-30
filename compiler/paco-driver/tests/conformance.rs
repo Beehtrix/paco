@@ -426,10 +426,10 @@ fn build_native(
     extra_objects: &[PathBuf],
 ) -> Result<paco_driver::DriverOutput, String> {
     let build = Cli {
+        json: false,
         command: Commands::Build {
             path: Some(work.join("input.paco")),
             release,
-            format: None,
             target: None,
             backend: Some(backend),
             link,

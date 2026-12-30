@@ -131,6 +131,16 @@ prints it.
 - Reading a field that a live `&mut` borrows, or that a method's `&mut` result
   may point to, is `PACO-E0604`
   ([#387](https://github.com/pacolang/paco/issues/387)).
+- **Breaking:** `--json` replaces `--format`, and every command except `paco run`
+  has it. The output is JSON Lines with a header, a final `result` object and a
+  `type` in every object. Diagnostics carry the end of their span and byte
+  offsets, and locations of secondary labels are in `labels`, apart from `notes`
+  ([#303](https://github.com/pacolang/paco/issues/303)).
+- `paco test` runs each test in a process of its own, so one that ends the process
+  doesn't fail the others, and shows what a failing test printed
+  ([#303](https://github.com/pacolang/paco/issues/303)).
+- Columns in diagnostics and panics count bytes, not characters
+  ([#303](https://github.com/pacolang/paco/issues/303)).
 - A module can call the methods another module adds to a type only when it
   imports that module, directly or through another import. It used to be enough
   for any module of the program to import it
@@ -264,6 +274,11 @@ prints it.
 - A `loop` that only leaves through `return` can be the value of a `match` arm
   or a branch; it crashed the compiler
   ([#427](https://github.com/pacolang/paco/issues/427)).
+- `for x in &xs` and `for x in &mut xs` work on a slice whose type is not
+  written, as in `let xs = text.split(&",")`. They were `PACO-E0601`
+  ([#424](https://github.com/pacolang/paco/issues/424)).
+- `paco mod tidy` no longer reports the project's own modules as undeclared
+  dependencies ([#447](https://github.com/pacolang/paco/issues/447)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran
