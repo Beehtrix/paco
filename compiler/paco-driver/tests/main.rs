@@ -2,6 +2,7 @@ mod autodiff;
 mod backend_parity;
 mod bench_alloc;
 mod bench_autodiff;
+#[cfg(target_os = "linux")]
 mod bench_tasks;
 mod build;
 mod check_borrowing;

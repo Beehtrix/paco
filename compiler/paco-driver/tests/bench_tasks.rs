@@ -4,7 +4,6 @@ use std::process::Command;
 /// `cargo test -p paco-driver --release --test main bench_tasks -- --ignored --nocapture`
 #[test]
 #[ignore]
-#[cfg(target_os = "linux")]
 fn resident_memory_of_an_idle_task() {
     let dir = tempfile::tempdir().unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/bench/task_memory.paco");
