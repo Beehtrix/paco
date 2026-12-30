@@ -1210,7 +1210,7 @@ pub(crate) fn solve_from_hint(
     // expected-type hint can resolve any of them, not only `const`/`dim`
     // parameters — a plain type parameter like `Vec<T>`'s `T` needs this too.
     let unbound = params.iter().any(|param| {
-        !matches!(param.kind, ast::GenericParamKind::Lifetime)
+        param.takes_argument()
     } && matches!(substitutions.get(&param.name), Some(Type::Generic(name)) if name == &param.name));
     if !unbound {
         return;

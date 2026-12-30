@@ -417,7 +417,7 @@ impl<'a> TypeRegistry<'a> {
             Ty::Generic { path, args, .. } => {
                 let key = path.join("::");
                 let params: Vec<&GenericParam> =
-                    self.owner_generics(&key).iter().filter(|param| param.kind != GenericParamKind::Lifetime).collect();
+                    self.owner_generics(&key).iter().filter(|param| param.takes_argument()).collect();
                 if params.is_empty() {
                     if crate::type_layout::is_builtin_handle(&key) && !self.structs.contains_key(&key) {
                         if let [Ty::Dyn { .. }] = args.as_slice() {
@@ -3750,7 +3750,9 @@ impl<'a> Lowerer<'a> {
             && matches!(self_param, Some(Ty::Borrow { mutable: false, .. }))
             && matches!(scalar, Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char)
         {
-            let value = self.lower_handle_receiver(receiver);
+            // `receiver_ty` is a single borrow, whatever the source type is.
+            let address = Box::new(self.lower_operand(receiver));
+            let value = Operand::Copy(Place::Deref { address, ty: scalar.clone() });
             let value = if effects { self.freeze(value, scalar) } else { value };
             let scalar = scalar.clone();
             return std::iter::once((value, scalar)).chain(self.lower_arguments(args, borrow_args)).collect();
@@ -4464,10 +4466,7 @@ impl<'a> Lowerer<'a> {
             return value;
         }
         let mut receiver_ty = self.type_of(receiver);
-        let block = trait_call.and_then(|call| {
-            let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
-            self.trait_callee(&self.symbolic_type_of(receiver), &call.trait_id, &args, &call.method)
-        });
+        let block = trait_call.and_then(|call| self.traced_callee(&self.symbolic_type_of(receiver), call));
         if let Some(callee) = block {
             return self.lower_callee(callee, receiver, args, call_expr, borrow_args, result_ty);
         }
@@ -5146,8 +5145,7 @@ fn unresolved_generic<'t>(ty: &'t Type, registry: &TypeRegistry<'_>) -> Option<&
     match ty {
         Type::Generic(name) if !paco_types::is_atom(name) && !paco_types::is_existential(name) => Some(name),
         Type::Struct(name, items) | Type::Enum(name, items) => {
-            let params: Vec<_> =
-                registry.owner_generics(name).iter().filter(|param| param.kind != GenericParamKind::Lifetime).collect();
+            let params: Vec<_> = registry.owner_generics(name).iter().filter(|param| param.takes_argument()).collect();
             items.iter().enumerate().find_map(|(index, item)| {
                 params
                     .get(index)

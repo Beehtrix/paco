@@ -17,7 +17,7 @@ fn kinds<'p>(owner: &'p [GenericParam], own: Option<&'p FnDecl>) -> Vec<&'p Gene
     owner
         .iter()
         .chain(own.map_or(&[][..], |function| &function.generics[..]))
-        .filter(|param| param.kind != GenericParamKind::Lifetime)
+        .filter(|param| param.takes_argument())
         .map(|param| &param.kind)
         .collect()
 }
@@ -85,7 +85,7 @@ pub fn slot_name(owner: &[GenericParam], own: Option<&FnDecl>, slot: Slot) -> St
     owner
         .iter()
         .chain(own.map_or(&[][..], |function| &function.generics[..]))
-        .filter(|param| param.kind != GenericParamKind::Lifetime)
+        .filter(|param| param.takes_argument())
         .nth(slot.arg)
         .map_or_else(|| "D".to_string(), |param| param.name.clone())
 }

@@ -51,8 +51,16 @@ impl Lowerer<'_> {
         let trait_id = typed.dyn_trait(trait_name).unwrap_or(trait_name);
         let mut methods = Vec::new();
         for method in typed.dyn_methods(trait_name) {
+            let call = paco_types::TraitCall {
+                trait_id: trait_id.to_string(),
+                args: Vec::new(),
+                method: method.clone(),
+                target: None,
+                receiver_is_argument: false,
+                inherits: Some(symbolic.clone()),
+            };
             let callee = self
-                .trait_callee(&symbolic, trait_id, &[], method)
+                .traced_callee(&symbolic, &call)
                 .unwrap_or_else(|| self.inherent_callee(&symbolic, &type_name, method));
             let (target, slots) = self.instance(&callee, &callee.args);
             // The type checker rejects these (`PACO-E0364`): a vtable call passes none.

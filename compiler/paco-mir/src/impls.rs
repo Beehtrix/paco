@@ -19,9 +19,30 @@ struct Impl<'a> {
     prefix: String,
 }
 
+impl<'a> Impl<'a> {
+    fn function(&self, method: &str) -> Option<&'a FnDecl> {
+        self.block.methods.iter().find(|own| ast::base_method_name(&own.name) == method)
+    }
+
+    fn callee(&self, method: &str, bound: &HashMap<String, Type>) -> Option<Callee<'a>> {
+        let function = self.function(method)?;
+        let params = ast::generic_names(&self.block.generics);
+        Some(Callee {
+            symbol: method_symbol(&self.prefix, self.block, function)?,
+            function: Some(function),
+            owner: &self.block.generics,
+            args: params.iter().map(|name| bound.get(name).cloned().unwrap_or(Type::Unknown)).collect(),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct ImplTable<'a> {
     impls: Vec<Impl<'a>>,
+    /// Each trait's default methods, whose block is on the parameter `Self`.
+    defaults: Vec<Impl<'a>>,
+    /// The methods types have outside blocks, by name.
+    inherent: HashMap<String, Vec<Type>>,
     assoc_types: Vec<AssocEntry>,
     /// The entry module's prefix: its types are written bare everywhere.
     entry: String,
@@ -108,7 +129,8 @@ impl<'a> ImplTable<'a> {
         for (typed, prefix) in modules {
             let names = Names { prefix, own_types: typed.own_types() };
             for info in typed.impls() {
-                table.impls.push(Impl {
+                let table = if info.is_default() { &mut table.defaults } else { &mut table.impls };
+                table.push(Impl {
                     trait_id: names.trait_id(&info.trait_id),
                     known: info.known,
                     target: names.ty(&info.target),
@@ -116,6 +138,9 @@ impl<'a> ImplTable<'a> {
                     block: info.block,
                     prefix: (*prefix).to_string(),
                 });
+            }
+            for (target, method) in typed.own_methods() {
+                table.inherent.entry(method.clone()).or_default().push(names.ty(target));
             }
             table.assoc_types.extend(typed.assoc_types().iter().map(|entry| AssocEntry {
                 trait_id: names.trait_id(&entry.trait_id),
@@ -157,6 +182,18 @@ impl<'a> ImplTable<'a> {
         args: &[Type],
         method: &str,
     ) -> Option<Callee<'a>> {
+        let (info, bound) = self.block(names, ty, trait_id, args)?;
+        info.callee(method, &bound)
+    }
+
+    /// The block that makes `ty` satisfy `trait_id<args>`, and its parameters.
+    fn block(
+        &self,
+        names: Names<'_>,
+        ty: &Type,
+        trait_id: &str,
+        args: &[Type],
+    ) -> Option<(&Impl<'a>, HashMap<String, Type>)> {
         let trait_id = names.trait_id(trait_id);
         self.impls.iter().filter(|info| info.trait_id == trait_id && info.args.len() == args.len()).find_map(|info| {
             let mut bound = HashMap::new();
@@ -164,20 +201,46 @@ impl<'a> ImplTable<'a> {
                 std::iter::once((&info.target, ty)).chain(info.args.iter().zip(args)).all(|(template, ty)| {
                     paco_types::match_types(template, ty, &mut bound, &|a, b| self.same(names, a, b))
                 });
-            if !matches {
-                return None;
-            }
-            let function = info.block.methods.iter().find(|own| ast::base_method_name(&own.name) == method)?;
-            Some(Callee {
-                symbol: method_symbol(&info.prefix, info.block, function)?,
-                function: Some(function),
-                owner: &info.block.generics,
-                args: ast::generic_names(&info.block.generics)
-                    .iter()
-                    .map(|name| bound.get(name).cloned().unwrap_or(Type::Unknown))
-                    .collect(),
-            })
+            matches.then_some((info, bound))
         })
+    }
+
+    /// The body `trait_id<args>` gives `method`, for a `ty` that has it neither
+    /// in its block for the trait nor of its own.
+    pub(crate) fn inherited(
+        &self,
+        names: Names<'_>,
+        ty: &Type,
+        trait_id: &str,
+        args: &[Type],
+        method: &str,
+    ) -> Option<Callee<'a>> {
+        let id = names.trait_id(trait_id);
+        let info = self.defaults.iter().find(|info| info.trait_id == id)?;
+        let function = info.function(method)?;
+        let overrides = |ty: &Type| {
+            self.inherent.get(method).is_some_and(|targets| {
+                targets.iter().any(|target| {
+                    paco_types::match_types(target, ty, &mut HashMap::new(), &|a, b| self.same(names, a, b))
+                })
+            })
+        };
+        let by_value = !matches!(function.params.first().map(|param| &param.ty), Some(Ty::Borrow { .. }));
+        // A `&mut T` satisfies `Iter` when `T` does, but can't be consumed as
+        // the `T` its own method takes.
+        let owner = match ty {
+            Type::Borrow { .. } if by_value => None,
+            Type::Borrow { ty, .. } => Some(ty.as_ref()),
+            ty => Some(ty),
+        };
+        if owner.is_some_and(|owner| match self.block(names, owner, trait_id, args) {
+            Some((block, _)) => block.function(method).is_some(),
+            None => overrides(owner),
+        }) {
+            return None;
+        }
+        let params = ast::generic_names(&info.block.generics);
+        info.callee(method, &params.into_iter().zip(std::iter::once(ty).chain(args).cloned()).collect())
     }
 
     /// Whether a block of any trait gives `ty` a `method`.

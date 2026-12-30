@@ -17,7 +17,7 @@ fn int(value: i64) -> Operand {
 fn slots_of(ty: &Type, registry: &TypeRegistry<'_>) -> Vec<Type> {
     let Type::Struct(name, args) = strip_borrow(ty) else { return Vec::new() };
     let params: Vec<&GenericParam> =
-        registry.owner_generics(name).iter().filter(|param| param.kind != GenericParamKind::Lifetime).collect();
+        registry.owner_generics(name).iter().filter(|param| param.takes_argument()).collect();
     let mut out = Vec::new();
     for (param, arg) in params.iter().zip(args) {
         match (&param.kind, arg) {
@@ -570,11 +570,8 @@ fn ty_axis(ty: &Ty, name: &str, registry: &TypeRegistry<'_>) -> Option<usize> {
     match ty {
         Ty::Borrow { ty, .. } => ty_axis(ty, name, registry),
         Ty::Generic { path, args, .. } => {
-            let params: Vec<&GenericParam> = registry
-                .owner_generics(&path.join("::"))
-                .iter()
-                .filter(|param| param.kind != GenericParamKind::Lifetime)
-                .collect();
+            let params: Vec<&GenericParam> =
+                registry.owner_generics(&path.join("::")).iter().filter(|param| param.takes_argument()).collect();
             let has_pack = params.last().is_some_and(|param| param.is_pack());
             let mut axis = 0;
             for (index, arg) in args.iter().enumerate() {
