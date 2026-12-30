@@ -2497,7 +2497,7 @@ impl<'a> Lowerer<'a> {
         match ty {
             Type::Int(_) | Type::Bool | Type::Char | Type::Float(_) => self.primitive_to_string(operand, ty),
             Type::String => operand,
-            other => Operand::Constant(Constant::Str(format!("<{}>", other.name()))),
+            other => Operand::Constant(Constant::Str(format!("<{}>", paco_syntax::ast::written_name(&other.name())))),
         }
     }
 
@@ -2512,7 +2512,7 @@ impl<'a> Lowerer<'a> {
                 let operand = self.lower_operand(expr);
                 self.describe_value(operand, &ty)
             }
-            other => Operand::Constant(Constant::Str(format!("<{}>", other.name()))),
+            other => Operand::Constant(Constant::Str(format!("<{}>", paco_syntax::ast::written_name(&other.name())))),
         }
     }
 

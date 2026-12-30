@@ -229,6 +229,10 @@ prints it.
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran
   ([#372](https://github.com/pacolang/paco/issues/372)).
+- Two modules can declare a type with the same name, `pub` or not. A program
+  that imported both was rejected with a duplicate type, and one with its own
+  `IoError` could not import `stdlib::io`
+  ([#373](https://github.com/pacolang/paco/issues/373)).
 - Integer patterns work on every integer type, not only `i64`, and may be
   negative, alone or as a range bound (`-10..=-1`)
   ([#358](https://github.com/pacolang/paco/issues/358)).

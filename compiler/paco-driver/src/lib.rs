@@ -14,6 +14,7 @@ pub mod pkg_cache;
 pub mod safetensors;
 #[cfg(test)]
 mod scratch;
+mod type_names;
 
 use clap::{Parser, Subcommand};
 use paco_diag::{Diagnostic, Reporter, Severity};
@@ -491,7 +492,11 @@ fn shapes_file(file: PathBuf, format: Format) -> Result<DriverOutput, String> {
             .collect();
         match format {
             Format::Human => {
-                stdout.push_str(&format!("{file}:{line} {}: {}\n", row.name, row.ty.name()));
+                stdout.push_str(&format!(
+                    "{file}:{line} {}: {}\n",
+                    row.name,
+                    paco_syntax::ast::written_name(&row.ty.name())
+                ));
                 for (name, origin_file, origin_line) in &origins {
                     stdout.push_str(&format!("  {name} bound at {origin_file}:{origin_line}\n"));
                 }
@@ -511,7 +516,7 @@ fn shapes_file(file: PathBuf, format: Format) -> Result<DriverOutput, String> {
                     "{{\"file\":{},\"line\":{line},\"name\":{},\"type\":{},\"names\":[{}]}}\n",
                     json_text(&file),
                     json_text(&row.name),
-                    json_text(&row.ty.name()),
+                    json_text(&paco_syntax::ast::written_name(&row.ty.name())),
                     names.join(",")
                 ));
             }
@@ -842,6 +847,8 @@ fn extern_signatures(module: &Module, qualifier: &str, layouts: &paco_mir::TypeL
 
 struct DiscoveredFile {
     qualifier: String,
+    /// Whether the module is part of the standard library.
+    is_std: bool,
     module: Module,
     qualified_heads: Vec<(String, Span)>,
 }
@@ -1273,7 +1280,12 @@ fn discover_one(
             format!("cannot find module `stdlib::core`: expected a directory at `{}`", core_dir.display())
         })?;
         resolved.insert(core_dir);
-        discovered.push(DiscoveredFile { qualifier: "core".to_string(), module, qualified_heads: Vec::new() });
+        discovered.push(DiscoveredFile {
+            qualifier: "core".to_string(),
+            is_std: true,
+            module,
+            qualified_heads: Vec::new(),
+        });
         return Ok(());
     }
 
@@ -1318,7 +1330,8 @@ fn discover_one(
 
     resolved.insert(file_path);
     let qualifier = use_path.last().expect("use path is never empty").clone();
-    discovered.push(DiscoveredFile { qualifier, module, qualified_heads });
+    let is_std = decl.kind == UsePathKind::Plain && use_path[0] == "stdlib";
+    discovered.push(DiscoveredFile { qualifier, is_std, module, qualified_heads });
     Ok(())
 }
 
@@ -1763,7 +1776,7 @@ fn compile(file: &std::path::Path, options: BuildOptions, output: &std::path::Pa
 /// for `check_program_at`.
 #[allow(clippy::too_many_arguments)]
 fn compile_parsed_module(
-    module: Module,
+    mut module: Module,
     qualified_heads: Vec<(String, Span)>,
     file: &std::path::Path,
     mut sources: SourceMap,
@@ -1782,7 +1795,7 @@ fn compile_parsed_module(
     let mut inputs = cache::project_inputs(&entry_dir);
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
-    let discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -1798,6 +1811,7 @@ fn compile_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
+    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
         imports.push((String::new(), prelude_module));
@@ -2270,7 +2284,7 @@ fn check_parsed_module(
         use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
-    let discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -2286,7 +2300,9 @@ fn check_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
-    let (module, prelude) = if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
+    let (mut module, prelude) =
+        if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
+    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
     let mut prelude_tasks = paco_borrow::TaskSummary::default();
     if !discovered.iter().any(|discovered_file| discovered_file.qualifier == "core")
         && let Some(prelude_module) = &prelude
