@@ -1543,10 +1543,17 @@ fn native_satisfies(id: &str, ty: &Type) -> bool {
     }
 }
 
-/// Whether the compiler supplies `hash` for `ty`, so it is called without a
-/// declaration: on a primitive, or on a tuple of types that satisfy `Hash`.
-pub(crate) fn has_native_hash(ty: &Type) -> bool {
-    native_satisfies("Hash", ty) || matches!(ty, Type::Tuple(_))
+/// The trait whose `method` the compiler supplies for `ty`, so it is called
+/// without a declaration: on a primitive that satisfies the trait, or on a
+/// tuple, whose elements then have to.
+pub(crate) fn native_trait(ty: &Type, method: &str) -> Option<&'static str> {
+    let id = match method {
+        "hash" => "Hash",
+        "eq" => "Eq",
+        "cmp" => "Ord",
+        _ => return None,
+    };
+    (native_satisfies(id, ty) || matches!(ty, Type::Tuple(_))).then_some(id)
 }
 
 /// The reference table of spec §6: whether `&T` (or `&mut T`) satisfies the
