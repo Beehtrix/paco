@@ -658,7 +658,7 @@ impl<'a> Formatter<'a> {
         self.format_attributes(&struct_decl.attrs);
         self.write_indent();
         self.format_pub(struct_decl.is_pub);
-        self.write("struct ");
+        self.write(if struct_decl.is_union { "union " } else { "struct " });
         self.write(&struct_decl.name);
         self.format_generics(&struct_decl.generics);
         self.format_where(&struct_decl.generics);

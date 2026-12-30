@@ -1403,6 +1403,9 @@ fn compile_aggregate(
         (Type::Struct(name, args), None) => {
             let layout = cx.layouts.struct_layout(name, args);
             let addr = allocate_stack_slot(builder, layout.size, layout.align);
+            if fields.is_empty() {
+                memory::zero(builder, cx.config, addr, layout.size);
+            }
             for ((declared, offset), field) in cx.layouts.struct_fields(name, args).into_iter().zip(fields) {
                 let mut field_ty = operand_ty(field, cx);
                 if matches!(field_ty, Type::Unit) {

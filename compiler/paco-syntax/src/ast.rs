@@ -252,8 +252,17 @@ pub struct StructDecl {
     /// `type Name = Ty;` members, e.g. `Differentiable`'s `Tangent`.
     pub assoc_types: Vec<AssocTypeDecl>,
     pub is_pub: bool,
+    /// Declared with `union`: every field is at offset 0.
+    pub is_union: bool,
     pub attrs: Vec<Attribute>,
     pub span: Span,
+}
+
+impl StructDecl {
+    /// Whether a value is duplicated by copying its bytes.
+    pub fn is_copy(&self) -> bool {
+        self.is_union || has_derive(&self.attrs, "Copy")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

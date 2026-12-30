@@ -143,6 +143,21 @@ fn an_array_is_its_elements_side_by_side() {
 }
 
 #[test]
+fn a_union_puts_every_field_at_offset_zero() {
+    let module = parsed_module(
+        "#[repr(C)] struct S { a: u8, b: f64 } #[repr(C)] union U { x: u8, bytes: [u8; 17], s: S }
+         #[repr(C, align(32))] union Wide { x: u8 }",
+    );
+    let layouts = TypeLayouts::from_module(&module);
+
+    for field in ["x", "bytes", "s"] {
+        assert_eq!(layouts.struct_field("U", &[], field).1, 0);
+    }
+    assert_eq!((layouts.struct_layout("U", &[]).size, layouts.struct_layout("U", &[]).align), (24, 8));
+    assert_eq!((layouts.struct_layout("Wide", &[]).size, layouts.struct_layout("Wide", &[]).align), (32, 32));
+}
+
+#[test]
 fn a_box_is_one_pointer_and_an_owned_trait_object_is_two() {
     let module = parsed_module("struct Small { a: bool } struct Tree { left: Box<Tree>, value: u8 }");
     let layouts = TypeLayouts::from_module(&module);

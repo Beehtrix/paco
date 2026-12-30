@@ -10,6 +10,9 @@ prints it.
 
 ### Added
 
+- `#[repr(C)] union Name { a: u32, b: f32 }` declares a C union. Writing a field is
+  safe, reading one needs `unsafe`, and anything a union can't hold is `PACO-E0376`
+  ([#296](https://github.com/pacolang/paco/issues/296)).
 - `[T; N]` is an array of `N` elements stored inline, with no heap allocation:
   `[1, 2, 3]`, `[0.0; 16]`, `[[f32; 4]; 4]`, and `[T; N]` over a const generic `N`.
   `&a` is accepted where a `&[]T` is expected, `for` iterates it, a constant index

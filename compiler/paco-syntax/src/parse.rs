@@ -101,6 +101,12 @@ impl Parser<'_, '_> {
                 let mut decl = self.struct_decl(is_pub)?;
                 decl.attrs = attrs;
                 items.push(Item::Struct(decl));
+            } else if self.at_union() {
+                self.advance();
+                let mut decl = self.struct_decl(is_pub)?;
+                decl.is_union = true;
+                decl.attrs = attrs;
+                items.push(Item::Struct(decl));
             } else if self.matches(TokenKind::Enum) {
                 let mut decl = self.enum_decl(is_pub)?;
                 decl.attrs = attrs;
@@ -123,6 +129,13 @@ impl Parser<'_, '_> {
 
         let end = self.peek().span.end();
         Ok(Module { name, items, span: Span::new(self.peek().span.file_id(), start, end) })
+    }
+
+    /// Whether a `union` declaration starts here. The word is no keyword, so
+    /// that a method like `Set::union` can have the name.
+    fn at_union(&self) -> bool {
+        self.peek().lexeme == "union"
+            && self.tokens.get(self.current + 1).is_some_and(|next| next.kind == TokenKind::Identifier)
     }
 
     fn module_decl(&mut self) -> ParseResult<Option<crate::ast::ModuleDecl>> {
@@ -403,6 +416,7 @@ impl Parser<'_, '_> {
             consts,
             assoc_types,
             is_pub,
+            is_union: false,
             attrs: Vec::new(),
             span: Span::new(right.span.file_id(), start, right.span.end()),
         })

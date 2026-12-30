@@ -87,6 +87,7 @@ fn visit_reaches_module_level_and_associated_const_initializers() {
                 span,
             }),
             Item::Struct(StructDecl {
+                is_union: false,
                 name: "Tensor".to_string(),
                 generics: Vec::new(),
                 fields: Vec::new(),

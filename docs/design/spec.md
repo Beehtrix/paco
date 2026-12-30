@@ -2972,9 +2972,9 @@ pub fn sgemm(a: &[]f32, b: &[]f32, c: &mut []f32, m: i64, n: i64, k: i64) {
 and the unsafe region stays as small as the operation needing it. The idiom is a
 thin safe wrapper over a narrow unsafe core.
 
-Inside an `unsafe` block exactly three additional things become legal:
-dereferencing a raw pointer, calling an `unsafe fn`, and calling a foreign
-function. `unsafe` does **not** disable the borrow checker, permit use after
+Inside an `unsafe` block exactly four additional things become legal:
+dereferencing a raw pointer, calling an `unsafe fn`, calling a foreign
+function, and reading a field of a `union`. `unsafe` does **not** disable the borrow checker, permit use after
 move, or relax exhaustiveness.
 
 ### Raw pointers
@@ -3047,7 +3047,7 @@ enum Kind { Key = 1, Mouse }
 1. A `#[repr(C)]` struct has its fields in declaration order, with the size,
    alignment and padding the target's C compiler gives the same struct. Each
    field is an integer, a float, `bool`, a raw pointer, an `extern "C" fn`
-   pointer, another `#[repr(C)]` struct, an enum with a `#[repr]`, or an array
+   pointer, another `#[repr(C)]` struct, a union, an enum with a `#[repr]`, or an array
    `[T; N]` of one of these, which is C's `T name[N]`; any other type is
    `PACO-E0375`. The struct cannot have a `drop` method (`PACO-E0375`):
    put it in a field of an ordinary struct and give that one the `drop`.
@@ -3111,6 +3111,42 @@ and `match` on that.
 
 An `extern` signature with a raw pointer to a struct that is not `#[repr(C)]` is
 the warning `PACO-L0006`.
+
+### Unions
+
+```paco
+#[repr(C)]
+struct Key { kind: u32, code: i32 }
+
+#[repr(C)]
+union Event { kind: u32, key: Key }
+
+let mut e = Event { kind: 0 };
+e.key.code = 9;                               // writing is safe
+let kind = unsafe { e.kind };                 // reading is not
+```
+
+A `union` binds a C union, and is for nothing else: a value that is one of several
+things is an `enum`.
+
+1. It needs `#[repr(C)]`, which `align(N)` may accompany. Its fields are integers,
+   floats, `bool`, raw pointers, `extern "C" fn` pointers, `#[repr(C)]` structs and
+   unions, and arrays of these. It has no type parameters, methods, associated
+   items or derives. Anything else is `PACO-E0376`.
+2. Every field is at offset 0. The size is that of the largest field, rounded up to
+   the alignment, which is the largest of its fields'.
+3. A literal names exactly one field (`PACO-E0311`); the other bytes are zero.
+4. Reading a field needs `unsafe` (`PACO-E0325`) and reinterprets the bytes. That
+   they are a value of the field's type is the program's responsibility. Borrowing a
+   field and `u.a += 1` read it. Assigning to a field, or to part of one, does not.
+5. A union is `Copy` and satisfies no other trait. It cannot be matched on or
+   destructured (`PACO-E0302`).
+6. All fields share one place, so a `&mut` to one conflicts with a borrow of another.
+7. It cannot be the value of a `comptime` expression, and a gradient does not flow
+   through it (`PACO-E0811`).
+
+`union` is a word only where a declaration may start; elsewhere it is an ordinary
+name, as in `Set::union`.
 
 ### Memory across the boundary
 

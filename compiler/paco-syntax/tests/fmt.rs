@@ -103,6 +103,12 @@ fn arrays_round_trip_through_parse_and_fmt() {
 }
 
 #[test]
+fn a_union_keeps_its_word_and_the_word_stays_a_name() {
+    let source = "#[repr(C)]\npub union Bits {\n    pub whole: u32,\n    real: f32,\n}\n\nfn union(a: i64) -> i64 {\n    let union = a;\n    union\n}\n";
+    assert_eq!(format_module(&parse_source(source), Some(source)), source);
+}
+
+#[test]
 fn function_types_round_trip_through_parse_and_fmt() {
     let source = "struct S { op: fn(i64) -> i64, }\nfn make(n: i64) -> fn(i64, bool) -> fn() {\n    let f: fn(Vec<fn(string) -> string>) = |v| ();\n    f\n}\n";
     let module = parse_source(source);

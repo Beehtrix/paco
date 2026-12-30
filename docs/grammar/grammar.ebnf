@@ -44,6 +44,7 @@ AttributedItem = { OuterAttribute } [ "pub" ] Item ;
 
 Item = FunctionDecl
      | StructDecl
+     | UnionDecl
      | EnumDecl
      | TraitDecl
      | MethodsBlock
@@ -167,6 +168,10 @@ StructMember = { OuterAttribute } [ "pub" ] ( StructField | FunctionDecl | Const
 
 (* The `,` after a field or variant is required unless it is the last member. *)
 StructField = Identifier ":" Type [ "," ] ;
+
+(* A C union, for FFI. `union` is a word only here; elsewhere it is an
+   identifier (spec §18). *)
+UnionDecl = "union" Identifier "{" { { OuterAttribute } [ "pub" ] StructField } "}" ;
 
 EnumDecl = "enum" Identifier [ GenericParams ] [ WhereClause ]
            "{" { EnumMember } "}" ;

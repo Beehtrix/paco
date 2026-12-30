@@ -680,9 +680,10 @@ pub(crate) fn may_replace_view(modules: &[&Module]) -> bool {
 /// Whether any of `modules` declares a packed struct, whose borrows only the
 /// lowered program shows.
 pub(crate) fn has_packed(modules: &[&Module]) -> bool {
-    modules.iter().flat_map(|module| &module.items).any(
-        |item| matches!(item, Item::Struct(decl) if paco_types::struct_repr(&decl.attrs).is_ok_and(|spec| spec.packed)),
-    )
+    modules
+        .iter()
+        .flat_map(|module| &module.items)
+        .any(|item| matches!(item, Item::Struct(decl) if paco_types::struct_repr(decl).is_ok_and(|spec| spec.packed)))
 }
 
 /// Whether any of `modules` runs code at compile time: a `comptime { .. }`
