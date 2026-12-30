@@ -7155,7 +7155,11 @@ fn infer_closure_call(
         ));
     }
     for (arg, param) in args.iter().zip(params) {
+        named::set_hint(arg, param.clone(), context);
         let actual = infer_expr(arg, program, context, reporter);
+        let actual = resolve_against_expected(param, actual, context);
+        recache(program, arg, &actual);
+        let actual = coerce(arg, param, actual, program, context, reporter);
         if actual != Type::Never && !compatible(&actual, param) {
             reporter.push(mismatch_diagnostic(paco_syntax::parse::expr_span(arg), "", param, &actual));
         }
@@ -10733,9 +10737,13 @@ fn nominal_generic_args(ty: &Type) -> &[Type] {
     }
 }
 
+/// `actual` with the parameters it leaves open taken from `expected`; as it is
+/// when it's of another type, for the caller to report.
 fn resolve_against_expected(expected: &Type, actual: Type, context: &FunctionContext<'_>) -> Type {
     let mut substitutions = HashMap::new();
-    unify_type(expected, &actual, &mut substitutions);
+    if !unify_type(expected, &actual, &mut substitutions) {
+        return actual;
+    }
     substitutions.retain(|name, _| !context.generics.contains_key(name));
     let resolved = substitute_generics(&actual, &substitutions);
     if type_has_foreign_generic(&resolved, &context.generics) { expected.clone() } else { resolved }
