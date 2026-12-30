@@ -833,6 +833,7 @@ pub(crate) fn is_builtin_handle(name: &str) -> bool {
             | "Receiver"
             | "JoinHandle"
             | "Generator"
+            | "LendingGenerator"
             | "TcpListener"
             | "TcpStream"
     ) || crate::glue::CellGuard::named(name).is_some()

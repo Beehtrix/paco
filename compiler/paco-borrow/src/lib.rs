@@ -13,6 +13,7 @@ use paco_syntax::ast::{
     self, Block, ClosureParam, Expr, FnDecl, Item, LetStmt, Literal, MatchArm, Module, Pat, QuoteBody, SelectArm,
     SelectOperation, Stmt, Ty, UnaryOp, Visit, walk_expr,
 };
+use paco_syntax::generators::{GENERATOR, LENDING_GENERATOR, Lending, lending_generators};
 
 mod closures;
 mod imports;
@@ -228,7 +229,8 @@ impl Visit for TraitCalls<'_> {
 #[derive(Clone, Debug, Default)]
 struct Program {
     functions: HashMap<String, FunctionSignature>,
-    iter_functions: HashSet<String>,
+    /// The `iter fn`s that lend their items.
+    lending: Lending,
     methods: HashMap<(String, String), FunctionSignature>,
     /// The names `methods` has the methods of qualified blocks under, by type
     /// and by the name a call writes.
@@ -311,15 +313,15 @@ impl Program {
             Item::Enum(decl) => decl.name == paco_types::BOX,
             _ => false,
         });
+        let modules =
+            || std::iter::once(("", module)).chain(imports.iter().map(|(name, module)| (name.as_str(), *module)));
+        program.detached = paco_syntax::iteration::detached_iterators(modules());
+        program.lending = lending_generators(modules().map(|(_, module)| module), &program.detached);
         program.register_prelude();
         program.collect_items(module, "");
         for (qualifier, imported_module) in imports {
             program.collect_pub_items(imported_module, qualifier);
         }
-        program.detached = paco_syntax::iteration::detached_iterators(
-            std::iter::once(("", module))
-                .chain(imports.iter().map(|(qualifier, module)| (qualifier.as_str(), *module))),
-        );
         for (ty, method) in program.methods.keys() {
             let base = ast::base_method_name(method);
             if base != method {
@@ -327,8 +329,6 @@ impl Program {
             }
         }
         program.block_methods.values_mut().for_each(|names| names.sort());
-        // `Receiver` and `Generator` move each item out.
-        program.detached.extend(["Receiver", "Generator"].map(String::from));
         program
     }
 
@@ -478,6 +478,24 @@ impl Program {
         });
     }
 
+    /// A generator holds what its `iter fn` was given, which its type does not
+    /// say, and drops it with locals that may use it.
+    fn register_generators(&mut self, item: Ty, root: Span) {
+        let borrow = |mutable, ty| Ty::Borrow { mutable, lifetime: None, ty: Box::new(ty), span: root };
+        for (name, mutable) in [(GENERATOR, false), (LENDING_GENERATOR, true)] {
+            let key = |member: &str| (name.to_string(), member.to_string());
+            let next = FunctionSignature {
+                generics: Vec::new(),
+                params: vec![borrow(mutable, Ty::Path(vec!["Self".to_string()], root))],
+                return_ty: Some(Ty::Generic { path: vec!["Option".to_string()], args: vec![item.clone()], span: root }),
+            };
+            self.methods.insert(key("next"), next);
+            self.type_params.insert(name.to_string(), vec!["T".to_string()]);
+            self.fields.insert(key("$state"), borrow(true, Ty::Tuple(Vec::new(), root)));
+            self.drop_types.insert(name.to_string());
+        }
+    }
+
     fn note_drop(&mut self, name: &str, plain: &str, methods: &[FnDecl]) {
         if methods.iter().any(|method| method.name == "drop") {
             self.drop_types.insert(name.to_string());
@@ -543,12 +561,9 @@ impl Program {
             match item {
                 Item::Fn(function) => {
                     let name = key(&function.name);
-                    if function.is_iter {
-                        self.iter_functions.insert(name.clone());
-                    }
                     self.note_grad(&name, function);
                     self.note_test_assert(&name, function);
-                    self.functions.insert(name, FunctionSignature::from(function));
+                    self.functions.insert(name, FunctionSignature::of(function, &self.lending));
                 }
                 Item::Struct(decl) => {
                     let name = key(&decl.name);
@@ -560,7 +575,8 @@ impl Program {
                         self.fields.insert((name.clone(), field.name.clone()), field.ty.clone());
                     }
                     for method in &decl.methods {
-                        self.methods.insert((name.clone(), method.name.clone()), FunctionSignature::from(method));
+                        self.methods
+                            .insert((name.clone(), method.name.clone()), FunctionSignature::of(method, &self.lending));
                     }
                 }
                 Item::Enum(decl) => {
@@ -572,7 +588,8 @@ impl Program {
                         self.note_variant(&name, variant, &ImportedNames::default());
                     }
                     for method in &decl.methods {
-                        self.methods.insert((name.clone(), method.name.clone()), FunctionSignature::from(method));
+                        self.methods
+                            .insert((name.clone(), method.name.clone()), FunctionSignature::of(method, &self.lending));
                     }
                 }
                 Item::Methods(block) => {
@@ -584,7 +601,10 @@ impl Program {
                             self.drop_types.insert(type_name(&block.target).unwrap_or_default());
                         }
                         for method in &block.methods {
-                            self.methods.insert((name.clone(), method.name.clone()), FunctionSignature::from(method));
+                            self.methods.insert(
+                                (name.clone(), method.name.clone()),
+                                FunctionSignature::of(method, &self.lending),
+                            );
                         }
                     }
                 }
@@ -604,12 +624,9 @@ impl Program {
                     if self.functions.contains_key(&name) {
                         continue;
                     }
-                    if function.is_iter {
-                        self.iter_functions.insert(name.clone());
-                    }
                     self.note_grad(&name, function);
                     self.note_test_assert(&name, function);
-                    self.functions.insert(name, names.signature(function));
+                    self.functions.insert(name, names.signature(function, &self.lending));
                 }
                 Item::Struct(decl) if decl.is_pub => {
                     let name = key(&decl.name);
@@ -628,11 +645,11 @@ impl Program {
                     for method in &decl.methods {
                         self.methods
                             .entry((name.clone(), method.name.clone()))
-                            .or_insert_with(|| names.signature(method));
+                            .or_insert_with(|| names.signature(method, &self.lending));
                         if name != decl.name {
                             self.methods
                                 .entry((decl.name.clone(), method.name.clone()))
-                                .or_insert_with(|| names.signature(method));
+                                .or_insert_with(|| names.signature(method, &self.lending));
                         }
                     }
                 }
@@ -651,11 +668,11 @@ impl Program {
                     for method in &decl.methods {
                         self.methods
                             .entry((name.clone(), method.name.clone()))
-                            .or_insert_with(|| names.signature(method));
+                            .or_insert_with(|| names.signature(method, &self.lending));
                         if name != decl.name {
                             self.methods
                                 .entry((decl.name.clone(), method.name.clone()))
-                                .or_insert_with(|| names.signature(method));
+                                .or_insert_with(|| names.signature(method, &self.lending));
                         }
                     }
                 }
@@ -672,10 +689,10 @@ impl Program {
                         for method in &block.methods {
                             self.methods
                                 .entry((name.clone(), method.name.clone()))
-                                .or_insert_with(|| names.signature(method));
+                                .or_insert_with(|| names.signature(method, &self.lending));
                             self.methods
                                 .entry((qualified.clone(), method.name.clone()))
-                                .or_insert_with(|| names.signature(method));
+                                .or_insert_with(|| names.signature(method, &self.lending));
                         }
                     }
                 }
@@ -756,14 +773,7 @@ impl Program {
                 return_ty: Some(result_of(t(), "TaskPanic")),
             },
         );
-        self.methods.insert(
-            ("Generator".to_string(), "next".to_string()),
-            FunctionSignature {
-                generics: Vec::new(),
-                params: vec![self_ref.clone()],
-                return_ty: Some(Ty::Generic { path: vec!["Option".to_string()], args: vec![t()], span: root }),
-            },
-        );
+        self.register_generators(t(), root);
         self.register_comptime_builtins(root);
         for (name, method, mutable) in [("slice_as_ptr", "as_ptr", false), ("slice_as_mut_ptr", "as_mut_ptr", true)] {
             let signature = FunctionSignature {
@@ -957,11 +967,11 @@ struct FunctionSignature {
 }
 
 impl FunctionSignature {
-    fn from(function: &FnDecl) -> Self {
+    fn of(function: &FnDecl, lending: &Lending) -> Self {
         Self {
             generics: paco_syntax::ast::generic_names(&function.generics),
             params: function.params.iter().map(|param| param.ty.clone()).collect(),
-            return_ty: function.return_ty.clone(),
+            return_ty: lending.result_ty(function),
         }
     }
 }
@@ -1106,6 +1116,8 @@ struct OwnershipState {
     /// state records into the same loop.
     loop_exits: Vec<Rc<RefCell<LoopExits>>>,
     return_body: Option<*const Block>,
+    /// The body is of an `iter fn` whose items don't borrow the generator.
+    yields_detached: bool,
     /// Type names that are `Copy` here beyond the built-in ones: derived
     /// user types and the function's `Copy`-bounded generic parameters.
     copy_names: Rc<HashSet<String>>,
@@ -1134,6 +1146,7 @@ impl OwnershipState {
             loop_boundaries: Vec::new(),
             loop_exits: Vec::new(),
             return_body: None,
+            yields_detached: false,
             closure: None,
             withheld: Rc::default(),
         }
@@ -1265,6 +1278,7 @@ fn check_function(
     copy_names.extend(ast::copy_bounded(owner));
     let bounds = owner.iter().chain(&function.generics).map(|param| (param.name.clone(), ast::bound_names(param)));
     let mut state = OwnershipState::new(program, Rc::new(copy_names), Rc::new(bounds.collect()));
+    state.yields_detached = function.is_iter && !program.lending.contains(function);
     state.push_scope(function.body.span);
     for param in &function.params {
         if let Pat::Ident(..) = &param.pattern {
@@ -1885,6 +1899,14 @@ fn check_block_with(
     state.pop_scope();
 }
 
+fn check_yield(item: &Expr, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
+    // The item outlives this call of `next`, and maybe the generator.
+    if state.yields_detached {
+        check_return_borrow_escape(item, program, state, reporter);
+    }
+    consume_expr(item, program, state, reporter);
+}
+
 fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
     match expr {
         Expr::Literal(_, _) => {}
@@ -1968,7 +1990,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         Expr::Select { arms, default, .. } => {
             check_select(arms, default.as_ref(), check_expr, program, state, reporter)
         }
-        Expr::Yield(expr, _) => consume_expr(expr, program, state, reporter),
+        Expr::Yield(expr, _) => check_yield(expr, program, state, reporter),
         Expr::Try { expr: inner_expr, .. } => {
             check_returned_error(inner_expr, program, state, reporter);
             consume_expr(inner_expr, program, state, reporter);
@@ -4059,16 +4081,15 @@ fn lent_by_receiver(
     let (Some(Ty::Borrow { .. }), Some(return_ty)) = (signature.params.first(), &signature.return_ty) else {
         return Vec::new();
     };
-    if !ty_may_hold_borrow(return_ty, program) {
-        return Vec::new();
-    }
     let receiver_ty = expr_ty(receiver, program, state);
-    if method == "next"
-        && receiver_ty
-            .as_ref()
-            .and_then(type_name)
-            .or_else(|| typed_type_name(receiver, program))
-            .is_some_and(|name| program.detached.contains(&name))
+    let iterator = || receiver_ty.as_ref().and_then(type_name).or_else(|| typed_type_name(receiver, program));
+    let iterator = (method == "next").then(iterator).flatten();
+    // Its `T` is what the body lends from the generator itself.
+    let lends_item = iterator.as_deref() == Some(LENDING_GENERATOR);
+    let item = lends_item.then(|| method_call_ty(receiver, method, &[], program, state)).flatten();
+    let return_ty = item.as_ref().unwrap_or(return_ty);
+    if !lends_item && !ty_may_hold_borrow(return_ty, program)
+        || iterator.is_some_and(|name| program.detached.contains(&name))
     {
         return Vec::new();
     }
@@ -4517,6 +4538,12 @@ fn collect_statement_uses(statement: &Stmt, locals: &Locals, uses: &mut HashMap<
 /// A value of `expr`'s type crossing into another task: `Some(true)` when it
 /// is a borrow, `Some(false)` when it holds one, `None` when it holds none.
 fn bare_reference(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<bool> {
+    // A generator has an error of its own.
+    if let Some(paco_types::Type::Struct(name, _)) = program.expr_types.get(&std::ptr::from_ref(expr))
+        && [GENERATOR, LENDING_GENERATOR].contains(&name.as_str())
+    {
+        return None;
+    }
     if let Some(ty) = program.expr_types.get(&(expr as *const Expr)) {
         return type_holds_borrow(ty, program).then_some(matches!(ty, paco_types::Type::Borrow { .. }));
     }
@@ -4909,11 +4936,8 @@ fn function_call_ty(name: &str, args: &[Expr], span: Span, program: &Program, st
         return program.grad_result_ty(args, span);
     }
     let signature = program.functions.get(name)?;
-    let item_ty = substitute_ty(signature.return_ty.clone()?, &call_substitutions(signature, args, program, state));
-    if !program.iter_functions.contains(name) {
-        return Some(item_ty);
-    }
-    Some(Ty::Generic { path: vec!["Generator".to_string()], args: vec![item_ty], span: Span::new_root(0, 0) })
+    let return_ty = signature.return_ty.clone()?;
+    Some(substitute_ty(return_ty, &call_substitutions(signature, args, program, state)))
 }
 
 fn associated_call_ty(

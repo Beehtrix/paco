@@ -58,9 +58,7 @@ pub(crate) struct TaskEntry {
     stack: StackFrame,
 }
 
-// SAFETY: the coroutine and the `StackFrame` are the only fields that aren't
-// `Send`. The frame's one pointer stays null: a task's stack has no outer one.
-// The coroutine's stack holds what the task owns. An `Rc`, a `Cell` or a
+// SAFETY: the coroutine is the only field that isn't `Send`. Its stack holds what the task owns. An `Rc`, a `Cell` or a
 // `RefCell` on it is used by no other task (`PACO-E0505`), and the `coroutine`
 // mutex orders the workers that run this one, so its plain count and state are
 // never raced on. The scheduler's thread-locals are reset around every
@@ -143,10 +141,7 @@ pub(crate) fn resume(task: &TaskRef, scheduler: &Arc<SchedulerShared>) -> TaskPo
 
     let mut guard = task.coroutine.lock().expect("task lock is never held across a panic: the task's own is caught");
     let Unfinished { coroutine, locals, .. } = guard.as_mut().expect("resumed a finished task");
-    // Only on the first run: a task that suspended inside a generator resumes on that one's stack.
-    if locals.stack.is_null() {
-        locals.stack = &task.stack;
-    }
+    locals.stack = &task.stack;
     CURRENT_YIELDER.with(|cell| cell.set(task.yielder.load(Ordering::Acquire) as *const ()));
     let outcome = crate::locals::run_with(locals, || catch_unwind(AssertUnwindSafe(|| coroutine.resume(()))));
 

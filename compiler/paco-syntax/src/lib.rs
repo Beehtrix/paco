@@ -5,6 +5,7 @@ pub mod defaults;
 pub mod doc_comments;
 mod escape;
 pub mod fmt;
+pub mod generators;
 pub mod iteration;
 pub mod lengths;
 pub mod lex;

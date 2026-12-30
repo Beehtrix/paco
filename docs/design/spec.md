@@ -743,7 +743,7 @@ implement and no annotation, except for raw pointers (rule 2).
    - a `fn(..)` value, whatever it was made from. A `move fn(..)` value is
      task-safe, and so is an `extern "C" fn` value, which is a plain address;
    - `&dyn Trait`, `&mut dyn Trait` or `Rc<dyn Trait>`;
-   - `Generator<T>`;
+   - `Generator<T>` or `LendingGenerator<T>`;
    - a raw pointer, unless rule 2 applies.
 
    Every other type is task-safe, `Box<T>`, `Arc<T>`, `Mutex<T>`, `RwLock<T>`, the
@@ -1687,11 +1687,11 @@ borrows point into it.
 
 - Every task runs on its own stack: 1 MiB of address space by default, followed by
   a guard page. The system commits pages as the task touches them. An `iter fn`
-  generator has such a stack too.
+  generator has no stack of its own: its body runs on that of whoever calls `next`.
 - The environment variable `PACO_TASK_STACK=<bytes>` sets the size for the whole
   process, rounded up to the page size. With a value that is below 65536 or isn't a
   number, the program exits with status 2 before `main` runs.
-- A stack overflow in a task or a generator ends the process; it isn't a panic, so
+- A stack overflow in a task ends the process; it isn't a panic, so
   no drop runs, `join` doesn't return and output still in stdout's buffer is lost.
   The program prints `fatal: stack overflow in a task (stack size 1048576 bytes);
   raise it with PACO_TASK_STACK` on stderr and ends with `SIGABRT`, or with status
@@ -1860,6 +1860,51 @@ for n in fibonacci().take(10) {
 
 `iter` is a synchronous sequence the consumer pulls; `spawn` plus a channel is
 concurrent work the runtime schedules.
+
+**Decision: an `iter fn` compiles to a state machine.** A generator is one heap block
+that holds the arguments and the locals its body needs after a `yield`. It has no stack
+and calls nothing in the runtime.
+
+1. Calling an `iter fn` evaluates the arguments, moves them into a new generator and
+   returns it. The body starts at the first `next`. The compiler picks the generator's
+   type from the body, and nothing is written for it in the `iter fn`:
+   - `Generator<T>` when what it yields holds no borrow, or only borrows of things
+     outside the generator, reached through a `&` parameter;
+   - `LendingGenerator<T>` when it yields a borrow of a local, of a by-value parameter,
+     or of anything reached through a `&mut` parameter.
+
+   The two are different types wherever a type is written, so changing a body from one to
+   the other changes the function's public signature. A generic `iter fn` is one or the
+   other for every type argument: `iter fn each<T>(v: Vec<T>) -> T` is a `Generator<T>`,
+   even with a borrow for `T`, and `iter fn peek<T>(x: T) -> &T` that yields `&x` is a
+   `LendingGenerator<&T>`. Where the body doesn't show that a borrow comes from outside,
+   the generator is lending.
+2. `next(&mut self) -> Option<T>` runs the body to the next `yield v` and returns
+   `Some(v)`. It returns `None` when the body ends, and on every later call.
+3. `Generator<T>` satisfies `Iter`. `LendingGenerator<T>` doesn't (`PACO-E0340`): only
+   `for` and `next` drive it, and each item must be gone before the following `next`
+   (`PACO-E0604`). Both move, and neither has `clone`.
+4. A body may borrow its own locals across a `yield`. A local that was lent lives until
+   the body leaves its scope or the generator is dropped, even when the `yield` is the
+   last place that names it.
+5. A generator holds the borrows its `iter fn` was given (§3) and stays in one task
+   (`PACO-E0505`).
+6. Dropping a generator drops the locals that are live at its current `yield`, last
+   declared first. One that never started drops its arguments.
+7. A panic in the body drops its locals and goes on in the caller of `next`. The
+   generator has then ended.
+8. `yield` is only allowed directly in the body of an `iter fn`, not in a closure there.
+9. An `iter fn` may be generic or a method, and may call itself. Each call makes a
+   generator of its own.
+
+```paco
+iter fn drain_view(queue: &mut Vec<string>) -> &string {
+    while queue.len() > 0 {
+        yield &queue[0];        // lent until the next `next`
+        let _ = queue.remove(0);
+    }
+}
+```
 
 ---
 

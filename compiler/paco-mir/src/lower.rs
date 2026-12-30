@@ -30,6 +30,7 @@ use crate::body::{
     Profile, QuoteTemplate, Rvalue, Statement, Terminator, UnOp,
 };
 use crate::comptime::{ComptimeKey, ComptimeValue, splice_sites};
+use crate::generator::RESUME_PARAMS;
 use crate::impls::{ImplTable, block_owner, is_qualified, method_symbol};
 use crate::type_layout::TypeLayouts;
 use closure::Captured;
@@ -424,7 +425,7 @@ impl<'a> TypeRegistry<'a> {
                 // pattern binding an enum variant field of one of these
                 // types (e.g. `Result::Err(e)` where `e: RecvError`)
                 // resolves to a real type instead of `Type::Unknown`.
-                name @ ("Sender" | "Receiver" | "JoinHandle" | "Arc" | "Generator") => {
+                name @ ("Sender" | "Receiver" | "JoinHandle" | "Arc" | "Generator" | "LendingGenerator") => {
                     Type::Struct(name.to_string(), vec![Type::Unknown])
                 }
                 name @ ("SendError" | "RecvError" | "TcpListener" | "TcpStream" | "TaskPanic") => {
@@ -1329,6 +1330,7 @@ impl<'a> Lowerer<'a> {
             param_count,
             return_ty,
             extern_c: false,
+            generator_params: None,
             span,
             spans: self.spans,
         };
@@ -1714,43 +1716,41 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Lowers `generator.next()` to a `paco_rt_generator_next` call,
-    /// wrapping its status into `Option<T>` — `Some(value)` when a value
-    /// was yielded, `None` both when the generator is exhausted *and*
-    /// when its thunk panicked (status `1` or `2`): a panicking generator
-    /// body has the identical "can't construct a real error value yet"
-    /// limitation `lower_join_handle_join` already has for `TaskPanic`,
-    /// but `Option<T>` has no error payload to even approximate — folding
-    /// both into `None` is the closest honest fit, not a silent
-    /// misrepresentation of a real yielded value.
+    /// Lowers `generator.next()` to a call of the generator's resume function
+    /// (`crate::generator`), whose result says whether it wrote an item. A
+    /// panic in the body goes on unwinding here, as from any call.
     fn lower_generator_next(&mut self, receiver: &Expr, call_expr: &Expr) -> Operand {
-        let receiver_operand = self.lower_handle_receiver(receiver);
+        let generator = match self.lower_handle_receiver(receiver) {
+            Operand::Move(place) => Operand::Copy(place),
+            operand => operand,
+        };
 
         let option_ty = self.type_of(call_expr);
         let Type::Enum(_, type_args) = &option_ty else {
             panic!("Generator::next() should type-check to Option<T>, found {option_ty:?}");
         };
         let elem_ty = type_args[0].clone();
-        let elem_len = self.layouts.size_of(&elem_ty);
 
         let value_local = self.declare_local(None, elem_ty, false);
-        let value_ptr = self.declare_local(None, Type::Int(IntWidth::I64), false);
+        let value_ptr = self.declare_local(None, address_ty(), false);
         self.push(Statement::Assign(
             Place::Local(value_ptr),
             Rvalue::Ref { mutable: true, place: Place::Local(value_local) },
         ));
+        let resume_fn = self.declare_local(None, address_ty(), false);
+        self.push(Statement::Assign(
+            Place::Local(resume_fn),
+            Rvalue::Load { address: generator.clone(), ty: address_ty() },
+        ));
 
-        let status_local = self.declare_local(None, Type::Int(IntWidth::I32), false);
+        let yielded = self.declare_local(None, Type::Bool, false);
         let resume = self.reserve_block();
-        self.finish_current(Terminator::Call {
-            target: CallTarget("paco_rt_generator_next".to_string()),
-            args: vec![
-                receiver_operand,
-                Operand::Copy(Place::Local(value_ptr)),
-                Operand::Constant(Constant::Int(elem_len as i64, IntWidth::I64)),
-            ],
-            destination: Some(Place::Local(status_local)),
+        self.finish_current(Terminator::CallIndirect {
+            callee: Operand::Copy(Place::Local(resume_fn)),
+            args: vec![generator, Operand::Copy(Place::Local(value_ptr))],
+            destination: Some(Place::Local(yielded)),
             resume,
+            c_signature: None,
         });
         self.switch_to(resume);
 
@@ -1759,8 +1759,8 @@ impl<'a> Lowerer<'a> {
         let none_id = self.reserve_block();
         let join_id = self.reserve_block();
         self.finish_current(Terminator::SwitchInt {
-            discriminant: Operand::Copy(Place::Local(status_local)),
-            targets: vec![(0, some_id)],
+            discriminant: Operand::Copy(Place::Local(yielded)),
+            targets: vec![(1, some_id)],
             otherwise: none_id,
         });
 
@@ -1985,113 +1985,17 @@ impl<'a> Lowerer<'a> {
         captures
     }
 
-    /// Lowers `spawn <operand>` by outlining `operand` into a fresh
-    /// top-level thunk function, packing its captured free variables into
-    /// a byte buffer, and calling `paco_rt_spawn` with the thunk's
-    /// address, that buffer, and the result size — returning the
-    /// `JoinHandle<T>`-typed operand `paco_rt_spawn` hands back.
-    ///
-    /// The captures buffer uses one fixed 8-byte slot per captured
-    /// variable (not a tightly packed struct layout) — simple, and
-    /// sufficient since every captured variable this change supports is
-    /// already scalar and ≤ 8 bytes; a struct/enum capture needs a wider
-    /// per-slot layout than this fixed-stride buffer, a separate boundary
-    /// from the channel/spawn-result/join payload sizes `self.layouts`
-    /// already computes below.
-    /// Lowers a call to an `iter fn` (`name` resolves to one, checked by
-    /// the caller before this is reached) — reuses the exact same
-    /// captures-buffer marshaling `lower_spawn` uses, but the "captures"
-    /// here are the call's own arguments, not an enclosing scope's
-    /// referenced locals (an `iter fn` is a plain top-level declaration,
-    /// not a closure — see `lower_iter_fn`, which outlines its body
-    /// exactly once, not per call site the way `lower_spawn` outlines a
-    /// fresh thunk per `spawn` expression).
-    fn lower_iter_fn_call(&mut self, name: &str, args: &[Expr], call_expr: &Expr) -> Operand {
-        let arg_values = self.lower_operands(args);
-
-        let captures_size = (arg_values.len() as i64) * 8;
-        let buffer = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.push(Statement::Assign(
-            Place::Local(buffer),
-            Rvalue::RawAlloc { size: captures_size as u64, align: 8, offset: 0 },
-        ));
-        for (index, (operand, ty)) in arg_values.into_iter().enumerate() {
-            let slot_addr = self.offset_address(buffer, (index as i64) * 8);
-            self.push(Statement::Store { address: Operand::Copy(Place::Local(slot_addr)), value: operand, ty });
-        }
-
-        let thunk_addr = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.push(Statement::Assign(Place::Local(thunk_addr), Rvalue::FuncAddr(self.registry.symbol(name))));
-
-        let handle_ty = self.type_of(call_expr);
-        let handle_local = self.declare_local(None, handle_ty, false);
-        let resume = self.reserve_block();
-        self.finish_current(Terminator::Call {
-            target: CallTarget("paco_rt_generator_new".to_string()),
-            args: vec![
-                Operand::Copy(Place::Local(thunk_addr)),
-                Operand::Copy(Place::Local(buffer)),
-                Operand::Constant(Constant::Int(captures_size, IntWidth::I64)),
-            ],
-            destination: Some(Place::Local(handle_local)),
-            resume,
-        });
-        self.switch_to(resume);
-        Operand::Move(Place::Local(handle_local))
-    }
-
-    /// Lowers `yield <value>` to a `paco_rt_generator_yield` call —
-    /// marshals `value` through a freshly materialized local and its
-    /// address, the same pattern `lower_channel_send` uses to pass a value
-    /// across the FFI boundary as raw bytes. Trusted to only ever appear
-    /// inside an `iter fn` body: the type checker already rejects `yield`
-    /// anywhere else (`PACO-E0326`), the same "an earlier pass already
-    /// proved this" trust this compiler's later stages extend throughout
-    /// (e.g. MIR never re-checks borrow rules either).
+    /// Trusted to only appear inside an `iter fn` body: the type checker
+    /// rejects `yield` anywhere else (`PACO-E0326`).
     fn lower_yield(&mut self, value: &Expr) -> Operand {
         let value_ty = self.type_of(value);
         let value_rvalue = self.lower_rvalue(value);
-        let value_local = self.declare_local(None, value_ty.clone(), false);
+        let value_local = self.declare_local(None, value_ty, false);
         self.push(Statement::Assign(Place::Local(value_local), value_rvalue));
-        let value_ptr = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.push(Statement::Assign(
-            Place::Local(value_ptr),
-            Rvalue::Ref { mutable: false, place: Place::Local(value_local) },
-        ));
-        let value_len = self.layouts.size_of(&value_ty);
-        let cancelled = self.declare_local(None, Type::Int(IntWidth::I32), false);
         let resume = self.reserve_block();
-        self.finish_current(Terminator::Call {
-            target: CallTarget("paco_rt_generator_yield".to_string()),
-            args: vec![
-                Operand::Copy(Place::Local(value_ptr)),
-                Operand::Constant(Constant::Int(value_len as i64, IntWidth::I64)),
-            ],
-            destination: Some(Place::Local(cancelled)),
-            resume,
-        });
+        self.finish_current(Terminator::Yield { value: Operand::Move(Place::Local(value_local)), resume });
         self.switch_to(resume);
-        // The consumer owns the yielded bytes from the moment the call
-        // copies them out; the generator's temporary must not drop them when
-        // it resumes.
-        self.push(Statement::Forget(Place::Local(value_local)));
-        self.return_if_cancelled(cancelled);
         Operand::Constant(Constant::Unit)
-    }
-
-    /// A dropped generator resumes its thunk with `cancelled` set; returning
-    /// drops every local still owned at the suspension point.
-    fn return_if_cancelled(&mut self, cancelled: Local) {
-        let continue_id = self.reserve_block();
-        let cancel_id = self.reserve_block();
-        self.finish_current(Terminator::SwitchInt {
-            discriminant: Operand::Copy(Place::Local(cancelled)),
-            targets: vec![(0, continue_id)],
-            otherwise: cancel_id,
-        });
-        self.switch_to(cancel_id);
-        self.finish_current(Terminator::Return(Operand::Constant(Constant::Unit)));
-        self.switch_to(continue_id);
     }
 
     /// `spawn f(args)` evaluates `args` here, in the spawner, like an
@@ -2394,9 +2298,6 @@ impl<'a> Lowerer<'a> {
                 Type::Fn(..) => return self.lower_closure_call(place, args, expr),
                 _ => {}
             }
-        }
-        if self.registry.function(name).is_some_and(|function| function.is_iter) {
-            return self.lower_iter_fn_call(name, args, expr);
         }
         if !self.in_comptime && self.registry.function(name).is_some_and(is_comptime_only) {
             return self.lower_comptime(expr, expr);
@@ -4911,7 +4812,7 @@ impl<'a> Lowerer<'a> {
             ("Receiver", "recv") => return self.lower_channel_recv(receiver, call_expr),
             ("Receiver", "next") => return self.lower_channel_next(receiver, call_expr),
             ("JoinHandle", "join") => return self.lower_join_handle_join(receiver, call_expr),
-            ("Generator", "next") => return self.lower_generator_next(receiver, call_expr),
+            ("Generator" | "LendingGenerator", "next") => return self.lower_generator_next(receiver, call_expr),
             ("TaskPanic", "message") => return self.lower_task_panic_message(receiver),
             _ => {}
         }
@@ -5507,6 +5408,11 @@ pub fn lower_instance(
         source_text,
     );
     lowerer.in_comptime = is_comptime_only(function);
+    if function.is_iter {
+        lowerer.declare_local(Some("$generator".to_string()), address_ty(), false);
+        lowerer.declare_local(Some("$item".to_string()), address_ty(), false);
+    }
+    let own_params = lowerer.locals.len();
     for name in hidden {
         let local = lowerer.declare_local(Some(paco_types::display_name(name)), Type::Int(IntWidth::I64), false);
         lowerer.atom_values.insert(name.clone(), Operand::Copy(Place::Local(local)));
@@ -5522,8 +5428,13 @@ pub fn lower_instance(
             }
             _ => ty,
         };
-        if let Pat::Ident(name, _) = &param.pattern {
-            let local = lowerer.declare_local(Some(name.clone()), ty, false);
+        let name = match &param.pattern {
+            Pat::Ident(name, _) => Some(name.clone()),
+            _ => None,
+        };
+        let is_named = name.is_some();
+        let local = lowerer.declare_local(name, ty, false);
+        if is_named {
             bound.push((lowerer.binding_id(&param.pattern), local));
         }
     }
@@ -5537,8 +5448,12 @@ pub fn lower_instance(
     lowerer.finish_current(Terminator::Return(result));
 
     let return_ty = lowerer.expected_return.clone();
-    let (mut body, outlined) =
-        lowerer.into_body(profile, hidden.len() + function.params.len(), return_ty, function.span);
+    let param_count = own_params + hidden.len() + function.params.len();
+    if function.is_iter {
+        let (body, mut outlined) = lowerer.into_body(profile, param_count, Type::Unit, function.span);
+        return (split_generator(&function.name, body, return_ty, &mut outlined), outlined);
+    }
+    let (mut body, outlined) = lowerer.into_body(profile, param_count, return_ty, function.span);
     body.extern_c = function.extern_abi.is_some();
     (body, outlined)
 }
@@ -5615,78 +5530,47 @@ pub fn is_comptime_only(function: &FnDecl) -> bool {
         || function.return_ty.as_ref().is_some_and(compile_time)
 }
 
-/// Outlines an `iter fn`'s own body into its "yield thunk" — a top-level
-/// function under the `iter fn`'s own declared name, taking exactly one
-/// `captures: i64` parameter (no `result_out`: an `iter fn` never returns
-/// a single value, it repeatedly calls `paco_rt_generator_yield` instead
-/// — see `lower_yield`), matching `paco_rt_generator_new`'s fixed C ABI.
-/// The `iter fn`'s own declared *parameters* become this thunk's captures
-/// — unpacked here the same way `outline_thunk`'s are, but marshaled into
-/// the buffer at each *call site* instead of by an enclosing scope (an
-/// `iter fn` is a plain top-level declaration, not a closure; see
-/// `Lowerer::lower_iter_fn_call`). The caller (`paco-driver` etc.) must
-/// call this instead of `lower_function` for any `Item::Fn` with
-/// `is_iter: true` — lowering it as an ordinary function would run its
-/// body eagerly and hit `yield` outside any generator-suspend context.
-pub fn lower_iter_fn(
-    function: &FnDecl,
-    typed: &TypedModule<'_>,
-    registry: &TypeRegistry<'_>,
-    drops: &DropPlan<'_>,
-    layouts: &TypeLayouts<'_>,
-    profile: Profile,
-) -> (Body, Vec<(String, Body)>) {
-    lower_iter_fn_with_substitutions(
-        function,
-        typed,
-        registry,
-        drops,
-        layouts,
-        profile,
-        &HashMap::new(),
-        &InstantiationRegistry::new(),
-        &HashMap::new(),
-    )
+/// The address of a block or of an item, in the code of a generator.
+fn address_ty() -> Type {
+    Type::RawPointer { mutable: true, ty: Box::new(Type::Int(IntWidth::U8)) }
 }
 
-/// Same as [`lower_iter_fn`], but with `lower_function_with_substitutions`'s
-/// own substitution/instantiation-recording behavior. `source_text`: see
-/// `lower_instance`.
-#[allow(clippy::too_many_arguments)]
-pub fn lower_iter_fn_with_substitutions(
-    function: &FnDecl,
-    typed: &TypedModule<'_>,
-    registry: &TypeRegistry<'_>,
-    drops: &DropPlan<'_>,
-    layouts: &TypeLayouts<'_>,
-    profile: Profile,
-    substitutions: &HashMap<String, Type>,
-    instantiations: &InstantiationRegistry,
-    source_text: &HashMap<Span, String>,
-) -> (Body, Vec<(String, Body)>) {
-    let mut lowerer =
-        Lowerer::new(typed, registry, drops, Type::Unit, profile, substitutions, instantiations, layouts, source_text);
+/// Splits the lowered `body` of the `iter fn` `name` in two (`crate::generator`):
+/// the resume function that runs it, outlined, and the function that a call of
+/// the `iter fn` runs, which moves its arguments into a new generator.
+fn split_generator(name: &str, mut body: Body, ty: Type, outlined: &mut Vec<(String, Body)>) -> Body {
+    let param_count = body.param_count - RESUME_PARAMS;
+    let mut locals = body.locals[RESUME_PARAMS..body.param_count].to_vec();
+    let (profile, span) = (body.profile, body.span);
 
-    let captures_param = lowerer.declare_local(Some("__captures".to_string()), Type::Int(IntWidth::I64), false);
-    let cancelled_param = lowerer.declare_local(Some("__cancelled".to_string()), Type::Int(IntWidth::I64), false);
-
-    for (index, param) in function.params.iter().enumerate() {
-        let Pat::Ident(name, _) = &param.pattern else {
-            continue;
-        };
-        let ty = typed.type_of_param(param).cloned().unwrap_or(Type::Unknown);
-        let ty = paco_types::erase_symbolic(&paco_types::substitute_generics(&ty, substitutions));
-        let slot_addr = lowerer.offset_address(captures_param, (index as i64) * 8);
-        let value_local = lowerer.load_owned(Some(name.clone()), slot_addr, ty);
-        lowerer.bind(lowerer.binding_id(&param.pattern), value_local);
+    body.param_count = RESUME_PARAMS;
+    body.generator_params = Some(param_count);
+    body.return_ty = Type::Bool;
+    for block in &mut body.blocks {
+        if let Terminator::Return(finished) = &mut block.terminator {
+            *finished = Operand::Constant(Constant::Bool(false));
+        }
     }
-    lowerer.span = function.span;
-    lowerer.return_if_cancelled(cancelled_param);
+    let resume = format!("{}_{name}", fresh_thunk_name("generator"));
+    outlined.push((resume.clone(), body));
 
-    lowerer.lower_block(&function.body);
-    lowerer.finish_current(Terminator::Return(Operand::Constant(Constant::Unit)));
-
-    lowerer.into_body(profile, 2, Type::Unit, function.span)
+    let args = (0..param_count).map(|index| Operand::Move(Place::Local(Local(index as u32)))).collect();
+    let made = Place::Local(Local(param_count as u32));
+    locals.push(LocalDecl { name: None, ty: ty.clone(), mutable: false });
+    Body {
+        locals,
+        blocks: vec![BasicBlock {
+            statements: vec![Statement::Assign(made.clone(), Rvalue::Generator { resume, args })],
+            terminator: Terminator::Return(Operand::Move(made)),
+        }],
+        profile,
+        param_count,
+        return_ty: ty,
+        extern_c: false,
+        generator_params: None,
+        span,
+        spans: Vec::new(),
+    }
 }
 
 /// The dimension a generic argument in a declaration's own fields stands for.

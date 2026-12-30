@@ -9,9 +9,10 @@ use cranelift_codegen::ir::{AbiParam, AtomicRmwOp, InstBuilder, Signature, UserF
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 
+use paco_mir::generator::RESUME_OFFSET;
 use paco_mir::glue::{
     CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, CellRelease, OBJECT_VTABLE_OFFSET,
-    STATIC_ENV_COUNT, boxed, crosses_tasks, dyn_owner, glue_fields, handle_fns, is_cell, owning_types,
+    STATIC_ENV_COUNT, boxed, crosses_tasks, dyn_owner, glue_fields, handle_fns, is_cell, is_generator, owning_types,
 };
 use paco_mir::{ALLOCATOR_ALIGN, Body, TypeLayouts};
 use paco_types::Type;
@@ -301,6 +302,40 @@ impl<M: Module> Emitter<'_, '_, M> {
         builder.switch_to_block(done);
     }
 
+    fn release_closure(&mut self, builder: &mut FunctionBuilder, addr: Value) {
+        let env = builder.ins().load(types::I64, MEMORY, addr, 0);
+        let live = builder.create_block();
+        let release = builder.create_block();
+        let exit = builder.create_block();
+        builder.ins().brif(env, live, &[], exit, &[]);
+        builder.switch_to_block(live);
+        let header = builder.ins().iadd_imm_s(env, -CLOSURE_HEADER);
+        // A stack slot or a static, which no reference count frees.
+        let count = builder.ins().load(types::I64, MEMORY, header, 0);
+        let is_static = builder.ins().icmp_imm_s(IntCC::Equal, count, STATIC_ENV_COUNT);
+        let counted = builder.create_block();
+        builder.ins().brif(is_static, exit, &[], counted, &[]);
+        builder.switch_to_block(counted);
+        let one = builder.ins().iconst(types::I64, 1);
+        let previous = builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Sub, header, one);
+        let last = builder.ins().icmp_imm_s(IntCC::Equal, previous, 1);
+        builder.ins().brif(last, release, &[], exit, &[]);
+        builder.switch_to_block(release);
+        let drop_fn = builder.ins().load(types::I64, MEMORY, env, CLOSURE_DROP_FN);
+        let drop_captures = builder.create_block();
+        let free_env = builder.create_block();
+        builder.ins().brif(drop_fn, drop_captures, &[], free_env, &[]);
+        builder.switch_to_block(drop_captures);
+        let sig = builder.import_signature(glue_signature(self.module));
+        builder.ins().call_indirect(sig, drop_fn, &[env]);
+        self.enter_cleanup_if_unwinding(builder);
+        builder.ins().jump(free_env, &[]);
+        builder.switch_to_block(free_env);
+        self.call(builder, self.free, &[header]);
+        builder.ins().jump(exit, &[]);
+        builder.switch_to_block(exit);
+    }
+
     fn drop_contents(&mut self, builder: &mut FunctionBuilder, ty: &Type, addr: Value) {
         if let Some(&(_, release)) = self.handles.get(ty) {
             let handle = builder.ins().load(types::I64, MEMORY, addr, 0);
@@ -312,39 +347,19 @@ impl<M: Module> Emitter<'_, '_, M> {
             return;
         }
         match ty {
-            Type::Fn(..) => {
-                let env = builder.ins().load(types::I64, MEMORY, addr, 0);
-                let live = builder.create_block();
-                let release = builder.create_block();
-                let exit = builder.create_block();
-                builder.ins().brif(env, live, &[], exit, &[]);
-                builder.switch_to_block(live);
-                let header = builder.ins().iadd_imm_s(env, -CLOSURE_HEADER);
-                // A stack slot or a static, which no reference count frees.
-                let count = builder.ins().load(types::I64, MEMORY, header, 0);
-                let is_static = builder.ins().icmp_imm_s(IntCC::Equal, count, STATIC_ENV_COUNT);
-                let counted = builder.create_block();
-                builder.ins().brif(is_static, exit, &[], counted, &[]);
-                builder.switch_to_block(counted);
-                let one = builder.ins().iconst(types::I64, 1);
-                let previous = builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Sub, header, one);
-                let last = builder.ins().icmp_imm_s(IntCC::Equal, previous, 1);
-                builder.ins().brif(last, release, &[], exit, &[]);
-                builder.switch_to_block(release);
-                let drop_fn = builder.ins().load(types::I64, MEMORY, env, CLOSURE_DROP_FN);
-                let drop_captures = builder.create_block();
-                let free_env = builder.create_block();
-                builder.ins().brif(drop_fn, drop_captures, &[], free_env, &[]);
-                builder.switch_to_block(drop_captures);
-                let sig = builder.import_signature(glue_signature(self.module));
-                builder.ins().call_indirect(sig, drop_fn, &[env]);
-                self.enter_cleanup_if_unwinding(builder);
-                builder.ins().jump(free_env, &[]);
-                builder.switch_to_block(free_env);
-                self.call(builder, self.free, &[header]);
-                builder.ins().jump(exit, &[]);
-                builder.switch_to_block(exit);
-            }
+            // Resumed with no place for an item, it drops what it holds.
+            _ if is_generator(ty, self.layouts) => self.if_live(builder, addr, |glue, builder, block| {
+                let resume = builder.ins().load(types::I64, MEMORY, block, RESUME_OFFSET);
+                let mut sig = glue_signature(glue.module);
+                sig.params.push(AbiParam::new(types::I64));
+                sig.returns.push(AbiParam::new(types::I8));
+                let sig = builder.import_signature(sig);
+                let no_item = builder.ins().iconst(types::I64, 0);
+                builder.ins().call_indirect(sig, resume, &[block, no_item]);
+                glue.enter_cleanup_if_unwinding(builder);
+                glue.call(builder, glue.free, &[block]);
+            }),
+            Type::Fn(..) => self.release_closure(builder, addr),
             Type::String | Type::Slice(_) => {
                 let data = builder.ins().load(types::I64, MEMORY, addr, 0);
                 if let Type::Slice(elem) = ty
@@ -471,7 +486,7 @@ impl<M: Module> Emitter<'_, '_, M> {
             }
             // The type checker rejects every clone that would get here; a null
             // pointer owns nothing.
-            _ if dyn_owner(ty) == Some(paco_types::BOX) => {
+            _ if dyn_owner(ty) == Some(paco_types::BOX) || is_generator(ty, self.layouts) => {
                 let null = builder.ins().iconst(types::I64, 0);
                 builder.ins().store(MEMORY, null, addr, 0);
             }

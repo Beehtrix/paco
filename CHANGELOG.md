@@ -48,7 +48,7 @@ prints it.
   the readers that arrive after it. A panic inside the `update` of a `Mutex` or
   `RwLock` poisons it: `read`, `update` and `replace` then panic, `set` recovers and
   `is_poisoned` tells ([#275](https://github.com/pacolang/paco/issues/275)).
-- A stack overflow in a task or a generator prints `fatal: stack overflow in a task`
+- A stack overflow in a task prints `fatal: stack overflow in a task`
   with the stack's size and ends the process, where it used to die of a bare signal.
   `PACO_TASK_STACK=<bytes>` sets the size, 1 MiB by default. On Linux 6.13 and later
   a program can have more than about 32 000 tasks at a time
@@ -200,6 +200,13 @@ prints it.
 - The spec says what a release may change, and how the changelog announces it (§13,
   [#292](https://github.com/pacolang/paco/issues/292)).
 - **Breaking:** A `pub` function, method or field whose type mentions a private type is
+- An `iter fn` compiles to a state machine. A generator is one heap block, with no 1 MiB
+  stack and no context switch at each `yield`. One that yields a borrow of its own
+  locals, or of what it reaches through a `&mut`, is now a `LendingGenerator<T>`: `for`
+  and `next` drive it, and it is not an `Iter` (`PACO-E0340`). Keeping an item past the
+  following `next` read freed memory, and is `PACO-E0604`
+  ([#309](https://github.com/pacolang/paco/issues/309)).
+- A `pub` function, method or field whose type mentions a private type is
   `PACO-E0377`, and an `#[allow]` that doesn't name a lint is `PACO-E0378`
   ([#310](https://github.com/pacolang/paco/issues/310)).
 - `paco build --release` drops the symbol table and the runtime's debug
@@ -371,6 +378,9 @@ prints it.
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).
+- An `iter fn` can be a method, with or without `self`, and can be generic, as in
+  `iter fn each(&self) -> &T`. The first had the type of one item, and both crashed the
+  compiler ([#514](https://github.com/pacolang/paco/issues/514)).
 - A borrow of a value that no variable owns, such as `&(a + b)`, `&7` or
   `&(x as f64)`, is an error (`PACO-E0601`) when it is kept past its
   statement. It compiled, and read freed memory. `&"text"`, or a borrow of a

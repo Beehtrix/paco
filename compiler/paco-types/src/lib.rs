@@ -29,6 +29,7 @@ pub use cells::{cell_holds_borrow, is_mutable_cell, see_through};
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use layout_queries::is_layout_query;
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
+use paco_syntax::generators::{GENERATOR, LENDING_GENERATOR, Lending, lending_generators};
 use paco_syntax::parse::expr_span;
 pub use repr::{Consts, EnumRepr, Repr, ReprSpec, enum_repr, enum_repr_spec, module_consts, struct_repr};
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath, is_generator};
@@ -1054,6 +1055,8 @@ struct Program {
     /// they never block the calling thread, so `PACO-L0003` does not warn
     /// about calling them directly inside a spawned task.
     nonblocking_extern_functions: HashSet<String>,
+    /// The `iter fn`s that lend their items.
+    lending: Lending,
     iter_functions: HashSet<String>,
     methods: HashMap<(String, String), FunctionSig>,
     associated: HashMap<(String, String), FunctionSig>,
@@ -1300,8 +1303,19 @@ struct InstantiationEdge {
 }
 
 /// The built-in types of one type parameter, with no declaration in Paco.
-const HANDLE_TYPES: [&str; 10] =
-    ["Sender", "Receiver", "JoinHandle", "Arc", "Generator", "Rc", "Cell", "RefCell", "Mutex", "RwLock"];
+const HANDLE_TYPES: [&str; 11] = [
+    "Sender",
+    "Receiver",
+    "JoinHandle",
+    "Arc",
+    GENERATOR,
+    LENDING_GENERATOR,
+    "Rc",
+    "Cell",
+    "RefCell",
+    "Mutex",
+    "RwLock",
+];
 
 /// The built-in types without parameters.
 const PLAIN_BUILTIN_TYPES: [&str; 5] = ["SendError", "RecvError", "TcpListener", "TcpStream", "TaskPanic"];
@@ -1380,12 +1394,10 @@ impl Program {
         }
         program.collect_trait_heads(module, imports);
         *program.deferred_bounds.borrow_mut() = DeferredBounds::Imported;
-        program.detached = paco_syntax::iteration::detached_iterators(
-            std::iter::once(("", module))
-                .chain(imports.iter().map(|(qualifier, module)| (qualifier.as_str(), *module))),
-        );
-        // `Receiver` and `Generator` move each item out.
-        program.detached.extend(["Receiver", "Generator"].map(String::from));
+        let modules =
+            || std::iter::once(("", module)).chain(imports.iter().map(|(name, module)| (name.as_str(), *module)));
+        program.detached = paco_syntax::iteration::detached_iterators(modules());
+        program.lending = lending_generators(modules().map(|(_, module)| module), &program.detached);
         for (qualifier, declared) in
             imports.iter().map(|(qualifier, imported)| (qualifier.as_str(), *imported)).chain([("", module)])
         {
@@ -1624,6 +1636,9 @@ impl Program {
                         self.instantiation_limits.insert(qualified.clone(), limit);
                     }
                     self.register_function_attrs(qualified.clone(), function);
+                    if function.is_iter {
+                        self.iter_functions.insert(qualified.clone());
+                    }
                     self.functions.insert(qualified, signature);
                 }
                 Item::Methods(block) if block.trait_ref.is_some() => self.collect_impl(block, false, reporter),
@@ -2582,20 +2597,22 @@ impl Program {
                 extern_abi: None,
             },
         );
-        self.methods.insert(
-            ("Generator".to_string(), "next".to_string()),
-            FunctionSig {
-                param_names: Rc::from([]),
-                generics: Vec::new(),
-                params: Vec::new(),
-                body_params: vec![Type::Struct("Generator".to_string(), vec![Type::Generic("T".to_string())])],
-                return_ty: Type::Enum("Option".to_string(), vec![Type::Generic("T".to_string())]),
-                receiver: Some(Receiver { mutable: false, by_value: false }),
-                requires_unsafe: false,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
+        for (name, mutable) in [(GENERATOR, false), (LENDING_GENERATOR, true)] {
+            self.methods.insert(
+                (name.to_string(), "next".to_string()),
+                FunctionSig {
+                    param_names: Rc::from([]),
+                    generics: Vec::new(),
+                    params: Vec::new(),
+                    body_params: vec![Type::Struct(name.to_string(), vec![Type::Generic("T".to_string())])],
+                    return_ty: Type::Enum("Option".to_string(), vec![Type::Generic("T".to_string())]),
+                    receiver: Some(Receiver { mutable, by_value: false }),
+                    requires_unsafe: false,
+                    requires_comptime: false,
+                    extern_abi: None,
+                },
+            );
+        }
     }
 
     /// A `TaskPanic` is read through this method, never through its field.
@@ -3680,7 +3697,8 @@ impl Program {
             .collect::<Vec<_>>();
         let params =
             if receiver.is_some() { body_params.iter().skip(1).cloned().collect() } else { body_params.clone() };
-        let return_ty = function.return_ty.as_ref().map_or(Type::Unit, |ty| self.ty_from_ast(ty, &env, reporter));
+        let return_ty = self.lending.result_ty(function);
+        let return_ty = return_ty.as_ref().map_or(Type::Unit, |ty| self.ty_from_ast(ty, &env, reporter));
         named::set_rigid(previous_rigid);
         if function.extern_abi.is_some() {
             self.check_c_signature(&function.params, &body_params, function.return_ty.as_ref(), &return_ty, reporter);
@@ -4990,7 +5008,12 @@ fn check_function_body(
         dims: Default::default(),
     };
     let dim_params = named::open_dim_params(owner_params.iter().chain(&function.generics), program, &mut context);
-    let return_ty = named::rename(&signature.return_ty, &dim_params);
+    // An `iter fn` declares the type of its items, which each `yield` gives.
+    let declared = match &signature.return_ty {
+        Type::Struct(_, item) if function.is_iter && item.len() == 1 => &item[0],
+        ty => ty,
+    };
+    let return_ty = named::rename(declared, &dim_params);
     let mut context = FunctionContext { expected_return: &return_ty, ..context };
     for (param, param_ty) in function.params.iter().zip(&signature.body_params) {
         let param_ty = &named::rename(param_ty, &dim_params);
@@ -7401,6 +7424,23 @@ fn infer_value_call(
 
 /// The error of calling a method that `receiver_ty` doesn't have, which for
 /// `value(..)` is that the value cannot be called.
+/// A method of `Iter` called on a generator that lends its items.
+fn lending_generator_as_iter(receiver_ty: &Type, method: &str, span: Span, program: &Program) -> Option<Diagnostic> {
+    let is_lending = matches!(receiver_ty, Type::Struct(name, _) if name == LENDING_GENERATOR);
+    let iter = is_lending.then(|| program.trait_info(&Bound::plain("Iter").id)).flatten()?;
+    iter.method_sigs.contains_key(method).then(|| {
+        let message = format!("`{}` does not satisfy `Iter`", receiver_ty.name());
+        Diagnostic::error("PACO-E0340", span, message).with_note(
+            "it lends each item only until the next one: use `for` or `next`, or have the `iter fn` yield values",
+        )
+    })
+}
+
+fn no_method_of(owner: &str, call: &Expr, ty: &Type, method: &str, span: Span, program: &Program) -> Diagnostic {
+    lending_generator_as_iter(ty, method, span, program)
+        .unwrap_or_else(|| method_not_found(call, ty, format!("method `{method}` not found for `{owner}`"), span))
+}
+
 fn method_not_found(call: &Expr, receiver_ty: &Type, message: String, span: Span) -> Diagnostic {
     let Expr::Call { callee, .. } = call else { return Diagnostic::error("PACO-E0314", span, message) };
     let ty = receiver_ty.name();
@@ -7588,8 +7628,7 @@ fn infer_function_signature_call(
     boxes::check_sized(&substitutions, name, span, reporter);
     check_bounds(bounds, &substitutions, name, span, program, Some(context), reporter);
     let item_ty = substitute_generics(&signature.return_ty, &substitutions);
-    let item_ty = named::open_existentials(item_ty, name, span, program, context);
-    if program.iter_functions.contains(name) { Type::Struct("Generator".to_string(), vec![item_ty]) } else { item_ty }
+    named::open_existentials(item_ty, name, span, program, context)
 }
 
 /// A callback declared `fn(&A) -> R` is given a borrow that lasts only for its
@@ -7854,7 +7893,7 @@ fn infer_method_call(
         if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        reporter.push(method_not_found(call, &receiver_ty, format!("method `{method}` not found for `{owner}`"), span));
+        reporter.push(no_method_of(&owner, call, &receiver_ty, method, span, program));
         return Type::Error;
     };
     if let Some(trait_call) = trait_call {

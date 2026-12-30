@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use paco_syntax::ast::{self, FnDecl, Item, Module, Ty};
+use paco_syntax::generators::Lending;
 
 use crate::FunctionSignature;
 
@@ -35,9 +36,9 @@ impl<'m> ImportedNames<'m> {
         Self { own: own.collect(), qualifier: self.qualifier.clone() }
     }
 
-    pub(crate) fn signature(&self, function: &FnDecl) -> FunctionSignature {
+    pub(crate) fn signature(&self, function: &FnDecl, lending: &Lending) -> FunctionSignature {
         let names = self.inside(&function.generics);
-        let mut signature = FunctionSignature::from(function);
+        let mut signature = FunctionSignature::of(function, lending);
         signature.params.iter_mut().chain(&mut signature.return_ty).for_each(|ty| names.qualify(ty));
         signature
     }

@@ -5,9 +5,7 @@
 use std::hint::black_box;
 use std::process::{Command, Output};
 
-use paco_runtime_ffi::{
-    paco_rt_generator_new, paco_rt_generator_next, paco_rt_init, paco_rt_join, paco_rt_spawn, paco_rt_spawn_blocking,
-};
+use paco_runtime_ffi::{paco_rt_init, paco_rt_join, paco_rt_spawn};
 
 const CHILD: &str = "PACO_OVERFLOW_CHILD";
 
@@ -36,19 +34,6 @@ unsafe extern "C-unwind" fn overflows(_captures: *const u8, _result: *mut u8) {
 
 unsafe extern "C-unwind" fn uses_4_mib(_captures: *const u8, _result: *mut u8) {
     assert_eq!(recurse(4096), 4096);
-}
-
-unsafe extern "C-unwind" fn overflowing_generator(_captures: *const u8, _cancel: i64) {
-    black_box(recurse(usize::MAX));
-}
-
-/// Drives a generator that overflows its stack, on the caller's.
-unsafe extern "C-unwind" fn drives_generator(_captures: *const u8, _result: *mut u8) {
-    // SAFETY: the thunk reads no captures and yields nothing.
-    unsafe {
-        let generator = paco_rt_generator_new(overflowing_generator, std::ptr::null(), 0);
-        paco_rt_generator_next(generator, std::ptr::null_mut(), 0);
-    }
 }
 
 type Thunk = unsafe extern "C-unwind" fn(*const u8, *mut u8);
@@ -83,31 +68,6 @@ fn a_task_that_overflows_its_stack_is_reported() {
     let test = "a_task_that_overflows_its_stack_is_reported";
     assert_overflow(&run_child(test, None), 1024 * 1024);
     assert_overflow(&run_child(test, Some("262144")), 256 * 1024);
-}
-
-#[test]
-fn a_generator_that_overflows_its_stack_is_reported_on_a_task_the_main_thread_and_a_blocking_thread() {
-    let test = "a_generator_that_overflows_its_stack_is_reported_on_a_task_the_main_thread_and_a_blocking_thread";
-    match std::env::var(CHILD).as_deref() {
-        Ok("1") => {
-            paco_rt_init();
-            match std::env::var("PACO_TASK_STACK").as_deref() {
-                Ok("1048576") => drop(run_task(drives_generator)),
-                // SAFETY: `drives_generator` reads no captures and writes no result.
-                Ok("2097152") => unsafe { drives_generator(std::ptr::null(), std::ptr::null_mut()) },
-                // SAFETY: as above; the handle is joined once, for no result.
-                _ => unsafe {
-                    let handle = paco_rt_spawn_blocking(drives_generator, std::ptr::null(), 0, 0);
-                    paco_rt_join(handle, std::ptr::null_mut(), 0, std::ptr::null_mut());
-                },
-            }
-        }
-        _ => {
-            for size in [1048576, 2097152, 4194304] {
-                assert_overflow(&run_child(test, Some(&size.to_string())), size);
-            }
-        }
-    }
 }
 
 #[test]

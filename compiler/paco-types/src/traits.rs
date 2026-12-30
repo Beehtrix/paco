@@ -1404,7 +1404,7 @@ impl Program {
                 continue;
             };
             // The `next` the compiler supplies takes `&self`: it changes the
-            // channel or the coroutine, not the handle.
+            // channel or the state behind the handle, not the handle.
             if name == "Iter" && matches!(type_name, "Generator" | "Receiver") && !self.own_types.contains(type_name) {
                 wanted.receiver.clone_from(&own.receiver);
             }

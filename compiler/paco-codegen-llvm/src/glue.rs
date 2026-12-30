@@ -8,10 +8,11 @@ use inkwell::IntPredicate;
 use inkwell::module::Linkage;
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
+use paco_mir::generator::RESUME_OFFSET;
 use paco_mir::glue::{
     CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, CellRelease, OBJECT_VTABLE_OFFSET,
-    STATIC_ENV_COUNT, boxed, crosses_tasks, dyn_owner, element_size, glue_fields, handle_fns, is_cell, owning_types,
-    user_drop_fns,
+    STATIC_ENV_COUNT, boxed, crosses_tasks, dyn_owner, element_size, glue_fields, handle_fns, is_cell, is_generator,
+    owning_types, user_drop_fns,
 };
 use paco_mir::{ALLOCATOR_ALIGN, Body};
 use paco_types::Type;
@@ -323,6 +324,15 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
                 self.drop_object_value(address, pointer);
                 g.call_runtime("paco_free", &[pointer.into()], None);
             }),
+            // Resuming with no place for an item drops what the body holds.
+            _ if is_generator(ty, g.layouts) => self.if_live(address, |block| {
+                let resume = g.as_ptr(g.load(g.ptr().into(), block, i64::from(RESUME_OFFSET)));
+                let resume_type = g.context.i8_type().fn_type(&[g.ptr().into(), g.ptr().into()], false);
+                let no_place = g.ptr().const_null();
+                g.builder.build_indirect_call(resume_type, resume, &[block.into(), no_place.into()], "").expect("call");
+                self.after_call();
+                g.call_runtime("paco_free", &[block.into()], None);
+            }),
             _ if is_cell(ty, g.layouts) || dyn_owner(ty).is_some() => {
                 let cell = g.as_ptr(g.load(g.ptr().into(), address, 0));
                 self.refcounted(cell, 0, crosses_tasks(ty), true, |cell| {
@@ -393,7 +403,9 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
             }),
             // The type checker rejects every clone that would get here; a null
             // pointer owns nothing.
-            _ if dyn_owner(ty) == Some(paco_types::BOX) => g.store(address, 0, g.ptr().const_null().into()),
+            _ if dyn_owner(ty) == Some(paco_types::BOX) || is_generator(ty, g.layouts) => {
+                g.store(address, 0, g.ptr().const_null().into())
+            }
             _ if is_cell(ty, g.layouts) || dyn_owner(ty).is_some() => {
                 let cell = g.as_ptr(g.load(g.ptr().into(), address, 0));
                 self.refcounted(cell, 0, crosses_tasks(ty), false, |_| {});
