@@ -1,0 +1,3 @@
+error[PACO-E0602] input.paco:4:5: a `move` closure cannot capture `s`: it is a borrow
+  note at input.paco:4:13: the closure captures `s` here
+  note: capture an owned value, such as a `clone()` or an `Arc`

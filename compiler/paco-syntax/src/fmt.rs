@@ -958,7 +958,10 @@ impl<'a> Formatter<'a> {
                 self.write("dyn ");
                 self.write(&trait_path.join("::"));
             }
-            Ty::Fn { params, return_ty, extern_abi, is_unsafe, .. } => {
+            Ty::Fn { params, return_ty, extern_abi, is_unsafe, is_move, .. } => {
+                if *is_move {
+                    self.write("move ");
+                }
                 if *is_unsafe {
                     self.write("unsafe ");
                 }
@@ -1083,7 +1086,7 @@ impl<'a> Formatter<'a> {
                 self.write("spawn ");
                 self.format_expr(expr);
             }
-            Expr::Closure { params, body, .. } => self.format_closure(params, body),
+            Expr::Closure { is_move, params, body, .. } => self.format_closure(*is_move, params, body),
             Expr::Select { arms, default, .. } => self.format_select(arms, default.as_ref()),
             Expr::Comptime { expr, .. } => {
                 self.write("comptime ");
@@ -1272,7 +1275,10 @@ impl<'a> Formatter<'a> {
         }
     }
 
-    fn format_closure(&mut self, params: &[ClosureParam], body: &Expr) {
+    fn format_closure(&mut self, is_move: bool, params: &[ClosureParam], body: &Expr) {
+        if is_move {
+            self.write("move ");
+        }
         self.write("|");
         for (index, param) in params.iter().enumerate() {
             if index > 0 {

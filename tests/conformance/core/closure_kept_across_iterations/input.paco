@@ -1,0 +1,7 @@
+fn main() {
+    let mut later: Vec<fn()> = Vec::new();
+    for i in 0..3 {
+        later.push(|| print(i));
+    }
+    for f in later { f() }
+}
