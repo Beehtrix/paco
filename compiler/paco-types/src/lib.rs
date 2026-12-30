@@ -19,7 +19,7 @@ pub use captures::{CaptureMode, Captures};
 pub use cells::{cell_holds_borrow, is_mutable_cell, see_through};
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
-use paco_syntax::parse::expr_span;
+use paco_syntax::parse::{MAX_CHAIN, MAX_NESTING, expr_span};
 pub use repr::{Consts, EnumRepr, Repr, enum_repr, module_consts, struct_repr};
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
 pub use traits::{
@@ -992,6 +992,8 @@ struct Program {
     /// Each expression coerced to a trait object.
     coercions: RefCell<HashMap<*const Expr, Coercion>>,
     /// Each expression used as what its `Box`es hold.
+    /// How many expressions `infer_expr` is inside of; see `MAX_DEPTH`.
+    depth: std::cell::Cell<usize>,
     see_through: RefCell<HashMap<*const Expr, SeeThrough>>,
     self_types: RefCell<HashMap<*const FnDecl, Type>>,
     /// Scrutinees of `match`es on a borrow whose arms look inside it: they
@@ -5019,8 +5021,19 @@ fn seed_closure_params(value: &Expr, expected: Option<&Type>, context: &mut Func
     }
 }
 
+/// Deeper than any tree the parser accepts: only code built by a `comptime`
+/// function gets here.
+const MAX_DEPTH: usize = MAX_CHAIN + 4 * MAX_NESTING;
+
 fn infer_expr(expr: &Expr, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
+    let depth = program.depth.get();
+    if depth == MAX_DEPTH {
+        reporter.push(Diagnostic::error("PACO-E0117", expr_span(expr), "nesting is too deep"));
+        return Type::Error;
+    }
+    program.depth.set(depth + 1);
     let ty = infer_expr_uncached(expr, program, context, reporter);
+    program.depth.set(depth);
     program.see_through.borrow_mut().remove(&(expr as *const Expr));
     program.seen_through.borrow_mut().remove(&(expr as *const Expr));
     program.types.borrow_mut().insert(expr as *const Expr, ty.clone());

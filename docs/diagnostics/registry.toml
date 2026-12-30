@@ -394,6 +394,21 @@ introduced_in = "phase-13"
 status = "active"
 lint = false
 
+[E0117]
+message_template = "nesting is too deep"
+severity = "error"
+explanation = """
+At most 256 brackets, blocks, prefix operators, types and patterns can be open \
+inside one another, and at most 1024 links can be in one chain of operators, \
+calls or `else if`. Every pass of the compiler recurses over the program, so \
+without a limit such a program would overflow its stack."""
+cause = "Generated code usually: a long sum or a deep literal written as one expression."
+fix = "Name an inner part with `let`, move it into a function, or build the value in a loop."
+spec_ref = "docs/grammar/grammar.ebnf"
+introduced_in = "0.1.0"
+status = "active"
+lint = false
+
 [E0114]
 message_template = "a const parameter pack must be the last generic parameter"
 severity = "error"

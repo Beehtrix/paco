@@ -94,6 +94,12 @@ fn the_shorthand_applies_in_a_file_with_comments() {
 
 #[test]
 fn every_accepted_stdlib_and_conformance_file_keeps_its_comments_and_is_idempotent() {
+    // One case is as tall as a tree can be, too tall for a test thread's stack.
+    let thread = std::thread::Builder::new().stack_size(256 << 20).spawn(check_every_file).expect("a thread");
+    thread.join().expect("every file keeps its comments");
+}
+
+fn check_every_file() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).expect("workspace root");
     let files = paco_files(&[root.join("stdlib"), root.join("tests").join("conformance")]);
     assert!(!files.is_empty());

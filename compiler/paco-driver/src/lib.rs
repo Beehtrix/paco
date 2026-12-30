@@ -7,6 +7,7 @@ use std::{
 };
 
 pub mod cache;
+mod deep_stack;
 pub mod git;
 mod json;
 mod lowering;
@@ -17,6 +18,7 @@ pub mod safetensors;
 mod scratch;
 mod type_names;
 
+pub use deep_stack::with_deep_stack;
 pub use json::{RUN_HAS_NO_JSON, run_json, usage_error};
 
 use clap::{Parser, Subcommand};
@@ -335,7 +337,7 @@ pub struct DriverOutput {
 
 pub fn run(cli: Cli) -> Result<DriverOutput, String> {
     if !cli.json {
-        return run_command(cli);
+        return deep_stack::with_deep_stack(|| run_command(cli));
     }
     if matches!(cli.command, Commands::Run { .. }) {
         return Err(RUN_HAS_NO_JSON.to_string());
@@ -1667,7 +1669,9 @@ fn debug_key(compiler: &str, backend: BackendChoice) -> cache::Key {
 /// was built from changed, otherwise built (Cranelift, debug) and cached.
 pub fn build_cached(file: &std::path::Path, cache: &cache::Cache, compiler: &str) -> Result<cache::Entry, String> {
     let backend = BackendChoice::Cranelift;
-    cached(file, cache, &debug_key(compiler, backend), |output| compile(file, debug_options(backend), output))
+    cached(file, cache, &debug_key(compiler, backend), |output| {
+        deep_stack::with_deep_stack(|| compile(file, debug_options(backend), output))
+    })
 }
 
 fn debug_options(backend: BackendChoice) -> BuildOptions {
@@ -2085,12 +2089,36 @@ fn llvm_backend<'a>(
 }
 
 fn check_file(file: PathBuf) -> Result<DriverOutput, String> {
-    let CheckedProgram { sources, module, mut reporter, discovered, prelude, mut output } = check_program(file)?;
+    finish_check(check_program(file)?, None)
+}
+
+/// The name `check_source` and `lower_source` give the text. Its directory does
+/// not exist, so the program can use the standard library and nothing else.
+const SOURCE_NAME: &str = "/paco-source/source.paco";
+
+/// `paco check` on text in memory, for the fuzz targets (`compiler/fuzz`): what
+/// it printed, or the errors as text.
+pub fn check_source(source: &str) -> Result<DriverOutput, String> {
+    finish_check(check_text(source.to_string(), PathBuf::from(SOURCE_NAME), None)?, None)
+}
+
+/// `check_source`, then the lowering of the whole program to MIR as a build
+/// does it, which also evaluates every constant.
+pub fn lower_source(source: &str, profile: paco_mir::Profile) -> Result<DriverOutput, String> {
+    finish_check(check_text(source.to_string(), PathBuf::from(SOURCE_NAME), None)?, Some(profile))
+}
+
+/// The part of `paco check` after the type and borrow checks: evaluates the
+/// program's compile-time code when it has any. With `build` it lowers every
+/// program, for that profile.
+fn finish_check(program: CheckedProgram, build: Option<paco_mir::Profile>) -> Result<DriverOutput, String> {
+    let CheckedProgram { sources, module, mut reporter, discovered, prelude, mut output } = program;
     let mut modules: Vec<&Module> = vec![&module];
     modules.extend(discovered.iter().map(|file| &file.module));
     modules.extend(prelude.as_ref());
     if !reporter.has_errors()
-        && (lowering::has_comptime(&modules)
+        && (build.is_some()
+            || lowering::has_comptime(&modules)
             || lowering::may_replace_view(&modules)
             || modules.iter().any(|module| find_grad_call(module).is_some()))
     {
@@ -2099,21 +2127,26 @@ fn check_file(file: PathBuf) -> Result<DriverOutput, String> {
         let mut layout_imports = imports.clone();
         layout_imports.extend(discovered.iter().map(|file| (file.qualifier.clone(), &file.module)));
         let layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
-        let externs = program_extern_signatures(&module, &discovered, &layouts);
+        let mut externs = program_extern_signatures(&module, &discovered, &layouts);
         let mut contexts = module_contexts(&module, &imports, &discovered, prelude.as_ref(), &mut reporter)
             .map_err(|_| emit(&reporter, &sources))?;
         label_origins(&mut contexts, &sources);
-        lowering::lower_evaluating_comptime(
+        let lowered = lowering::lower_evaluating_comptime(
             &contexts,
             &layouts,
             &externs,
             &modules,
             &sources,
-            paco_mir::Profile::Debug,
+            build.unwrap_or(paco_mir::Profile::Debug),
             &mut reporter,
             &mut output,
         )
         .map_err(|_| emit(&reporter, &sources))?;
+        if build.is_some() {
+            let mut bodies = lowered.bodies;
+            paco_mir::lower_c_abi(&mut bodies, &mut externs, &layouts);
+            paco_mir::share_exits(&mut bodies, &layouts);
+        }
     }
     let stderr = if reporter.diagnostics().is_empty() { output.stderr } else { emit(&reporter, &sources) };
     Ok(DriverOutput { stdout: output.stdout, stderr })
@@ -2238,6 +2271,11 @@ fn check_program(file: PathBuf) -> Result<CheckedProgram, String> {
 /// calling `check_parsed_module` (see `merge_test_items`).
 fn check_program_at(file: PathBuf, use_resolution_dir: Option<PathBuf>) -> Result<CheckedProgram, String> {
     let source = fs::read_to_string(&file).map_err(|error| format!("failed to read `{}`: {error}", file.display()))?;
+    check_text(source, file, use_resolution_dir)
+}
+
+/// `check_program_at` for text already in memory, with `file` as its name.
+fn check_text(source: String, file: PathBuf, use_resolution_dir: Option<PathBuf>) -> Result<CheckedProgram, String> {
     let mut sources = SourceMap::new();
     let file_id = sources.add_file(file.display().to_string(), source);
     let source = sources.source(file_id).unwrap_or("");

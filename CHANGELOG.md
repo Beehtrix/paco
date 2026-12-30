@@ -267,6 +267,10 @@ prints it.
 
 ### Fixed
 
+- Deep nesting is an error instead of a crash: more than 256 brackets, blocks,
+  prefix operators, types or patterns inside one another, or more than 1024 links in
+  one chain of operators, calls or `else if`, is `PACO-E0117`
+  ([#306](https://github.com/pacolang/paco/issues/306)).
 - A struct literal inside parentheses, brackets or braces parses in the header of
   `if`, `while`, `for` and `match`, as in `if f(S { n: 1 }) == 1 {` and
   `match (S { n: 1 }) {`, and anywhere in a `match` guard
