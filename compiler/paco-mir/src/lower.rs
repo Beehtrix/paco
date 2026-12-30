@@ -3841,17 +3841,11 @@ impl<'a> Lowerer<'a> {
                     self.lower_operand(value);
                 }
                 let loop_targets = self.loops.last().expect("break outside a loop is rejected before lowering");
-                let (target, depth) = (loop_targets.break_target, loop_targets.scope_depth);
-                self.drop_scopes_from(depth);
-                self.terminate_and_abandon(Terminator::Goto(target));
-                Operand::Constant(Constant::Unit)
+                self.leave_loop_body(loop_targets.break_target, loop_targets.scope_depth)
             }
             Expr::Continue(_) => {
                 let loop_targets = self.loops.last().expect("continue outside a loop is rejected before lowering");
-                let (target, depth) = (loop_targets.continue_target, loop_targets.scope_depth);
-                self.drop_scopes_from(depth);
-                self.terminate_and_abandon(Terminator::Goto(target));
-                Operand::Constant(Constant::Unit)
+                self.leave_loop_body(loop_targets.continue_target, loop_targets.scope_depth)
             }
             Expr::AssociatedCall { ty, function, args, .. } => self.lower_associated_call(ty, function, args, expr),
             Expr::MethodCall { receiver, method, args, .. } => self.lower_method_call(receiver, method, args, expr),
@@ -3875,6 +3869,13 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+    }
+
+    /// Drops the scopes inside a loop, from `depth` in, and jumps to `target`.
+    fn leave_loop_body(&mut self, target: BasicBlockId, depth: usize) -> Operand {
+        self.drop_scopes_from(depth);
+        self.terminate_and_abandon(Terminator::Goto(target));
+        Operand::Constant(Constant::Unit)
     }
 
     /// Whether `name` is a `self` read as the borrow `ty` while its local holds
