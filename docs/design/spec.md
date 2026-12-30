@@ -221,8 +221,33 @@ first non-`Copy` field.
 Whether a binding copies depends only on its type, never on how its initializer is
 written: `let k = if x < 0 { -x } else { x };` and `let p = &v[i];` copy exactly as
 their annotated spellings do. Inside a generic item, a parameter bounded by `Copy`
-copies; one without the bound moves. `T: Copy` is satisfied only by `Copy` types, so
+copies; one without the bound moves. A `Numeric` or `Float` bound counts as `Copy`,
+since only primitives satisfy them. `T: Copy` is satisfied only by `Copy` types, so
 a struct without the derive, a `string` or a `[]T` is rejected where it is required.
+
+Only a value the code owns can be moved: a local, a field of one, or a temporary.
+Reading a non-`Copy` value as an owned one out of `*r`, `r.field`, `v[i]`, a
+borrowed `self` or a closure's capture is `PACO-E0504`, and the compiler never
+inserts a clone to make it work:
+
+```paco
+fn first(names: &Vec<string>) -> string {
+    names[0]              // ERROR PACO-E0504: an element is not ours to move
+}
+
+fn first_copy(names: &Vec<string>) -> string {
+    names[0].clone()      // the allocation is visible
+}
+
+fn first_view(names: &Vec<string>) -> &string {
+    &names[0]             // or borrow it
+}
+```
+
+The same holds where a pattern would take a part that isn't free to go: `&x`
+against a borrow, a name inside `whole @ Some(part)`, and a guard that moves a name
+its own pattern bound, since the guard may still reject the arm. `print`, the
+`assert` macros, `==` and the other comparisons only read their operands.
 
 `let b = a;` moves a `&mut T` binding. Passing one as an argument or using it as
 a receiver reborrows it for the call, so it stays usable afterwards: with
@@ -297,7 +322,7 @@ A closure may run more than once, so its body cannot move a captured value
 out of it — the second run would move a value it no longer owns. That is
 `PACO-E0504`, with a note to `clone()` the value or to pass it as an argument.
 Assigning to a captured variable is `PACO-E0381` for the same reason: the
-closure holds a copy, so the caller would never see the assignment. Mutate
+closure holds its own value, so the caller would never see the assignment. Mutate
 shared state through a `Cell` (or a `Mutex` across tasks) instead.
 
 
@@ -365,6 +390,10 @@ let node = Rc::new(Node { value: 1 });
 let another_ref = node.clone();   // bumps the counter, doesn't copy the data
 ```
 
+`clone()` is how one value gets two owners, on an `Rc` as on anything else. Nothing
+is shared or duplicated without it, so every allocation and every counter bump a
+program makes for ownership's sake is written in its source.
+
 Dropping the last `Rc`/`Arc` (or `Cell`, `RefCell`, `Mutex`, `RwLock`) handle
 drops the shared value.
 
@@ -382,10 +411,9 @@ A moved-out binding is not dropped, including when the move happened on only
 some paths. Moving a field or a payload out of a binding the function owns
 (`let x = p.a`, `match opt { Some(v) => .. }`, `let (a, b) = t`) moves that
 part and leaves the binding unusable; its other parts are still dropped with
-it. Reading a non-`Copy` value through a borrow, out of an element, out of a
-closure's capture or out of a type with its own `Drop` yields a copy, which is
-dropped on its own, and so does a binding in a `match` arm with a guard or in
-an or-pattern. A panic runs the drops of every frame it unwinds (§8).
+it. The parts of a type with its own `Drop` can't be moved out one by one
+(`PACO-E0503`). An arm whose guard is false gives back what its pattern bound,
+so the next arm still finds the whole value. A panic runs the drops of every frame it unwinds (§8).
 
 A type opts into custom cleanup with the prelude trait `Drop`:
 
@@ -831,8 +859,10 @@ operands are only read, so neither is moved.
 An overloaded binary operator `a op b` is the call `a.method(b)`, and its operands
 follow the method's parameters: the left operand is borrowed for a `&self`
 receiver, the right operand is moved when the parameter is `Self` by value and the
-type is not `Copy`, and borrowed when the parameter is `&Self` (the form above). The
-ordering operators `<`, `<=`, `>`, `>=` on a type with `fn cmp(&self, other) -> i64`
+type is not `Copy`, and borrowed when the parameter is `&Self` (the form above).
+Comparing must not consume, so a non-`Copy` type satisfies `Eq` or `Ord` only when
+its `eq` or `cmp` takes `other: &Self`. The
+ordering operators `<`, `<=`, `>`, `>=` on a type with `fn cmp(&self, other: &Self) -> i64`
 evaluate `a.cmp(b)` against `0`, as `Ord` requires; a type without `cmp` cannot be
 ordered. On a struct or enum, `a == b` is `a.eq(b)` and `a != b` is `!a.eq(b)`, as
 `Eq` requires; a struct or enum without `eq` cannot be compared. `==` and `!=` on
@@ -1705,8 +1735,8 @@ have `sort()` for `T: Ord` and `sort_by(compare)`, both stable and O(n log n);
 `sort()` orders floats by the IEEE total order.
 
 `Vec<T>` also has `pop() -> Option<T>`, `remove(i) -> T`, `insert(i, value)`,
-`truncate(len)`, `clear()`, `is_empty()`, `last() -> Option<T>` (a copy, like
-`get`), `clone() -> Vec<T>` for `T: Clone`, `eq(&self, other: Vec<T>) -> bool`
+`truncate(len)`, `clear()`, `is_empty()`, `last() -> Option<&T>` (a borrow, like
+`get`), `clone() -> Vec<T>` for `T: Clone`, `eq(&self, other: &Vec<T>) -> bool`
 for `T: Eq` (which `==` uses), and, for `T: Eq`, `contains(&value)`. `pop` and
 `remove` move the element
 out to the caller, and `truncate` and `clear` drop what they remove, so each

@@ -1,0 +1,3 @@
+error[PACO-E0340] input.paco:15:11: `Key` does not satisfy `Eq`, required by `T` in `same`
+  note: its method takes `other` by value: write `other: &Key`
+

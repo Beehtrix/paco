@@ -48,11 +48,11 @@ pub struct Duration {
         Duration { nanos: self.nanos - other.nanos }
     }
 
-    pub fn eq(&self, other: Duration) -> bool {
+    pub fn eq(&self, other: &Duration) -> bool {
         self.nanos == other.nanos
     }
 
-    pub fn cmp(&self, other: Duration) -> i64 {
+    pub fn cmp(&self, other: &Duration) -> i64 {
         if self.nanos < other.nanos {
             -1
         } else if self.nanos > other.nanos {

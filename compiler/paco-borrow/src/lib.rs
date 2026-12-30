@@ -11,7 +11,7 @@ use paco_diag::{Diagnostic, Reporter};
 use paco_span::Span;
 use paco_syntax::ast::{
     self, Block, ClosureParam, Expr, FnDecl, Item, LetStmt, Literal, MatchArm, Module, Pat, QuoteBody, SelectArm, Stmt,
-    Ty, VariantFields, Visit, walk_expr,
+    Ty, UnaryOp, VariantFields, Visit, walk_expr,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -167,8 +167,11 @@ struct Program {
     /// Iterator types whose items borrow what the iterator borrows, not the
     /// iterator itself, by plain and qualified name.
     detached: HashSet<String>,
-    /// Each owner's generic parameters bounded by `Copy`.
+    /// Each owner's generic parameters whose bounds make them `Copy`.
     copy_params: HashMap<String, Vec<String>>,
+    /// Trait methods by name, for a receiver whose type is a type parameter.
+    /// `None` when two traits disagree on how the method takes `self`.
+    trait_methods: HashMap<String, Option<FunctionSignature>>,
     expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
     referent_matches: Rc<HashSet<*const Expr>>,
     borrowed_matches: Rc<HashMap<*const Expr, bool>>,
@@ -225,7 +228,29 @@ impl Program {
             self.copy_types.insert(name.to_string());
             self.copy_types.insert(plain.to_string());
         }
-        self.copy_params.entry(name.to_string()).or_default().extend(ast::bounded_by(generics, "Copy"));
+        self.copy_params.entry(name.to_string()).or_default().extend(ast::copy_bounded(generics));
+    }
+
+    fn note_trait(&mut self, decl: &ast::TraitDecl) {
+        for method in &decl.methods {
+            let signature = FunctionSignature {
+                generics: ast::generic_names(&method.generics),
+                params: method.params.iter().map(|param| param.ty.clone()).collect(),
+                return_ty: method.return_ty.clone(),
+            };
+            let receiver = |signature: &FunctionSignature| match signature.params.first() {
+                Some(Ty::Borrow { mutable, .. }) => Some(*mutable),
+                _ => None,
+            };
+            self.trait_methods
+                .entry(method.name.clone())
+                .and_modify(|known| {
+                    if known.as_ref().is_some_and(|known| receiver(known) != receiver(&signature)) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(signature));
+        }
     }
 
     fn note_drop(&mut self, name: &str, plain: &str, methods: &[FnDecl]) {
@@ -330,16 +355,14 @@ impl Program {
                             self.drop_types.insert(name.clone());
                             self.drop_types.insert(type_name(&block.target).unwrap_or_default());
                         }
-                        self.copy_params
-                            .entry(name.clone())
-                            .or_default()
-                            .extend(ast::bounded_by(&block.generics, "Copy"));
+                        self.copy_params.entry(name.clone()).or_default().extend(ast::copy_bounded(&block.generics));
                         for method in &block.methods {
                             self.methods.insert((name.clone(), method.name.clone()), FunctionSignature::from(method));
                         }
                     }
                 }
-                Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
+                Item::Trait(decl) => self.note_trait(decl),
+                Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
             }
         }
     }
@@ -428,6 +451,7 @@ impl Program {
                         }
                     }
                 }
+                Item::Trait(decl) => self.note_trait(decl),
                 _ => {}
             }
         }
@@ -890,7 +914,7 @@ impl OwnershipState {
 
 fn check_function(function: &FnDecl, self_ty: Option<&str>, program: &Program, reporter: &mut Reporter) {
     let mut copy_names = program.copy_types.clone();
-    copy_names.extend(ast::bounded_by(&function.generics, "Copy"));
+    copy_names.extend(ast::copy_bounded(&function.generics));
     if let Some(owner) = self_ty {
         copy_names.extend(program.copy_params.get(owner).into_iter().flatten().cloned());
     }
@@ -906,7 +930,11 @@ fn check_function(function: &FnDecl, self_ty: Option<&str>, program: &Program, r
     if function.return_ty.is_some() && !reported {
         state.return_body = Some(&function.body as *const Block);
     }
-    check_block(&function.body, program, &mut state, reporter);
+    if function.return_ty.is_some() {
+        consume_block(&function.body, program, &mut state, reporter);
+    } else {
+        check_block(&function.body, program, &mut state, reporter);
+    }
 }
 
 fn check_lifetime_signature(function: &FnDecl, program: &Program, reporter: &mut Reporter) -> bool {
@@ -1273,7 +1301,7 @@ fn place_root(expr: &Expr) -> Option<&Expr> {
     match expr {
         Expr::Ident(..) => Some(expr),
         Expr::Field { base, .. } | Expr::Index { base, .. } => place_root(base),
-        Expr::Unary { op: paco_syntax::ast::UnaryOp::Deref, expr, .. } => place_root(expr),
+        Expr::Unary { op: UnaryOp::Deref, expr, .. } => place_root(expr),
         _ => None,
     }
 }
@@ -1284,7 +1312,7 @@ fn place_has_index(expr: &Expr) -> bool {
     match expr {
         Expr::Index { .. } => true,
         Expr::Field { base, .. } => place_has_index(base),
-        Expr::Unary { op: paco_syntax::ast::UnaryOp::Deref, expr, .. } => place_has_index(expr),
+        Expr::Unary { op: UnaryOp::Deref, expr, .. } => place_has_index(expr),
         _ => false,
     }
 }
@@ -1507,6 +1535,18 @@ fn bind_pattern_origins(pattern: &Pat, origins: &[BorrowOrigin], program: &Progr
 }
 
 fn check_block(block: &Block, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
+    check_block_with(block, check_expr, program, state, reporter);
+}
+
+/// Checks a block, its tail with `check_tail`: `check_expr` when the value is
+/// read, `consume_expr` when it moves.
+fn check_block_with(
+    block: &Block,
+    check_tail: fn(&Expr, &Program, &mut OwnershipState, &mut Reporter),
+    program: &Program,
+    state: &mut OwnershipState,
+    reporter: &mut Reporter,
+) {
     state.push_scope(block.span);
     let last_uses = block_last_uses(block, &program.locals);
     state.last_uses.push(last_uses.clone());
@@ -1528,7 +1568,7 @@ fn check_block(block: &Block, program: &Program, state: &mut OwnershipState, rep
         if state.return_body == Some(block as *const Block) {
             check_return_borrow_escape(tail, program, state, reporter);
         }
-        check_expr(tail, program, state, reporter);
+        check_tail(tail, program, state, reporter);
     }
     if state.reachable {
         check_scope_end_escapes(block.span, state, reporter);
@@ -2049,7 +2089,7 @@ fn check_closure(
         );
     }
     inner.reachable = true;
-    check_expr(body, program, &mut inner, reporter);
+    consume_expr(body, program, &mut inner, reporter);
     if !state.once_closures.contains(&(body as *const Expr)) {
         report_captures_moved_by_the_closure(&captures, state, &inner, reporter);
     }
@@ -2509,6 +2549,7 @@ fn check_match_with(
         bind_pattern_origins(&arm.pattern, &scrutinee_origins, program, &mut arm_state);
         if let Some(guard) = &arm.guard {
             check_expr(guard, program, &mut arm_state, reporter);
+            report_bindings_moved_by_guard(&arm.pattern, program, &mut arm_state, reporter);
         }
         check_body(&arm.body, program, &mut arm_state, reporter);
         if arm_state.reachable {
@@ -2520,6 +2561,32 @@ fn check_match_with(
     }
     if !branch_states.is_empty() {
         merge_many_branch_states(&before, &branch_states, state);
+    }
+}
+
+/// A guard may reject its arm, so it can't give away what the pattern bound.
+fn report_bindings_moved_by_guard(
+    pattern: &Pat,
+    program: &Program,
+    state: &mut OwnershipState,
+    reporter: &mut Reporter,
+) {
+    let mut ids = HashSet::new();
+    collect_pattern_ids(pattern, &program.locals, &mut ids);
+    let mut ids: Vec<_> = ids.into_iter().collect();
+    ids.sort();
+    for id in ids {
+        let Some(binding) = state.binding_by_id_mut(Some(id)) else { continue };
+        let Some(moved_at) = binding.moved_at.take() else { continue };
+        let name = &binding.name;
+        reporter.push(
+            Diagnostic::error(
+                "PACO-E0504",
+                moved_at,
+                format!("cannot move out of `{name}`: it is bound by an arm this guard may reject; borrow it or `clone()` it"),
+            )
+            .with_note(format!("`&{name}` borrows it and `{name}.clone()` copies it")),
+        );
     }
 }
 
@@ -2580,10 +2647,82 @@ fn check_quote_splices(body: &QuoteBody, program: &Program, state: &mut Ownershi
     paco_syntax::ast::visit_template_ty_splices(body, &mut |splice| check_expr(splice, program, state, reporter));
 }
 
+/// Whether reading `expr` copies it, or its type was already reported.
+fn expr_is_copy_or_unknown(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    match program.expr_types.get(&std::ptr::from_ref(expr)) {
+        Some(paco_types::Type::Error | paco_types::Type::Unknown | paco_types::Type::Never) => true,
+        _ => expr_is_copy(expr, program, state),
+    }
+}
+
+/// Whether `expr` is the `self` of a method that borrows it, read as a value
+/// that does not copy. The type checker gives such a `self` its referent's
+/// type, or the borrow where one is expected.
+fn moves_borrowed_self(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    matches!(expr, Expr::Ident(name, _) if name == "self")
+        && state.get(expr).is_some_and(|binding| matches!(binding.ty, Some(Ty::Borrow { .. })))
+        && program.expr_types.get(&std::ptr::from_ref(expr)).is_some_and(|ty| {
+            !matches!(
+                ty,
+                paco_types::Type::Borrow { .. }
+                    | paco_types::Type::Error
+                    | paco_types::Type::Unknown
+                    | paco_types::Type::Never
+            ) && !paco_types::is_copy(ty, &state.copy_names)
+        })
+}
+
+/// Why the place `expr` can't be moved out of.
+fn unowned_reason(expr: &Expr, program: &Program, state: &OwnershipState) -> &'static str {
+    match expr {
+        Expr::Index { .. } => "an element of a collection",
+        Expr::Unary { op: UnaryOp::Deref, .. } => "behind a borrow",
+        Expr::Field { base, .. }
+            if !expr_ty(base, program, state).is_some_and(|ty| matches!(ty, Ty::Borrow { .. })) =>
+        {
+            unowned_reason(base, program, state)
+        }
+        _ => "behind a borrow",
+    }
+}
+
+fn report_move_out_of_drop_type(base: &Expr, span: Span, reporter: &mut Reporter) {
+    reporter.push(Diagnostic::error(
+        "PACO-E0503",
+        span,
+        format!(
+            "cannot move a field out of `{}`: its type has a `drop` method (moving out of a borrow, an index or a capture is `PACO-E0504`)",
+            paco_syntax::fmt::format_expr(base)
+        ),
+    ));
+}
+
+fn report_move_out_of_place(expr: &Expr, reason: &str, reporter: &mut Reporter) {
+    let place = paco_syntax::fmt::format_expr(expr);
+    let (borrow, clone) = match expr {
+        Expr::Unary { op: UnaryOp::Deref, expr, .. } => {
+            let pointer = paco_syntax::fmt::format_expr(expr);
+            (pointer.clone(), format!("{pointer}.clone()"))
+        }
+        _ => (format!("&{place}"), format!("{place}.clone()")),
+    };
+    reporter.push(
+        Diagnostic::error(
+            "PACO-E0504",
+            expr_span(expr),
+            format!("cannot move out of `{place}`: it is {reason}; borrow it or `clone()` it"),
+        )
+        .with_note(format!("`{borrow}` borrows it and `{clone}` copies it")),
+    );
+}
+
 fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
     match expr {
         Expr::Ident(_, span) => {
-            if let Some(id) = state.id(expr) {
+            if moves_borrowed_self(expr, program, state) {
+                check_expr(expr, program, state, reporter);
+                report_move_out_of_place(expr, "behind a borrow", reporter);
+            } else if let Some(id) = state.id(expr) {
                 consume_local(id, *span, state, reporter);
             }
         }
@@ -2605,14 +2744,7 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             if owned_root && !has_index {
                 if root_ty.as_ref().is_some_and(|ty| ty_has_drop(ty, program)) {
                     check_expr(base, program, state, reporter);
-                    reporter.push(Diagnostic::error(
-                        "PACO-E0503",
-                        *span,
-                        format!(
-                            "cannot move a field out of `{}`: its type has a `drop` method (moving out of a borrow, an index or a capture is `PACO-E0504`)",
-                            paco_syntax::fmt::format_expr(base)
-                        ),
-                    ));
+                    report_move_out_of_drop_type(base, *span, reporter);
                 } else {
                     consume_expr(base, program, state, reporter);
                 }
@@ -2620,25 +2752,22 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             }
             check_expr(base, program, state, reporter);
             if root.is_none() {
+                // The rest of a temporary is dropped, unless it has a `drop`.
+                let base_ty = expr_ty(base, program, state);
+                if base_ty.is_some_and(|ty| !matches!(ty, Ty::Borrow { .. }) && ty_has_drop(&ty, program)) {
+                    report_move_out_of_drop_type(base, *span, reporter);
+                }
                 return;
             }
-            let reason = if root_ty.as_ref().is_some_and(|ty| matches!(ty, Ty::Borrow { .. })) {
-                "behind a borrow"
-            } else if has_index {
-                "an element of a collection"
-            } else {
-                "behind a borrow"
-            };
-            reporter.push(Diagnostic::error(
-                "PACO-E0504",
-                *span,
-                format!(
-                    "cannot move out of `{}`: it is {reason}; borrow it or `clone()` it",
-                    paco_syntax::fmt::format_expr(expr)
-                ),
-            ));
+            report_move_out_of_place(expr, unowned_reason(expr, program, state), reporter);
         }
-        Expr::Block(block) => consume_block(block, program, state, reporter),
+        Expr::Index { .. } | Expr::Unary { op: UnaryOp::Deref, .. } => {
+            check_expr(expr, program, state, reporter);
+            if !expr_is_copy_or_unknown(expr, program, state) {
+                report_move_out_of_place(expr, unowned_reason(expr, program, state), reporter);
+            }
+        }
+        Expr::Block(block) | Expr::Unsafe(block, _) => consume_block(block, program, state, reporter),
         Expr::If { condition, then_branch, else_branch, .. } => {
             check_expr(condition, program, state, reporter);
             let before = state.clone();
@@ -2713,38 +2842,7 @@ fn for_iter_value<'e>(value: &'e Expr, program: &Program, state: &OwnershipState
 }
 
 fn consume_block(block: &Block, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
-    state.push_scope(block.span);
-    let last_uses = block_last_uses(block, &program.locals);
-    state.last_uses.push(last_uses.clone());
-    for statement in &block.stmts {
-        state.current_statement = statement_position(statement);
-        if !state.reachable {
-            break;
-        }
-        match statement {
-            Stmt::Let(statement) => check_let(statement, &last_uses, program, state, reporter),
-            Stmt::Expr(expr) => check_discarded_expr(expr, program, state, reporter),
-            Stmt::Item(_) => {}
-        }
-    }
-    if state.reachable
-        && let Some(tail) = &block.tail
-    {
-        state.current_statement = expr_span(tail).start();
-        consume_expr(tail, program, state, reporter);
-    }
-    if state.reachable {
-        check_scope_end_escapes(block.span, state, reporter);
-        let drops = droppable_locals_from_scope(
-            state.scopes.last().expect("consume_block pushed this scope"),
-            state.scope_order.last().expect("consume_block pushed this scope"),
-        );
-        if !drops.is_empty() {
-            program.drops.borrow_mut().insert(ExitPoint::BlockEnd(block as *const Block), drops);
-        }
-    }
-    state.last_uses.pop();
-    state.pop_scope();
+    check_block_with(block, consume_expr, program, state, reporter);
 }
 
 fn consume_match(
@@ -4291,6 +4389,13 @@ fn method_signature<'a>(
         // A local bound from `+`, a builtin, or a generic's `T` has no syntactic type here; the checker knows it.
         .or_else(|| typed_type_name(receiver, program).and_then(lookup))
         .or_else(|| program.intrinsics.get(method))
+        .or_else(|| match program.expr_types.get(&std::ptr::from_ref(receiver))? {
+            paco_types::Type::Generic(_) => program.trait_methods.get(method)?.as_ref(),
+            paco_types::Type::Borrow { ty, .. } if matches!(**ty, paco_types::Type::Generic(_)) => {
+                program.trait_methods.get(method)?.as_ref()
+            }
+            _ => None,
+        })
 }
 
 /// The method a desugared `for` calls on `iterated` (`paco_types::for_iter_method`).

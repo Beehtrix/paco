@@ -144,9 +144,10 @@ fn body_types(body: &Body, out: &mut Vec<Type>) {
                         Rvalue::Aggregate { ty, .. } | Rvalue::Load { ty, .. } | Rvalue::DropGlue(ty) => {
                             out.push(ty.clone())
                         }
-                        Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => {
-                            place_types(place, out)
-                        }
+                        Rvalue::Clone(place)
+                        | Rvalue::Ref { place, .. }
+                        | Rvalue::Discriminant(place)
+                        | Rvalue::SliceLen(place) => place_types(place, out),
                         Rvalue::Use(Operand::Copy(place) | Operand::Move(place)) => place_types(place, out),
                         _ => {}
                     }

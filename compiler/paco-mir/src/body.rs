@@ -253,6 +253,9 @@ impl MathOp {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Rvalue {
     Use(Operand),
+    /// A deep copy of what a place holds. Source code writes `clone()`; only
+    /// the derivatives the compiler generates copy a value on their own.
+    Clone(Place),
     /// `args[0]` is the receiver; `powf`/`min`/`max` take one more.
     Math(MathOp, Vec<Operand>),
     BinaryOp(BinOp, Operand, Operand),

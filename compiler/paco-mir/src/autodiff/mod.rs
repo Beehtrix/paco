@@ -171,7 +171,9 @@ fn map_rvalue(rvalue: &mut Rvalue, map: &dyn Fn(Local) -> Local) {
         Rvalue::Aggregate { fields, .. } | Rvalue::Math(_, fields) => {
             fields.iter_mut().for_each(|field| map_operand(field, map))
         }
-        Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => map_place(place, map),
+        Rvalue::Clone(place) | Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => {
+            map_place(place, map)
+        }
         Rvalue::Quote { splices, .. } => splices.iter_mut().for_each(|(_, operand)| map_operand(operand, map)),
         Rvalue::RawAlloc { .. } | Rvalue::FuncAddr(_) | Rvalue::Vtable(_) | Rvalue::DropGlue(_) => {}
     }

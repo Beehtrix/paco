@@ -80,7 +80,9 @@ doesn't compile or that contradicts the design.
   on `Option`; `map_err`, `ok` on `Result`.
 - **Memory**: ownership + move by default. Borrows `&` (shared/immutable) and
   `&mut` (mutable); aliasing rule: N `&` XOR one `&mut`. Lifetimes are inferred —
-  only annotate `'a` when the compiler asks. Escape hatch: `Rc<T>` / `Arc<T>`
+  only annotate `'a` when the compiler asks. No hidden clones: moving a
+  non-`Copy` value out of `*r`, `r.field`, `v[i]` or a capture is `PACO-E0504`;
+  borrow it or write `.clone()`. Escape hatch: `Rc<T>` / `Arc<T>`
   using `Cell`, `RefCell`, `Mutex`, or `RwLock` for interior mutability.
   Deterministic cleanup (RAII) at scope exit.
 - **Blocking calls**: a foreign call occupies its OS thread. Wrap it in

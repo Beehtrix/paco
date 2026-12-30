@@ -212,9 +212,7 @@ impl<'a> TypeRegistry<'a> {
                 Item::Struct(decl) => (decl.name.clone(), &decl.methods),
                 Item::Enum(decl) => (decl.name.clone(), &decl.methods),
                 Item::Methods(block) => match &block.target {
-                    Ty::Path(path, _) | Ty::Generic { path, .. }
-                        if path.len() == 1 && !is_primitive_type_name(&path[0]) =>
-                    {
+                    Ty::Path(path, _) | Ty::Generic { path, .. } if path.len() == 1 => {
                         (path[0].clone(), &block.methods)
                     }
                     Ty::Slice(..) => (paco_types::SLICE_TYPE_NAME.to_string(), &block.methods),
@@ -768,6 +766,14 @@ fn fresh_thunk_name(kind: &str) -> String {
     format!("__paco_{kind}_thunk_{id}")
 }
 
+/// A step that undoes a pattern's bindings.
+enum GiveBack {
+    /// Moves `local` back into `place`.
+    Value { place: Place, local: Local },
+    /// Takes the steps of the alternative `choice` holds.
+    Chosen { choice: Local, alternatives: Vec<Vec<GiveBack>> },
+}
+
 struct Lowerer<'a> {
     typed: &'a TypedModule<'a>,
     registry: &'a TypeRegistry<'a>,
@@ -835,10 +841,11 @@ struct Lowerer<'a> {
     /// The coerced expression being lowered as its own `&T`, before the
     /// vtable is attached.
     uncoerced: Option<*const Expr>,
-    /// Set while binding a pattern the match may still abandon (an
-    /// or-pattern alternative, an arm with a guard): its bindings copy what
-    /// they bind instead of moving it, so a later arm still sees it whole.
-    copy_bindings: bool,
+    /// Which alternative each or-pattern matched, by its list of alternatives.
+    or_choices: HashMap<*const Pat, Local>,
+    /// Set while binding an arm with a guard: how to return what the pattern
+    /// moved out of the scrutinee if the guard rejects the arm.
+    give_backs: Option<Vec<GiveBack>>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -881,7 +888,8 @@ impl<'a> Lowerer<'a> {
             source_text,
             evaluated_places: HashMap::new(),
             uncoerced: None,
-            copy_bindings: false,
+            or_choices: HashMap::new(),
+            give_backs: None,
         }
     }
 
@@ -2073,11 +2081,12 @@ impl<'a> Lowerer<'a> {
         for (index, (_, local)) in captures.iter().enumerate() {
             let capture_ty = self.locals[local.0 as usize].ty.clone();
             let slot_addr = self.offset_address(env, CLOSURE_CAPTURES_OFFSET + (index as i64) * 8);
-            self.push(Statement::Store {
-                address: Operand::Copy(Place::Local(slot_addr)),
-                value: Operand::Copy(Place::Local(*local)),
-                ty: capture_ty,
-            });
+            let value = if self.is_copy(&capture_ty) {
+                Operand::Copy(Place::Local(*local))
+            } else {
+                Operand::Move(Place::Local(*local))
+            };
+            self.push(Statement::Store { address: Operand::Copy(Place::Local(slot_addr)), value, ty: capture_ty });
         }
         self.store_dimension_captures(env, CLOSURE_CAPTURES_OFFSET + (captures.len() as i64) * 8, &dims);
         let closure = self.declare_local(None, closure_ty.clone(), false);
@@ -2862,15 +2871,12 @@ impl<'a> Lowerer<'a> {
         let mut scrutinee_ty = self.type_of(scrutinee);
         let mut scrutinee_place = self.lower_place(scrutinee);
         let mut borrowed = self.typed.borrowed_matches().get(&std::ptr::from_ref(scrutinee)).copied();
-        // The checker gives a borrowed `self` its referent's type; its local
-        // holds the borrow.
-        let on_self = matches!(scrutinee, Expr::Ident(name, _) if name == "self")
-            && matches!(&scrutinee_place, Place::Local(local)
-                if matches!(self.locals[local.0 as usize].ty, Type::Borrow { .. }));
-        if on_self && let Place::Local(local) = &scrutinee_place {
+        let on_self = self.borrowed_self(scrutinee);
+        if let Some(local) = on_self {
+            scrutinee_place = Place::Local(local);
             scrutinee_ty = self.locals[local.0 as usize].ty.clone();
         }
-        if on_self
+        if on_self.is_some()
             || self.typed.referent_matches().contains(&std::ptr::from_ref(scrutinee))
                 && arms.iter().all(|arm| self.inspects(&arm.pattern, &scrutinee_ty) || !pattern_binds(&arm.pattern))
         {
@@ -2954,15 +2960,13 @@ impl<'a> Lowerer<'a> {
 
         let extracted = Self::select_recv_operations(arms);
 
-        // Every arm's receiver is evaluated once, before any polling.
-        let receivers: Vec<Local> = extracted
+        // Every arm's receiver is evaluated once, before any polling. The
+        // `select` only reads the handle it holds.
+        let receivers: Vec<Operand> = extracted
             .iter()
-            .map(|(_, receiver_expr)| {
-                let receiver_ty = strip_borrow(&self.type_of(receiver_expr)).clone();
-                let receiver_operand = self.lower_handle_receiver(receiver_expr);
-                let local = self.declare_local(None, receiver_ty, false);
-                self.push(Statement::Assign(Place::Local(local), Rvalue::Use(receiver_operand)));
-                local
+            .map(|(_, receiver_expr)| match self.lower_handle_receiver(receiver_expr) {
+                Operand::Move(place) => Operand::Copy(place),
+                operand => operand,
             })
             .collect();
 
@@ -2978,7 +2982,7 @@ impl<'a> Lowerer<'a> {
             let resume = self.reserve_block();
             self.finish_current(Terminator::Call {
                 target: CallTarget("paco_rt_receiver_is_ready".to_string()),
-                args: vec![Operand::Copy(Place::Local(receivers[index]))],
+                args: vec![receivers[index].clone()],
                 destination: Some(Place::Local(ready_local)),
                 resume,
             });
@@ -3014,7 +3018,7 @@ impl<'a> Lowerer<'a> {
             let recv_resume = self.reserve_block();
             self.finish_current(Terminator::Call {
                 target: CallTarget("paco_rt_recv".to_string()),
-                args: vec![Operand::Copy(Place::Local(receivers[index])), Operand::Copy(Place::Local(value_ptr))],
+                args: vec![receivers[index].clone(), Operand::Copy(Place::Local(value_ptr))],
                 destination: None,
                 resume: recv_resume,
             });
@@ -3086,9 +3090,9 @@ impl<'a> Lowerer<'a> {
             let next = self.reserve_block();
             self.push_scope();
             self.lower_pattern_test(&arm.pattern, &place, scrutinee_ty, borrowed, next);
-            self.copy_bindings = arm.guard.is_some();
+            let outer = std::mem::replace(&mut self.give_backs, arm.guard.is_some().then(Vec::new));
             self.bind_pattern_at(&arm.pattern, place.clone(), scrutinee_ty.clone(), false, borrowed);
-            self.copy_bindings = false;
+            let give_backs = std::mem::replace(&mut self.give_backs, outer).unwrap_or_default();
             let rejected = arm.guard.as_ref().map(|guard| {
                 let condition = self.lower_operand(guard);
                 let rejected = self.reserve_block();
@@ -3103,6 +3107,7 @@ impl<'a> Lowerer<'a> {
             self.finish_current(Terminator::Goto(join_id));
             if let Some((rejected, bound)) = rejected {
                 self.switch_to(rejected);
+                self.give_back(give_backs);
                 bound.into_iter().rev().for_each(|local| self.drop_local(local));
                 self.finish_current(Terminator::Goto(next));
             }
@@ -3239,8 +3244,8 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Tests each alternative in turn, jumping to `fail` when none matches.
-    /// What the matching alternative binds is moved into locals shared by
-    /// all of them, bound once the test has passed.
+    /// Which one matched is kept in `or_choices` for `bind_or_pattern`, so
+    /// nothing is moved out of `place` until the whole pattern has matched.
     fn lower_or_pattern_test(
         &mut self,
         alternatives: &[Pat],
@@ -3250,41 +3255,102 @@ impl<'a> Lowerer<'a> {
         fail: BasicBlockId,
     ) {
         let matched = self.reserve_block();
-        let mut shared: Vec<(LocalId, Local)> = Vec::new();
-        for alternative in alternatives {
+        let choice = self.declare_local(None, Type::Int(IntWidth::I64), false);
+        self.or_choices.insert(alternatives.as_ptr(), choice);
+        for (index, alternative) in alternatives.iter().enumerate() {
             let next = self.reserve_block();
             self.lower_pattern_test(alternative, place, ty, borrowed, next);
-            if pattern_binds(alternative) {
-                self.push_scope();
-                let copy_bindings = std::mem::replace(&mut self.copy_bindings, true);
-                self.bind_pattern_at(alternative, place.clone(), ty.clone(), false, borrowed);
-                self.copy_bindings = copy_bindings;
-                let bound = self.pop_scope();
-                if shared.is_empty() {
-                    let mut ids: Vec<&LocalId> = bound.keys().collect();
-                    ids.sort();
-                    for id in ids {
-                        let decl = self.locals[bound[id].0 as usize].clone();
-                        shared.push((*id, self.declare_local(decl.name, decl.ty, false)));
-                    }
-                }
-                for (id, target) in &shared {
-                    let source = Place::Local(bound[id]);
-                    let operand = if self.is_copy(&self.locals[target.0 as usize].ty) {
-                        Operand::Copy(source)
-                    } else {
-                        Operand::Move(source)
-                    };
-                    self.push(Statement::Assign(Place::Local(*target), Rvalue::Use(operand)));
-                }
-            }
+            self.push(Statement::Assign(
+                Place::Local(choice),
+                Rvalue::Use(Operand::Constant(Constant::Int(index as i64, IntWidth::I64))),
+            ));
             self.finish_current(Terminator::Goto(matched));
             self.switch_to(next);
         }
         self.finish_current(Terminator::Goto(fail));
         self.switch_to(matched);
+    }
+
+    /// Binds what the alternative `lower_or_pattern_test` chose names, in
+    /// locals all the alternatives share.
+    fn bind_or_pattern(&mut self, alternatives: &[Pat], place: Place, ty: Type, mutable: bool, borrowed: Option<bool>) {
+        if !alternatives.iter().any(pattern_binds) {
+            return;
+        }
+        let choice = self.or_choices[&alternatives.as_ptr()];
+        let (blocks, join) = self.switch_on_choice(choice, alternatives.len());
+        let mut shared: Vec<(LocalId, Local)> = Vec::new();
+        let mut returned = Vec::new();
+        for (alternative, block) in alternatives.iter().zip(blocks) {
+            self.switch_to(block);
+            let outer = self.give_backs.take();
+            self.give_backs = outer.is_some().then(Vec::new);
+            self.push_scope();
+            self.bind_pattern_at(alternative, place.clone(), ty.clone(), mutable, borrowed);
+            let bound = self.pop_scope();
+            if shared.is_empty() {
+                let mut ids: Vec<&LocalId> = bound.keys().collect();
+                ids.sort();
+                for id in ids {
+                    let decl = self.locals[bound[id].0 as usize].clone();
+                    shared.push((*id, self.declare_local(decl.name, decl.ty, mutable)));
+                }
+            }
+            let mut give_backs = std::mem::replace(&mut self.give_backs, outer).unwrap_or_default();
+            for (id, target) in &shared {
+                let source = Place::Local(bound[id]);
+                let operand = if self.is_copy(&self.locals[target.0 as usize].ty) {
+                    Operand::Copy(source)
+                } else {
+                    give_backs.push(GiveBack::Value { place: source.clone(), local: *target });
+                    Operand::Move(source)
+                };
+                self.push(Statement::Assign(Place::Local(*target), Rvalue::Use(operand)));
+            }
+            returned.push(give_backs);
+            self.finish_current(Terminator::Goto(join));
+        }
+        self.switch_to(join);
         for (id, local) in shared {
             self.bind(id, local);
+        }
+        if let Some(give_backs) = &mut self.give_backs {
+            give_backs.push(GiveBack::Chosen { choice, alternatives: returned });
+        }
+    }
+
+    /// One block for each of the `count` alternatives `choice` selects from,
+    /// and the block they join at.
+    fn switch_on_choice(&mut self, choice: Local, count: usize) -> (Vec<BasicBlockId>, BasicBlockId) {
+        let blocks: Vec<BasicBlockId> = (0..count).map(|_| self.reserve_block()).collect();
+        let join = self.reserve_block();
+        let (last, rest) = blocks.split_last().expect("an or-pattern has alternatives");
+        self.finish_current(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::Local(choice)),
+            targets: rest.iter().enumerate().map(|(index, block)| (index as i128, *block)).collect(),
+            otherwise: *last,
+        });
+        (blocks, join)
+    }
+
+    /// Moves what a rejected arm bound back where it came from, so the next
+    /// arm finds the scrutinee whole.
+    fn give_back(&mut self, give_backs: Vec<GiveBack>) {
+        for step in give_backs.into_iter().rev() {
+            match step {
+                GiveBack::Value { place, local } => {
+                    self.push(Statement::Assign(place, Rvalue::Use(Operand::Move(Place::Local(local)))));
+                }
+                GiveBack::Chosen { choice, alternatives } => {
+                    let (blocks, join) = self.switch_on_choice(choice, alternatives.len());
+                    for (steps, block) in alternatives.into_iter().zip(blocks) {
+                        self.switch_to(block);
+                        self.give_back(steps);
+                        self.finish_current(Terminator::Goto(join));
+                    }
+                    self.switch_to(join);
+                }
+            }
         }
     }
 
@@ -3317,6 +3383,10 @@ impl<'a> Lowerer<'a> {
         if self.unit_variant_pattern(pattern, &ty).is_some() {
             return;
         }
+        // The parts `name @ pattern` reads are copied before the whole moves.
+        if let Pat::Binding { pattern: inner, .. } = pattern {
+            self.bind_pattern_at(inner, place.clone(), ty.clone(), mutable, borrowed);
+        }
         if let Pat::Ident(name, _) | Pat::Binding { name, .. } = pattern {
             let (bound_ty, value) = match borrowed {
                 Some(mutable) => {
@@ -3325,6 +3395,9 @@ impl<'a> Lowerer<'a> {
                 None => (ty.clone(), Rvalue::Use(self.binding_operand(place.clone(), &ty))),
             };
             let local = self.declare_local(Some(name.clone()), bound_ty, mutable);
+            if let (Rvalue::Use(Operand::Move(place)), Some(give_backs)) = (&value, &mut self.give_backs) {
+                give_backs.push(GiveBack::Value { place: place.clone(), local });
+            }
             self.push(Statement::Assign(Place::Local(local), value));
             self.bind(self.binding_id(pattern), local);
         }
@@ -3334,9 +3407,6 @@ impl<'a> Lowerer<'a> {
             (place, ty, borrowed)
         };
         match pattern {
-            Pat::Binding { pattern: inner, .. } => {
-                self.bind_pattern_at(inner, place, ty, mutable, borrowed);
-            }
             Pat::Tuple(patterns, _) => {
                 if patterns.is_empty() && matches!(strip_borrow(&ty), Type::Unit) {
                     return;
@@ -3368,8 +3438,9 @@ impl<'a> Lowerer<'a> {
                 let (referent, referent_ty) = deref_place(&place, &ty);
                 self.bind_pattern_at(inner, referent, referent_ty, mutable, None)
             }
+            Pat::Or(alternatives, _) => self.bind_or_pattern(alternatives, place, ty, mutable, borrowed),
             Pat::Ident(..)
-            | Pat::Or(..)
+            | Pat::Binding { .. }
             | Pat::Wildcard(_)
             | Pat::Literal(_, _)
             | Pat::Range { .. }
@@ -3389,9 +3460,9 @@ impl<'a> Lowerer<'a> {
 
     /// How a by-value binding takes `place`: a move, which codegen turns
     /// into taking a field or payload out of an owned local, unless the type
-    /// is `Copy` or the binding may still be abandoned (`copy_bindings`).
+    /// is `Copy`.
     fn binding_operand(&self, place: Place, ty: &Type) -> Operand {
-        if self.is_copy(ty) || self.copy_bindings { Operand::Copy(place) } else { Operand::Move(place) }
+        if self.is_copy(ty) { Operand::Copy(place) } else { Operand::Move(place) }
     }
 
     fn place_as_local_alias(&mut self, place: Place, ty: Type) -> Local {
@@ -3618,6 +3689,14 @@ impl<'a> Lowerer<'a> {
         lowered
     }
 
+    /// Lowers the receiver of a method that takes it by borrow.
+    fn lower_receiver(&mut self, receiver: &Expr) -> Operand {
+        match self.borrowed_self(receiver) {
+            Some(local) => Operand::Copy(Place::Local(local)),
+            None => self.lower_operand(receiver),
+        }
+    }
+
     /// Lowers a method call's receiver, then its arguments. A receiver the
     /// method takes by `&mut` is located after the arguments, where its
     /// borrow starts; only its operands run before them.
@@ -3630,17 +3709,28 @@ impl<'a> Lowerer<'a> {
         borrow_args: bool,
     ) -> Vec<(Operand, Type)> {
         let effects = args.iter().any(has_effects);
+        // `&self` on a number, `bool` or `char` is passed as the value.
+        let scalar = strip_borrow(&receiver_ty);
+        if matches!(receiver_ty, Type::Borrow { .. })
+            && matches!(self_param, Some(Ty::Borrow { mutable: false, .. }))
+            && matches!(scalar, Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char)
+        {
+            let value = self.lower_handle_receiver(receiver);
+            let value = if effects { self.freeze(value, scalar) } else { value };
+            let scalar = scalar.clone();
+            return std::iter::once((value, scalar)).chain(self.lower_arguments(args, borrow_args)).collect();
+        }
         let by_ref = matches!(self_param, Some(Ty::Borrow { .. })) && !matches!(receiver_ty, Type::Borrow { .. });
         if effects && by_ref && matches!(self_param, Some(Ty::Borrow { mutable: true, .. })) {
             self.evaluate_place_operands(receiver, true);
             let args = self.lower_arguments(args, borrow_args);
-            let receiver = self.lower_operand(receiver);
+            let receiver = self.lower_receiver(receiver);
             return std::iter::once((receiver, receiver_ty)).chain(args).collect();
         }
         if effects && by_ref {
             self.evaluate_place_operands(receiver, true);
         }
-        let mut operand = self.lower_operand(receiver);
+        let mut operand = if by_ref { self.lower_receiver(receiver) } else { self.lower_operand(receiver) };
         if effects && !by_ref {
             operand = self.freeze(operand, &receiver_ty);
         }
@@ -3755,10 +3845,23 @@ impl<'a> Lowerer<'a> {
 
     /// An identifier: a local, a unit enum variant, a const generic, a type
     /// value, a C function's address or a `const`.
+    /// The local of a `self` the method takes by borrow, when `expr` names it.
+    /// The checker gives such a `self` its referent's type; the local holds
+    /// the borrow.
+    fn borrowed_self(&self, expr: &Expr) -> Option<Local> {
+        let Expr::Ident(name, _) = expr else { return None };
+        let local = self.try_resolve(expr).filter(|_| name == "self")?;
+        let held = &self.locals[local.0 as usize].ty;
+        (matches!(held, Type::Borrow { .. }) && !matches!(self.type_of(expr), Type::Borrow { .. })).then_some(local)
+    }
+
     fn lower_ident(&mut self, name: &str, expr: &Expr) -> Operand {
         match self.try_resolve(expr) {
             Some(local) => {
                 let ty = self.type_of(expr);
+                if self.is_copy(&ty) && self.borrowed_self(expr).is_some() {
+                    return Operand::Copy(Place::Deref { address: Box::new(Operand::Copy(Place::Local(local))), ty });
+                }
                 if self.is_copy(&ty) { Operand::Copy(Place::Local(local)) } else { Operand::Move(Place::Local(local)) }
             }
             None if self.registry.find_enum_by_variant(name).is_some() => {

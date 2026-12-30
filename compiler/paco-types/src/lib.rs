@@ -863,7 +863,7 @@ fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&Fu
         let bounded = |name: &str| {
             context
                 .and_then(|context| context.bounds.get(name))
-                .is_some_and(|traits| traits.iter().any(|t| t == "Copy"))
+                .is_some_and(|traits| traits.iter().any(|t| ast::COPY_BOUNDS.contains(&t.as_str())))
         };
         return is_copy_type(ty, &program.copy_types, &bounded);
     }
@@ -907,6 +907,7 @@ fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&Fu
                             .is_none_or(|decl| decl.assoc.iter().any(|(name, _)| name == assoc))
                     };
                     methods
+                        && !compares_by_value(ty, &type_name, trait_name, program)
                         && (!matches!(trait_name, "Differentiable" | "Pullback")
                             || info.assoc_types.iter().all(declared))
                 }),
@@ -914,6 +915,23 @@ fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&Fu
         }
         _ => true,
     }
+}
+
+/// Whether `ty`'s `eq` or `cmp` takes `other` by value though `ty` does not
+/// copy. `Eq` and `Ord` declare `other: &Self`, and generic code that compares
+/// two borrowed values has none to give away.
+fn compares_by_value(ty: &Type, type_name: &str, trait_name: &str, program: &Program) -> bool {
+    let method = match trait_name {
+        "Eq" => "eq",
+        "Ord" => "cmp",
+        _ => return false,
+    };
+    let by_value = program
+        .methods
+        .get(&(type_name.to_string(), method.to_string()))
+        .and_then(|signature| signature.params.first())
+        .is_some_and(|other| !matches!(other, Type::Borrow { .. }));
+    by_value && !is_copy(ty, &program.copy_types)
 }
 
 fn mutable_witness(name: &str, span: Span) -> Diagnostic {
@@ -940,11 +958,18 @@ fn check_bounds(
             continue;
         }
         if let Some(trait_name) = traits.iter().find(|trait_name| !satisfies(ty, trait_name, program, context)) {
-            reporter.push(Diagnostic::error(
+            let diagnostic = Diagnostic::error(
                 "PACO-E0340",
                 span,
                 format!("`{}` does not satisfy `{trait_name}`, required by `{param}` in `{what}`", ty.name()),
-            ));
+            );
+            let by_value =
+                target_type_name(ty).is_some_and(|type_name| compares_by_value(ty, &type_name, trait_name, program));
+            reporter.push(if by_value {
+                diagnostic.with_note(format!("its method takes `other` by value: write `other: &{}`", ty.name()))
+            } else {
+                diagnostic
+            });
         }
     }
 }
@@ -1725,12 +1750,14 @@ impl Program {
                 },
             );
         }
+        let string_ref = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
+        let params = vec![string_ref, Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)];
         self.functions.insert(
             "string_slice_utf8".to_string(),
             FunctionSig {
                 generics: Vec::new(),
-                params: vec![Type::String, Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)],
-                body_params: vec![Type::String, Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)],
+                params: params.clone(),
+                body_params: params,
                 return_ty: Type::Enum("Option".to_string(), vec![Type::String]),
                 receiver: None,
                 requires_unsafe: false,
@@ -4950,13 +4977,18 @@ fn bind_pattern_types(
         Pat::Ident(..) => {
             bind_local(pattern, expected.clone(), false, program, context);
         }
-        Pat::Binding { pattern: inner, .. } => {
+        Pat::Binding { name, pattern: inner, .. } => {
             bind_local(pattern, expected.clone(), false, program, context);
             bind_pattern_types(inner, expected, program, context, reporter);
+            if !satisfies(expected, "Copy", program, Some(context)) {
+                let holder = format!("`{name}` already holds the whole value");
+                report_moves_in_pattern(inner, &holder, program, context, reporter);
+            }
         }
         Pat::Reference { mutable, pattern: inner, span } => {
             let referent = reference_pattern_referent(*mutable, *span, expected, reporter);
             bind_pattern_types(inner, &referent, program, context, reporter);
+            report_moves_in_pattern(inner, "it is behind a borrow", program, context, reporter);
         }
         Pat::Splice(_, span) => {
             reporter.push(Diagnostic::error("PACO-E0365", *span, "a pattern splice `#(..)` belongs inside a `quote`"));
@@ -5183,8 +5215,50 @@ fn bind_let_pattern(
         Pat::Reference { mutable: reference_mutable, pattern: inner, span } => {
             let referent = reference_pattern_referent(*reference_mutable, *span, expected, reporter);
             bind_let_pattern(inner, &referent, mutable, program, context, reporter);
+            report_moves_in_pattern(inner, "it is behind a borrow", program, context, reporter);
         }
         _ => bind_pattern_types(pattern, expected, program, context, reporter),
+    }
+}
+
+/// Reports each name `pattern` has just bound to a value that does not copy,
+/// where the matched value can't be moved out of.
+fn report_moves_in_pattern(
+    pattern: &Pat,
+    reason: &str,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    if let Pat::Ident(name, span) | Pat::Binding { name, span, .. } = pattern
+        && let Some(id) = program.locals.pat(pattern)
+        && let Some(binding) = context.scopes.iter().rev().find_map(|scope| scope.get(&id))
+        && !matches!(binding.ty, Type::Error | Type::Unknown)
+        && !satisfies(&binding.ty, "Copy", program, Some(context))
+    {
+        reporter.push(Diagnostic::error(
+            "PACO-E0504",
+            *span,
+            format!("cannot move out of `{name}`: {reason}; borrow it or `clone()` it"),
+        ));
+        return;
+    }
+    let inner: Vec<&Pat> = match pattern {
+        Pat::Tuple(patterns, _) | Pat::Enum { fields: patterns, .. } => patterns.iter().collect(),
+        // The alternatives bind the same names.
+        Pat::Or(patterns, _) => patterns.first().into_iter().collect(),
+        Pat::Struct { fields, .. } => fields.iter().map(|(_, pattern)| pattern).collect(),
+        Pat::Binding { pattern, .. } => vec![pattern],
+        // An inner `&pat` has reported its own names.
+        Pat::Reference { .. }
+        | Pat::Ident(..)
+        | Pat::Wildcard(_)
+        | Pat::Literal(..)
+        | Pat::Range { .. }
+        | Pat::Splice(..) => Vec::new(),
+    };
+    for pattern in inner {
+        report_moves_in_pattern(pattern, reason, program, context, reporter);
     }
 }
 

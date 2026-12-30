@@ -40,6 +40,17 @@ prints it.
   borrows it too. Code that used a payload as a value now reads it with `*n` or
   copies it with `.clone()`. `==` on two borrows of a primitive compares the
   values ([#271](https://github.com/pacolang/paco/issues/271)).
+- The compiler no longer clones behind the program's back. Taking a non-`Copy`
+  value out of `*r`, `r.field`, `v[i]`, a borrowed `self`, a closure's capture or
+  an `&x` pattern is `PACO-E0504`, including in a function's or closure's last
+  expression, where it used to copy; write `.clone()` or borrow. Taking a field
+  out of a temporary whose type has a `drop` is `PACO-E0503`. A `match` arm with a
+  guard or an or-pattern moves what it binds and gives it back when the guard is
+  false ([#271](https://github.com/pacolang/paco/issues/271)).
+- `Eq::eq` and `Ord::cmp` take `other: &Self`. A non-`Copy` type whose method
+  takes `other` by value no longer satisfies the bound (`PACO-E0340`). A
+  parameter bounded by `Numeric` or `Float` is `Copy`
+  ([#271](https://github.com/pacolang/paco/issues/271)).
 - `let b = a;` moves a `&mut` binding; passing it to a call or calling a method
   on it reborrows it. A call that takes a `&mut` to something that can hold a
   borrow keeps the borrows in its other arguments alive with it, so storing a

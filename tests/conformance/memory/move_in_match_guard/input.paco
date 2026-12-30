@@ -1,0 +1,12 @@
+fn eat(text: string) -> bool {
+    text == "x"
+}
+
+fn main() {
+    let word = Some("a" + "b");
+    match word {
+        Some(text) if eat(text) => print(text),
+        Some(other) => print(other),
+        None => {}
+    }
+}

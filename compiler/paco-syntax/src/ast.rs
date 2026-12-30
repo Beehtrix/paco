@@ -189,6 +189,15 @@ pub fn bounded_by(params: &[GenericParam], bound: &str) -> Vec<String> {
         .collect()
 }
 
+/// The bounds that make a type parameter `Copy`: `Copy` itself, and the traits
+/// only numeric primitives satisfy.
+pub const COPY_BOUNDS: [&str; 3] = ["Copy", "Numeric", "Float"];
+
+/// The type parameters whose values copy.
+pub fn copy_bounded(params: &[GenericParam]) -> Vec<String> {
+    COPY_BOUNDS.iter().flat_map(|bound| bounded_by(params, bound)).collect()
+}
+
 pub fn generic_names(params: &[GenericParam]) -> Vec<String> {
     params.iter().filter(|param| param.kind != GenericParamKind::Lifetime).map(|param| param.name.clone()).collect()
 }

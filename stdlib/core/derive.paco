@@ -95,7 +95,7 @@ pub comptime fn derive_eq(t: type) -> Code {
                     for f in &v.fields {
                         comparisons.push(quote {
                             *#(Code::ident(string_concat(&"a", &f.name)))
-                                == #(Code::ident(string_concat(&"b", &f.name)))
+                                == *#(Code::ident(string_concat(&"b", &f.name)))
                         });
                     }
                     Code::join(comparisons, " && ")
@@ -104,7 +104,7 @@ pub comptime fn derive_eq(t: type) -> Code {
             }
             arms.push(quote { #(pattern) => match other { #(&inner) } });
         }
-        quote { methods #(t) { pub fn eq(&self, other: #(t)) -> bool { match self { #(&arms) } } } }
+        quote { methods #(t) { pub fn eq(&self, other: &#(t)) -> bool { match self { #(&arms) } } } }
     } else {
         let mut comparisons: Vec<Code> = Vec::new();
         for f in fields_of(t) {
@@ -115,6 +115,6 @@ pub comptime fn derive_eq(t: type) -> Code {
         } else {
             Code::join(comparisons, " && ")
         };
-        quote { methods #(t) { pub fn eq(&self, other: #(t)) -> bool { #(body) } } }
+        quote { methods #(t) { pub fn eq(&self, other: &#(t)) -> bool { #(body) } } }
     }
 }
