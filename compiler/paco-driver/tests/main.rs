@@ -27,6 +27,7 @@ mod ffi_extern_unsafe;
 mod fix_command;
 mod fixed_width_numeric_types;
 mod fmt_command;
+mod for_allocations;
 mod generic_aggregate_codegen_differential;
 mod generic_enum_variant_layout_inference;
 mod http_server_example;
