@@ -563,7 +563,7 @@ fn collect_dimension_names(ty: &paco_types::Type, out: &mut Vec<String>) {
                 }
             }
         }
-        Type::Struct(_, items) | Type::Enum(_, items) | Type::Tuple(items) | Type::Pack(items) => {
+        Type::Struct(_, items) | Type::Enum(_, items) | Type::Tuple(items) | Type::Array(items) | Type::Pack(items) => {
             items.iter().for_each(|item| collect_dimension_names(item, out))
         }
         Type::Borrow { ty, .. } | Type::Slice(ty) => collect_dimension_names(ty, out),
@@ -755,7 +755,7 @@ fn type_contains_generic(ty: &paco_types::Type) -> bool {
         }
         Type::Struct(_, args) | Type::Enum(_, args) | Type::Pack(args) => args.iter().any(type_contains_generic),
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => type_contains_generic(ty),
-        Type::Tuple(items) => items.iter().any(type_contains_generic),
+        Type::Tuple(items) | Type::Array(items) => items.iter().any(type_contains_generic),
         _ => false,
     }
 }
@@ -793,7 +793,7 @@ fn module_owns_method<'a>(module: &'a Module, type_name: &str, method_name: &str
     module.items.iter().find_map(|item| match item {
         Item::Methods(block) if paco_mir::impls::block_owner(&block.target).as_deref() == Some(type_name) => {
             block.methods.iter().find(|method| method.name == method_name).map(|method| {
-                let generics = if matches!(block.target, Ty::Slice(..)) {
+                let generics = if matches!(block.target, Ty::Slice(..) | Ty::Array(..)) {
                     paco_syntax::ast::generic_names(&block.generics)
                 } else {
                     generics.clone()
@@ -1742,6 +1742,12 @@ fn is_prelude_file(file: &std::path::Path) -> bool {
     file.parent() == Some(core_dir.as_path())
 }
 
+/// Writes the value of each constant that an array length names.
+fn resolve_array_lengths(module: &mut Module, discovered: &mut [DiscoveredFile]) {
+    paco_syntax::lengths::resolve(module);
+    discovered.iter_mut().for_each(|file| paco_syntax::lengths::resolve(&mut file.module));
+}
+
 fn load_prelude(sources: &mut SourceMap) -> Result<Option<Module>, String> {
     load_prelude_from(&stdlib_root(), sources)
 }
@@ -1987,6 +1993,7 @@ fn compile_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
+    resolve_array_lengths(&mut module, &mut discovered);
     reporter.write_names(unique_names(&mut module, &uses, &mut discovered));
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
@@ -2486,6 +2493,7 @@ fn check_parsed_module(
     let prelude = load_prelude(&mut sources)?;
     let (mut module, prelude) =
         if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
+    resolve_array_lengths(&mut module, &mut discovered);
     reporter.write_names(unique_names(&mut module, &uses, &mut discovered));
     let mut prelude_tasks = paco_borrow::TaskSummary::default();
     if !discovered.iter().any(|discovered_file| discovered_file.qualifier == "core")

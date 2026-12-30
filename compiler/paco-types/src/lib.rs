@@ -4,6 +4,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::marker::PhantomData;
 
+mod arrays;
+pub use arrays::written_len;
 mod boxes;
 mod captures;
 mod cells;
@@ -15,6 +17,7 @@ mod named;
 mod repr;
 mod task_safe;
 mod traits;
+mod unions;
 
 pub use boxes::{BOX, Coercion, CoercionKind, SeeThrough, dyn_owner};
 pub use captures::{CaptureMode, Captures};
@@ -216,6 +219,9 @@ pub enum Type {
     /// can represent it once a `Ty::Slice` AST node exists.
     Slice(Box<Type>),
     Tuple(Vec<Type>),
+    /// `[T; N]`: its two arguments, the element type and the length, which is a
+    /// const generic argument. See [`Type::array`] and [`Type::as_array`].
+    Array(Vec<Type>),
     /// A function value's type: parameters, return type, the ABI it was
     /// declared `extern "<abi>"` with (`None` for a plain Paco `fn`), and
     /// whether calling it requires `unsafe` (always true for a foreign
@@ -274,6 +280,7 @@ pub struct TypedModule<'a> {
     value_calls: HashSet<*const Expr>,
     borrowed_matches: HashMap<*const Expr, bool>,
     seen_through: HashMap<*const Expr, usize>,
+    union_bases: HashSet<*const Expr>,
     captures: HashMap<*const Expr, Captures>,
     locals: paco_resolve::Locals,
     atoms: HashMap<String, AtomInfo>,
@@ -421,6 +428,10 @@ impl<'a> TypedModule<'a> {
 
     /// Each method receiver and field base that is used through the `Rc`s and
     /// `Arc`s around it, with how many there are (see [`see_through`]).
+    pub fn union_bases(&self) -> &HashSet<*const Expr> {
+        &self.union_bases
+    }
+
     pub fn seen_through(&self) -> &HashMap<*const Expr, usize> {
         &self.seen_through
     }
@@ -512,6 +523,7 @@ pub fn erase_symbolic(ty: &Type) -> Type {
         Type::Struct(name, items) => Type::Struct(name.clone(), items.iter().map(erase_symbolic).collect()),
         Type::Enum(name, items) => Type::Enum(name.clone(), items.iter().map(erase_symbolic).collect()),
         Type::Tuple(items) => Type::Tuple(items.iter().map(erase_symbolic).collect()),
+        Type::Array(args) => Type::Array(args.iter().map(erase_symbolic).collect()),
         Type::Pack(items) => Type::Pack(items.iter().map(erase_symbolic).collect()),
         Type::Borrow { mutable, ty } => Type::Borrow { mutable: *mutable, ty: Box::new(erase_symbolic(ty)) },
         Type::RawPointer { mutable, ty } => Type::RawPointer { mutable: *mutable, ty: Box::new(erase_symbolic(ty)) },
@@ -616,6 +628,7 @@ pub fn infer_module_with_imports<'a>(
             value_calls: program.value_calls.into_inner(),
             borrowed_matches: program.borrowed_matches.into_inner(),
             seen_through: program.seen_through.into_inner(),
+            union_bases: program.union_bases.into_inner(),
             captures: program.captures.into_inner(),
             locals: program.locals,
             task_types: program.task_types,
@@ -677,6 +690,7 @@ fn strip_variant_param_names(ty: &Type) -> Type {
         Type::Struct(name, args) => Type::Struct(name.clone(), args.iter().map(strip_variant_param_names).collect()),
         Type::Enum(name, args) => Type::Enum(name.clone(), args.iter().map(strip_variant_param_names).collect()),
         Type::Tuple(items) => Type::Tuple(items.iter().map(strip_variant_param_names).collect()),
+        Type::Array(args) => Type::Array(args.iter().map(strip_variant_param_names).collect()),
         Type::Pack(items) => Type::Pack(items.iter().map(strip_variant_param_names).collect()),
         Type::Borrow { mutable, ty } => Type::Borrow { mutable: *mutable, ty: Box::new(strip_variant_param_names(ty)) },
         Type::RawPointer { mutable, ty } => {
@@ -1071,6 +1085,10 @@ struct Program {
     borrowed_matches: RefCell<HashMap<*const Expr, bool>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
     seen_through: RefCell<HashMap<*const Expr, usize>>,
+    /// Each union a field is read from or written to.
+    union_bases: RefCell<HashSet<*const Expr>>,
+    /// The bases of the fields that an assignment writes.
+    union_writes: RefCell<HashSet<*const Expr>>,
     captures: RefCell<HashMap<*const Expr, Captures>>,
     /// Receivers whose method borrows the place itself, and whether by `&mut`.
     receivers: RefCell<HashMap<*const Expr, bool>>,
@@ -1150,6 +1168,7 @@ fn is_copy_type(ty: &Type, copy_types: &HashSet<String>, generic_copy: &dyn Fn(&
         | Type::Error
         | Type::Unknown => true,
         Type::Tuple(items) => items.iter().all(|item| is_copy_type(item, copy_types, generic_copy)),
+        Type::Array(args) => is_copy_type(&args[0], copy_types, generic_copy),
         Type::Struct(name, args) | Type::Enum(name, args) => {
             copy_types.contains(name) && args.iter().all(|arg| is_copy_type(arg, copy_types, generic_copy))
         }
@@ -1349,12 +1368,12 @@ impl Program {
         {
             program.reprs.add_module(declared, qualifier);
             for item in &declared.items {
-                let (name, attrs) = match item {
-                    Item::Struct(decl) => (&decl.name, &decl.attrs),
-                    Item::Enum(decl) => (&decl.name, &decl.attrs),
+                let (name, is_copy) = match item {
+                    Item::Struct(decl) => (&decl.name, decl.is_copy()),
+                    Item::Enum(decl) => (&decl.name, ast::has_derive(&decl.attrs, "Copy")),
                     _ => continue,
                 };
-                if ast::has_derive(attrs, "Copy") {
+                if is_copy {
                     program.copy_types.insert(name.clone());
                     program.copy_types.insert(if qualifier.is_empty() {
                         name.clone()
@@ -1860,6 +1879,7 @@ impl Program {
                 extern_abi: None,
             },
         );
+        self.functions.insert(arrays::ZEROED.to_string(), arrays::zeroed_signature());
         self.functions.insert(
             "slice_of_zeros".to_string(),
             FunctionSig {
@@ -2735,6 +2755,8 @@ impl Program {
                 self.is_evaluable_at_compile_time(left) && self.is_evaluable_at_compile_time(right)
             }
             Expr::Ident(name, _) => self.consts.contains_key(name),
+            Expr::Array(items, _) => items.iter().all(|item| self.is_evaluable_at_compile_time(item)),
+            Expr::ArrayRepeat { value, .. } => self.is_evaluable_at_compile_time(value),
             Expr::Comptime { .. } => true,
             Expr::Call { callee, .. } => {
                 matches!(callee.as_ref(), Expr::Ident(name, _)
@@ -3184,6 +3206,18 @@ impl Program {
             return;
         }
         let name = ty.name();
+        if let Some((elem, _)) = ty.as_array() {
+            let elem = elem.name();
+            reporter.push(
+                Diagnostic::error(
+                    "PACO-E0370",
+                    span,
+                    format!("C passes no array by value: pass `*const {elem}` or `*mut {elem}` instead of `{name}`"),
+                )
+                .with_note("`a.as_ptr()` and `a.as_mut_ptr()` give the address of an array's first element"),
+            );
+            return;
+        }
         let pointee = match ty {
             Type::Borrow { ty, .. } => ty.name(),
             _ => name.clone(),
@@ -3204,7 +3238,7 @@ impl Program {
 
     /// Reports every field C could not read in a `#[repr(C)]` struct.
     fn check_struct_repr(&self, decl: &StructDecl, fields: &[(String, Type, Span)], reporter: &mut Reporter) {
-        let spec = match struct_repr(&decl.attrs) {
+        let spec = match struct_repr(decl) {
             Err(diagnostic) => {
                 reporter.push(*diagnostic);
                 return;
@@ -3228,7 +3262,7 @@ impl Program {
                 }
             }
         }
-        if spec.repr == Repr::C {
+        if spec.repr == Repr::C && !spec.is_union {
             for (name, ty, span) in fields {
                 if !matches!(ty, Type::Error | Type::Unknown) && !self.reprs.readable_in_c(ty) {
                     reporter.push(
@@ -3243,7 +3277,8 @@ impl Program {
                         )
                         .with_note(
                             "a field may be an integer, a float, `bool`, a raw pointer, an `extern \"C\" fn` pointer, \
-                                 another `#[repr(C)]` struct, or an enum with a `#[repr]`",
+                                 another `#[repr(C)]` struct, an enum with a `#[repr]`, or an array `[T; N]` of one \
+                                 of these",
                         ),
                     );
                 }
@@ -3332,6 +3367,10 @@ impl Program {
                         report_idle_task_safe(&decl.name, &decl.attrs, reporter);
                     }
                     self.check_struct_repr(decl, &fields, reporter);
+                    if decl.is_union {
+                        self.check_union(decl, &fields, reporter);
+                        continue;
+                    }
                     self.check_repr_has_no_drop(&decl.name, &decl.methods, reporter);
                 }
                 Item::Enum(decl) => {
@@ -3364,6 +3403,11 @@ impl Program {
                 }
                 Item::Methods(block) => {
                     let (Ty::Path(path, _) | Ty::Generic { path, .. }) = &block.target else { continue };
+                    if self.reprs.named(&path.join("::")).is_union {
+                        let message = format!("the union `{}` cannot have methods", path.join("::"));
+                        reporter.push(Diagnostic::error("PACO-E0376", block.span, message));
+                        continue;
+                    }
                     self.check_repr_has_no_drop(&path.join("::"), &block.methods, reporter);
                 }
                 Item::Fn(_) | Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
@@ -3628,6 +3672,10 @@ impl Program {
                 Type::Error
             }
             Ty::Slice(ty, _) => Type::Slice(Box::new(self.ty_from_ast_omitted(ty, generics, allow_omitted, reporter))),
+            Ty::Array(args, _) => Type::array(
+                self.ty_from_ast_omitted(&args[0], generics, allow_omitted, reporter),
+                self.array_len(&args[1], generics, reporter),
+            ),
             Ty::Tuple(items, _) if items.is_empty() => Type::Unit,
             Ty::Tuple(items, _) => Type::Tuple(
                 items.iter().map(|item| self.ty_from_ast_omitted(item, generics, allow_omitted, reporter)).collect(),
@@ -3922,15 +3970,7 @@ impl Program {
         reporter: &mut Reporter,
     ) -> Option<Dim> {
         let binary = |op: BinaryOp, left: ConstExpr, right: ConstExpr| -> Option<ConstExpr> {
-            let op = match op {
-                BinaryOp::Add => DimOp::Add,
-                BinaryOp::Mul => DimOp::Mul,
-                BinaryOp::Sub => DimOp::Sub,
-                BinaryOp::Div => DimOp::Div,
-                BinaryOp::Rem => DimOp::Rem,
-                _ => return None,
-            };
-            Some(ConstExpr::binary(op, &left, &right))
+            Some(ConstExpr::binary(DimOp::of(op)?, &left, &right))
         };
         let unsupported = |reporter: &mut Reporter, span: Span| {
             reporter.push(Diagnostic::error(
@@ -4047,7 +4087,7 @@ impl Program {
             let mut parts = vec![self.ty_from_ast_for_layout(ty, &generics)];
             while let Some(part) = parts.pop() {
                 match &part {
-                    Type::Tuple(items) => parts.extend(items.iter().cloned()),
+                    Type::Tuple(items) | Type::Array(items) => parts.extend(items.iter().cloned()),
                     Type::Struct(name, _) | Type::Enum(name, _)
                         if name == root || self.find_recursive_value_field(root, &part, visiting).is_some() =>
                     {
@@ -4128,6 +4168,7 @@ impl Program {
             Ty::Tuple(items, _) => {
                 Type::Tuple(items.iter().map(|item| self.ty_from_ast_for_layout(item, generics)).collect())
             }
+            Ty::Array(args, _) => Type::array(self.ty_from_ast_for_layout(&args[0], generics), Type::Unknown),
             _ => Type::Unknown,
         }
     }
@@ -4205,7 +4246,7 @@ fn type_references_param(ty: &Type, name: &str) -> bool {
     match ty {
         Type::Generic(other) | Type::Spread(other) => other == name,
         Type::Dim(Dim::Const(expr)) => expr.any_name(|found| found == name),
-        Type::Struct(_, args) | Type::Enum(_, args) | Type::Pack(args) | Type::Tuple(args) => {
+        Type::Struct(_, args) | Type::Enum(_, args) | Type::Pack(args) | Type::Tuple(args) | Type::Array(args) => {
             args.iter().any(|arg| type_references_param(arg, name))
         }
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) | Type::TypeValue(ty) => {
@@ -4949,6 +4990,7 @@ fn unbound_generics(ty: &Type, known: &HashMap<String, Type>, program: &Program,
             }
         }
         Type::Tuple(items) => items.iter().for_each(|item| unbound_generics(item, known, program, out)),
+        Type::Array(args) => unbound_generics(&args[0], known, program, out),
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => {
             unbound_generics(ty, known, program, out)
         }
@@ -5287,6 +5329,13 @@ fn check_takes_type_args(
     }
 }
 
+fn infer_loop(body: &Block, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
+    context.loop_depth += 1;
+    infer_block(body, program, context, reporter);
+    context.loop_depth -= 1;
+    if loop_breaks(body) { Type::Unit } else { Type::Never }
+}
+
 fn infer_expr_uncached(
     expr: &Expr,
     program: &Program,
@@ -5296,6 +5345,8 @@ fn infer_expr_uncached(
     match expr {
         Expr::Tuple(items, _) if items.is_empty() => Type::Unit,
         Expr::Tuple(items, _) => infer_tuple(expr, items, program, context, reporter),
+        Expr::Array(items, span) => arrays::infer_literal(expr, items, *span, program, context, reporter),
+        Expr::ArrayRepeat { value, len, .. } => arrays::infer_repeat(expr, value, len, program, context, reporter),
         Expr::Literal(Literal::Int(value), span) => infer_int_literal(expr, *value, *span, context, reporter),
         Expr::Literal(Literal::Float(_), _) => infer_float_literal(expr, context),
         Expr::Literal(Literal::Bool(_), _) => Type::Bool,
@@ -5313,12 +5364,7 @@ fn infer_expr_uncached(
             forward_if_hints(expr, then_branch, else_branch.as_deref(), context);
             infer_if(condition, then_branch, else_branch.as_deref(), *span, program, context, reporter)
         }
-        Expr::Loop { body, .. } => {
-            context.loop_depth += 1;
-            infer_block(body, program, context, reporter);
-            context.loop_depth -= 1;
-            if loop_breaks(body) { Type::Unit } else { Type::Never }
-        }
+        Expr::Loop { body, .. } => infer_loop(body, program, context, reporter),
         Expr::While { condition, body, span, .. } => infer_while(condition, body, *span, program, context, reporter),
         Expr::Call { callee, type_args, args, span } => {
             infer_call(expr, callee, type_args, args, *span, program, context, reporter)
@@ -5656,7 +5702,7 @@ fn infer_borrow(
 fn is_slice_or_view(ty: &Type) -> bool {
     match ty {
         Type::Borrow { ty, .. } => is_slice_or_view(ty),
-        ty => matches!(ty, Type::Slice(_)),
+        ty => matches!(ty, Type::Slice(_) | Type::Array(_)),
     }
 }
 
@@ -5814,7 +5860,10 @@ fn infer_match(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    let scrutinee_ty = infer_expr(scrutinee, program, context, reporter);
+    let mut scrutinee_ty = infer_expr(scrutinee, program, context, reporter);
+    if program.rejects_union(&scrutinee_ty, span, reporter) {
+        scrutinee_ty = Type::Error;
+    }
     let scrutinee_ty = match_subject(scrutinee, scrutinee_ty, arms, program, context);
 
     let mut result_ty = None;
@@ -6129,6 +6178,7 @@ fn bind_struct_pattern_types(
         return;
     };
     let (rest, span) = (*rest, *span);
+    let expected = if program.rejects_union(expected, span, reporter) { &Type::Error } else { expected };
     let struct_name = path.join("::");
     let expected_fields = match expected {
         Type::Enum(..) => {
@@ -7109,11 +7159,13 @@ fn infer_call(
                 && !program.methods.contains_key(&(name.clone(), "display".to_string()))
             {
                 let message = format!("method `display` not found for `{name}`; `print` requires one");
-                reporter.push(
-                    Diagnostic::error("PACO-E0314", span, message)
-                        .with_note(format!("`#[derive(Display)]` on `{name}` generates it")),
-                );
-            } else if matches!(ty, Type::Tuple(args) | Type::Struct(_, args) | Type::Enum(_, args) if !args.is_empty())
+                let note = if program.is_union(ty) {
+                    "read one field of a union, in an `unsafe` block, and print that".to_string()
+                } else {
+                    format!("`#[derive(Display)]` on `{name}` generates it")
+                };
+                reporter.push(Diagnostic::error("PACO-E0314", span, message).with_note(note));
+            } else if matches!(ty, Type::Tuple(args) | Type::Struct(_, args) | Type::Enum(_, args) | Type::Array(args) if !args.is_empty())
                 && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
             {
                 let message = format!("`{}` does not satisfy `Display`; `print` requires it", ty.name());
@@ -7448,10 +7500,11 @@ fn infer_method_call(
         if let Some(ty) = named::infer_intrinsic(call, &receiver_ty, method, args, span, program, context, reporter) {
             return ty;
         }
+        let owner = if receiver_ty.as_array().is_some() { receiver_ty.name() } else { type_name };
         if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        let message = format!("method `{method}` not found for `{type_name}`");
+        let message = format!("method `{method}` not found for `{owner}`");
         reporter.push(method_not_found(call, &receiver_ty, message, span));
         return Type::Error;
     };
@@ -8668,6 +8721,13 @@ fn infer_struct_literal(
     }
     let mut missing: Vec<&String> = expected_fields.keys().filter(|field| !provided.contains(*field)).collect();
     missing.sort();
+    if program.is_union(&struct_ty) {
+        missing.clear();
+        if fields.len() != 1 {
+            let message = format!("a literal of the union `{name}` names exactly one field, found {}", fields.len());
+            reporter.push(Diagnostic::error("PACO-E0311", span, message));
+        }
+    }
     for field_name in missing {
         reporter.push(Diagnostic::error("PACO-E0311", span, format!("missing field `{field_name}` for `{name}`")));
     }
@@ -8791,6 +8851,9 @@ fn infer_field(
             report_private_field(name, field, span, reporter);
             return Type::Error;
         }
+        if program.is_union(&base_ty) {
+            program.note_union_field(base, span, context.in_unsafe, reporter);
+        }
         return named::field_type(base, ty.clone(), field, span, program, context);
     }
     fields.get(field).cloned().unwrap_or_else(|| {
@@ -8820,6 +8883,39 @@ fn range_problem(bound: &Type, range: &Type, borrowed: bool) -> Option<String> {
         true => Some(format!("a slice range must be `Range<i64>`, found {}", range.name())),
         false => Some("a range of a slice must be borrowed: write `&` or `&mut` before it".to_string()),
     }
+}
+
+/// The type of `base[index]` on a `[]T`.
+fn check_slice_index(
+    elem: &Type,
+    slice: &Type,
+    index_tys: &[Type],
+    borrowed: bool,
+    span: Span,
+    reporter: &mut Reporter,
+) -> Type {
+    if index_tys.len() != 1 {
+        reporter.push(Diagnostic::error(
+            "PACO-E0331",
+            span,
+            format!("`[]T` indexing takes exactly one index, found {}", index_tys.len()),
+        ));
+        return Type::Error;
+    }
+    if let Some(bound) = range_bound(&index_tys[0]) {
+        let Some(problem) = range_problem(bound, &index_tys[0], borrowed) else { return slice.clone() };
+        reporter.push(Diagnostic::error("PACO-E0331", span, problem));
+        return Type::Error;
+    }
+    if !compatible(&index_tys[0], &Type::Int(IntWidth::I64)) {
+        reporter.push(Diagnostic::error(
+            "PACO-E0331",
+            span,
+            format!("slice index must be `i64`, found {}", index_tys[0].name()),
+        ));
+        return Type::Error;
+    }
+    elem.clone()
 }
 
 /// Type-checks `base[index...]`, read through `trait_id` `Index` or assigned
@@ -8853,29 +8949,11 @@ fn infer_index(
     let index_tys: Vec<Type> =
         index.iter().map(|index_expr| infer_expr(index_expr, program, context, reporter)).collect();
 
+    if let Some((elem, len)) = receiver_ty.as_array() {
+        return arrays::check_index((elem, len), index, &index_tys, borrowed, span, reporter);
+    }
     if let Type::Slice(elem) = &receiver_ty {
-        if index_tys.len() != 1 {
-            reporter.push(Diagnostic::error(
-                "PACO-E0331",
-                span,
-                format!("`[]T` indexing takes exactly one index, found {}", index_tys.len()),
-            ));
-            return Type::Error;
-        }
-        if let Some(bound) = range_bound(&index_tys[0]) {
-            let Some(problem) = range_problem(bound, &index_tys[0], borrowed) else { return receiver_ty };
-            reporter.push(Diagnostic::error("PACO-E0331", span, problem));
-            return Type::Error;
-        }
-        if !compatible(&index_tys[0], &Type::Int(IntWidth::I64)) {
-            reporter.push(Diagnostic::error(
-                "PACO-E0331",
-                span,
-                format!("slice index must be `i64`, found {}", index_tys[0].name()),
-            ));
-            return Type::Error;
-        }
-        return elem.as_ref().clone();
+        return check_slice_index(elem, &receiver_ty, &index_tys, borrowed, span, reporter);
     }
     if receiver_ty == Type::Error {
         return Type::Error;
@@ -9114,6 +9192,7 @@ fn infer_assign(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
+    program.note_written(target);
     let target_ty = match target {
         Expr::Ident(name, _) => {
             let binding = lookup(program, &context.scopes, target);
@@ -9346,6 +9425,7 @@ fn is_empty_value(expr: &Expr) -> bool {
         Expr::AssociatedCall { ty: Ty::Path(..), args, .. } => args.is_empty(),
         Expr::Borrow { expr, .. } => is_empty_value(expr),
         Expr::Tuple(items, _) => items.iter().any(is_empty_value),
+        Expr::Array(items, _) => items.iter().all(is_empty_value),
         _ => false,
     }
 }
@@ -9356,6 +9436,8 @@ fn is_untyped_literal(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(Literal::Int(_) | Literal::Float(_), _) => true,
         Expr::Unary { op: UnaryOp::Neg, expr, .. } => is_untyped_literal(expr),
+        Expr::Array(items, _) => !items.is_empty() && items.iter().all(is_untyped_literal),
+        Expr::ArrayRepeat { value, .. } => is_untyped_literal(value),
         Expr::Binary { op, left, right, .. } => {
             matches!(
                 op,
@@ -9520,7 +9602,7 @@ fn infer_equality(
     context: &FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    if matches!(&left_ty, Type::Struct(..) | Type::Enum(..)) {
+    if matches!(&left_ty, Type::Struct(..) | Type::Enum(..) | Type::Array(..)) {
         return match infer_operator_method(call, "eq", &left_ty, Some(&right_ty), span, program, context, reporter) {
             Some(Type::Bool) => Type::Bool,
             Some(Type::Error) | None => Type::Error,
@@ -9595,7 +9677,7 @@ fn infer_ordering(
             && satisfies(&left_ty, "Ord", program, Some(context)))
     {
         Type::Bool
-    } else if matches!(&left_ty, Type::Struct(..) | Type::Enum(..)) {
+    } else if matches!(&left_ty, Type::Struct(..) | Type::Enum(..) | Type::Array(..)) {
         match infer_operator_method(call, "cmp", &left_ty, Some(&right_ty), span, program, context, reporter) {
             Some(Type::Int(IntWidth::I64)) => Type::Bool,
             Some(Type::Error) | None => Type::Error,
@@ -9648,6 +9730,8 @@ fn bitwise_symbol(op: BinaryOp) -> &'static str {
 /// The method-table name of `[]T`, whose methods a `methods<T> []T` block
 /// declares.
 pub const SLICE_TYPE_NAME: &str = "[]";
+/// The name the methods of `[T; N]` are registered under.
+pub const ARRAY_TYPE_NAME: &str = "[T; N]";
 
 /// Splits an explicit overflow method name such as `wrapping_add` into its
 /// family (`wrapping`, `saturating`, `checked`, `overflowing`) and operation.
@@ -9903,7 +9987,7 @@ fn recache_resolved_arg(
 fn has_unbound_dim(ty: &Type, substitutions: &HashMap<String, Type>) -> bool {
     match ty {
         Type::Dim(Dim::Const(expr)) => !expr.unbound_params(substitutions).is_empty(),
-        Type::Struct(_, items) | Type::Enum(_, items) | Type::Pack(items) | Type::Tuple(items) => {
+        Type::Struct(_, items) | Type::Enum(_, items) | Type::Pack(items) | Type::Tuple(items) | Type::Array(items) => {
             items.iter().any(|item| has_unbound_dim(item, substitutions))
         }
         Type::Borrow { ty, .. } | Type::Slice(ty) => has_unbound_dim(ty, substitutions),
@@ -10301,7 +10385,7 @@ fn generic_substitutions(generics: &[String]) -> HashMap<String, Type> {
 
 fn nominal_generic_args(ty: &Type) -> &[Type] {
     match ty {
-        Type::Struct(_, args) | Type::Enum(_, args) => args.as_slice(),
+        Type::Struct(_, args) | Type::Enum(_, args) | Type::Array(args) => args.as_slice(),
         Type::Slice(elem) => std::slice::from_ref(elem.as_ref()),
         _ => &[],
     }
@@ -10318,7 +10402,7 @@ fn resolve_against_expected(expected: &Type, actual: Type, context: &FunctionCon
 fn type_names_generic(ty: &Type, name: &str) -> bool {
     match ty {
         Type::Generic(other) => other == name,
-        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) => {
+        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Array(args) => {
             args.iter().any(|arg| type_names_generic(arg, name))
         }
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => type_names_generic(ty, name),
@@ -10331,7 +10415,7 @@ fn type_has_foreign_generic(ty: &Type, known: &HashMap<String, Type>) -> bool {
         Type::Generic(name) => !known.contains_key(name) && !is_atom(name) && !is_existential(name),
         Type::Struct(_, args) | Type::Enum(_, args) => args.iter().any(|arg| type_has_foreign_generic(arg, known)),
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => type_has_foreign_generic(ty, known),
-        Type::Tuple(items) => items.iter().any(|item| type_has_foreign_generic(item, known)),
+        Type::Tuple(items) | Type::Array(items) => items.iter().any(|item| type_has_foreign_generic(item, known)),
         _ => false,
     }
 }
@@ -10340,7 +10424,7 @@ fn type_has_foreign_generic(ty: &Type, known: &HashMap<String, Type>) -> bool {
 fn foreign_generics(ty: &Type, known: &HashMap<String, Type>, out: &mut Vec<String>) {
     match ty {
         Type::Generic(name) if type_has_foreign_generic(ty, known) => out.push(name.clone()),
-        Type::Struct(_, items) | Type::Enum(_, items) | Type::Tuple(items) => {
+        Type::Struct(_, items) | Type::Enum(_, items) | Type::Tuple(items) | Type::Array(items) => {
             items.iter().for_each(|item| foreign_generics(item, known, out));
         }
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => foreign_generics(ty, known, out),
@@ -10434,7 +10518,8 @@ fn unify_type(expected: &Type, actual: &Type, substitutions: &mut HashMap<String
             Type::RawPointer { mutable: expected_mutable, ty: expected },
             Type::RawPointer { mutable: actual_mutable, ty: actual },
         ) => expected_mutable == actual_mutable && unify_type(expected, actual, substitutions),
-        (Type::Tuple(expected_items), Type::Tuple(actual_items)) => {
+        (Type::Tuple(expected_items), Type::Tuple(actual_items))
+        | (Type::Array(expected_items), Type::Array(actual_items)) => {
             expected_items.len() == actual_items.len()
                 && expected_items
                     .iter()
@@ -10579,6 +10664,7 @@ pub fn substitute_generics(ty: &Type, substitutions: &HashMap<String, Type>) -> 
             Type::RawPointer { mutable: *mutable, ty: Box::new(substitute_generics(ty, substitutions)) }
         }
         Type::Tuple(items) => Type::Tuple(items.iter().map(|item| substitute_generics(item, substitutions)).collect()),
+        Type::Array(args) => Type::Array(args.iter().map(|arg| substitute_generics(arg, substitutions)).collect()),
         Type::Slice(elem) => Type::Slice(Box::new(substitute_generics(elem, substitutions))),
         Type::Fn(params, ret, extern_abi, is_unsafe, is_move) => Type::Fn(
             params.iter().map(|param| substitute_generics(param, substitutions)).collect(),
@@ -10655,6 +10741,7 @@ fn ty_mentions_self(ty: &Ty) -> bool {
         Ty::Generic { path, args, .. } => is_self(path) || args.iter().any(ty_mentions_self),
         Ty::Tuple(items, _) => items.iter().any(ty_mentions_self),
         Ty::Slice(ty, _) | Ty::Borrow { ty, .. } | Ty::RawPointer { ty, .. } => ty_mentions_self(ty),
+        Ty::Array(args, _) => ty_mentions_self(&args[0]),
         Ty::Fn { params, return_ty, .. } => {
             params.iter().any(ty_mentions_self) || return_ty.as_deref().is_some_and(ty_mentions_self)
         }
@@ -10667,6 +10754,7 @@ pub fn target_type_name(ty: &Type) -> Option<String> {
     match ty {
         Type::Struct(name, _) | Type::Enum(name, _) => Some(name.clone()),
         Type::Slice(_) => Some(SLICE_TYPE_NAME.to_string()),
+        Type::Array(_) => Some(ARRAY_TYPE_NAME.to_string()),
         Type::Int(_) | Type::Float(_) | Type::Bool | Type::String | Type::Char | Type::Code => Some(ty.name()),
         _ => None,
     }
@@ -10738,6 +10826,7 @@ fn ty_span(ty: &Ty) -> Span {
         | Ty::Generic { span, .. }
         | Ty::Tuple(_, span)
         | Ty::Slice(_, span)
+        | Ty::Array(_, span)
         | Ty::Dyn { span, .. }
         | Ty::Fn { span, .. }
         | Ty::Infer(span)
@@ -10873,6 +10962,7 @@ fn coerce(
         return Type::Fn(params, ret, None, false, false);
     }
     let actual = boxes::unbox_to(expr, expected, actual, program, context);
+    let actual = arrays::view(expr, expected, actual, program);
     coerce_to_dyn(expr, expected, actual, program, context, reporter)
 }
 
@@ -11010,7 +11100,8 @@ fn compatible(actual: &Type, expected: &Type) -> bool {
                     && actual_args.len() == expected_args.len()
                     && actual_args.iter().zip(expected_args).all(|(a, e)| compatible(a, e))
             }
-            (Type::Tuple(actual_items), Type::Tuple(expected_items)) => {
+            (Type::Tuple(actual_items), Type::Tuple(expected_items))
+            | (Type::Array(actual_items), Type::Array(expected_items)) => {
                 actual_items.len() == expected_items.len()
                     && actual_items.iter().zip(expected_items).all(|(a, e)| compatible(a, e))
             }
@@ -11109,6 +11200,11 @@ fn refine_children(program: &Program, expr: &Expr, target: &Type) {
                 }
             }
         }
+        Expr::Array(items, _) => {
+            if let Some((elem, _)) = target.as_array() {
+                items.iter().for_each(|item| refine_branch(program, item, elem));
+            }
+        }
         _ => {}
     }
 }
@@ -11116,7 +11212,7 @@ fn refine_children(program: &Program, expr: &Expr, target: &Type) {
 fn has_unbound_variant_param(ty: &Type) -> bool {
     match ty {
         Type::Generic(name) => name.contains('#'),
-        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Pack(args) => {
+        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Array(args) | Type::Pack(args) => {
             args.iter().any(has_unbound_variant_param)
         }
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => has_unbound_variant_param(ty),
@@ -11125,6 +11221,24 @@ fn has_unbound_variant_param(ty: &Type) -> bool {
 }
 
 impl Type {
+    /// `[elem; len]`.
+    pub fn array(elem: Type, len: Type) -> Type {
+        Type::Array(vec![elem, len])
+    }
+
+    /// The element type and the length of a `[T; N]`.
+    pub fn as_array(&self) -> Option<(&Type, &Type)> {
+        match self {
+            Type::Array(args) => Some((&args[0], &args[1])),
+            _ => None,
+        }
+    }
+
+    /// How many elements a `[T; N]` whose length is known holds.
+    pub fn array_len(&self) -> Option<i64> {
+        self.as_array().and_then(|(_, len)| arrays::known_len(len))
+    }
+
     /// A `fn(..)` value without `move`: calling it needs exclusive access, and
     /// it may hold borrows.
     pub fn is_exclusive_fn(&self) -> bool {
@@ -11153,6 +11267,7 @@ impl Type {
             Type::RawPointer { ty, .. } => format!("*const {}", ty.name()),
             Type::Dyn(name) => format!("dyn {}", display_name(name)),
             Type::Slice(ty) => format!("[]{}", ty.name()),
+            Type::Array(args) => format!("[{}; {}]", args[0].name(), args[1].name()),
             Type::Tuple(items) => {
                 format!("({})", items.iter().map(Type::name).collect::<Vec<_>>().join(", "))
             }

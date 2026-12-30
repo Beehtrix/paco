@@ -101,6 +101,12 @@ impl Parser<'_, '_> {
                 let mut decl = self.struct_decl(is_pub)?;
                 decl.attrs = attrs;
                 items.push(Item::Struct(decl));
+            } else if self.at_union() {
+                self.advance();
+                let mut decl = self.struct_decl(is_pub)?;
+                decl.is_union = true;
+                decl.attrs = attrs;
+                items.push(Item::Struct(decl));
             } else if self.matches(TokenKind::Enum) {
                 let mut decl = self.enum_decl(is_pub)?;
                 decl.attrs = attrs;
@@ -125,6 +131,13 @@ impl Parser<'_, '_> {
 
         let end = self.peek().span.end();
         Ok(Module { name, items, span: Span::new(self.peek().span.file_id(), start, end) })
+    }
+
+    /// Whether a `union` declaration starts here. The word is no keyword, so
+    /// that a method like `Set::union` can have the name.
+    fn at_union(&self) -> bool {
+        self.peek().lexeme == "union"
+            && self.tokens.get(self.current + 1).is_some_and(|next| next.kind == TokenKind::Identifier)
     }
 
     fn module_decl(&mut self) -> ParseResult<Option<crate::ast::ModuleDecl>> {
@@ -405,6 +418,7 @@ impl Parser<'_, '_> {
             consts,
             assoc_types,
             is_pub,
+            is_union: false,
             attrs: Vec::new(),
             span: Span::new(right.span.file_id(), start, right.span.end()),
         })
@@ -1032,7 +1046,9 @@ impl Parser<'_, '_> {
         }
         if self.matches(TokenKind::LeftBracket) {
             let left_bracket = self.previous().span;
-            self.consume(TokenKind::RightBracket, "expected `]` after `[` in a slice type")?;
+            if !self.matches(TokenKind::RightBracket) {
+                return self.array_ty(left_bracket);
+            }
             let ty = self.ty()?;
             let span = Span::new(left_bracket.file_id(), start, ty_span(&ty).end());
             return Ok(Ty::Slice(Box::new(ty), span));
@@ -1487,6 +1503,9 @@ impl Parser<'_, '_> {
         if self.matches(TokenKind::False) {
             return Ok(Expr::Literal(Literal::Bool(false), self.previous().span));
         }
+        if self.matches(TokenKind::LeftBracket) {
+            return self.array_expr();
+        }
         if self.matches(TokenKind::Match) {
             return self.match_expr();
         }
@@ -1820,6 +1839,47 @@ impl Parser<'_, '_> {
         Ok(Expr::Return(value, Span::new(start.file_id(), start.start(), end)))
     }
 
+    /// `[T; N]`, after its `[`.
+    fn array_ty(&mut self, left: Span) -> ParseResult<Ty> {
+        let elem = self.ty()?;
+        self.consume(TokenKind::Semicolon, "expected `;` and a length after an array's element type")?;
+        let len = self.array_len()?;
+        let right = self.consume(TokenKind::RightBracket, "expected `]` after an array's length")?;
+        Ok(Ty::Array(vec![elem, len], Span::new(left.file_id(), left.start(), right.span.end())))
+    }
+
+    /// The length of an array type or literal, as a const generic argument.
+    fn array_len(&mut self) -> ParseResult<Ty> {
+        Ok(match self.additive()? {
+            Expr::Ident(name, span) if name == "Dyn" => Ty::DynDim(span),
+            Expr::Ident(name, span) => Ty::Path(vec![name], span),
+            len => {
+                let span = expr_span(&len);
+                Ty::Const(Box::new(len), span)
+            }
+        })
+    }
+
+    /// `[a, b, c]` or `[value; N]`, after its `[`.
+    fn array_expr(&mut self) -> ParseResult<Expr> {
+        let left = self.previous().span;
+        let mut items = Vec::new();
+        while !self.check(TokenKind::RightBracket) {
+            items.push(self.expr()?);
+            if items.len() == 1 && self.matches(TokenKind::Semicolon) {
+                let len = Box::new(self.array_len()?);
+                let right = self.consume(TokenKind::RightBracket, "expected `]` after an array's length")?;
+                let span = Span::new(left.file_id(), left.start(), right.span.end());
+                return Ok(Expr::ArrayRepeat { value: Box::new(items.remove(0)), len, span });
+            }
+            if !self.matches(TokenKind::Comma) {
+                break;
+            }
+        }
+        let right = self.consume(TokenKind::RightBracket, "expected `]` after the elements of an array")?;
+        Ok(Expr::Array(items, Span::new(left.file_id(), left.start(), right.span.end())))
+    }
+
     fn paren_expr(&mut self) -> ParseResult<Expr> {
         let left = self.previous().span;
         let mut items = Vec::new();
@@ -2149,11 +2209,12 @@ impl Parser<'_, '_> {
                     }
                 }
                 TokenKind::LeftParen | TokenKind::LeftBracket => brackets += 1,
-                TokenKind::RightParen | TokenKind::RightBracket if brackets == 0 => return false,
+                TokenKind::RightParen | TokenKind::RightBracket | TokenKind::Semicolon if brackets == 0 => {
+                    return false;
+                }
                 TokenKind::RightParen | TokenKind::RightBracket => brackets -= 1,
                 TokenKind::LeftBrace
                 | TokenKind::RightBrace
-                | TokenKind::Semicolon
                 | TokenKind::Equal
                 | TokenKind::AndAnd
                 | TokenKind::OrOr
@@ -2557,7 +2618,8 @@ pub fn expr_span(expr: &Expr) -> Span {
         | Expr::Quote(_, span)
         | Expr::Splice(_, span)
         | Expr::Yield(_, span)
-        | Expr::Tuple(_, span) => *span,
+        | Expr::Tuple(_, span)
+        | Expr::Array(_, span) => *span,
         Expr::Block(block) => block.span,
         Expr::If { span, .. }
         | Expr::Loop { span, .. }
@@ -2571,6 +2633,7 @@ pub fn expr_span(expr: &Expr) -> Span {
         | Expr::Assign { span, .. }
         | Expr::Field { span, .. }
         | Expr::Index { span, .. }
+        | Expr::ArrayRepeat { span, .. }
         | Expr::Spawn { span, .. }
         | Expr::Closure { span, .. }
         | Expr::Select { span, .. }
@@ -2775,11 +2838,13 @@ fn rewrite_continue_in_expr(expr: &mut Expr, increment: &Expr) {
         | Expr::Return(Some(value), _)
         | Expr::Break(Some(value), _)
         | Expr::Yield(value, _)
+        | Expr::ArrayRepeat { value, .. }
         | Expr::Borrow { expr: value, .. } => rewrite_continue_in_expr(value, increment),
         Expr::Call { args, .. }
         | Expr::MethodCall { args, .. }
         | Expr::AssociatedCall { args, .. }
-        | Expr::Tuple(args, _) => {
+        | Expr::Tuple(args, _)
+        | Expr::Array(args, _) => {
             for arg in args {
                 rewrite_continue_in_expr(arg, increment);
             }
@@ -2845,6 +2910,7 @@ pub fn ty_span(ty: &Ty) -> Span {
         | Ty::Generic { span, .. }
         | Ty::Tuple(_, span)
         | Ty::Slice(_, span)
+        | Ty::Array(_, span)
         | Ty::Dyn { span, .. }
         | Ty::Fn { span, .. }
         | Ty::Infer(span)

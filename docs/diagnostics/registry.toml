@@ -117,7 +117,8 @@ explanation = """
 A call like `Vec::new()` or `Map::new()` does not say what its collection holds, and `None` or `Err("bad")` \
 does not say what the other variant holds. An unannotated `let` bound to one takes that type from the first \
 later use that determines it: `v.push(1)`, an argument of a known type, a struct field, an assignment. When nothing in the function determines it, the binding's type is \
-left incomplete, shown with `_` in the message, and the compiler cannot lay the value out. The operands \
+left incomplete, shown with `_` in the message, and the compiler cannot lay the value out. An empty array \
+`[]` has no element to take a type from, so it needs an expected type (`let a: [i64; 0] = [];`). The operands \
 of a comparison complete each other (`x == Option::None`), so two that both leave the type open, as in \
 `Option::None == Option::None`, have the same problem."""
 cause = "An unannotated `let` holds a value whose generic parameter no later use determines, or neither operand of a comparison determines it."
@@ -450,9 +451,12 @@ severity = "error"
 explanation = """
 A const generic parameter takes an integer constant expression over literals \
 and const parameters, or `Dyn`; a type parameter takes a type. The argument \
-given does not fit its parameter's kind."""
-cause = "A type was written where a dimension is expected, or a constant where a type is expected."
-fix = "Pass a dimension (`768`, `N * 2`, `Dyn`, `D...`) to a const parameter and a type to a type parameter."
+given does not fit its parameter's kind. The length `N` of an array `[T; N]` is \
+such a constant too: a literal, a `const` of the module, a const parameter, or \
+arithmetic over them. It cannot be `Dyn` or negative, and an array cannot be \
+larger than 2 GiB."""
+cause = "A type was written where a dimension is expected, or a constant where a type is expected, or an array's length is not a constant that fits."
+fix = "Pass a dimension (`768`, `N * 2`, `Dyn`, `D...`) to a const parameter and a type to a type parameter. For a length known only at run time, use a `[]T` or a `Vec`."
 spec_ref = "docs/grammar/grammar.ebnf"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0020-shape-generics.md"
 introduced_in = "phase-13"
@@ -484,7 +488,8 @@ trait without type parameters when its own methods have the trait's names, \
 receivers, parameter types and return types; methods added by another module, \
 or less visible than the type, do not count. A trait with type parameters, or \
 with no required method, needs a `methods T: Trait` block. `Copy`, `Numeric` \
-and `Float` are computed by the compiler, and an iterator whose items borrow \
+and `Float` are computed by the compiler (`[value; N]` requires `Copy` of its \
+value, for every `N`), and an iterator whose items borrow \
 the iterator itself never satisfies `Iter`. The same code reports a \
 `methods T: Trait` block that does not match its trait."""
 cause = "A generic item was used with a type argument that lacks a bound its parameter requires."
@@ -1114,7 +1119,7 @@ lint = false
 message_template = "pattern does not match the scrutinee type"
 severity = "error"
 explanation = """
-A pattern's shape must agree with the type of the value it is matched against: an enum pattern needs an enum value of that enum, a range pattern needs an integer or a `char`, and `&pat` (`&mut pat`) needs a shared (mutable) borrow `&T` (`&mut T`), whose referent it matches `pat` against."""
+A pattern's shape must agree with the type of the value it is matched against: an enum pattern needs an enum value of that enum, a range pattern needs an integer or a `char`, and `&pat` (`&mut pat`) needs a shared (mutable) borrow `&T` (`&mut T`), whose referent it matches `pat` against. A `union` matches no pattern, because nothing says which of its fields was written."""
 cause = "The pattern names a different enum, or uses an enum, range or reference pattern against a value of an incompatible type."
 fix = "Match against the scrutinee's own type: use its enum's variants, or a pattern that fits its type. Through a `&mut T`, write `&mut pat`; on an owned value, drop the `&`."
 spec_ref = "docs/design/spec.md#5-pattern-matching-and-strong-enums"
@@ -1379,7 +1384,7 @@ lint = false
 message_template = "{what} requires an `unsafe` block"
 severity = "error"
 explanation = """
-Calling a foreign function, dereferencing a raw pointer and other operations the compiler cannot check must be written inside `unsafe { }`."""
+Calling a foreign function or an `unsafe fn`, dereferencing a raw pointer and reading a field of a `union` are operations the compiler cannot check, so they must be written inside `unsafe { }`."""
 cause = "An unchecked operation appears outside an `unsafe` block."
 fix = "Wrap the operation in `unsafe { ... }` after confirming its safety conditions hold."
 spec_ref = "docs/design/spec.md#18-foreign-function-interface"
@@ -1452,12 +1457,14 @@ status = "active"
 lint = false
 
 [E0331]
-message_template = "invalid slice index"
+message_template = "invalid slice or array index"
 severity = "error"
 explanation = """
 A `[]T` is indexed with exactly one `i64`, or borrowed over a `Range<i64>`:
-`&buf[a..b]` is a `&[]T` and `&mut buf[a..b]` a `&mut []T`."""
-cause = "A slice was indexed with several indices or with an index of another type, or a range of it was used without `&` or `&mut`."
+`&buf[a..b]` is a `&[]T` and `&mut buf[a..b]` a `&mut []T`. An array `[T; N]` is
+indexed the same way, and since its length is known, a constant index outside
+`0..N` is an error at compile time instead of a panic."""
+cause = "A slice or array was indexed with several indices or with an index of another type, a range of it was used without `&` or `&mut`, or a constant index is outside an array."
 fix = "Index with a single `i64`, converting with `as` if needed, and write `&` or `&mut` before a range."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "phase-6"
@@ -1508,6 +1515,18 @@ introduced_in = "phase-6"
 status = "active"
 lint = false
 
+[E0370]
+message_template = "C passes no array by value: pass `*const {type}` or `*mut {type}` instead of `{array}`"
+severity = "error"
+explanation = """
+In C an array parameter is a pointer to the first element, and a function cannot return an array. A `[T; N]` in a signature that crosses to C has no C type to match. Inside a `#[repr(C)]` struct a `[T; N]` field is an ordinary C array."""
+cause = "An `extern` function, an exported `extern \"C\" fn` or an `extern \"C\" fn` pointer type takes or returns a `[T; N]`."
+fix = "Take a raw pointer to the element and pass `a.as_ptr()` or `a.as_mut_ptr()`, or put the array in a `#[repr(C)]` struct and pass a pointer to that."
+spec_ref = "docs/design/spec.md#18-foreign-function-interface"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0371]
 message_template = "`{type}` cannot be passed to C by value; pass `*const {type}` or `*mut {type}`"
 severity = "error"
@@ -1551,6 +1570,18 @@ explanation = """
 A `#[repr]` promises C a layout it can read. A `#[repr(C)]` struct may hold only fields C can read, and neither it nor a packed struct has a `drop` method, because a droppable value carries a hidden byte. An enum with a `#[repr]` has variants without payloads and with distinct values, and only such an enum may give its variants values."""
 cause = "The type cannot have the requested representation."
 fix = "Use pointers and `#[repr]` types for the fields, move the `drop` method to an ordinary struct that wraps this one, give each variant its own value, or remove the `#[repr]`."
+spec_ref = "docs/design/spec.md#18-foreign-function-interface"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
+[E0376]
+message_template = "the union `{name}` {problem}"
+severity = "error"
+explanation = """
+A `union` exists to share memory with C: all its fields are in the same bytes, and nothing records which one was written. So it needs `#[repr(C)]`, holds only data that C can read and that may be copied byte by byte, and has no methods, type parameters or derives."""
+cause = "A `union` has no `#[repr(C)]`, has a field that C can't read or that owns something, or declares more than fields."
+fix = "Add `#[repr(C)]`, and use integers, floats, raw pointers, `#[repr(C)]` types and arrays of these as fields. For a value that is one of several things, use an `enum`."
 spec_ref = "docs/design/spec.md#18-foreign-function-interface"
 introduced_in = "1.0.0"
 status = "active"
