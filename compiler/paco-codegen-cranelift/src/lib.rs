@@ -1657,7 +1657,8 @@ fn place_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Val
                 LocalStorage::Stack(slot, _) | LocalStorage::Aggregate(slot, _) => {
                     builder.ins().stack_addr(types::I64, slot, 0)
                 }
-                LocalStorage::Unit => panic!("place has no value (unit-typed local {local:?})"),
+                // No bytes are read or written through it; it is only not null.
+                LocalStorage::Unit => builder.ins().iconst(types::I64, 1),
             };
             (addr, ty)
         }
