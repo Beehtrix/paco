@@ -1460,7 +1460,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             "type_name" => {
                 let handle = self.pointer(&args[0])?;
                 let ty = self.type_of_handle(handle)?;
-                self.new_string(ty.name().as_bytes())?
+                self.new_string(paco_syntax::ast::written_name(&ty.name()).as_bytes())?
             }
             "code_to_string" => {
                 let handle = self.pointer(&args[0])?;
@@ -1704,7 +1704,8 @@ impl<'p, 'b> Machine<'p, 'b> {
             Type::Int(IntWidth::U64) => paco_runtime::text::uint_to_string(int_value(&value, IntWidth::U64) as u64),
             Type::Int(width) => paco_runtime::text::int_to_string(int_value(&value, *width) as i64),
             Type::TypeValue(_) => {
-                self.type_of_handle(u64::from_le_bytes(value[..8].try_into().expect("a handle")))?.name()
+                let ty = self.type_of_handle(u64::from_le_bytes(value[..8].try_into().expect("a handle")))?;
+                paco_syntax::ast::written_name(&ty.name())
             }
             Type::Code => {
                 crate::quote::render(self.code(u64::from_le_bytes(value[..8].try_into().expect("a handle")))?)

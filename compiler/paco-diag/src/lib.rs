@@ -83,6 +83,16 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// Every text of the diagnostic that may name something of the program.
+    fn texts_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let labels = std::iter::once(&mut self.primary).chain(&mut self.secondary).map(|label| &mut label.message);
+        let suggestion = self.suggestion.iter_mut().flat_map(|it| [&mut it.replacement, &mut it.message]);
+        let fixes = self.fixes.iter_mut().flat_map(|fix| {
+            std::iter::once(&mut fix.title).chain(fix.edits.iter_mut().map(|edit| &mut edit.replacement))
+        });
+        labels.chain(&mut self.notes).chain(suggestion).chain(fixes)
+    }
+
     pub fn new(code: impl Into<String>, severity: Severity, span: Span, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
@@ -157,11 +167,18 @@ impl Diagnostic {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Reporter {
     diagnostics: Vec<Diagnostic>,
+    written_names: Vec<(String, String)>,
 }
 
 impl Reporter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Names the compiler gave to types, each with the one the source has,
+    /// which every diagnostic shows in its place.
+    pub fn write_names(&mut self, names: Vec<(String, String)>) {
+        self.written_names = names;
     }
 
     pub fn push(&mut self, diagnostic: Diagnostic) {
@@ -200,6 +217,13 @@ impl Reporter {
 
     fn sorted(&self) -> Vec<Diagnostic> {
         let mut diagnostics = self.diagnostics.clone();
+        for text in diagnostics.iter_mut().flat_map(Diagnostic::texts_mut) {
+            for (name, written) in &self.written_names {
+                if text.contains(name) {
+                    *text = text.replace(name, written);
+                }
+            }
+        }
         diagnostics.sort_by_key(|diagnostic| {
             (
                 diagnostic.primary.span.file_id(),

@@ -4,7 +4,7 @@ use crate::ast::{
     AssocTypeDecl, Attribute, AttributeArg, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, Expr, ExternBlock,
     FnDecl, GenericParam, GenericParamKind, Item, Literal, MatchArm, MethodsBlock, Module, Param, Pat, QuoteBody,
     SPLICED_LIST, SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl,
-    VariantFields,
+    VariantFields, written_name,
 };
 use crate::lex::{Comment, Token, lex, lex_with_comments};
 use crate::parse::{expr_span, is_block_like};
@@ -402,12 +402,12 @@ impl<'a> Formatter<'a> {
                 }
                 match arg {
                     AttributeArg::Literal(literal, span) => self.format_literal(literal, *span),
-                    AttributeArg::Path(path, _) => self.write(&path.join("::")),
+                    AttributeArg::Path(path, _) => self.write(&written_name(&path.join("::"))),
                     AttributeArg::Nested(nested) => self.format_attribute(nested),
                     AttributeArg::Assign(key, path, _) => {
                         self.write(key);
                         self.write(" = ");
-                        self.write(&path.join("::"));
+                        self.write(&written_name(&path.join("::")));
                     }
                     AttributeArg::AssignLiteral(key, literal, span) => {
                         self.write(key);
@@ -962,7 +962,7 @@ impl<'a> Formatter<'a> {
                 self.write(")");
             }
             Pat::Struct { path, fields, rest, .. } => {
-                self.write(&path.join("::"));
+                self.write(&written_name(&path.join("::")));
                 self.write(" { ");
                 for (i, (name, p)) in fields.iter().enumerate() {
                     if i > 0 {
@@ -980,7 +980,7 @@ impl<'a> Formatter<'a> {
                 self.write(" }");
             }
             Pat::Enum { path, fields, .. } => {
-                self.write(&path.join("::"));
+                self.write(&written_name(&path.join("::")));
                 if !fields.is_empty() {
                     self.write("(");
                     for (i, p) in fields.iter().enumerate() {
@@ -1024,9 +1024,9 @@ impl<'a> Formatter<'a> {
 
     fn format_ty(&mut self, ty: &Ty) {
         match ty {
-            Ty::Path(path, _) => self.write(&path.join("::")),
+            Ty::Path(path, _) => self.write(&written_name(&path.join("::"))),
             Ty::Generic { path, args, .. } => {
-                self.write(&path.join("::"));
+                self.write(&written_name(&path.join("::")));
                 self.write("<");
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
