@@ -2478,6 +2478,26 @@ the admission criteria and the target organization. The one marker trait the
 compiler satisfies natively for them, `Numeric`, is in the prelude with the
 other traits it resolves.
 
+Rules of `stdlib::net` for time, closing and TLS:
+
+- Without a deadline, `connect`, `read` and `write` wait as long as the peer does.
+  `connect_timeout(&host, port, limit)` bounds the name lookup and every address
+  tried together. `stream.set_deadline(limit)` bounds everything done on the stream
+  from then on, together, until it is set again or `clear_deadline()` takes it away:
+  a peer that sends a byte at a time gains nothing. Past it, an operation is a
+  `TimedOut` error, and so is the next one.
+- `listener.close()` and `stream.close()` take `&self`. A task waiting in `accept`,
+  `read` or `write` on it wakes, and that call and every later one is a
+  `NotConnected` error.
+- `listen(port)` listens on every IPv4 interface; `listen_on(&address, port)` on one
+  address, such as `127.0.0.1`.
+- `stream.start_tls(&host)` makes the connection a TLS one, as the client of `host`.
+  It speaks TLS 1.2 and 1.3 and always checks the certificate and the name; nothing
+  turns the check off. An error says which check failed and closes the connection. The
+  trusted roots are Mozilla's, built into the program, or those in the PEM file named
+  by the environment variable `SSL_CERT_FILE`. An end the peer doesn't announce is an
+  `UnexpectedEof` error. There is no server side yet.
+
 `print` ends every value with a line break and does not report an error.
 `stdlib::io` writes without one and returns `Result<(), IoError>`:
 

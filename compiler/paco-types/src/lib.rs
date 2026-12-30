@@ -2326,13 +2326,21 @@ impl Program {
         let i64_ty = Type::Int(IntWidth::I64);
         let bytes = Type::Slice(Box::new(Type::Int(IntWidth::U8)));
         let builtins = [
-            ("rt_tcp_listen", vec![i64_ty.clone()], or_code(listener.clone())),
+            ("rt_tcp_listen", vec![borrow(&Type::String), i64_ty.clone()], or_code(listener.clone())),
             ("rt_tcp_port", vec![borrow(&listener)], i64_ty.clone()),
-            ("rt_tcp_connect", vec![borrow(&Type::String), i64_ty.clone()], or_code(stream.clone())),
+            ("rt_tcp_stop_listening", vec![borrow(&listener)], Type::Unit),
+            (
+                "rt_tcp_connect",
+                vec![borrow(&Type::String), i64_ty.clone(), Type::Int(IntWidth::U64)],
+                or_code(stream.clone()),
+            ),
             ("rt_tcp_accept", vec![borrow(&listener)], or_code(stream.clone())),
             ("rt_tcp_read", vec![borrow(&stream), i64_ty.clone()], or_code(bytes.clone())),
             ("rt_tcp_read_string", vec![borrow(&stream), i64_ty.clone()], or_code(Type::String)),
             ("rt_tcp_write", vec![borrow(&stream), borrow(&bytes)], or_code(Type::Unit)),
+            ("rt_tcp_set_deadline", vec![borrow(&stream), i64_ty.clone()], Type::Unit),
+            ("rt_tcp_close", vec![borrow(&stream)], Type::Unit),
+            ("rt_tls_start", vec![borrow(&stream), borrow(&Type::String)], or_code(Type::Unit)),
             ("rt_os_error_kind", vec![i64_ty.clone()], i64_ty.clone()),
             ("rt_os_error_message", vec![i64_ty], Type::String),
         ];

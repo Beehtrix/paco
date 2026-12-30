@@ -22,6 +22,7 @@ exe=""
 [ "$os" != windows ] || exe=.exe
 
 expected="LICENSE
+THIRD-PARTY-NOTICES.txt
 bin/paco$exe
 bin/paco-compile$exe
 lib/paco/bin/rust-lld$exe"

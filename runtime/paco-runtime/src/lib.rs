@@ -26,7 +26,7 @@ pub use float::{
 };
 #[cfg(unix)]
 pub use io::Interest;
-pub use io::Source;
+pub use io::{Signal, Source, Wake};
 pub use join::{JoinHandle, TaskPanic, spawn};
 pub use locals::{
     Release, current_generator, enter_cleanup, enter_generator, innermost_recording, leave_cleanup, leave_generator,
