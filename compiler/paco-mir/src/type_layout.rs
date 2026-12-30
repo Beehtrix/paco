@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 use paco_syntax::ast::{
     EnumDecl, GenericParam, GenericParamKind, Item, Module, StructDecl, Ty, VariantFields, generic_names,
 };
-use paco_types::{ConstExpr, Dim, IntWidth, Type, substitute_generics};
+use paco_types::{
+    ConstExpr, Dim, EnumRepr, IntWidth, Type, enum_repr, module_consts, struct_repr, substitute_generics,
+};
 
 use crate::layout::{Layout, Repr, align_up, scalar_layout, struct_layout};
 
@@ -102,6 +104,8 @@ fn declares_drop(methods: &[paco_syntax::ast::FnDecl]) -> bool {
 pub struct TypeLayouts<'a> {
     struct_decls: HashMap<String, &'a StructDecl>,
     enum_decls: HashMap<String, &'a EnumDecl>,
+    /// Enums with a `#[repr]`, by declaration.
+    enum_reprs: HashMap<*const EnumDecl, EnumRepr>,
     extra_drops: HashSet<String>,
     struct_cache: RefCell<HashMap<InstantiationKey, StructInfo>>,
     enum_cache: RefCell<HashMap<InstantiationKey, EnumInfo>>,
@@ -133,9 +137,21 @@ impl<'a> TypeLayouts<'a> {
                 _ => None,
             })
             .collect();
+        let mut enum_reprs = HashMap::new();
+        for module in std::iter::once(module).chain(imports.iter().map(|(_, imported)| *imported)) {
+            let consts = module_consts(module);
+            for item in &module.items {
+                if let Item::Enum(decl) = item
+                    && let Ok(Some(repr)) = enum_repr(decl, &consts)
+                {
+                    enum_reprs.insert(std::ptr::from_ref(decl), repr);
+                }
+            }
+        }
         Self {
             struct_decls,
             enum_decls,
+            enum_reprs,
             extra_drops,
             struct_cache: RefCell::new(HashMap::new()),
             enum_cache: RefCell::new(HashMap::new()),
@@ -205,6 +221,47 @@ impl<'a> TypeLayouts<'a> {
         declares_drop(methods) || self.extra_drops.contains(name.rsplit("::").next().unwrap_or(name))
     }
 
+    fn enum_repr(&self, name: &str) -> Option<&EnumRepr> {
+        self.enum_reprs.get(&std::ptr::from_ref(*self.enum_decls.get(name)?))
+    }
+
+    /// The integer type an enum with a `#[repr]` is stored as.
+    pub fn enum_repr_width(&self, ty: &Type) -> Option<IntWidth> {
+        let Type::Enum(name, _) = ty else { return None };
+        self.enum_repr(name).map(|repr| repr.width)
+    }
+
+    /// The integer type of the tag at the start of an enum.
+    pub fn enum_tag_width(&self, ty: &Type) -> IntWidth {
+        self.enum_repr_width(ty).unwrap_or(IntWidth::I64)
+    }
+
+    /// The type `ty`, written in the module imported as `qualifier` (empty
+    /// for the entry module), names.
+    pub fn resolve_in(&self, qualifier: &str, ty: &Ty) -> Type {
+        match ty {
+            Ty::Path(path, span) if !qualifier.is_empty() && path.len() == 1 => {
+                let qualified = vec![qualify(qualifier, &path[0])];
+                if self.struct_decls.contains_key(&qualified[0]) || self.enum_decls.contains_key(&qualified[0]) {
+                    return self.resolve_ty_template(&Ty::Path(qualified, *span), &[]);
+                }
+                self.resolve_ty_template(ty, &[])
+            }
+            Ty::RawPointer { mutable, ty, .. } => {
+                Type::RawPointer { mutable: *mutable, ty: Box::new(self.resolve_in(qualifier, ty)) }
+            }
+            Ty::Fn { params, return_ty, extern_abi, is_unsafe, .. } => Type::Fn(
+                params.iter().map(|param| self.resolve_in(qualifier, param)).collect(),
+                Box::new(return_ty.as_ref().map_or(Type::Unit, |ret| self.resolve_in(qualifier, ret))),
+                extern_abi.clone(),
+                *is_unsafe,
+            ),
+            Ty::Never(_) => Type::Never,
+            _ => self.resolve_ty_template(ty, &[]),
+        }
+    }
+
+    /// The bits of `variant`'s tag, sign-extended to 64 when the tag is signed.
     pub fn enum_variant_index(&self, name: &str, type_args: &[Type], variant: &str) -> u64 {
         *self
             .enum_info(name, type_args)
@@ -319,7 +376,11 @@ impl<'a> TypeLayouts<'a> {
         if has_drop {
             layout_input.push((LIVE_FIELD.to_string(), scalar_layout(&Type::Bool).expect("bool has a layout")));
         }
-        let layout = struct_layout(&layout_input, Repr::Default);
+        let repr = match struct_repr(&decl.attrs) {
+            Ok(paco_types::Repr::C) => Repr::C,
+            _ => Repr::Default,
+        };
+        let layout = struct_layout(&layout_input, repr);
         let live_offset = layout.fields.iter().find(|field| field.name == LIVE_FIELD).map(|field| field.offset);
         let fields = layout
             .fields
@@ -352,6 +413,19 @@ impl<'a> TypeLayouts<'a> {
         self.check_instantiation_cap(name, type_args, "enum", &self.enum_cache);
 
         let decl = *self.enum_decls.get(name).unwrap_or_else(|| panic!("unknown enum `{name}` in layout table"));
+        if let Some(repr) = self.enum_repr(name) {
+            let names = || decl.variants.iter().map(|variant| variant.name.clone());
+            let size = repr.width.bytes();
+            let info = EnumInfo {
+                layout: Layout { size, align: size, fields: Vec::new() },
+                variants: names().map(|name| (name, Vec::new())).collect(),
+                variant_index: names().zip(repr.values.iter().map(|value| *value as u64)).collect(),
+                live_offset: None,
+            };
+            self.enum_in_progress.borrow_mut().remove(&key);
+            self.enum_cache.borrow_mut().insert(key, info.clone());
+            return info;
+        }
         let substitutions: HashMap<String, Type> =
             generic_names(&decl.generics).into_iter().zip(type_args.iter().cloned()).collect();
 
