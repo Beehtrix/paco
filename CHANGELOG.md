@@ -19,6 +19,24 @@ prints it.
 - `eq` and `cmp` can be called on the primitives, `a.cmp(&b)`, and `cmp` on a
   `T: Ord` bound to one no longer crashes the compiler
   ([#391](https://github.com/pacolang/paco/issues/391)).
+- `#[derive(Ord)]` orders a type by its fields in declaration order, and an enum
+  by its variants first. `#[derive(Default)]` builds a struct from the default of
+  each field, through the new prelude trait `Default`. `Option`, `Vec` and tuples
+  satisfy `Ord` when their contents do, so `(a, b) < (c, d)` works
+  ([#381](https://github.com/pacolang/paco/issues/381)).
+- `Option`, `Result`, `Vec`, `Map`, `Set`, `Box` and tuples satisfy `Display` when
+  their contents do, so `print` shows them and a type with such fields can derive
+  `Display`. `#[derive(Debug)]` says to derive `Display`
+  ([#381](https://github.com/pacolang/paco/issues/381)).
+- Every iterator has `map`, `filter`, `take`, `skip`, `enumerate`, `zip` and `chain`,
+  which are lazy and allocate nothing, and `collect`, `fold`, `count`, `last`, `nth`,
+  `find`, `position`, `any`, `all`, `min` and `max`. The new prelude trait `FromIter`
+  says what `collect` builds. Ranges and the iterators of `Vec` and slices have `rev`
+  ([#163](https://github.com/pacolang/paco/issues/163)).
+- A type inherits the default methods of a trait it satisfies, a method call can write
+  its type arguments (`it.collect<Vec<i64>>()`), and a `where` clause can bound an
+  associated type (`where I::Item: Ord`)
+  ([#163](https://github.com/pacolang/paco/issues/163)).
 - A tuple has `clone`, and satisfies `Clone`, when its elements do
   ([#392](https://github.com/pacolang/paco/issues/392)).
 - `#[derive(..)]` works on a type with type parameters: each one is bounded by
@@ -68,6 +86,10 @@ prints it.
   range that doesn't fit panics with its bounds and the length. `&[]T` is now a
   data pointer and a length in compiled code, not a pointer to its owner's
   ([#350](https://github.com/pacolang/paco/issues/350)).
+- `io::write`, `io::write_bytes` and `io::write_err` write without adding a
+  line break, and `io::flush` empties the buffer that `write` and `print` share.
+  Each returns its error; a closed pipe is `ErrorKind::BrokenPipe`
+  ([#379](https://github.com/pacolang/paco/issues/379)).
 - `&mut buf[a..b]` borrows a range of a `[]T`, or of a `&mut []T`, as a
   `&mut []T`, under the same bounds rule
   ([#351](https://github.com/pacolang/paco/issues/351)).
@@ -114,6 +136,9 @@ prints it.
 
 ### Changed
 
+- `paco fix` declares `tensor`, `math` and `blas` at `v0.1.0-rc.1`: the first tag
+  of an official library is a release candidate
+  ([#455](https://github.com/pacolang/paco/issues/455)).
 - **Breaking:** a type satisfies a trait by the trait's full signatures, not by
   method names. Methods that another module adds, or that are less visible than a
   `pub` type, no longer count; `Copy`, `Numeric` and `Float` are computed by the
@@ -249,15 +274,30 @@ prints it.
   crash the compiler ([#461](https://github.com/pacolang/paco/issues/461)). When
   two imported modules add the same method to one type, calling it is
   `PACO-E0369` ([#466](https://github.com/pacolang/paco/issues/466)).
+- A file in a subdirectory of a project, such as `src/main.paco`, can import the
+  dependencies that `paco.mod` declares. `paco check`, `run` and `build` only
+  looked for `paco.mod` next to the file
+  ([#454](https://github.com/pacolang/paco/issues/454)).
 - A `&T` passed to another module's `&dyn Trait` parameter becomes one instead
   of crashing the program, and an argument that can't is an error: the parameter
   accepted any value. A trait's signature may name a trait declared after it
   ([#397](https://github.com/pacolang/paco/issues/397)).
+- `display` works on every integer and float type: `#[derive(Display)]` on a
+  struct with an `i32` or `f32` field, or `t.display()` with `T: Display` bound to
+  one, was an error. `fields_of` and `variants_of` give a field's type when it has
+  type arguments or is a tuple, where they gave `unknown`. `paco fmt` writes
+  `methods<T> Vec<T>` without a space after `methods`
+  ([#381](https://github.com/pacolang/paco/issues/381)).
 - A borrow passes the expected type on to its operand, and a bare `None` takes
   the type its context expects: `f(&None)`, `f(&(None, true))` and
   `v.contains(&Vec::new())` no longer crash the compiler, and `&2` is a `&u8`
   where one is expected
   ([#375](https://github.com/pacolang/paco/issues/375)).
+- Printing an `Option<&i64>`, or calling `display` on a number behind two borrows,
+  no longer crashes the program ([#163](https://github.com/pacolang/paco/issues/163)).
+- A value built from an iterator's borrows by a generic function keeps them, so the
+  source cannot be changed while the value is used
+  ([#163](https://github.com/pacolang/paco/issues/163)).
 - `self` in a tuple is the borrow the method declares, so `match (self, other)`
   binds borrows on both sides instead of the values inside `self`
   ([#378](https://github.com/pacolang/paco/issues/378)).

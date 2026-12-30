@@ -1,0 +1,19 @@
+module main;
+
+use stdlib::string;
+
+fn largest<I: Iter>(it: I) -> Option<I::Item> where I::Item: Ord {
+    let mut best: Option<I::Item> = None;
+    for item in it {
+        best = match best {
+            Some(b) => if item > b { Some(item) } else { Some(b) },
+            None => Some(item),
+        };
+    }
+    best
+}
+
+fn main() {
+    print(largest(1..5));
+    print(largest("hello".chars()));
+}

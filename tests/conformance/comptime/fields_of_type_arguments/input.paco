@@ -1,0 +1,28 @@
+struct Every {
+    list: Vec<string>,
+    map: Map<string, Option<i64>>,
+    pair: (i64, bool),
+    call: fn(i64) -> bool,
+    slice: []u8,
+}
+
+enum Choice {
+    One(Vec<i64>),
+    Two { pair: (u8, string) },
+}
+
+fn main() {
+    let names = comptime {
+        let mut names = "";
+        for field in fields_of(Every) {
+            names = names + type_name(field.ty) + "; ";
+        }
+        for variant in variants_of(Choice) {
+            for field in &variant.fields {
+                names = names + type_name(field.ty) + "; ";
+            }
+        }
+        names
+    };
+    print(names);
+}

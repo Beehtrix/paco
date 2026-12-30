@@ -109,3 +109,20 @@ fn reverse_and_swap_allocate_nothing() {
 fn join_allocates_once() {
     assert_allocations_per_round("join", "total = total + v.join(&sep).len();", 1);
 }
+
+#[test]
+fn iterator_adaptors_allocate_nothing() {
+    assert_allocations_per_round(
+        "adaptors",
+        "let limit = 1;
+        let chain = v.iter().filter(|s| s.len() > limit).enumerate().skip(1).take(50).map(|(i, s)| i + s.len());
+        total = total + chain.zip(v.iter().rev()).fold(0, |sum, (n, s)| sum + n + s.len());",
+        0,
+    );
+}
+
+/// An empty buffer, which then grows with the items: 4, 8, 16, .. 128.
+#[test]
+fn collect_allocates_only_its_buffer() {
+    assert_allocations_per_round("collect", "total = total + v.iter().collect<Vec<&string>>().len();", 7);
+}

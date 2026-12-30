@@ -1,0 +1,29 @@
+module main;
+
+trait Shape {
+    fn area(&self) -> i64;
+
+    fn describe(&self) -> string {
+        "area " + self.area().to_string()
+    }
+}
+
+struct Square {
+    side: i64,
+
+    fn area(&self) -> i64 {
+        self.side * self.side
+    }
+
+    fn describe(&self) -> i64 {
+        self.side
+    }
+}
+
+fn show<T: Shape>(t: &T) -> string {
+    t.describe()
+}
+
+fn main() {
+    print(show(&Square { side: 2 }));
+}

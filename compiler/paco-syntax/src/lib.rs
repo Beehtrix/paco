@@ -1,6 +1,7 @@
 //! Syntax-level data structures for Paco source code.
 
 pub mod ast;
+pub mod defaults;
 pub mod doc_comments;
 mod escape;
 pub mod fmt;

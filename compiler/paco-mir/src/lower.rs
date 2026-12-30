@@ -449,7 +449,7 @@ impl<'a> TypeRegistry<'a> {
             Ty::Generic { path, args, .. } => {
                 let key = path.join("::");
                 let params: Vec<&GenericParam> =
-                    self.owner_generics(&key).iter().filter(|param| param.kind != GenericParamKind::Lifetime).collect();
+                    self.owner_generics(&key).iter().filter(|param| param.takes_argument()).collect();
                 if params.is_empty() {
                     if crate::type_layout::is_builtin_handle(&key) && !self.structs.contains_key(&key) {
                         if let [Ty::Dyn { .. }] = args.as_slice() {
@@ -2242,9 +2242,8 @@ impl<'a> Lowerer<'a> {
         }
         if name == "print"
             && let [arg] = args.as_slice()
-            && matches!(strip_borrow(&self.type_of(arg)), Type::Struct(..) | Type::Enum(..))
+            && let Some(text) = self.lower_displayed(arg, expr)
         {
-            let text = self.lower_method_call_with(arg, "display", &[], expr, false, Some(Type::String));
             return self.emit_call(CallTarget("print".to_string()), vec![text], Type::Unit);
         }
         if name == "spawn_blocking"
@@ -2568,7 +2567,7 @@ impl<'a> Lowerer<'a> {
     /// Concatenates `parts` (`string` operands) left to right, the same
     /// `Rvalue::BinaryOp(BinOp::Add, ..)` a hand-written `"a" + b` already
     /// lowers to for two strings (codegen's own `paco_string_concat`).
-    fn concat_strings(&mut self, parts: Vec<Operand>) -> Operand {
+    pub(super) fn concat_strings(&mut self, parts: Vec<Operand>) -> Operand {
         let mut iter = parts.into_iter();
         let Some(mut acc) = iter.next() else {
             return Operand::Constant(Constant::Str(String::new()));
@@ -2693,8 +2692,20 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The text `print` shows for a value that has no text of its own: what
+    /// its `display` returns. `None` for a primitive.
+    fn lower_displayed(&mut self, arg: &Expr, call: &Expr) -> Option<Operand> {
+        match strip_borrow(&self.type_of(arg)) {
+            Type::Struct(..) | Type::Enum(..) => {
+                Some(self.lower_method_call_with(arg, "display", &[], call, false, Some(Type::String)))
+            }
+            Type::Tuple(items) if !items.is_empty() => Some(self.lower_native_display(arg)),
+            _ => None,
+        }
+    }
+
     /// The text `print` shows for a primitive value.
-    fn primitive_to_string(&mut self, operand: Operand, ty: &Type) -> Operand {
+    pub(super) fn primitive_to_string(&mut self, operand: Operand, ty: &Type) -> Operand {
         let (builtin, operand) = match ty {
             Type::Int(IntWidth::I64) => ("int_to_string", operand),
             Type::Int(IntWidth::U64) => ("uint_to_string", operand),
@@ -3782,7 +3793,9 @@ impl<'a> Lowerer<'a> {
             && matches!(self_param, Some(Ty::Borrow { mutable: false, .. }))
             && matches!(scalar, Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char)
         {
-            let value = self.lower_handle_receiver(receiver);
+            // `receiver_ty` is a single borrow, whatever the source type is.
+            let address = Box::new(self.lower_operand(receiver));
+            let value = Operand::Copy(Place::Deref { address, ty: scalar.clone() });
             let value = if effects { self.freeze(value, scalar) } else { value };
             let scalar = scalar.clone();
             return std::iter::once((value, scalar)).chain(self.lower_arguments(args, borrow_args)).collect();
@@ -4093,6 +4106,12 @@ impl<'a> Lowerer<'a> {
                 by_ref,
                 Some(Type::Int(IntWidth::I64)),
             );
+            return Rvalue::BinaryOp(lower_binary_op(*op), order, Operand::Constant(Constant::Int(0, IntWidth::I64)));
+        }
+        if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
+            && matches!(strip_borrow(&self.type_of(left)), Type::Tuple(_))
+        {
+            let order = self.lower_native_cmp(left, right);
             return Rvalue::BinaryOp(lower_binary_op(*op), order, Operand::Constant(Constant::Int(0, IntWidth::I64)));
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
@@ -4494,10 +4513,7 @@ impl<'a> Lowerer<'a> {
             return value;
         }
         let mut receiver_ty = self.type_of(receiver);
-        let block = trait_call.and_then(|call| {
-            let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
-            self.trait_callee(&self.symbolic_type_of(receiver), &call.trait_id, &args, &call.method)
-        });
+        let block = trait_call.and_then(|call| self.traced_callee(&self.symbolic_type_of(receiver), call));
         if let Some(callee) = block {
             return self.lower_callee(callee, receiver, args, call_expr, borrow_args, result_ty);
         }
@@ -5127,8 +5143,7 @@ fn unresolved_generic<'t>(ty: &'t Type, registry: &TypeRegistry<'_>) -> Option<&
     match ty {
         Type::Generic(name) if !paco_types::is_atom(name) && !paco_types::is_existential(name) => Some(name),
         Type::Struct(name, items) | Type::Enum(name, items) => {
-            let params: Vec<_> =
-                registry.owner_generics(name).iter().filter(|param| param.kind != GenericParamKind::Lifetime).collect();
+            let params: Vec<_> = registry.owner_generics(name).iter().filter(|param| param.takes_argument()).collect();
             items.iter().enumerate().find_map(|(index, item)| {
                 params
                     .get(index)

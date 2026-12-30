@@ -1,0 +1,48 @@
+#[derive(Ord, Eq)]
+struct Version { major: i64, minor: i64, tag: string }
+
+#[derive(Ord, Eq)]
+enum Shape {
+    Empty,
+    Circle(f64),
+    Rect { size: (i64, i64), name: Option<string> },
+    Last,
+}
+
+#[derive(Ord, Eq)]
+enum Only { One(i64) }
+
+#[derive(Ord)]
+struct Pair<A, B> { first: A, second: B }
+
+#[derive(Ord)]
+struct Unit {}
+
+fn version(major: i64, minor: i64, tag: string) -> Version {
+    Version { major, minor, tag }
+}
+
+fn rect(w: i64, h: i64, name: Option<string>) -> Shape {
+    Shape::Rect { size: (w, h), name }
+}
+
+fn main() {
+    let mut versions: Vec<Version> = Vec::new();
+    versions.push(version(2, 0, "a"));
+    versions.push(version(1, 5, "b"));
+    versions.push(version(1, 5, "a"));
+    versions.push(version(1, 2, "z"));
+    versions.sort();
+    for v in &versions { print((v.major, v.minor, v.tag.clone())); }
+
+    print(Shape::Empty < Shape::Circle(1.0));
+    print(Shape::Last < Shape::Empty);
+    print(Shape::Circle(2.0) > Shape::Circle(1.5));
+    print(rect(1, 2, Option::None) < rect(1, 3, Option::None));
+    print(rect(1, 2, Option::Some("a")) < rect(1, 2, Option::None));
+    print(rect(1, 2, Option::Some("a")).cmp(&rect(1, 2, Option::Some("a"))));
+    print(Shape::Last.cmp(&Shape::Last));
+    print(Only::One(1) < Only::One(2));
+    print(Pair { first: "a", second: 1 } < Pair { first: "a", second: 2 });
+    print(Unit {}.cmp(&Unit {}));
+}

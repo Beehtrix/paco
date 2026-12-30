@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Component, PathBuf},
 };
 
 pub mod cache;
@@ -1341,23 +1341,36 @@ struct ProjectManifest {
     project_dir: PathBuf,
 }
 
-/// `Some(Err(..))` only if `paco.mod` is present next to the entry file but
-/// broken somehow; `None` if there simply is no `paco.mod` there (a
-/// `Domain`-kind `use` path is then always an error, but a program with no
-/// domain-shaped `use` paths at all is unaffected either way).
-fn load_project_manifest(entry_dir: &std::path::Path) -> Option<Result<ProjectManifest, String>> {
-    let manifest_path = entry_dir.join("paco.mod");
-    if !manifest_path.is_file() {
-        return None;
+/// The closest directory with a `paco.mod`: `dir` or one above it, written
+/// relative to the current directory when `dir` is.
+fn project_root(dir: &std::path::Path) -> Option<PathBuf> {
+    let mut root = dir.to_path_buf();
+    while !root.join("paco.mod").is_file() {
+        // The filesystem root is its own `..`, however `root` is written.
+        fs::canonicalize(or_current(&root)).ok()?.parent()?;
+        if matches!(root.components().next_back(), Some(Component::Normal(_))) {
+            root.pop();
+        } else {
+            root.push("..");
+        }
     }
+    Some(root)
+}
+
+/// `Some(Err(..))` only if the project `entry_dir` is in has a broken
+/// `paco.mod`; `None` if it is in no project (a `Domain`-kind `use` path is
+/// then always an error, but a program with no domain-shaped `use` paths at
+/// all is unaffected either way).
+fn load_project_manifest(entry_dir: &std::path::Path) -> Option<Result<ProjectManifest, String>> {
+    let project_dir = project_root(entry_dir)?;
     Some((|| {
-        let manifest = manifest::Manifest::read(&manifest_path)?;
-        let lock_path = entry_dir.join("paco.lock");
+        let manifest = manifest::Manifest::read(&project_dir.join("paco.mod"))?;
+        let lock_path = project_dir.join("paco.lock");
         let lock =
             if lock_path.is_file() { manifest::Lockfile::read(&lock_path)? } else { manifest::Lockfile::default() };
         let cache_root = pkg_cache::pkg_cache_root(|name| std::env::var_os(name))
             .ok_or_else(|| "cannot determine a package cache directory: set PACO_PKG_CACHE or HOME".to_string())?;
-        Ok(ProjectManifest { manifest, lock, cache_root, project_dir: entry_dir.to_path_buf() })
+        Ok(ProjectManifest { manifest, lock, cache_root, project_dir })
     })())
 }
 
@@ -1782,19 +1795,6 @@ fn add_source_inputs(inputs: &mut Vec<cache::Input>, sources: &SourceMap) {
     }
 }
 
-/// Where a compilation looks things up: `uses` is the directory a plain
-/// `use geo;` starts from, `manifest` the one that may hold `paco.mod`.
-struct ResolutionDirs {
-    uses: PathBuf,
-    manifest: PathBuf,
-}
-
-impl ResolutionDirs {
-    fn at(dir: &std::path::Path) -> Self {
-        Self { uses: dir.to_path_buf(), manifest: dir.to_path_buf() }
-    }
-}
-
 /// Runs the resolve → prelude → lower → codegen → link pipeline `compile`
 /// runs, against an already-built `module` instead of one read fresh from
 /// a single file on disk — `compile`'s own analogue of how
@@ -1804,8 +1804,8 @@ impl ResolutionDirs {
 /// merged into its production module via `merge_test_items` plus a
 /// synthesized `main`, go all the way through codegen and linking, not
 /// just the check pipeline). `file` still anchors error locations and,
-/// absent `dirs`, `use` resolution; `dirs` is how `paco test` compiles a test
-/// against its project.
+/// absent `use_resolution_dir`, `use` resolution; `paco test` passes the
+/// project's directory for a file under `tests/`.
 #[allow(clippy::too_many_arguments)]
 fn compile_parsed_module(
     mut module: Module,
@@ -1813,7 +1813,7 @@ fn compile_parsed_module(
     file: &std::path::Path,
     mut sources: SourceMap,
     mut reporter: Reporter,
-    dirs: Option<ResolutionDirs>,
+    use_resolution_dir: Option<PathBuf>,
     options: BuildOptions,
     output: &std::path::Path,
 ) -> Result<Compilation, String> {
@@ -1821,11 +1821,11 @@ fn compile_parsed_module(
         options;
     let profile = if release { paco_mir::Profile::Release } else { paco_mir::Profile::Debug };
 
-    let dirs = dirs.unwrap_or_else(|| ResolutionDirs::at(file.parent().unwrap_or(std::path::Path::new("."))));
-    let entry_dir = dirs.uses;
+    let entry_dir =
+        use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
     // Hashed before they are read, so an edit during the build makes the entry stale.
-    let mut inputs = cache::project_inputs(&dirs.manifest);
-    let project = load_project_manifest(&dirs.manifest);
+    let mut inputs = cache::project_inputs(&project_root(&entry_dir).unwrap_or_else(|| entry_dir.clone()));
+    let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
     let (mut discovered, uses) =
         discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
@@ -2548,11 +2548,20 @@ fn expand_derives_with_output(
                         generics,
                         span: *span,
                     }),
-                    None => reporter.push(Diagnostic::error(
-                        "PACO-E0353",
-                        *span,
-                        format!("cannot derive `{trait_name}`: no `#[derivable(..)]` registration found"),
-                    )),
+                    None => {
+                        let diagnostic = Diagnostic::error(
+                            "PACO-E0353",
+                            *span,
+                            format!("cannot derive `{trait_name}`: no `#[derivable(..)]` registration found"),
+                        );
+                        reporter.push(if trait_name == "Debug" {
+                            diagnostic.with_note(
+                                "Paco has no `Debug`: `#[derive(Display)]` shows a value with its type and field names",
+                            )
+                        } else {
+                            diagnostic
+                        });
+                    }
                 }
             }
         }
@@ -2917,11 +2926,10 @@ fn collect_domain_use_paths(dir: &std::path::Path, out: &mut Vec<(Vec<String>, S
     Ok(())
 }
 
-/// The version `paco fix` declares for any of the three moved libraries
-/// when it adds the dependency: design.md's "at the latest tag compatible
-/// with the running compiler" degrades to this fixed placeholder, since no
-/// real tag has been cut for any of them yet (tasks.md task 3.5).
-const LIBRARY_DEFAULT_VERSION: &str = "v0.1.0";
+/// The version `paco fix` declares when it adds one of the three moved
+/// libraries as a dependency: the first tag an official library gets
+/// (docs/ecosystem.md, "Versioning").
+const LIBRARY_DEFAULT_VERSION: &str = "v0.1.0-rc.1";
 
 /// `paco fix` (`extract-domain-libraries` task 4.3): rewrites every moved
 /// `use stdlib::numerics`/`stdlib::math`/`stdlib::blas` line under the package to
@@ -3263,9 +3271,8 @@ fn test_command(
 
 /// `path`'s project directory: `path` itself when it is already a
 /// directory, else its parent — so both `paco test` (current directory)
-/// and `paco test some/file.paco` (that file's project) resolve the same
-/// way every other command resolves a project root (`load_project_manifest`
-/// looks at exactly this directory, no upward search).
+/// and `paco test some/file.paco` (that file's directory) say where to look
+/// for tests. The project they belong to is `project_root`'s to find.
 fn test_project_dir(path: Option<PathBuf>) -> PathBuf {
     let path = path.unwrap_or_else(|| PathBuf::from("."));
     if path.is_dir() { path } else { path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf() }
@@ -3455,21 +3462,19 @@ fn compile_test_binary(
         .collect();
     let should_panic = test_function_names(&test_module, "should_panic");
 
-    let (mut module, dirs) = if is_integration_test_file(test_file, project_dir) {
-        (test_module, ResolutionDirs::at(project_dir))
+    let (mut module, use_resolution_dir) = if is_integration_test_file(test_file, project_dir) {
+        (test_module, project_dir)
     } else {
         let dir = parent_dir(test_file);
-        let project_root = dir.ancestors().map(or_current).find(|dir| dir.join("paco.mod").is_file());
         let mut module = Module { name: None, items: Vec::new(), span: test_module.span };
-        for file in tested_files(test_file, &test_module, project_root.is_some())? {
+        for file in tested_files(test_file, &test_module, project_root(dir).is_some())? {
             let (tested, tested_heads) = parse_file(&file, &mut sources, &mut reporter)?;
             module.name = module.name.or(tested.name);
             module.items.extend(tested.items);
             heads.extend(tested_heads);
         }
         module.name = module.name.or(test_module.name.clone());
-        let manifest = project_root.unwrap_or(dir).to_path_buf();
-        (merge_test_items(module, test_module), ResolutionDirs { uses: dir.to_path_buf(), manifest })
+        (merge_test_items(module, test_module), dir)
     };
 
     let (main_module, main_heads) = parse_source(
@@ -3490,7 +3495,16 @@ fn compile_test_binary(
         search_dirs: Vec::new(),
         extra_objects: Vec::new(),
     };
-    compile_parsed_module(module, heads, test_file, sources, reporter, Some(dirs), options, output)?;
+    compile_parsed_module(
+        module,
+        heads,
+        test_file,
+        sources,
+        reporter,
+        Some(use_resolution_dir.to_path_buf()),
+        options,
+        output,
+    )?;
     Ok(selected)
 }
 

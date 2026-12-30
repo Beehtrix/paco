@@ -1,0 +1,10 @@
+module main;
+
+fn evens(v: &Vec<i64>, k: i64) -> FilterIter<SliceIter<i64>, &i64> {
+    v.iter().filter(move |x| **x % k == 0)
+}
+
+fn main() {
+    let v = (1..9).collect<Vec<i64>>();
+    print(evens(&v, 2).count());
+}

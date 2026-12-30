@@ -28,6 +28,7 @@ fn operator_trait(method: &str) -> Option<&'static str> {
         "eq" => "Eq",
         "cmp" => "Ord",
         "hash" => "Hash",
+        "display" => "Display",
         "clone" => "Clone",
         "extent" => "Shaped",
         "next" => "Iter",
@@ -51,6 +52,23 @@ impl<'a> Lowerer<'a> {
         self.with_impls(|impls, names| impls.method(names, ty, trait_id, args, method))
     }
 
+    /// The body a trait gives the method `call` names, when the type the call
+    /// is on inherits it.
+    pub(super) fn inherited_callee(&self, call: &TraitCall) -> Option<Callee<'a>> {
+        let ty = self.symbolic(call.inherits.as_ref()?);
+        let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
+        self.with_impls(|impls, names| impls.inherited(names, &ty, &call.trait_id, &args, &call.method))
+    }
+
+    /// What `call`, on a value of type `ty` or a borrow of it, reaches when it
+    /// is a method of a trait's: one of the type's block, or the trait's own.
+    pub(super) fn traced_callee(&self, ty: &Type, call: &TraitCall) -> Option<Callee<'a>> {
+        self.inherited_callee(call).or_else(|| {
+            let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
+            self.trait_callee(ty, &call.trait_id, &args, &call.method)
+        })
+    }
+
     pub(super) fn inherent_callee(&self, ty: &Type, type_name: &str, method: &str) -> Callee<'a> {
         Callee {
             symbol: self.registry.symbol(&format!("{type_name}::{method}")),
@@ -63,11 +81,8 @@ impl<'a> Lowerer<'a> {
     /// What `method` on `ty` reaches. Without a `call` the compiler wrote the
     /// call itself, for one of the traits it knows.
     pub(super) fn callee(&self, ty: &Type, type_name: &str, method: &str, call: Option<&TraitCall>) -> Callee<'a> {
-        if let Some(call) = call {
-            let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
-            if let Some(callee) = self.trait_callee(ty, &call.trait_id, &args, &call.method) {
-                return callee;
-            }
+        if let Some(callee) = call.and_then(|call| self.traced_callee(ty, call)) {
+            return callee;
         }
         let inherent = self.inherent_callee(ty, type_name, method);
         if inherent.function.is_none()
