@@ -137,6 +137,10 @@ prints it.
 
 ### Fixed
 
+- The `drop` of a struct or enum runs in every module, not only in the one that
+  declares the type, and the `drop` of a generic type runs at all: neither ran
+  before, and nothing said so
+  ([#396](https://github.com/pacolang/paco/issues/396)).
 - Integer patterns work on every integer type, not only `i64`, and may be
   negative, alone or as a range bound (`-10..=-1`)
   ([#358](https://github.com/pacolang/paco/issues/358)).

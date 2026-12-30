@@ -1,0 +1,47 @@
+// The `drop` of a generic type runs for each instance of it, one inside
+// another included.
+struct Holder<T> {
+    value: T,
+    tag: string,
+
+    fn drop(&mut self) {
+        print("drop " + self.tag);
+    }
+}
+
+enum Slot<T> {
+    Full(T),
+    Empty,
+
+    fn drop(&mut self) {
+        match self {
+            Slot::Full(_) => print("drop full"),
+            Slot::Empty => print("drop empty"),
+        }
+    }
+}
+
+fn hold<T>(value: T, tag: string) -> Holder<T> {
+    Holder { value, tag }
+}
+
+// `drop` builds an instance that appears nowhere else.
+struct Last<T> {
+    value: T,
+
+    fn drop(&mut self) {
+        let made = hold(true, "made while dropping");
+    }
+}
+
+fn main() {
+    let number = hold(1, "number");
+    let nested = hold(hold("text", "inner"), "outer");
+    let full = Slot::Full(hold(2.5, "in a slot"));
+    let empty: Slot<i64> = Slot::Empty;
+    let mut all = Vec::new();
+    all.push(hold(1 as u8, "first"));
+    all.push(hold(2 as u8, "second"));
+    let last = Last { value: 1 };
+    print("end");
+}

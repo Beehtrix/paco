@@ -587,7 +587,9 @@ struct Span {
 ```
 
 `drop` runs before the value's fields are dropped; fields drop in declaration
-order, enum payloads and slice elements in order.
+order, enum payloads and slice elements in order. It runs wherever the owner is,
+in the module that declares the type or in another, and a generic type has one
+`drop` per instance.
 
 ### Collection construction
 

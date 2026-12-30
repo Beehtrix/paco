@@ -19,7 +19,7 @@ use crate::codegen::Generator;
 
 pub(crate) fn build(generator: &mut Generator<'_, '_, '_>, bodies: &[(String, Body)], imports: &[(String, Body)]) {
     let all_bodies: Vec<(String, Body)> = bodies.iter().chain(imports).cloned().collect();
-    let user_drops = user_drop_fns(&all_bodies);
+    let user_drops = user_drop_fns(&all_bodies, generator.layouts);
     let owning = owning_types(bodies, generator.layouts, &user_drops);
     let glue_type = generator.context.void_type().fn_type(&[generator.ptr().into()], false);
     for (index, ty) in owning.iter().enumerate() {
@@ -44,7 +44,7 @@ pub(crate) fn build(generator: &mut Generator<'_, '_, '_>, bodies: &[(String, Bo
             });
             let emitter = Emitter { generator, function, entry, entered };
             if is_drop {
-                if let Some(user) = user_drops.get(ty) {
+                if let Some(user) = user_drops.get(&generator.layouts.canonical(ty)) {
                     match generator.layouts.live_offset(ty) {
                         Some(offset) => {
                             let live = generator.load(generator.i8().into(), address, offset as i64).into_int_value();

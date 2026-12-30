@@ -100,7 +100,7 @@ pub fn build_glue<M: Module>(
                 let mut emitter = Emitter { module, glue: &glue, layouts, free, malloc, handles: &handles, cleanup };
                 let addr = builder.block_params(entry)[0];
                 if is_drop {
-                    if let Some(user) = user_drops.get(ty) {
+                    if let Some(user) = user_drops.get(&layouts.canonical(ty)) {
                         match layouts.live_offset(ty) {
                             Some(offset) => {
                                 let live = builder.ins().load(types::I8, MemFlagsData::trusted(), addr, offset as i32);

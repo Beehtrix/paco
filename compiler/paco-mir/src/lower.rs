@@ -598,7 +598,7 @@ impl InstantiationRegistry {
     /// common case, keeping every existing non-generic call site's
     /// `CallTarget` name unchanged), and returns the symbol name the call
     /// site's own `CallTarget` should use.
-    fn record(&self, method_name: &str, type_args: &[Type]) -> String {
+    pub fn record(&self, method_name: &str, type_args: &[Type]) -> String {
         if type_args.is_empty() {
             return method_name.to_string();
         }
