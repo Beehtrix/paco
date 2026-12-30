@@ -14,7 +14,7 @@ pub(crate) enum Splice {
     Type(Type),
     Code(Box<QuoteBody>),
     String(String),
-    Int(i64),
+    Int(i128),
     Float(f64),
     Bool(bool),
     Char(char),

@@ -36,6 +36,10 @@ prints it.
   same name: `Linear { w, b }` is `Linear { w: w, b: b }`. `paco fmt` writes the
   shorthand wherever it applies
   ([#256](https://github.com/pacolang/paco/issues/256)).
+- `&buf[a..b]` borrows a range of a `[]T`, or of a view of one, as a `&[]T`. A
+  range that doesn't fit panics with its bounds and the length. `&[]T` is now a
+  data pointer and a length in compiled code, not a pointer to its owner's
+  ([#350](https://github.com/pacolang/paco/issues/350)).
 - An enum variant can name its fields: `Rect { w: i64, h: i64 }` is built with
   `Shape::Rect { h: 2, w }` and matched with `Shape::Rect { w, .. }`. It used to
   crash the compiler. `VariantInfo` has a `named` field, and a `quote` template
@@ -136,6 +140,13 @@ prints it.
 - `self` in a tuple is the borrow the method declares, so `match (self, other)`
   binds borrows on both sides instead of the values inside `self`
   ([#378](https://github.com/pacolang/paco/issues/378)).
+- Integer patterns work on every integer type, not only `i64`, and may be
+  negative, alone or as a range bound (`-10..=-1`)
+  ([#358](https://github.com/pacolang/paco/issues/358)).
+- An integer literal above `i64::MAX`, or `-9223372036854775808`, no longer
+  becomes `0`: `u64` literals work up to `18446744073709551615`, and a literal
+  that does not fit its type is `PACO-E0329` with no annotation and in patterns
+  too ([#349](https://github.com/pacolang/paco/issues/349)).
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).
@@ -148,6 +159,11 @@ prints it.
 - A borrow used inside a loop stays live for the whole loop: changing a `Vec`
   after reading it through a borrow the next iteration reads again compiled
   ([#271](https://github.com/pacolang/paco/issues/271)).
+- A pattern that can fail in a `let` or a closure's parameter, such as
+  `let Some(x) = e;`, is `PACO-E0403`. It used to compile and end the program with
+  an illegal instruction when the value didn't match. A `match` on a tuple or a
+  struct is checked for missing and unreachable arms like any other
+  ([#357](https://github.com/pacolang/paco/issues/357)).
 - A method that returns a borrow inside another value (`Option<&T>`, a struct
   with a borrowed field) keeps its receiver borrowed, like one that returns
   `&T`. Changing or dropping the receiver while the result was in use compiled
@@ -186,6 +202,11 @@ prints it.
   number of arguments to a variant is reported at the call, with the
   declaration as a secondary label
   ([#266](https://github.com/pacolang/paco/issues/266)).
+- `paco fmt` keeps attributes, `pub`, explicit type arguments and `comptime`
+  in files without comments, where it used to delete them. A file whose
+  formatted text would not mean the same as its source is left as it is
+  ([#347](https://github.com/pacolang/paco/issues/347),
+  [#348](https://github.com/pacolang/paco/issues/348)).
 
 ## [0.1.0-beta.1] - 2026-12-09
 

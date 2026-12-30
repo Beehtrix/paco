@@ -693,7 +693,7 @@ pub(crate) fn infer_intrinsic(
                     return Some(Type::Error);
                 }
             };
-            if axis < 0 || axis as usize >= slots.len() {
+            if !usize::try_from(axis).is_ok_and(|axis| axis < slots.len()) {
                 reporter.push(Diagnostic::error(
                     "PACO-E0345",
                     span,
@@ -836,7 +836,7 @@ pub(crate) fn bind_witness(statement: &LetStmt, program: &Program, context: &mut
             else {
                 return;
             };
-            let Some(slot) = slots.get(*axis as usize) else { return };
+            let Some(slot) = usize::try_from(*axis).ok().and_then(|axis| slots.get(axis)) else { return };
             Some(slot.clone())
         }
         Expr::Try { expr: inner, .. } => match inner.as_ref() {
