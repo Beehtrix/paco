@@ -112,6 +112,23 @@ fn mod_tidy_reports_a_used_dependency_missing_from_the_manifest() {
 }
 
 #[test]
+fn mod_tidy_knows_the_projects_own_modules() {
+    let dir = scratch::dir("tidy_own_modules");
+    let manifest_path = dir.join("paco.mod");
+    fs::write(&manifest_path, "module = \"example.com/hello\"\n").unwrap();
+    fs::write(
+        dir.join("main.paco"),
+        "module hello;\n\nuse example.com/hello/util;\nuse example.com/helloer;\n\nfn main() {}\n",
+    )
+    .unwrap();
+
+    let cli = Cli::try_parse_from(["paco", "mod", "tidy", manifest_path.to_str().unwrap()]).unwrap();
+    let output = run(cli).unwrap_or_else(|error| panic!("`paco mod tidy` failed: {error}"));
+
+    assert_eq!(output.stdout, "undeclared dependency: `use example.com.helloer` has no matching paco.mod entry\n");
+}
+
+#[test]
 fn mod_tidy_reports_nothing_when_every_dependency_is_used() {
     let dir = scratch::dir("tidy_clean");
     let manifest_path = dir.join("paco.mod");
