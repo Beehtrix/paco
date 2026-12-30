@@ -139,7 +139,7 @@ impl<'a> Sites<'a> {
                 self.found.push((*span, inner));
                 return;
             }
-            Expr::Call { callee, args, span, type_args }
+            Expr::Call { callee, args, span, type_args, .. }
                 if matches!(callee.as_ref(), Expr::Ident(name, _) if name == "splice_field") && args.len() == 2 =>
             {
                 type_args.iter().for_each(|ty| self.ty(ty));

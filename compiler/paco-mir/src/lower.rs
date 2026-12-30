@@ -2809,7 +2809,7 @@ impl<'a> Lowerer<'a> {
     /// its `display` returns. `None` for a primitive.
     fn lower_displayed(&mut self, arg: &Expr, call: &Expr) -> Option<Operand> {
         match strip_borrow(&self.type_of(arg)) {
-            Type::Struct(..) | Type::Enum(..) => {
+            Type::Struct(..) | Type::Enum(..) | Type::Slice(_) => {
                 Some(self.lower_method_call_with(arg, "display", &[], call, false, Some(Type::String)))
             }
             Type::Tuple(items) if !items.is_empty() => Some(self.lower_native_display(arg)),
@@ -3765,6 +3765,10 @@ impl<'a> Lowerer<'a> {
     /// that lowering `expr` later finds the element as it is by then.
     /// `effects` says whether anything that runs in between may write.
     fn evaluate_place_operands(&mut self, expr: &Expr, effects: bool) {
+        // The left side of `place op= value` is the place, already evaluated.
+        if self.evaluated_places.contains_key(&std::ptr::from_ref(expr)) {
+            return;
+        }
         match expr {
             Expr::Ident(..) => {}
             Expr::Field { base, .. } => self.evaluate_place_operands(base, effects),

@@ -7,11 +7,11 @@ use paco_span::Span;
 
 use crate::{
     ast::{
-        AssocTypeDecl, Attribute, AttributeArg, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, EnumVariant, Expr,
-        ExternBlock, FOR_ITER_METHOD, FieldDecl, FnDecl, FnSignature, GenericParam, GenericParamKind, Item, LetStmt,
-        Literal, MatchArm, MethodsBlock, Module, OFFSET_OF, Param, Pat, QuoteBody, RANGE_INCLUSIVE_TYPE, RANGE_TYPE,
-        SPLICED_LIST, SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl,
-        UsePathKind, VariantFields,
+        ArgName, AssocTypeDecl, Attribute, AttributeArg, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl,
+        EnumVariant, Expr, ExternBlock, FOR_ITER_METHOD, FieldDecl, FnDecl, FnSignature, GenericParam,
+        GenericParamKind, Item, LetStmt, Literal, MatchArm, MethodsBlock, Module, OFFSET_OF, Param, Pat, QuoteBody,
+        RANGE_INCLUSIVE_TYPE, RANGE_TYPE, SPLICED_LIST, SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl,
+        TraitDecl, Ty, UnaryOp, UseDecl, UsePathKind, VariantFields,
     },
     escape::literal_chars,
     lex::{Token, TokenKind},
@@ -1267,6 +1267,7 @@ impl Parser<'_, '_> {
         Ok(Expr::AssociatedCall {
             ty: Ty::Path(vec![ty.to_string()], span),
             function: "new".to_string(),
+            names: Vec::new(),
             args: vec![start, end],
             called: true,
             span,
@@ -1366,10 +1367,10 @@ impl Parser<'_, '_> {
     fn postfix(&mut self, mut expr: Expr) -> ParseResult<Expr> {
         loop {
             if self.matches(TokenKind::LeftParen) {
-                let args = self.argument_list()?;
+                let (args, names) = self.argument_list()?;
                 let right = self.consume(TokenKind::RightParen, "expected `)` after arguments")?;
                 let span = Span::new(expr_span(&expr).file_id(), expr_span(&expr).start(), right.span.end());
-                expr = Expr::Call { callee: Box::new(expr), type_args: Vec::new(), args, span };
+                expr = Expr::Call { callee: Box::new(expr), type_args: Vec::new(), args, names, span };
             } else if self.check(TokenKind::Dot) && self.peek_next().is_some_and(|t| t.kind == TokenKind::Hash) {
                 // `base.#(name_expr)` — an identifier-position splice
                 // (`phase-9-comptime` Decision 7), only meaningful inside
@@ -1394,17 +1395,18 @@ impl Parser<'_, '_> {
                     callee: Box::new(Expr::Ident("splice_field".to_string(), span)),
                     type_args: Vec::new(),
                     args: vec![expr, name_expr],
+                    names: Vec::new(),
                     span,
                 };
             } else if self.matches(TokenKind::Dot) {
                 let method_or_field = self.consume_name("expected field or method name")?;
                 let type_args = if self.starts_method_type_args() { self.generic_type_args()?.0 } else { Vec::new() };
                 if self.matches(TokenKind::LeftParen) {
-                    let args = self.argument_list()?;
+                    let (args, names) = self.argument_list()?;
                     let right = self.consume(TokenKind::RightParen, "expected `)` after arguments")?;
                     let span = Span::new(expr_span(&expr).file_id(), expr_span(&expr).start(), right.span.end());
                     let receiver = Box::new(expr);
-                    expr = Expr::MethodCall { receiver, method: method_or_field, type_args, args, span };
+                    expr = Expr::MethodCall { receiver, method: method_or_field, type_args, args, names, span };
                 } else {
                     let span =
                         Span::new(expr_span(&expr).file_id(), expr_span(&expr).start(), self.previous().span.end());
@@ -1428,14 +1430,26 @@ impl Parser<'_, '_> {
         Ok(expr)
     }
 
-    fn argument_list(&mut self) -> ParseResult<Vec<Expr>> {
+    /// `(args)` when a `(` comes next, and no arguments otherwise.
+    fn optional_arguments(&mut self) -> ParseResult<(Vec<Expr>, Vec<ArgName>)> {
+        if !self.matches(TokenKind::LeftParen) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let arguments = self.argument_list()?;
+        self.consume(TokenKind::RightParen, "expected `)` after arguments")?;
+        Ok(arguments)
+    }
+
+    fn argument_list(&mut self) -> ParseResult<(Vec<Expr>, Vec<ArgName>)> {
         let mut args = Vec::new();
+        let mut names = Vec::new();
         if self.check(TokenKind::RightParen) {
-            return Ok(args);
+            return Ok((args, names));
         }
         loop {
             if self.check(TokenKind::Identifier) && self.peek_next().is_some_and(|t| t.kind == TokenKind::Colon) {
-                self.advance();
+                let token = self.advance();
+                names.push(ArgName { index: args.len(), name: token.lexeme.clone(), span: token.span });
                 self.advance();
             }
             args.push(self.bracketed(Self::expr)?);
@@ -1443,7 +1457,7 @@ impl Parser<'_, '_> {
                 break;
             }
         }
-        Ok(args)
+        Ok((args, names))
     }
 
     fn primary(&mut self) -> ParseResult<Expr> {
@@ -1579,14 +1593,17 @@ impl Parser<'_, '_> {
             let name = Expr::Literal(Literal::String(function), self.previous().span);
             return self.spliced_variant_literal(ty, name);
         }
-        let mut args = Vec::new();
-        let mut end = self.previous().span.end();
         let called = self.check(TokenKind::LeftParen);
-        if self.matches(TokenKind::LeftParen) {
-            args = self.argument_list()?;
-            end = self.consume(TokenKind::RightParen, "expected `)` after arguments")?.span.end();
-        }
-        Ok(Expr::AssociatedCall { ty, function, args, called, span: Span::new(span.file_id(), span.start(), end) })
+        let (args, names) = self.optional_arguments()?;
+        let end = self.previous().span.end();
+        Ok(Expr::AssociatedCall {
+            ty,
+            function,
+            args,
+            names,
+            called,
+            span: Span::new(span.file_id(), span.start(), end),
+        })
     }
 
     /// `ty::#(name)` or `ty::#(name)(args)`, after the `#`: the name's
@@ -1598,9 +1615,12 @@ impl Parser<'_, '_> {
         }
         let mut end = expr_span(&name).end();
         let mut args = vec![name];
+        let mut names = Vec::new();
         let called = self.check(TokenKind::LeftParen);
         if self.matches(TokenKind::LeftParen) {
-            args.extend(self.argument_list()?);
+            let (rest, rest_names) = self.argument_list()?;
+            args.extend(rest);
+            names.extend(rest_names.into_iter().map(|name| ArgName { index: name.index + 1, ..name }));
             end = self.consume(TokenKind::RightParen, "expected `)` after arguments")?.span.end();
         }
         let start = ty_span(&ty);
@@ -1608,6 +1628,7 @@ impl Parser<'_, '_> {
             ty,
             function: SPLICED_NAME.to_string(),
             args,
+            names,
             called,
             span: Span::new(start.file_id(), start.start(), end),
         })
@@ -1681,25 +1702,22 @@ impl Parser<'_, '_> {
                 };
                 return self.struct_literal(qualified);
             }
-            let mut args = Vec::new();
-            let mut end = self.previous().span.end();
-            let called = self.matches(TokenKind::LeftParen);
-            if called {
-                args = self.argument_list()?;
-                end = self.consume(TokenKind::RightParen, "expected `)` after arguments")?.span.end();
-            }
+            let called = self.check(TokenKind::LeftParen);
+            let (args, names) = self.optional_arguments()?;
+            let end = self.previous().span.end();
             let start = ty_span(&ty).start();
             return Ok(Expr::AssociatedCall {
                 ty,
                 function,
                 args,
+                names,
                 called,
                 span: Span::new(token.span.file_id(), start, end),
             });
         }
         if let Ty::Generic { path, args: type_args, span: generic_span } = ty {
             if path.len() == 1 && self.matches(TokenKind::LeftParen) {
-                let mut args = self.argument_list()?;
+                let (mut args, names) = self.argument_list()?;
                 // The argument of `offset_of<T>(field)` names a field, not a
                 // variable: it becomes a string, which no later pass resolves.
                 if path[0] == OFFSET_OF
@@ -1712,6 +1730,7 @@ impl Parser<'_, '_> {
                     callee: Box::new(Expr::Ident(path[0].clone(), token.span)),
                     type_args,
                     args,
+                    names,
                     span: Span::new(token.span.file_id(), generic_span.start(), right.span.end()),
                 });
             }
@@ -2655,6 +2674,7 @@ fn for_iter_expr(start: Span, pattern: Pat, iterable: Expr, body: Block) -> Expr
         receiver: Box::new(Expr::Ident(cursor_name.clone(), name_span)),
         method: "next".to_string(),
         type_args: Vec::new(),
+        names: Vec::new(),
         args: Vec::new(),
         span: full_span,
     };
@@ -2692,6 +2712,7 @@ fn for_iter_expr(start: Span, pattern: Pat, iterable: Expr, body: Block) -> Expr
                     receiver: Box::new(iterable),
                     method: FOR_ITER_METHOD.to_string(),
                     type_args: Vec::new(),
+                    names: Vec::new(),
                     args: Vec::new(),
                     span: full_span,
                 }),

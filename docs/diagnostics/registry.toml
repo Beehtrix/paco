@@ -1618,6 +1618,18 @@ introduced_in = "1.0.0"
 status = "active"
 lint = false
 
+[E0384]
+message_template = "this argument is for the parameter `{expected}`, not `{name}`"
+severity = "error"
+explanation = """
+Arguments go to parameters by position, and a name in front of one, `f(capacity: 8)`, states which parameter it is for. It must be the name of the parameter in that position: `sub(b: 1, a: 5)` does not reorder the arguments. Built-in functions other than `channel`, enum variants and function values have no parameter names."""
+cause = "A named argument has a name that is not the one of the parameter in its position."
+fix = "Put the arguments in the order of the parameters, correct the name, or remove it."
+spec_ref = "docs/design/spec.md#2-basic-syntax"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0401]
 message_template = "non-exhaustive match: missing `{witness}`"
 severity = "error"

@@ -365,6 +365,18 @@ prints it.
   A `&mut` variable that a closure captures can also be used outside the closure,
   before or after it: those changes were lost too
   ([#504](https://github.com/pacolang/paco/issues/504)).
+- `*counts.get_or_insert(word, 0) += 1` is accepted: the move of `word` was counted
+  twice. `*f(x) += value` calls `f` once when the operator is a type's own `add`;
+  it called it twice. In `*f(&mut v) = value`, `value` can't change `v`, which is
+  `PACO-E0604`: the assignment could write to freed memory
+  ([#505](https://github.com/pacolang/paco/issues/505)).
+- A named argument with a name other than its parameter's is `PACO-E0384`. The name
+  was ignored, so `sub(b: 1, a: 5)` was `sub(1, 5)`
+  ([#506](https://github.com/pacolang/paco/issues/506)).
+- A slice satisfies `Display` when its elements do, and shows itself as a `Vec` does.
+  Printing one crashed the compiler, as did printing a function, `()` or a raw
+  pointer, which are `PACO-E0340`
+  ([#507](https://github.com/pacolang/paco/issues/507)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

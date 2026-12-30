@@ -2314,21 +2314,40 @@ fn check_assign(
         let attach_to_root = !matches!(target, Expr::Field { .. });
         store_borrows(target, &origins, attach_to_root, span, program, state, reporter);
     }
+    // The call that gives the place runs before `value`, and its borrow lasts until the store.
+    let held = place_source(target).map_or_else(Vec::new, |source| temporary_borrows_for_expr(source, program, state));
+    let held_from = state.temporary_borrows.len();
+    let native = |op: paco_syntax::ast::BinaryOp, left: &Expr| {
+        operator_method(op).is_none_or(|method| method_signature(left, method, program, state).is_none())
+    };
     match value {
+        // A place that a call gives, `*map.get_or_insert(key, 0) op= value`, is evaluated once, before `value`.
+        Expr::Binary { op, left, right, .. } if compound && root_place_name(target).is_none() => {
+            let native = native(*op, left);
+            check_assignment_while_borrowed(target, span, state, reporter);
+            check_expr(target, program, state, reporter);
+            push_temporary_borrows_except(state, &held, &[]);
+            if native {
+                check_expr(right, program, state, reporter);
+            } else {
+                consume_expr(right, program, state, reporter);
+            }
+            state.temporary_borrows.truncate(held_from);
+            return;
+        }
         // `place op= value` reads the place only after `value` has run.
-        Expr::Binary { op, left, right, .. }
-            if compound
-                && operator_method(*op)
-                    .is_none_or(|method| method_signature(left, method, program, state).is_none()) =>
-        {
+        Expr::Binary { op, left, right, .. } if compound && native(*op, left) => {
             check_expr(right, program, state, reporter);
-            match root_place_name(left) {
-                // The assignment itself reports a conflict with a borrow.
-                Some(root) => check_ident_use(root, state, reporter),
-                None => check_expr(left, program, state, reporter),
+            // The assignment itself reports a conflict with a borrow.
+            if let Some(root) = root_place_name(left) {
+                check_ident_use(root, state, reporter);
             }
         }
-        _ => consume_expr(value, program, state, reporter),
+        _ => {
+            push_temporary_borrows_except(state, &held, &[]);
+            consume_expr(value, program, state, reporter);
+            state.temporary_borrows.truncate(held_from);
+        }
     }
     match target {
         Expr::Ident(_, span) => {
@@ -4589,6 +4608,16 @@ fn root_place_name(expr: &Expr) -> Option<&Expr> {
     match expr {
         Expr::Ident(..) => Some(expr),
         Expr::Field { base, .. } => root_place_name(base),
+        _ => None,
+    }
+}
+
+/// The call that `expr`, a place such as `*f(x)` or `f(x).field[i]`, starts from.
+fn place_source(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Field { base, .. } | Expr::Index { base, .. } => place_source(base),
+        Expr::Unary { op: paco_syntax::ast::UnaryOp::Deref, expr, .. } => place_source(expr),
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::AssociatedCall { .. } => Some(expr),
         _ => None,
     }
 }
