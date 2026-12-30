@@ -1,5 +1,6 @@
 //! AST → MIR lowering.
 
+mod arrays;
 mod callee;
 mod cell;
 mod closure;
@@ -29,7 +30,6 @@ use crate::body::{
 };
 use crate::comptime::{ComptimeKey, ComptimeValue, splice_sites};
 use crate::impls::{ImplTable, block_owner};
-use crate::layout::scalar_layout;
 use crate::type_layout::TypeLayouts;
 use closure::Captured;
 
@@ -53,6 +53,8 @@ fn has_effects(expr: &Expr) -> bool {
         Expr::Index { base, index, .. } => has_effects(base) || index.iter().any(has_effects),
         Expr::Borrow { expr, .. } | Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => has_effects(expr),
         Expr::Binary { left, right, .. } => has_effects(left) || has_effects(right),
+        Expr::Array(items, _) => items.iter().any(has_effects),
+        Expr::ArrayRepeat { value, .. } => has_effects(value),
         _ => true,
     }
 }
@@ -103,6 +105,8 @@ pub struct TypeRegistry<'a> {
     global_symbols: HashMap<String, String>,
     /// The generic parameters of the `methods<T> []T` block.
     slice_generics: &'a [GenericParam],
+    /// Those of the `methods<T, const N: i64> [T; N]` block.
+    array_generics: &'a [GenericParam],
     /// The program's qualified blocks; `None` outside the driver, where the
     /// module being lowered is the whole program.
     impls: Option<std::rc::Rc<ImplTable<'a>>>,
@@ -132,6 +136,7 @@ impl<'a> TypeRegistry<'a> {
             imported_symbols: HashMap::new(),
             global_symbols: HashMap::new(),
             slice_generics: &[],
+            array_generics: &[],
             impls: None,
             copy_types: std::collections::HashSet::new(),
         };
@@ -228,8 +233,10 @@ impl<'a> TypeRegistry<'a> {
                 }
             }
             if let Item::Methods(block) = item {
-                if matches!(block.target, Ty::Slice(..)) {
-                    self.slice_generics = &block.generics;
+                match block.target {
+                    Ty::Slice(..) => self.slice_generics = &block.generics,
+                    Ty::Array(..) => self.array_generics = &block.generics,
+                    _ => {}
                 }
                 for method in &block.methods {
                     self.extensions.insert((key(&owner), method.name.clone()), method);
@@ -246,7 +253,9 @@ impl<'a> TypeRegistry<'a> {
         if matches!(ty, Type::Borrow { .. }) {
             return true;
         }
-        paco_types::is_copy(ty, &self.copy_types)
+        // An array is read where it is, like a struct: `Copy` here means that a
+        // method taking `&self` receives the value itself.
+        !matches!(ty, Type::Array(_)) && paco_types::is_copy(ty, &self.copy_types)
     }
 
     pub fn with_own_qualifier(mut self, qualifier: &str) -> Self {
@@ -301,12 +310,16 @@ impl<'a> TypeRegistry<'a> {
                 Item::Fn(decl) if decl.is_pub => {
                     self.functions.entry(key(&decl.name)).or_insert(decl);
                 }
-                Item::Methods(block) if matches!(block.target, Ty::Slice(..)) => {
-                    self.slice_generics = &block.generics;
+                Item::Methods(block) if matches!(block.target, Ty::Slice(..) | Ty::Array(..)) => {
+                    let owner = if matches!(block.target, Ty::Slice(..)) {
+                        self.slice_generics = &block.generics;
+                        paco_types::SLICE_TYPE_NAME
+                    } else {
+                        self.array_generics = &block.generics;
+                        paco_types::ARRAY_TYPE_NAME
+                    };
                     for method in &block.methods {
-                        self.extensions
-                            .entry((paco_types::SLICE_TYPE_NAME.to_string(), method.name.clone()))
-                            .or_insert(method);
+                        self.extensions.entry((owner.to_string(), method.name.clone())).or_insert(method);
                     }
                 }
                 Item::Methods(block) => {
@@ -335,6 +348,9 @@ impl<'a> TypeRegistry<'a> {
         if type_name == paco_types::SLICE_TYPE_NAME {
             return self.slice_generics;
         }
+        if type_name == paco_types::ARRAY_TYPE_NAME {
+            return self.array_generics;
+        }
         &[]
     }
 
@@ -354,21 +370,10 @@ impl<'a> TypeRegistry<'a> {
             Ty::Path(path, _) if path.len() == 1 && generics.iter().any(|g| g == &path[0]) => {
                 Type::Generic(path[0].clone())
             }
+            Ty::Path(path, _) if path.len() == 1 && primitive_named(&path[0]).is_some() => {
+                primitive_named(&path[0]).unwrap_or(Type::Unknown)
+            }
             Ty::Path(path, _) if path.len() == 1 => match path[0].as_str() {
-                "i8" => Type::Int(IntWidth::I8),
-                "i16" => Type::Int(IntWidth::I16),
-                "i32" => Type::Int(IntWidth::I32),
-                "i64" => Type::Int(IntWidth::I64),
-                "u8" | "byte" => Type::Int(IntWidth::U8),
-                "u16" => Type::Int(IntWidth::U16),
-                "u32" => Type::Int(IntWidth::U32),
-                "u64" => Type::Int(IntWidth::U64),
-                "char" => Type::Char,
-                name if paco_types::FloatWidth::from_name(name).is_some() => {
-                    Type::Float(paco_types::FloatWidth::from_name(name).expect("checked"))
-                }
-                "bool" => Type::Bool,
-                "string" => Type::String,
                 // Prelude structs (RFC 0013, the prelude) with no source `Item::Struct`
                 // declaration (`paco-types::register_prelude` registers
                 // these for type-checking; this registry only walks the
@@ -408,6 +413,10 @@ impl<'a> TypeRegistry<'a> {
                 }
             }
             Ty::Slice(inner, _) => Type::Slice(Box::new(self.resolve_ty_identity_with_generics(inner, generics))),
+            Ty::Array(args, _) => Type::array(
+                self.resolve_ty_identity_with_generics(&args[0], generics),
+                paco_types::written_len(&args[1], generics),
+            ),
             Ty::Borrow { ty, .. } if matches!(ty.as_ref(), Ty::Dyn { .. }) => paco_types::dyn_pair(),
             Ty::Borrow { mutable, ty, .. } => {
                 Type::Borrow { mutable: *mutable, ty: Box::new(self.resolve_ty_identity_with_generics(ty, generics)) }
@@ -761,6 +770,7 @@ fn mangle_type(ty: &Type) -> String {
             }
         }
         Type::Slice(elem) => format!("slice_{}", mangle_type(elem)),
+        Type::Array(args) => format!("array_{}_{}", mangle_type(&args[0]), mangle_type(&args[1])),
         Type::Tuple(items) => format!("tuple_{}", items.iter().map(mangle_type).collect::<Vec<_>>().join("_")),
         Type::Borrow { mutable, ty } => format!("{}_{}", if *mutable { "refmut" } else { "ref" }, mangle_type(ty)),
         Type::RawPointer { mutable, ty } => format!("{}_{}", if *mutable { "ptrmut" } else { "ptr" }, mangle_type(ty)),
@@ -2201,6 +2211,13 @@ impl<'a> Lowerer<'a> {
     fn lower_builtin(&mut self, name: &str, args: &[Expr], call: &Expr) -> Option<Operand> {
         match (name, args) {
             ("ptr_null" | "ptr_null_mut", []) => Some(Operand::Constant(Constant::Int(0, IntWidth::I64))),
+            ("array_of_zeros", []) => {
+                let ty = self.type_of(call);
+                let array = self.declare_local(None, ty.clone(), false);
+                let zeros = Rvalue::Aggregate { ty, variant: None, fields: Vec::new() };
+                self.push(Statement::Assign(Place::Local(array), zeros));
+                Some(Operand::Move(Place::Local(array)))
+            }
             ("hash_of", [arg]) => Some(self.lower_hash_of(arg)),
             ("slice_sort_native", [xs, len]) => Some(self.lower_slice_sort_native(xs, len)),
             _ => self.layout_query(call).map(Operand::Constant),
@@ -2436,7 +2453,7 @@ impl<'a> Lowerer<'a> {
     /// operands are two separate call arguments, never wrapped in one).
     fn lower_eq_condition(&mut self, ne: bool, left: &Expr, right: &Expr, call_expr: &Expr) -> Operand {
         let op = if ne { BinaryOp::Ne } else { BinaryOp::Eq };
-        if matches!(strip_borrow(&self.type_of(left)), Type::Struct(..) | Type::Enum(..)) {
+        if has_operator_methods(strip_borrow(&self.type_of(left))) {
             return self.lower_eq_method(ne, left, right, call_expr);
         }
         if matches!(strip_borrow(&self.type_of(left)), Type::Tuple(_)) {
@@ -2700,7 +2717,7 @@ impl<'a> Lowerer<'a> {
     /// its `display` returns. `None` for a primitive.
     fn lower_displayed(&mut self, arg: &Expr, call: &Expr) -> Option<Operand> {
         match strip_borrow(&self.type_of(arg)) {
-            Type::Struct(..) | Type::Enum(..) => {
+            Type::Struct(..) | Type::Enum(..) | Type::Array(..) => {
                 Some(self.lower_method_call_with(arg, "display", &[], call, false, Some(Type::String)))
             }
             Type::Tuple(items) if !items.is_empty() => Some(self.lower_native_display(arg)),
@@ -4098,6 +4115,12 @@ impl<'a> Lowerer<'a> {
                 let fields = self.lower_operand_values(items);
                 Rvalue::Aggregate { ty, variant: None, fields }
             }
+            Expr::Array(items, _) => {
+                let ty = self.type_of(expr);
+                let fields = self.lower_operand_values(items);
+                Rvalue::Aggregate { ty, variant: None, fields }
+            }
+            Expr::ArrayRepeat { value, .. } => self.lower_repeat(value, self.type_of(expr)),
             Expr::Literal(_, _)
             | Expr::Ident(_, _)
             | Expr::Call { .. }
@@ -4134,7 +4157,7 @@ impl<'a> Lowerer<'a> {
             return Rvalue::Use(self.lower_short_circuit(*op == BinaryOp::And, left, right));
         }
         if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
-            && matches!(strip_borrow(&self.type_of(left)), Type::Struct(..) | Type::Enum(..))
+            && has_operator_methods(strip_borrow(&self.type_of(left)))
         {
             let by_ref = self.method_takes_ref_operand(left, "cmp", right, expr);
             let order = self.lower_method_call_with(
@@ -4153,9 +4176,7 @@ impl<'a> Lowerer<'a> {
             let order = self.lower_native_cmp(left, right);
             return Rvalue::BinaryOp(lower_binary_op(*op), order, Operand::Constant(Constant::Int(0, IntWidth::I64)));
         }
-        if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-            && matches!(strip_borrow(&self.type_of(left)), Type::Struct(..) | Type::Enum(..))
-        {
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && has_operator_methods(strip_borrow(&self.type_of(left))) {
             return Rvalue::Use(self.lower_eq_method(*op == BinaryOp::Ne, left, right, expr));
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && matches!(strip_borrow(&self.type_of(left)), Type::Tuple(_)) {
@@ -4393,10 +4414,7 @@ impl<'a> Lowerer<'a> {
     /// `Place::Deref` a source-level `*p`/`*p = v` already lowers to,
     /// which already copies any sized `pointee` (aggregates included) —
     /// each backend resolves the concrete size from its own
-    /// `TypeLayouts` at codegen time. `offset`/`add` are scoped to a
-    /// scalar pointee: extending them to a struct/enum/tuple pointee is a
-    /// separate, not-yet-done change to this method, not something
-    /// `self.layouts` being available here already covers.
+    /// `TypeLayouts` at codegen time.
     fn lower_pointer_method(
         &mut self,
         receiver: &Expr,
@@ -4409,11 +4427,7 @@ impl<'a> Lowerer<'a> {
             "offset" | "add" => {
                 let pointer = self.lower_operand(receiver);
                 let index = self.lower_operand(&args[0]);
-                let elem_size = scalar_layout(pointee)
-                    .unwrap_or_else(|| {
-                        panic!("`{method}` on a pointer to `{pointee:?}` needs a full type layout, not available here")
-                    })
-                    .size;
+                let elem_size = self.layouts.size_of(pointee);
                 let address = self.declare_local(None, Type::Int(IntWidth::I64), false);
                 self.push(Statement::Assign(
                     Place::Local(address),
@@ -4588,11 +4602,10 @@ impl<'a> Lowerer<'a> {
             let result_ty = self.type_of(call_expr);
             return self.lower_overflow_method(receiver, family, operation, arg, width, result_ty);
         }
-        if method == "len" && slice_elem_ty(&receiver_ty).is_some() {
-            let place = self.lower_place(receiver);
-            let len = self.declare_local(None, Type::Int(IntWidth::I64), false);
-            self.push(Statement::Assign(Place::Local(len), Rvalue::SliceLen(place)));
-            return Operand::Copy(Place::Local(len));
+        if method == "len"
+            && let Some(len) = self.lower_len(receiver, &receiver_ty)
+        {
+            return len;
         }
         if let Type::RawPointer { ty: pointee, .. } = strip_borrow(&receiver_ty) {
             let pointee = pointee.as_ref().clone();
@@ -4767,6 +4780,7 @@ fn type_name_of(ty: &Type) -> Option<String> {
     match ty {
         Type::Struct(name, _) | Type::Enum(name, _) => Some(name.clone()),
         Type::Slice(_) => Some(paco_types::SLICE_TYPE_NAME.to_string()),
+        Type::Array(_) => Some(paco_types::ARRAY_TYPE_NAME.to_string()),
         Type::Borrow { ty, .. } => type_name_of(ty),
         _ => None,
     }
@@ -4786,18 +4800,24 @@ pub fn is_primitive_type_name(name: &str) -> bool {
 /// layer first, matching `type_name_of`'s own receiver-type handling.
 fn nominal_type_args(ty: &Type) -> &[Type] {
     match ty {
-        Type::Struct(_, args) | Type::Enum(_, args) => args,
+        Type::Struct(_, args) | Type::Enum(_, args) | Type::Array(args) => args,
         Type::Slice(elem) => std::slice::from_ref(elem.as_ref()),
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } => nominal_type_args(ty),
         _ => &[],
     }
 }
 
-/// `[]T`/`&[]T`/`&mut []T` all index the same way — the built-in case,
+/// Whether the operators of `ty` are its own `eq` and `cmp`.
+fn has_operator_methods(ty: &Type) -> bool {
+    matches!(ty, Type::Struct(..) | Type::Enum(..) | Type::Array(..))
+}
+
+/// `[]T`/`&[]T`/`&mut []T`, and `[T; N]`, all index the same way — the built-in case,
 /// distinct from a structurally-dispatched user `index` method.
 fn slice_elem_ty(ty: &Type) -> Option<Type> {
     match ty {
         Type::Slice(elem) => Some(elem.as_ref().clone()),
+        Type::Array(args) => Some(args[0].clone()),
         Type::Borrow { ty, .. } => slice_elem_ty(ty),
         _ => None,
     }
@@ -5197,6 +5217,7 @@ fn unresolved_generic<'t>(ty: &'t Type, registry: &TypeRegistry<'_>) -> Option<&
             })
         }
         Type::Tuple(items) => items.iter().find_map(|item| unresolved_generic(item, registry)),
+        Type::Array(args) => unresolved_generic(&args[0], registry),
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => unresolved_generic(ty, registry),
         Type::Fn(params, ret, ..) => {
             params.iter().chain([ret.as_ref()]).find_map(|item| unresolved_generic(item, registry))
@@ -5336,6 +5357,24 @@ fn dimension_identity(arg: &Ty, generics: &[String]) -> Type {
         Ty::Expand(name, _) if generics.contains(name) => Type::Generic(name.clone()),
         _ => Type::Dim(paco_types::Dim::Dyn),
     }
+}
+
+/// The primitive type that a program writes as `name`.
+fn primitive_named(name: &str) -> Option<Type> {
+    Some(match name {
+        "i8" => Type::Int(IntWidth::I8),
+        "i16" => Type::Int(IntWidth::I16),
+        "i32" => Type::Int(IntWidth::I32),
+        "i64" => Type::Int(IntWidth::I64),
+        "u8" | "byte" => Type::Int(IntWidth::U8),
+        "u16" => Type::Int(IntWidth::U16),
+        "u32" => Type::Int(IntWidth::U32),
+        "u64" => Type::Int(IntWidth::U64),
+        "char" => Type::Char,
+        "bool" => Type::Bool,
+        "string" => Type::String,
+        name => Type::Float(paco_types::FloatWidth::from_name(name)?),
+    })
 }
 
 #[cfg(test)]

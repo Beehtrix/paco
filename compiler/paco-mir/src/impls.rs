@@ -81,6 +81,7 @@ fn rename(ty: &Type, name: &dyn Fn(&str) -> String) -> Type {
         Type::Struct(own, args) => Type::Struct(name(own), all(args)),
         Type::Enum(own, args) => Type::Enum(name(own), all(args)),
         Type::Tuple(items) => Type::Tuple(all(items)),
+        Type::Array(args) => Type::Array(all(args)),
         Type::Slice(ty) => Type::Slice(Box::new(rename(ty, name))),
         Type::Borrow { mutable, ty } => Type::Borrow { mutable: *mutable, ty: Box::new(rename(ty, name)) },
         Type::RawPointer { mutable, ty } => Type::RawPointer { mutable: *mutable, ty: Box::new(rename(ty, name)) },
@@ -99,6 +100,7 @@ pub fn block_owner(target: &Ty) -> Option<String> {
             Some(path.join("::"))
         }
         Ty::Slice(..) => Some(paco_types::SLICE_TYPE_NAME.to_string()),
+        Ty::Array(..) => Some(paco_types::ARRAY_TYPE_NAME.to_string()),
         _ => None,
     }
 }
@@ -342,7 +344,7 @@ impl<'a> ImplTable<'a> {
 fn projections_in(ty: &Type, out: &mut Vec<String>) {
     match ty {
         Type::Generic(name) if name.contains("::") => out.push(name.clone()),
-        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) => {
+        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Array(args) => {
             args.iter().for_each(|arg| projections_in(arg, out));
         }
         Type::Slice(ty) | Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } => projections_in(ty, out),

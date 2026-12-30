@@ -6,5 +6,6 @@ pub mod doc_comments;
 mod escape;
 pub mod fmt;
 pub mod iteration;
+pub mod lengths;
 pub mod lex;
 pub mod parse;

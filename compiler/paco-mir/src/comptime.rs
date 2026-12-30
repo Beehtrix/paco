@@ -50,7 +50,9 @@ impl<'a> Sites<'a> {
     fn ty(&mut self, ty: &'a Ty) {
         match ty {
             Ty::Splice(inner, span) => self.found.push((*span, inner)),
-            Ty::Generic { args, .. } | Ty::Tuple(args, _) => args.iter().for_each(|arg| self.ty(arg)),
+            Ty::Generic { args, .. } | Ty::Tuple(args, _) | Ty::Array(args, _) => {
+                args.iter().for_each(|arg| self.ty(arg))
+            }
             Ty::AssocBinding(_, inner, _)
             | Ty::Slice(inner, _)
             | Ty::Borrow { ty: inner, .. }
@@ -228,7 +230,8 @@ fn children(expr: &Expr) -> (Vec<&Expr>, Vec<&Block>) {
             blocks.extend(default.as_ref());
         }
         Expr::StructLiteral { fields, .. } => exprs.extend(fields.iter().map(|(_, value)| value)),
-        Expr::Tuple(items, _) => exprs.extend(items),
+        Expr::Tuple(items, _) | Expr::Array(items, _) => exprs.extend(items),
+        Expr::ArrayRepeat { value, .. } => exprs.push(value),
     }
     (exprs, blocks)
 }

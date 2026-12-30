@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use paco_types::Type;
 
+use crate::arrays;
 use crate::{Body, LocalDecl, Operand, Place, Rvalue, Statement, TypeLayouts, mangled_name, scalar_layout};
 
 pub const CELL_COUNT_OFFSET: i32 = 0;
@@ -110,6 +111,7 @@ pub fn element_size(elem: &Type, layouts: &TypeLayouts<'_>) -> u64 {
         Type::Struct(..) => 8,
         Type::Enum(name, args) => layouts.enum_layout(name, args).size,
         Type::Tuple(items) => layouts.tuple_layout(items).size,
+        Type::Array(_) => layouts.size_of(elem),
         _ => scalar_layout(elem).map_or(8, |layout| layout.size),
     }
 }
@@ -173,7 +175,8 @@ impl<V> Analysis<'_, '_, V> {
             _ if CellGuard::of(ty).is_some() || boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
-            Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) => {
+            Type::Array(_) if arrays::elements(ty) == 0 => false,
+            Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) | Type::Array(_) => {
                 self.user_drops.contains_key(&self.layouts.canonical(ty))
                     || children(ty, self.layouts).iter().any(|child| self.needs_drop(child))
             }
@@ -188,7 +191,9 @@ impl<V> Analysis<'_, '_, V> {
 pub fn unresolved(ty: &Type) -> bool {
     match ty {
         Type::Generic(_) | Type::Unknown | Type::Error => true,
-        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) => args.iter().any(unresolved),
+        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Array(args) => {
+            args.iter().any(unresolved)
+        }
         Type::Slice(inner) | Type::Borrow { ty: inner, .. } | Type::RawPointer { ty: inner, .. } => unresolved(inner),
         _ => false,
     }
@@ -208,6 +213,7 @@ pub fn children(ty: &Type, layouts: &TypeLayouts<'_>) -> Vec<Type> {
             .flat_map(|(_, fields)| fields.into_iter().map(|(ty, _)| ty))
             .collect(),
         Type::Tuple(items) => items.clone(),
+        Type::Array(args) => vec![args[0].clone()],
         _ => Vec::new(),
     }
 }

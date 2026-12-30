@@ -10,6 +10,11 @@ prints it.
 
 ### Added
 
+- `[T; N]` is an array of `N` elements stored inline, with no heap allocation:
+  `[1, 2, 3]`, `[0.0; 16]`, `[[f32; 4]; 4]`, and `[T; N]` over a const generic `N`.
+  `&a` is accepted where a `&[]T` is expected, `for` iterates it, a constant index
+  outside it is a compile error, and in a `#[repr(C)]` struct it is a C array
+  ([#278](https://github.com/pacolang/paco/issues/278)).
 - `size_of<T>()`, `align_of<T>()` and `offset_of<T>(field)` are prelude functions
   known at compile time. `#[repr(align(N))]` raises the alignment of a struct or
   enum, on the stack and in `Box`, `Vec`, `Rc` and the like, and

@@ -1809,6 +1809,7 @@ fn ty_reaches(ty: &Ty, program: &Program, holds: &dyn Fn(&Ty) -> bool) -> bool {
             match ty {
                 Ty::Tuple(items, _) => items.iter().any(|item| self.ty(item, own_params)),
                 Ty::Slice(item, _) => self.ty(item, own_params),
+                Ty::Array(args, _) => self.ty(&args[0], own_params),
                 Ty::Generic { path, args, .. } => args.iter().any(|arg| self.ty(arg, own_params)) || self.named(path),
                 Ty::Path(path, _) => !(path.len() == 1 && own_params.contains(&path[0])) && self.named(path),
                 _ => false,
@@ -2030,11 +2031,12 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
                 consume_expr(value, program, state, reporter);
             }
         }
-        Expr::Tuple(items, _) => {
+        Expr::Tuple(items, _) | Expr::Array(items, _) => {
             for item in items {
                 consume_expr(item, program, state, reporter);
             }
         }
+        Expr::ArrayRepeat { value, .. } => consume_expr(value, program, state, reporter),
     }
 }
 
@@ -2809,7 +2811,9 @@ fn expr_span(expr: &Expr) -> Span {
         | Expr::Quote(_, span)
         | Expr::Splice(_, span)
         | Expr::Yield(_, span)
-        | Expr::Tuple(_, span) => *span,
+        | Expr::Tuple(_, span)
+        | Expr::Array(_, span)
+        | Expr::ArrayRepeat { span, .. } => *span,
         Expr::Block(block) => block.span,
         Expr::Unsafe(_, span) => *span,
         Expr::If { span, .. }
@@ -3707,7 +3711,10 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
                     .map(|origin| prefix_origin_field_path(origin, std::slice::from_ref(field)))
             })
             .collect(),
-        Expr::Tuple(items, _) => items.iter().flat_map(|item| borrow_origins_from_expr(item, program, state)).collect(),
+        Expr::Tuple(items, _) | Expr::Array(items, _) => {
+            items.iter().flat_map(|item| borrow_origins_from_expr(item, program, state)).collect()
+        }
+        Expr::ArrayRepeat { value, .. } => borrow_origins_from_expr(value, program, state),
         Expr::Closure { body, is_move, .. } => closure_origins(expr, *is_move, body, program, state),
         Expr::If { then_branch, else_branch, .. } => {
             let mut origins = borrow_origins_from_block(then_branch, program, state);
@@ -4346,7 +4353,7 @@ fn type_holds_borrow(ty: &paco_types::Type, program: &Program) -> bool {
     use paco_types::Type;
     match ty {
         Type::Borrow { .. } => true,
-        Type::Tuple(items) => items.iter().any(|item| type_holds_borrow(item, program)),
+        Type::Tuple(items) | Type::Array(items) => items.iter().any(|item| type_holds_borrow(item, program)),
         Type::Slice(item) => type_holds_borrow(item, program),
         Type::Struct(name, args) | Type::Enum(name, args) => {
             args.iter().any(|arg| type_holds_borrow(arg, program))
@@ -4361,6 +4368,7 @@ fn ty_holds_borrow(ty: &Ty, program: &Program, seen: &mut HashSet<String>) -> bo
         Ty::Borrow { .. } => true,
         Ty::Tuple(items, _) => items.iter().any(|item| ty_holds_borrow(item, program, seen)),
         Ty::Slice(item, _) => ty_holds_borrow(item, program, seen),
+        Ty::Array(args, _) => ty_holds_borrow(&args[0], program, seen),
         Ty::Path(path, _) => named_type_holds_borrow(&path.join("::"), program, seen),
         Ty::Generic { path, args, .. } => {
             args.iter().any(|arg| ty_holds_borrow(arg, program, seen))
@@ -4444,7 +4452,7 @@ fn collect_expr_uses(expr: &Expr, locals: &Locals, uses: &mut HashMap<LocalId, S
                 collect_expr_uses(value, locals, uses);
             }
         }
-        Expr::Tuple(items, _) => {
+        Expr::Tuple(items, _) | Expr::Array(items, _) => {
             for item in items {
                 collect_expr_uses(item, locals, uses);
             }
@@ -4461,6 +4469,7 @@ fn collect_expr_uses(expr: &Expr, locals: &Locals, uses: &mut HashMap<LocalId, S
         | Expr::Comptime { expr, .. }
         | Expr::Yield(expr, _)
         | Expr::Borrow { expr, .. }
+        | Expr::ArrayRepeat { value: expr, .. }
         | Expr::Try { expr, .. }
         | Expr::Cast { expr, .. } => collect_expr_uses(expr, locals, uses),
         Expr::Assign { target, value, .. } => {
@@ -4942,7 +4951,7 @@ fn collect_substitutions(param: &Ty, arg: &Option<Ty>, generics: &[String], subs
                 collect_substitutions(param_arg, &Some(arg_arg.clone()), generics, substitutions);
             }
         }
-        (Ty::Tuple(param_items, _), Ty::Tuple(arg_items, _)) => {
+        (Ty::Tuple(param_items, _), Ty::Tuple(arg_items, _)) | (Ty::Array(param_items, _), Ty::Array(arg_items, _)) => {
             for (param_item, arg_item) in param_items.iter().zip(arg_items) {
                 collect_substitutions(param_item, &Some(arg_item.clone()), generics, substitutions);
             }
@@ -4961,6 +4970,9 @@ fn substitute_ty(ty: Ty, substitutions: &HashMap<String, Ty>) -> Ty {
             Ty::Tuple(items.into_iter().map(|item| substitute_ty(item, substitutions)).collect(), span)
         }
         Ty::Slice(item, span) => Ty::Slice(Box::new(substitute_ty(*item, substitutions)), span),
+        Ty::Array(args, span) => {
+            Ty::Array(args.into_iter().map(|arg| substitute_ty(arg, substitutions)).collect(), span)
+        }
         Ty::Borrow { mutable, lifetime, ty, span } => {
             Ty::Borrow { mutable, lifetime, ty: Box::new(substitute_ty(*ty, substitutions)), span }
         }
@@ -4991,6 +5003,7 @@ fn same_ty_shape(left: &Ty, right: &Ty) -> bool {
             left.len() == right.len() && left.iter().zip(right).all(|(left, right)| same_ty_shape(left, right))
         }
         (Ty::Slice(left, _), Ty::Slice(right, _)) => same_ty_shape(left, right),
+        (Ty::Array(left, _), Ty::Array(right, _)) => same_ty_shape(&left[0], &right[0]),
         (Ty::Borrow { mutable: left_mutable, ty: left, .. }, Ty::Borrow { mutable: right_mutable, ty: right, .. }) => {
             left_mutable == right_mutable && same_ty_shape(left, right)
         }
@@ -5101,6 +5114,7 @@ fn type_name(ty: &Ty) -> Option<String> {
     match ty {
         Ty::Path(path, _) | Ty::Generic { path, .. } => Some(path.join("::")),
         Ty::Slice(..) => Some(paco_types::SLICE_TYPE_NAME.to_string()),
+        Ty::Array(..) => Some(paco_types::ARRAY_TYPE_NAME.to_string()),
         Ty::Borrow { ty, .. } => type_name(ty),
         _ => None,
     }
@@ -5145,6 +5159,8 @@ fn ty_to_type(ty: &Ty, copy_names: &HashSet<String>) -> Option<paco_types::Type>
             Resolved::Tuple(items.iter().map(|item| ty_to_type(item, copy_names)).collect::<Option<Vec<_>>>()?)
         }
         Ty::Slice(inner, _) => Resolved::Slice(Box::new(ty_to_type(inner, copy_names)?)),
+        // Only whether it copies matters, and the length has no say in it.
+        Ty::Array(args, _) => Resolved::array(ty_to_type(&args[0], copy_names)?, Resolved::Unknown),
         Ty::Borrow { mutable, ty, .. } => {
             Resolved::Borrow { mutable: *mutable, ty: Box::new(ty_to_type(ty, copy_names)?) }
         }

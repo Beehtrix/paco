@@ -223,7 +223,9 @@ impl Splicer<'_> {
                     None => {}
                 }
             }
-            Ty::Generic { args, .. } | Ty::Tuple(args, _) => args.iter_mut().for_each(|arg| self.ty(arg)),
+            Ty::Generic { args, .. } | Ty::Tuple(args, _) | Ty::Array(args, _) => {
+                args.iter_mut().for_each(|arg| self.ty(arg))
+            }
             Ty::AssocBinding(_, inner, _)
             | Ty::Slice(inner, _)
             | Ty::Borrow { ty: inner, .. }
@@ -532,6 +534,7 @@ pub(crate) fn type_to_ty(ty: &Type, span: Span) -> Ty {
             Ty::RawPointer { mutable: *mutable, ty: Box::new(type_to_ty(ty, span)), span }
         }
         Type::Slice(ty) => Ty::Slice(Box::new(type_to_ty(ty, span)), span),
+        Type::Array(args) => Ty::Array(args.iter().map(|arg| type_to_ty(arg, span)).collect(), span),
         Type::Tuple(items) => Ty::Tuple(items.iter().map(|item| type_to_ty(item, span)).collect(), span),
         Type::Fn(params, ret, extern_abi, is_unsafe, is_move) => Ty::Fn {
             params: params.iter().map(|param| type_to_ty(param, span)).collect(),
@@ -578,6 +581,13 @@ pub(crate) fn resolve_ty(ty: &Ty, enums: &crate::EnumVariants) -> Type {
             Type::RawPointer { mutable: *mutable, ty: Box::new(resolve_ty(ty, enums)) }
         }
         Ty::Slice(ty, _) => Type::Slice(Box::new(resolve_ty(ty, enums))),
+        Ty::Array(args, _) => {
+            let len = match &args[1] {
+                Ty::Path(path, _) => Type::Generic(path.join("::")),
+                len => paco_types::written_len(len, &[]),
+            };
+            Type::array(resolve_ty(&args[0], enums), len)
+        }
         Ty::Path(path, _) => nominal(path.join("::"), Vec::new(), enums),
         Ty::Generic { path, args, .. } => {
             nominal(path.join("::"), args.iter().map(|arg| resolve_ty(arg, enums)).collect(), enums)

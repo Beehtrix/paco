@@ -145,6 +145,12 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
         g.builder.position_at_end(exit);
     }
 
+    fn each_array_element(&self, array: &Type, elem: &Type, address: PointerValue<'ctx>, is_drop: bool) {
+        let Some(function) = self.glue_fn(elem, is_drop) else { return };
+        let len = self.generator.int(paco_mir::arrays::elements(array) as i64);
+        self.each_element(address, len, element_size(elem, self.generator.layouts), function);
+    }
+
     fn each_element(
         &self,
         data: PointerValue<'ctx>,
@@ -330,6 +336,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
                 });
             }
             Type::Enum(..) => self.each_variant(ty, address, true),
+            Type::Array(args) => self.each_array_element(ty, &args[0], address, true),
             _ => self.each_owned_field(glue_fields(ty, g.layouts), address, true),
         }
     }
@@ -390,6 +397,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
                 self.refcounted(cell, 0, false, |_| {});
             }
             Type::Enum(..) => self.each_variant(ty, address, false),
+            Type::Array(args) => self.each_array_element(ty, &args[0], address, false),
             _ => self.each_owned_field(glue_fields(ty, g.layouts), address, false),
         }
     }

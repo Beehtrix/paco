@@ -1,5 +1,6 @@
 //! Paco's backend-independent mid-level IR (MIR).
 
+pub mod arrays;
 pub mod autodiff;
 pub mod backend;
 pub mod body;

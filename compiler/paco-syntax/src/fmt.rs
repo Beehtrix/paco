@@ -1096,6 +1096,15 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// `[first; len]`, a type or a literal.
+    fn format_array(&mut self, first: impl FnOnce(&mut Self), len: &Ty) {
+        self.write("[");
+        first(self);
+        self.write("; ");
+        self.format_ty(len);
+        self.write("]");
+    }
+
     fn format_ty(&mut self, ty: &Ty) {
         match ty {
             Ty::Path(path, _) => self.write(&written_name(&path.join("::"))),
@@ -1124,6 +1133,7 @@ impl<'a> Formatter<'a> {
                 self.write("[]");
                 self.format_ty(inner);
             }
+            Ty::Array(args, _) => self.format_array(|this| this.format_ty(&args[0]), &args[1]),
             Ty::Borrow { mutable, lifetime, ty: inner, .. } => {
                 self.write("&");
                 if let Some(lt) = lifetime {
@@ -1228,7 +1238,9 @@ impl<'a> Formatter<'a> {
                 self.format_block(body);
             }
             Expr::Match { scrutinee, arms, .. } => self.format_match(scrutinee, arms),
-            Expr::Tuple(items, _) => self.format_tuple(items),
+            Expr::Tuple(items, _) => self.format_list("(", items, ")"),
+            Expr::Array(items, _) => self.format_list("[", items, "]"),
+            Expr::ArrayRepeat { value, len, .. } => self.format_array(|this| this.format_expr(value), len),
             Expr::Call { callee, type_args, args, .. } => self.format_call(callee, type_args, args),
             Expr::MethodCall { receiver, method, type_args, args, .. } => {
                 self.format_expr_with_precedence(receiver, 12);
@@ -1347,15 +1359,16 @@ impl<'a> Formatter<'a> {
         self.format_expr(&arm.body);
     }
 
-    fn format_tuple(&mut self, items: &[Expr]) {
-        self.write("(");
+    /// `(a, b)`, `[a, b]`.
+    fn format_list(&mut self, open: &str, items: &[Expr], close: &str) {
+        self.write(open);
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 self.write(", ");
             }
             self.format_expr(item);
         }
-        self.write(")");
+        self.write(close);
     }
 
     fn format_call(&mut self, callee: &Expr, type_args: &[Ty], args: &[Expr]) {

@@ -436,6 +436,7 @@ pub(crate) fn lower_evaluating_comptime(
             finish(&session, lowered, layouts, externs, reporter)
         };
     }
+    report_arrays(&first.bodies, layouts, reporter)?;
     let (structs, enums) = type_decls(modules);
     let names = externs.iter().map(|(name, ..)| name.clone()).collect();
     let program = paco_comptime::Program { layouts, externs: names, structs, enums };
@@ -444,6 +445,19 @@ pub(crate) fn lower_evaluating_comptime(
     session.instantiations.set_comptime_values(values);
     let lowered = session.lower_program();
     finish(&session, lowered, layouts, externs, reporter)
+}
+
+/// Reports each array whose length no instance can have, before anything
+/// reads its size.
+fn report_arrays(
+    bodies: &[(String, Body)],
+    layouts: &paco_mir::TypeLayouts<'_>,
+    reporter: &mut Reporter,
+) -> Result<(), ()> {
+    let errors = paco_mir::arrays::check(bodies, layouts);
+    let failed = !errors.is_empty();
+    errors.into_iter().for_each(|error| reporter.push(error));
+    if failed { Err(()) } else { Ok(()) }
 }
 
 /// Checks the instantiated bodies, then expands every `grad` call in `lowered` (RFC 0021, automatic differentiation), reporting what cannot
@@ -455,6 +469,7 @@ fn finish(
     externs: &[(String, Vec<Type>, Type)],
     reporter: &mut Reporter,
 ) -> Result<Lowered, ()> {
+    report_arrays(&lowered.bodies, layouts, reporter)?;
     let mut errors = paco_mir::views::check_replacements(&lowered.bodies, layouts);
     for error in session
         .instantiations

@@ -266,7 +266,7 @@ pub fn match_types(template: &Type, ty: &Type, bound: &mut HashMap<String, Type>
         (Type::Struct(a, a_args), Type::Struct(b, b_args)) | (Type::Enum(a, a_args), Type::Enum(b, b_args)) => {
             names(a, b) && all(a_args, b_args, bound)
         }
-        (Type::Tuple(a), Type::Tuple(b)) => all(a, b, bound),
+        (Type::Tuple(a), Type::Tuple(b)) | (Type::Array(a), Type::Array(b)) => all(a, b, bound),
         (Type::Pack(a), Type::Pack(b)) => match a.split_last() {
             Some((Type::Spread(rest), fixed)) if b.len() >= fixed.len() => {
                 let tail = super::pack_type(b[fixed.len()..].to_vec());
@@ -298,7 +298,9 @@ fn equal_types(a: &Type, b: &Type, names: SameName<'_>) -> bool {
         (Type::Struct(a, a_args), Type::Struct(b, b_args)) | (Type::Enum(a, a_args), Type::Enum(b, b_args)) => {
             names(a, b) && all(a_args, b_args)
         }
-        (Type::Tuple(a), Type::Tuple(b)) | (Type::Pack(a), Type::Pack(b)) => all(a, b),
+        (Type::Tuple(a), Type::Tuple(b)) | (Type::Array(a), Type::Array(b)) | (Type::Pack(a), Type::Pack(b)) => {
+            all(a, b)
+        }
         (Type::Slice(a), Type::Slice(b)) => equal_types(a, b, names),
         (Type::Borrow { mutable: a, ty: a_ty }, Type::Borrow { mutable: b, ty: b_ty })
         | (Type::RawPointer { mutable: a, ty: a_ty }, Type::RawPointer { mutable: b, ty: b_ty }) => {
@@ -330,7 +332,11 @@ fn overlap(left: &[&Type], right: &[&Type], program: &Program) -> bool {
                     out.insert(name.clone());
                 }
                 Type::Dim(Dim::Const(expr)) => out.extend(expr.names().into_iter().map(str::to_string)),
-                Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Pack(args) => {
+                Type::Struct(_, args)
+                | Type::Enum(_, args)
+                | Type::Tuple(args)
+                | Type::Array(args)
+                | Type::Pack(args) => {
                     args.iter().for_each(|arg| names(arg, out));
                 }
                 Type::Slice(ty) | Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } => names(ty, out),
@@ -356,7 +362,7 @@ fn overlap(left: &[&Type], right: &[&Type], program: &Program) -> bool {
     fn occurs(name: &str, ty: &Type, bound: &HashMap<String, Type>) -> bool {
         match resolved(ty, bound) {
             Type::Generic(other) => other == name,
-            Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Pack(args) => {
+            Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Array(args) | Type::Pack(args) => {
                 args.iter().any(|arg| occurs(name, arg, bound))
             }
             Type::Slice(ty) | Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } => occurs(name, &ty, bound),
@@ -381,7 +387,7 @@ fn overlap(left: &[&Type], right: &[&Type], program: &Program) -> bool {
             (Type::Struct(x, xs), Type::Struct(y, ys)) | (Type::Enum(x, xs), Type::Enum(y, ys)) => {
                 same_name(x, y, program) && all(xs, ys, bound)
             }
-            (Type::Tuple(xs), Type::Tuple(ys)) => all(xs, ys, bound),
+            (Type::Tuple(xs), Type::Tuple(ys)) | (Type::Array(xs), Type::Array(ys)) => all(xs, ys, bound),
             (Type::Pack(xs), Type::Pack(ys)) => {
                 // A pack that ends in `R...` takes any number of dimensions.
                 let open = |pack: &[Type]| matches!(pack.last(), Some(Type::Spread(_)));
@@ -1789,7 +1795,7 @@ fn reference_satisfies(id: &str, mutable: bool) -> bool {
 fn mentions_param(ty: &Type) -> bool {
     match ty {
         Type::Generic(name) => !is_open_var(name),
-        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Pack(args) => {
+        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) | Type::Array(args) | Type::Pack(args) => {
             args.iter().any(mentions_param)
         }
         Type::Slice(ty) | Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } => mentions_param(ty),
@@ -1805,7 +1811,8 @@ fn find_binding(template: &Type, ty: &Type, key: &str, found: &mut HashMap<Strin
         }
         (Type::Struct(_, a), Type::Struct(_, b))
         | (Type::Enum(_, a), Type::Enum(_, b))
-        | (Type::Tuple(a), Type::Tuple(b)) => a.iter().zip(b).for_each(|(a, b)| find_binding(a, b, key, found)),
+        | (Type::Tuple(a), Type::Tuple(b))
+        | (Type::Array(a), Type::Array(b)) => a.iter().zip(b).for_each(|(a, b)| find_binding(a, b, key, found)),
         (Type::Slice(a), Type::Slice(b))
         | (Type::Borrow { ty: a, .. }, Type::Borrow { ty: b, .. })
         | (Type::RawPointer { ty: a, .. }, Type::RawPointer { ty: b, .. }) => find_binding(a, b, key, found),

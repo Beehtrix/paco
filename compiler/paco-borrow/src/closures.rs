@@ -463,6 +463,14 @@ pub(super) fn type_to_ty(ty: &Type, span: Span) -> Option<Ty> {
         }
         Type::Unit => Ty::Tuple(Vec::new(), span),
         Type::Tuple(items) => Ty::Tuple(all(items)?, span),
+        Type::Array(_) => {
+            let (elem, len) = ty.as_array()?;
+            let len = match ty.array_len() {
+                Some(len) => Ty::Const(Box::new(Expr::Literal(Literal::Int(len.into()), span)), span),
+                None => type_to_ty(len, span)?,
+            };
+            Ty::Array(vec![type_to_ty(elem, span)?, len], span)
+        }
         Type::Slice(item) => Ty::Slice(Box::new(type_to_ty(item, span)?), span),
         Type::Struct(name, args) | Type::Enum(name, args) if args.is_empty() => Ty::Path(path(name), span),
         Type::Struct(name, args) | Type::Enum(name, args) => Ty::Generic { path: path(name), args: all(args)?, span },

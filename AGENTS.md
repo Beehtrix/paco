@@ -55,6 +55,11 @@ doesn't compile or that contradicts the design.
   `i64`/`f64` with none; one that doesn't fit is `PACO-E0329`. `as` never
   panics: integers truncate or extend, float to integer saturates and maps NaN
   to 0; only a `u8` converts to `char`. `%` on floats is C `fmod`.
+- **Sequences**: `[T; N]` is `N` elements inline (`[1, 2, 3]`, `[0.0; 16]`, whose
+  value must be `Copy`); `N` is a literal, a `const` or a const parameter. `[]T`
+  is an owned heap buffer of fixed length, `Vec<T>` the growable one. Take
+  `&[]T` or `&mut []T` in a function that only reads or changes elements: `&a`
+  coerces to it from an array. An array literal never becomes a `Vec` or a `[]T`.
 - **FFI**: `extern "C" { fn ...; }` declares foreign functions, all implicitly
   `unsafe fn`. Call them inside `unsafe { }`, which is an expression block. Raw
   pointers `*const T` / `*mut T` are FFI-only — never an escape hatch for

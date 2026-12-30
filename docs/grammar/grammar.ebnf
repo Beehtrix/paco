@@ -276,8 +276,10 @@ BorrowType = "&" [ Lifetime [ "mut" ] ] Type | "&mut" Type ;
    aliasing guarantee, so dereferencing one requires an `unsafe` block. *)
 RawPointerType = ( "*const" | "*mut" ) Type ;
 
-(* [Type; Size] — e.g. [i64; 64] *)
-ArrayType = "[" Type ";" IntegerLiteral "]" ;
+(* [T; N] — e.g. [i64; 64], [[f32; 4]; 4], [T; N * 2]: N elements inline, no heap.
+   The length is an integer literal, a `const` of the module, a const generic
+   parameter, or arithmetic over them (RFC 0009, arrays and slices). *)
+ArrayType = "[" Type ";" ConstExpr "]" ;
 
 (* []u8   []i64   []f32 — an OWNED, fixed-length heap buffer.
    `[]T` owns its elements and frees them when it drops. It is a shrink-wrapped
@@ -448,7 +450,7 @@ AtomExpr = Literal
          | StructInitExpr
          | PathExpr
          | TupleExpr
-         | SliceExpr
+         | ArrayExpr
          | BlockExpr
          | ControlFlowExpr
          | QuoteExpr
@@ -488,8 +490,9 @@ StructInitField = Identifier [ ":" Expr ]
    decides the meaning, exactly as it does for the type forms (§3). *)
 TupleExpr = "(" [ ExprList ] ")" ;
 
-(* [1, 2, 3]   []   [0; 64] — the last form fills 64 elements with 0 *)
-SliceExpr = "[" [ ExprList ] "]"
+(* [1, 2, 3]   []   [0; 64] — an array `[T; N]`. The last form evaluates its
+   value once and copies it into 64 elements; the length is a ConstExpr. *)
+ArrayExpr = "[" [ ExprList ] "]"
           | "[" Expr ";" Expr "]" ;
 
 ExprList = Expr { "," Expr } [ "," ] ;

@@ -79,6 +79,7 @@ pub(crate) fn names_raw_pointer(ty: &Ty) -> bool {
     match ty {
         Ty::RawPointer { .. } => true,
         Ty::Borrow { ty, .. } | Ty::Slice(ty, _) => names_raw_pointer(ty),
+        Ty::Array(args, _) => names_raw_pointer(&args[0]),
         Ty::Tuple(items, _) | Ty::Generic { args: items, .. } => items.iter().any(names_raw_pointer),
         _ => false,
     }
@@ -141,6 +142,7 @@ impl<'a> Builder<'a> {
                 }
             }
             Ty::Slice(item, _) => self.read(item, member, home, pointers_vouched, decl),
+            Ty::Array(args, _) => self.read(&args[0], member, home, pointers_vouched, decl),
             Ty::Borrow { ty, .. } => {
                 decl.holds_borrow = true;
                 self.read(ty, member, home, pointers_vouched, decl);
@@ -271,7 +273,9 @@ impl TaskTypes {
                 args.iter().try_for_each(|arg| self.is_task_safe(arg, params))
             }
             Type::Borrow { ty, .. } | Type::Slice(ty) => self.is_task_safe(ty, params),
-            Type::Tuple(items) => items.iter().try_for_each(|item| self.is_task_safe(item, params)),
+            Type::Tuple(items) | Type::Array(items) => {
+                items.iter().try_for_each(|item| self.is_task_safe(item, params))
+            }
             Type::Dyn(_) => unsafe_here(UnsafeKind::Dyn),
             Type::RawPointer { .. } => unsafe_here(UnsafeKind::RawPointer),
             Type::Fn(_, _, None, _, false) => unsafe_here(UnsafeKind::Function),
@@ -295,7 +299,7 @@ impl TaskTypes {
                     || args.iter().any(|arg| self.holds_borrow(arg, params))
             }
             Type::Slice(ty) => self.holds_borrow(ty, params),
-            Type::Tuple(items) => items.iter().any(|item| self.holds_borrow(item, params)),
+            Type::Tuple(items) | Type::Array(items) => items.iter().any(|item| self.holds_borrow(item, params)),
             _ => false,
         }
     }
@@ -311,7 +315,7 @@ impl TaskTypes {
                 }) || args.iter().any(|arg| self.holds_borrow_or_fn(arg))
             }
             Type::Slice(ty) => self.holds_borrow_or_fn(ty),
-            Type::Tuple(items) => items.iter().any(|item| self.holds_borrow_or_fn(item)),
+            Type::Tuple(items) | Type::Array(items) => items.iter().any(|item| self.holds_borrow_or_fn(item)),
             _ => matches!(ty, Type::Borrow { .. }),
         }
     }
