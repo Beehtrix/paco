@@ -197,6 +197,14 @@ fn quote_splices_of_names_lists_patterns_and_arms_survive_a_format_round_trip() 
 }
 
 #[test]
+fn formats_enum_variant_values() {
+    let formatted = format_module(&parse_source("enum Color{Red=4,Green,Blue=1+8}"), None);
+
+    assert!(formatted.contains("Red = 4,"), "{formatted}");
+    assert!(formatted.contains("Blue = 1 + 8"), "{formatted}");
+}
+
+#[test]
 fn struct_literal_fields_use_the_shorthand_when_the_value_is_the_same_name() {
     let source = "fn main() {\n    let l = Linear { w: w, b, n: m, k: k.v };\n}\n";
     let formatted = format_module(&parse_source(source), Some(source));

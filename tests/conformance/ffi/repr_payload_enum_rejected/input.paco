@@ -1,0 +1,6 @@
+module main;
+
+#[repr(C)]
+enum E { A(i64) }
+
+fn main() {}

@@ -1,0 +1,1 @@
+error[PACO-E0375] input.paco:4:10: `#[repr]` needs an enum without payloads, and variant `A` has one

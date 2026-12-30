@@ -1,0 +1,2 @@
+error[PACO-E0329] input.paco:4:10: the value `300` of variant `A` does not fit in `u8` (range 0..=255)
+error[PACO-E0329] input.paco:7:19: the value `256` of variant `B` does not fit in `u8` (range 0..=255)

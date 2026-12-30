@@ -1,0 +1,9 @@
+module main;
+
+#[repr(u8)]
+enum E { A = 300 }
+
+#[repr(u8)]
+enum F { A = 255, B }
+
+fn main() {}

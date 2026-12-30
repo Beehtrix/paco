@@ -16,6 +16,8 @@ pub struct Body {
     pub profile: Profile,
     pub param_count: usize,
     pub return_ty: Type,
+    /// An `extern "C" fn`: C code may call it, by name or through a pointer.
+    pub extern_c: bool,
     pub span: Span,
     /// Parallel to `blocks`; empty for hand-built bodies.
     pub spans: Vec<BlockSpans>,
