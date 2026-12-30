@@ -1,0 +1,28 @@
+#[derive(Display)]
+struct Point { x: i64, y: i64 }
+
+enum Level { Low, High }
+
+methods Level {
+    fn display(&self) -> string {
+        match self {
+            Level::Low => "low",
+            Level::High => "high",
+        }
+    }
+}
+
+fn show<T: Display>(value: T) {
+    print(value);
+}
+
+fn main() {
+    let p = Point { x: 1, y: 2 };
+    print(&p);
+    print(p);
+    print(p.x);
+    print(Level::High);
+    show(Level::Low);
+    show(p);
+    show(3);
+}

@@ -1,0 +1,20 @@
+enum Shape {
+    Rect { w: i64, h: i64 },
+    Line(i64),
+    Empty,
+}
+
+enum Twice {
+    V { a: i64, a: i64 },
+}
+
+fn main() {
+    let missing = Shape::Rect { w: 1 };
+    let unknown = Shape::Rect { w: 1, h: 2, d: 3 };
+    let twice = Shape::Rect { w: 1, w: 2, h: 3 };
+    let mismatched = Shape::Rect { w: "1", h: 2 };
+    let positional = Shape::Rect(1, 2);
+    let named = Shape::Line { x: 1 };
+    let absent = Shape::Square { side: 1 };
+    print(twice.w);
+}

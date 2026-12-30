@@ -11,7 +11,7 @@ use paco_diag::{Diagnostic, Reporter};
 use paco_span::Span;
 use paco_syntax::ast::{
     self, Block, ClosureParam, Expr, FnDecl, Item, LetStmt, Literal, MatchArm, Module, Pat, QuoteBody, SelectArm, Stmt,
-    Ty, UnaryOp, VariantFields, Visit, walk_expr,
+    Ty, UnaryOp, Visit, walk_expr,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,6 +145,9 @@ struct Program {
     iter_functions: HashSet<String>,
     methods: HashMap<(String, String), FunctionSignature>,
     fields: HashMap<(String, String), Ty>,
+    /// The field names of each variant that names its fields, in the order of
+    /// `variants`.
+    variant_names: HashMap<(String, String), Vec<String>>,
     variants: HashMap<(String, String), Vec<Ty>>,
     type_params: HashMap<String, Vec<String>>,
     drops: RefCell<HashMap<ExitPoint, Vec<LocalId>>>,
@@ -227,6 +230,13 @@ impl Program {
             self.copy_types.insert(name.to_string());
             self.copy_types.insert(plain.to_string());
         }
+    }
+
+    fn note_variant(&mut self, owner: &str, variant: &ast::EnumVariant) {
+        let key = (owner.to_string(), variant.name.clone());
+        let names = variant.fields.names().into_iter().map(str::to_string).collect();
+        self.variant_names.insert(key.clone(), names);
+        self.variants.insert(key, variant.fields.types().into_iter().cloned().collect());
     }
 
     fn note_trait(&mut self, decl: &ast::TraitDecl) {
@@ -329,12 +339,7 @@ impl Program {
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
-                        let fields = match &variant.fields {
-                            VariantFields::Unit => Vec::new(),
-                            VariantFields::Tuple(fields) => fields.clone(),
-                            VariantFields::Struct(fields) => fields.iter().map(|field| field.ty.clone()).collect(),
-                        };
-                        self.variants.insert((name.clone(), variant.name.clone()), fields);
+                        self.note_variant(&name, variant);
                     }
                     for method in &decl.methods {
                         self.methods.insert((name.clone(), method.name.clone()), FunctionSignature::from(method));
@@ -407,12 +412,7 @@ impl Program {
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
-                        let fields = match &variant.fields {
-                            VariantFields::Unit => Vec::new(),
-                            VariantFields::Tuple(fields) => fields.clone(),
-                            VariantFields::Struct(fields) => fields.iter().map(|field| field.ty.clone()).collect(),
-                        };
-                        self.variants.insert((name.clone(), variant.name.clone()), fields);
+                        self.note_variant(&name, variant);
                     }
                     for method in &decl.methods {
                         self.methods
@@ -1031,7 +1031,7 @@ fn local_binding_ty(statement: &LetStmt, scope: &EscapeScope, program: &Program)
 fn escape_expr_ty(expr: &Expr, scope: &EscapeScope, program: &Program) -> Option<Ty> {
     match expr {
         Expr::Ident(..) => scope.types.get(&program.locals.expr(expr)?).cloned(),
-        Expr::StructLiteral { ty, .. } => Some(ty.clone()),
+        Expr::StructLiteral { ty, .. } => Some(built_ty(ty, program)),
         Expr::Borrow { mutable, expr, span } => Some(Ty::Borrow {
             mutable: *mutable,
             lifetime: None,
@@ -3022,10 +3022,14 @@ fn bind_pattern(pattern: &Pat, copy: bool, ty: Option<Ty>, program: &Program, st
                 bind_pattern(field, copy, ty.clone(), program, state);
             }
         }
-        Pat::Struct { fields, .. } => {
+        Pat::Struct { path, fields, .. } => {
+            let variant_tys = variant_tys_from_pattern(path, ty.as_ref(), program);
             for (name, field) in fields {
-                let field_ty =
-                    part(ty.as_ref().and_then(|ty| field_ty_from_type(ty, name, program))).or_else(|| whole.clone());
+                let field_ty = match variant_field_index(path, name, program) {
+                    Some(index) => variant_tys.get(index).cloned(),
+                    None => ty.as_ref().and_then(|ty| field_ty_from_type(ty, name, program)),
+                };
+                let field_ty = part(field_ty).or_else(|| whole.clone());
                 bind_pattern(
                     field,
                     field_ty.as_ref().map_or(copy, |ty| ty_is_copy(ty, &state.copy_names)),
@@ -4039,7 +4043,7 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
                 None
             }
         }
-        Expr::StructLiteral { ty, .. } => Some(ty.clone()),
+        Expr::StructLiteral { ty, .. } => Some(built_ty(ty, program)),
         Expr::Tuple(items, span) if !items.is_empty() => {
             Some(Ty::Tuple(items.iter().map(|item| expr_ty(item, program, state)).collect::<Option<Vec<_>>>()?, *span))
         }
@@ -4225,6 +4229,23 @@ fn field_ty_from_type(base_ty: &Ty, field: &str, program: &Program) -> Option<Ty
     let name = type_name(base_ty)?;
     let ty = program.fields.get(&(name, field.to_string()))?.clone();
     Some(substitute_ty(ty, &type_substitutions(base_ty, program)))
+}
+
+/// The type a literal builds: the enum for `Shape::Rect { .. }`.
+fn built_ty(ty: &Ty, program: &Program) -> Ty {
+    if let Ty::Path(path, _) | Ty::Generic { path, .. } = ty
+        && let Some((variant, owner)) = path.split_last()
+        && program.variants.contains_key(&(owner.join("::"), variant.clone()))
+    {
+        return ty.with_path(owner.to_vec());
+    }
+    ty.clone()
+}
+
+/// Where the field `name` of the variant a pattern's `path` names is in its payload.
+fn variant_field_index(path: &[String], name: &str, program: &Program) -> Option<usize> {
+    let [.., owner, variant] = path else { return None };
+    program.variant_names.get(&(owner.clone(), variant.clone()))?.iter().position(|field| field == name)
 }
 
 fn variant_tys_from_pattern(path: &[String], scrutinee_ty: Option<&Ty>, program: &Program) -> Vec<Ty> {

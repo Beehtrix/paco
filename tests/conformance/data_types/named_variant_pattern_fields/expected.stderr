@@ -1,0 +1,6 @@
+error[PACO-E0305] input.paco:9:9: variant pattern `Shape::Rect` does not mention field `h`; list it or add `..`
+error[PACO-E0311] input.paco:16:9: variant `Rect` names its fields: write `Rect { w, h }`
+error[PACO-E0311] input.paco:17:9: variant `Line` has no field names: write `Line(..)`
+error[PACO-E0311] input.paco:24:23: unknown field `d`
+error[PACO-E0319] input.paco:24:34: unresolved identifier `d`
+

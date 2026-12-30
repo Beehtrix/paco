@@ -8,7 +8,8 @@ use crate::{
         AssocTypeDecl, Attribute, AttributeArg, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, EnumVariant, Expr,
         ExternBlock, FOR_ITER_METHOD, FieldDecl, FnDecl, FnSignature, GenericParam, GenericParamKind, Item, LetStmt,
         Literal, MatchArm, MethodsBlock, Module, Param, Pat, QuoteBody, RANGE_INCLUSIVE_TYPE, RANGE_TYPE, SPLICED_LIST,
-        SPLICED_NAME, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, UsePathKind, VariantFields,
+        SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, UsePathKind,
+        VariantFields,
     },
     lex::{Token, TokenKind},
 };
@@ -1446,6 +1447,10 @@ impl Parser<'_, '_> {
             return self.spliced_associated_call(ty);
         }
         let function = self.consume_identifier("expected associated item name")?;
+        if self.allow_struct_literals && self.matches(TokenKind::LeftBrace) {
+            let name = Expr::Literal(Literal::String(function), self.previous().span);
+            return self.spliced_variant_literal(ty, name);
+        }
         let mut args = Vec::new();
         let mut end = self.previous().span.end();
         if self.matches(TokenKind::LeftParen) {
@@ -1459,6 +1464,9 @@ impl Parser<'_, '_> {
     /// splice becomes `args[0]` under the `SPLICED_NAME` function.
     fn spliced_associated_call(&mut self, ty: Ty) -> ParseResult<Expr> {
         let name = self.splice_after_hash()?;
+        if self.allow_struct_literals && self.matches(TokenKind::LeftBrace) {
+            return self.spliced_variant_literal(ty, name);
+        }
         let mut end = expr_span(&name).end();
         let mut args = vec![name];
         if self.matches(TokenKind::LeftParen) {
@@ -1472,6 +1480,15 @@ impl Parser<'_, '_> {
             args,
             span: Span::new(start.file_id(), start.start(), end),
         })
+    }
+
+    /// The literal `ty::name { .. }`, after the `{`, for a spliced `ty`.
+    fn spliced_variant_literal(&mut self, ty: Ty, name: Expr) -> ParseResult<Expr> {
+        let mut literal = self.struct_literal(ty)?;
+        if let Expr::StructLiteral { fields, .. } = &mut literal {
+            fields.insert(0, (SPLICED_VARIANT.to_string(), name));
+        }
+        Ok(literal)
     }
 
     fn path_expr(&mut self) -> ParseResult<Expr> {
@@ -1519,14 +1536,20 @@ impl Parser<'_, '_> {
             }
             let function = self.consume_identifier("expected associated item name")?;
             if self.allow_struct_literals && self.check(TokenKind::LeftBrace) {
-                let Ty::Path(mut path, path_span) = ty else {
-                    self.error_here("PACO-E0111", "expected a plain path before `{` in a qualified struct literal");
-                    return Err(ParseError);
+                self.advance();
+                let end = self.previous().span.end();
+                let qualified = match ty {
+                    Ty::Path(mut path, span) => {
+                        path.push(function);
+                        Ty::Path(path, Span::new(span.file_id(), span.start(), end))
+                    }
+                    Ty::Generic { mut path, args, span } => {
+                        path.push(function);
+                        Ty::Generic { path, args, span: Span::new(span.file_id(), span.start(), end) }
+                    }
+                    _ => unreachable!("an expression's type path is a path or a generic type"),
                 };
-                path.push(function);
-                self.matches(TokenKind::LeftBrace);
-                let qualified_span = Span::new(path_span.file_id(), path_span.start(), self.previous().span.end());
-                return self.struct_literal(Ty::Path(path, qualified_span));
+                return self.struct_literal(qualified);
             }
             let mut args = Vec::new();
             let mut end = self.previous().span.end();

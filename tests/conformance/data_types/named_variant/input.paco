@@ -1,0 +1,24 @@
+module main;
+
+#[derive(Display)]
+enum Shape {
+    Circle { radius: f64 },
+    Rect { w: i64, h: i64 },
+    Empty,
+}
+
+fn area(s: &Shape) -> f64 {
+    match s {
+        Shape::Circle { radius } => 3.14 * *radius * *radius,
+        Shape::Rect { w, h } => (*w * *h) as f64,
+        Shape::Empty => 0.0,
+    }
+}
+
+fn main() {
+    let w = 1;
+    let r = Shape::Rect { h: 2, w };
+    print(area(&r));
+    print(area(&Shape::Circle { radius: 1.0 }));
+    print(r);
+}
