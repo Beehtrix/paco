@@ -123,7 +123,7 @@ impl Program {
         }
         self.register_cell_method("Cell", "get", &[], Vec::new(), generic("T"));
         let copy = || vec![("T".to_string(), vec![Bound::plain("Copy")])];
-        self.struct_bounds.insert("Cell".to_string(), copy());
+        self.type_bounds.insert("Cell".to_string(), copy());
         self.bounds.insert("Cell::new".to_string(), copy());
         for name in ["RefCell", "Mutex", "RwLock"] {
             for (method, mutable) in [("read", false), ("update", true)] {

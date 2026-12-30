@@ -337,6 +337,14 @@ prints it.
 - A value built from an iterator's borrows by a generic function keeps them, so the
   source cannot be changed while the value is used
   ([#163](https://github.com/pacolang/paco/issues/163)).
+- A field may have the type `I::Item`: `Option<I::Item>` in a struct, an enum or
+  under a pattern crashed the compiler. A value of another type in such a field,
+  as in `Holder { inner: 1..3, last: Some("a") }`, is `PACO-E0302`; the program
+  used to read it as an `i64`. The bounds a struct or enum puts on its parameters
+  are checked when a value is built, and an enum's also where its type is written
+  (`PACO-E0340`): `Box { v: x }` in a generic function needs the function's `T` to
+  have the bounds of `Box`'s. An iterator that keeps its next `I::Item` in a field has `Iter`'s
+  methods ([#462](https://github.com/pacolang/paco/issues/462)).
 - `self` in a tuple is the borrow the method declares, so `match (self, other)`
   binds borrows on both sides instead of the values inside `self`
   ([#378](https://github.com/pacolang/paco/issues/378)).

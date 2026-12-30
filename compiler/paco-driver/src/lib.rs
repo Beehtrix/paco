@@ -1882,11 +1882,12 @@ fn compile_parsed_module(
 
     let mut layout_imports = imports.clone();
     layout_imports.extend(discovered.iter().map(|file| (file.qualifier.clone(), &file.module)));
-    let layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
+    let mut layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
     let mut externs = program_extern_signatures(&module, &discovered, &layouts);
     let mut module_contexts = module_contexts(&module, &imports, &discovered, prelude.as_ref(), &mut reporter)
         .map_err(|_| emit_with_hints(&mut reporter, &sources))?;
     label_origins(&mut module_contexts, &sources);
+    layouts.set_impls(module_contexts[0].registry.shared_impls());
     let mut modules: Vec<&Module> = vec![&module];
     modules.extend(discovered.iter().map(|file| &file.module));
     modules.extend(prelude.as_ref());
@@ -2142,11 +2143,12 @@ fn check_file(file: PathBuf) -> Result<DriverOutput, String> {
         imports.extend(prelude.as_ref().map(|prelude| (String::new(), prelude)));
         let mut layout_imports = imports.clone();
         layout_imports.extend(discovered.iter().map(|file| (file.qualifier.clone(), &file.module)));
-        let layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
+        let mut layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
         let externs = program_extern_signatures(&module, &discovered, &layouts);
         let mut contexts = module_contexts(&module, &imports, &discovered, prelude.as_ref(), &mut reporter)
             .map_err(|_| emit(&reporter, &sources))?;
         label_origins(&mut contexts, &sources);
+        layouts.set_impls(contexts[0].registry.shared_impls());
         lowering::lower_evaluating_comptime(
             &contexts,
             &layouts,
@@ -2642,7 +2644,8 @@ fn derive_items(
         });
     }
     share_impls(&mut contexts);
-    let layouts = paco_mir::TypeLayouts::from_module_with_imports(&slice, imports);
+    let mut layouts = paco_mir::TypeLayouts::from_module_with_imports(&slice, imports);
+    layouts.set_impls(contexts[0].registry.shared_impls());
     let mut modules: Vec<&Module> = vec![&slice];
     modules.extend(imports.iter().map(|(_, imported)| *imported));
     let (structs, enums) = lowering::type_decls(&modules);
