@@ -1967,30 +1967,41 @@ impl Parser<'_, '_> {
         Ok((args, end))
     }
 
+    /// Whether the `<` here opens generic arguments rather than comparing: it
+    /// has a matching `>`, with `{`, `::` or `(` after it and nothing between
+    /// the two that a list of types and const expressions can't hold.
     fn starts_generic_type_application(&self) -> bool {
         if !self.check(TokenKind::Less) {
             return false;
         }
         let mut depth = 0usize;
+        let mut brackets = 0usize;
         for index in self.current..self.tokens.len() {
-            let token = &self.tokens[index];
-            match token.kind {
+            match self.tokens[index].kind {
                 TokenKind::Less => depth += 1,
                 TokenKind::Greater => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        let Some(next) = self.tokens.get(index + 1) else {
-                            return false;
-                        };
-                        return matches!(
-                            next.kind,
-                            TokenKind::LeftBrace | TokenKind::ColonColon | TokenKind::LeftParen
-                        );
+                        return self.tokens.get(index + 1).is_some_and(|next| {
+                            matches!(next.kind, TokenKind::LeftBrace | TokenKind::ColonColon | TokenKind::LeftParen)
+                        });
                     }
                 }
-                TokenKind::Eof | TokenKind::LeftBrace | TokenKind::RightBrace if depth == 0 => {
-                    return false;
-                }
+                TokenKind::LeftParen | TokenKind::LeftBracket => brackets += 1,
+                TokenKind::RightParen | TokenKind::RightBracket if brackets == 0 => return false,
+                TokenKind::RightParen | TokenKind::RightBracket => brackets -= 1,
+                TokenKind::LeftBrace
+                | TokenKind::RightBrace
+                | TokenKind::Semicolon
+                | TokenKind::Equal
+                | TokenKind::AndAnd
+                | TokenKind::OrOr
+                | TokenKind::EqualEqual
+                | TokenKind::BangEqual
+                | TokenKind::LessEqual
+                | TokenKind::GreaterEqual
+                | TokenKind::FatArrow
+                | TokenKind::Eof => return false,
                 _ => {}
             }
         }
