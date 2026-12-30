@@ -19,7 +19,7 @@ pub use repr::{Consts, EnumRepr, Repr, enum_repr, module_consts, struct_repr};
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
 
 use paco_diag::{Diagnostic, Reporter};
-use paco_match::{Constructor, Shape, Signature, analyze_match, missed_by};
+use paco_match::{Constructor, Shape, Signature, analyze_match, empty_range, missed_by};
 use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::{
@@ -5385,19 +5385,30 @@ fn bind_pattern_types(
             }
         }
         Pat::Range { start, end, span, .. } => {
-            if !matches!(subject, Type::Int(_) | Type::Error) {
+            if !matches!(subject, Type::Int(_) | Type::Char | Type::Error) {
                 reporter.push(Diagnostic::error(
                     "PACO-E0302",
                     *span,
-                    format!("range pattern requires an integer type, found {}", subject.name()),
+                    format!("range pattern requires an integer type or `char`, found {}", subject.name()),
                 ));
             }
-            if !is_int_literal_pattern(start) || !is_int_literal_pattern(end) {
-                reporter.push(Diagnostic::error("PACO-E0306", *span, "range pattern bounds must be integer literals"));
+            if !is_scalar_literal_pattern(start) || !is_scalar_literal_pattern(end) {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0306",
+                    *span,
+                    "range pattern bounds must be integer or character literals",
+                ));
                 return;
             }
             bind_pattern_types(start, subject, program, context, reporter);
             bind_pattern_types(end, subject, program, context, reporter);
+            if let Some(range) = empty_range(pattern) {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0402",
+                    *span,
+                    format!("range pattern `{range}` matches no value"),
+                ));
+            }
         }
         Pat::Enum { path, fields, span } => {
             bind_enum_pattern_types(path, fields, *span, subject, borrowed, program, context, reporter);
@@ -5835,8 +5846,8 @@ impl Signature for TypeShapes<'_> {
     }
 }
 
-fn is_int_literal_pattern(pattern: &Pat) -> bool {
-    matches!(pattern, Pat::Literal(Literal::Int(_), _))
+fn is_scalar_literal_pattern(pattern: &Pat) -> bool {
+    matches!(pattern, Pat::Literal(Literal::Int(_) | Literal::Char(_), _))
 }
 
 fn variant_field_types(variant: &VariantInfo, enum_ty: &Type, program: &Program, reporter: &mut Reporter) -> Vec<Type> {

@@ -142,6 +142,10 @@ prints it.
   `v.contains(&Vec::new())` no longer crash the compiler, and `&2` is a `&u8`
   where one is expected
   ([#375](https://github.com/pacolang/paco/issues/375)).
+- A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
+  value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
+  compiled to an arm that never ran
+  ([#372](https://github.com/pacolang/paco/issues/372)).
 - Integer patterns work on every integer type, not only `i64`, and may be
   negative, alone or as a range bound (`-10..=-1`)
   ([#358](https://github.com/pacolang/paco/issues/358)).

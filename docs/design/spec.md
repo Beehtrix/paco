@@ -883,6 +883,8 @@ enum Color { Red = 4, Green, Blue = 9 }    // Green is 5
 - **`@` bindings**: `n @ 1..=9 => ...`
 - **Integer patterns**, `7`, `-1` or `-10..=-1`, on any integer type. The literal
   takes the matched value's type (§9).
+- **`char` ranges**, `'a'..='z'`, in code point order. A range that holds no
+  value, of either kind, is an error (`PACO-E0402`).
 - **Destructuring** of structs, tuples, and slices.
 - `if let` / `while let` as sugar for single cases.
 
