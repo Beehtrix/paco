@@ -6,9 +6,9 @@ use std::sync::Once;
 use paco_runtime_ffi::{
     PacoStr, paco_print_int, paco_rt_channel, paco_rt_generator_new, paco_rt_generator_next, paco_rt_generator_release,
     paco_rt_generator_yield, paco_rt_init, paco_rt_join, paco_rt_join_handle_release, paco_rt_panic,
-    paco_rt_panic_bounds, paco_rt_receiver_release, paco_rt_recv, paco_rt_send, paco_rt_sender_release,
-    paco_rt_sender_retain, paco_rt_spawn, paco_rt_spawn_blocking, paco_rt_tcp_connect, paco_rt_tcp_read,
-    paco_rt_tcp_stream_release, paco_rt_tcp_write,
+    paco_rt_panic_bounds, paco_rt_panic_range, paco_rt_receiver_release, paco_rt_recv, paco_rt_send,
+    paco_rt_sender_release, paco_rt_sender_retain, paco_rt_spawn, paco_rt_spawn_blocking, paco_rt_tcp_connect,
+    paco_rt_tcp_read, paco_rt_tcp_stream_release, paco_rt_tcp_write,
 };
 
 fn make_channel(capacity: usize) -> (*mut paco_runtime_ffi::SenderOpaque, *mut paco_runtime_ffi::ReceiverOpaque) {
@@ -304,6 +304,19 @@ fn bounds_panics_name_the_index_and_length() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(101), "{stderr}");
     assert!(stderr.contains("panic at input.paco:4:7: index 5 out of bounds for length 3\n"), "{stderr}");
+}
+
+#[test]
+fn range_panics_name_the_range_and_length() {
+    if std::env::var_os("PACO_PANIC_CHILD").is_some() {
+        // SAFETY: the file name is a NUL-terminated literal.
+        unsafe { paco_rt_panic_range(1, 9, 4, c"input.paco".as_ptr(), 4, 7, 0, 0) };
+        exit_unwinding("range 1..9 out of bounds for length 4");
+    }
+    let output = run_child("range_panics_name_the_range_and_length");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(101), "{stderr}");
+    assert!(stderr.contains("panic at input.paco:4:7: range 1..9 out of bounds for length 4\n"), "{stderr}");
 }
 
 unsafe extern "C-unwind" fn paco_panics(_captures: *const u8, _result_out: *mut u8) {

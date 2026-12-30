@@ -1,0 +1,29 @@
+fn total(xs: &[]i64) -> i64 {
+    let mut sum = 0;
+    for x in xs {
+        sum += *x;
+    }
+    sum
+}
+
+fn view_len(xs: &[]i64) -> i64 {
+    let count = || { xs.len() + total(xs) };
+    count()
+}
+
+fn main() {
+    let mut buf = slice_of_zeros<i64>(4);
+    buf[1] = 3;
+    let read = || { total(&buf) + total(&buf[1..3]) + buf.len() };
+    print(read());
+    print(view_len(&buf[1..3]));
+    let view = &buf[0..2];
+    let held = || { view[1] + view.len() };
+    print(held());
+    let mut set = |i: i64| { buf[i] = 9; };
+    set(0);
+    print(buf[0]);
+    let mut grow = || { buf = slice_of_zeros<i64>(7); };
+    grow();
+    print(buf.len());
+}

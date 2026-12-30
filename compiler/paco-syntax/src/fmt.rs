@@ -1,9 +1,10 @@
 //! AST-based code formatter for Paco.
 
 use crate::ast::{
-    AssocTypeDecl, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, Expr, ExternBlock, FnDecl, GenericParam,
-    GenericParamKind, Item, Literal, MatchArm, MethodsBlock, Module, Param, Pat, QuoteBody, SPLICED_LIST, SPLICED_NAME,
-    SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, VariantFields,
+    AssocTypeDecl, Attribute, AttributeArg, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, Expr, ExternBlock,
+    FnDecl, GenericParam, GenericParamKind, Item, Literal, MatchArm, MethodsBlock, Module, Param, Pat, QuoteBody,
+    SPLICED_LIST, SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl,
+    VariantFields,
 };
 use crate::lex::{Comment, Token, lex, lex_with_comments};
 use crate::parse::{expr_span, is_block_like};
@@ -17,9 +18,8 @@ pub fn format_module(module: &Module, source: Option<&str>) -> String {
 }
 
 /// Formats `module` and puts every comment in `comments` back where it was.
-/// If the formatted token stream cannot be aligned with the source's (the
-/// formatter changed a token), the source is returned unchanged, so a
-/// comment can never be dropped.
+/// If the formatted text does not mean what the source does, or a comment has
+/// no place in it, the source is returned unchanged.
 pub fn format_module_with_comments(module: &Module, source: &str, comments: &[Comment]) -> String {
     let formatted = format_module(module, Some(source));
     let first = inject_comments(source, &formatted, comments);
@@ -58,7 +58,8 @@ fn inject_comments(source: &str, formatted: &str, comments: &[Comment]) -> Strin
         return source.to_string();
     }
     if comments.is_empty() {
-        return formatted.to_string();
+        let same = same_meaning(&source_tokens, &output_tokens);
+        return if same { formatted.to_string() } else { source.to_string() };
     }
     let source_tokens = alignment_tokens(&source_tokens);
     let output_tokens = alignment_tokens(&output_tokens);
@@ -113,6 +114,36 @@ fn inject_comments(source: &str, formatted: &str, comments: &[Comment]) -> Strin
     result
 }
 
+/// Whether two files parse to the same tree and have the same words: names,
+/// keywords and literals. The words catch what the tree does not hold, such as
+/// an argument's label.
+fn same_meaning(source: &[Token], output: &[Token]) -> bool {
+    let tree = |tokens: &[Token]| {
+        let module = crate::parse::parse_module(tokens, &mut Reporter::new()).ok()?;
+        Some(without_spans(&format!("{module:?}")))
+    };
+    let words = |tokens: &[Token]| -> Vec<String> {
+        let words = alignment_tokens(tokens).into_iter().map(|token| token.lexeme.to_string());
+        words.filter(|word| word.contains(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '"' | '\''))).collect()
+    };
+    words(source) == words(output) && tree(source).is_some_and(|source| tree(output) == Some(source))
+}
+
+/// Blanks the positions out of a tree's `Debug` text; they differ between any
+/// two spellings of the same program.
+fn without_spans(tree: &str) -> String {
+    let mut kept = String::with_capacity(tree.len());
+    let mut rest = tree;
+    while let Some(at) = rest.find("Span { ") {
+        kept.push_str(&rest[..at]);
+        rest = rest[at..].find('}').map_or("", |end| &rest[at + end + 1..]);
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// The tokens a formatted file must share with its source, less the ones the
+/// formatter may drop.
 fn alignment_tokens(tokens: &[Token]) -> Vec<&Token> {
     let mut aligned = Vec::with_capacity(tokens.len());
     for (index, token) in tokens.iter().enumerate() {
@@ -128,7 +159,16 @@ fn alignment_tokens(tokens: &[Token]) -> Vec<&Token> {
                         | crate::lex::TokenKind::RightBrace
                 )
             });
-        if !trailing_comma {
+        // `w: w` in a struct literal is printed as `w`.
+        let repeats = |name: usize| {
+            matches!(tokens.get(name..name + 3), Some([name, colon, value])
+                if name.kind == crate::lex::TokenKind::Identifier
+                    && colon.kind == crate::lex::TokenKind::Colon
+                    && value.kind == name.kind
+                    && value.lexeme == name.lexeme)
+        };
+        let shorthand = repeats(index) || index.checked_sub(1).is_some_and(repeats);
+        if !trailing_comma && !shorthand {
             aligned.push(token);
         }
     }
@@ -342,7 +382,53 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// Each attribute on a line of its own, above what it applies to.
+    fn format_attributes(&mut self, attrs: &[Attribute]) {
+        for attr in attrs {
+            self.write_indent();
+            self.format_attribute(attr);
+            self.newline();
+        }
+    }
+
+    fn format_attribute(&mut self, attr: &Attribute) {
+        self.write("#[");
+        self.write(&attr.name);
+        if !attr.args.is_empty() {
+            self.write("(");
+            for (i, arg) in attr.args.iter().enumerate() {
+                if i > 0 {
+                    self.write(", ");
+                }
+                match arg {
+                    AttributeArg::Literal(literal, span) => self.format_literal(literal, *span),
+                    AttributeArg::Path(path, _) => self.write(&path.join("::")),
+                    AttributeArg::Nested(nested) => self.format_attribute(nested),
+                    AttributeArg::Assign(key, path, _) => {
+                        self.write(key);
+                        self.write(" = ");
+                        self.write(&path.join("::"));
+                    }
+                    AttributeArg::AssignLiteral(key, literal, span) => {
+                        self.write(key);
+                        self.write(" = ");
+                        self.format_literal(literal, *span);
+                    }
+                }
+            }
+            self.write(")");
+        }
+        self.write("]");
+    }
+
+    fn format_pub(&mut self, is_pub: bool) {
+        if is_pub {
+            self.write("pub ");
+        }
+    }
+
     fn format_extern_block(&mut self, extern_block: &ExternBlock) {
+        self.format_attributes(&extern_block.attrs);
         self.write_indent();
         self.write("extern \"");
         self.write(&extern_block.abi);
@@ -351,6 +437,7 @@ impl<'a> Formatter<'a> {
         self.indent();
 
         for signature in &extern_block.functions {
+            self.format_attributes(&signature.attrs);
             self.write_indent();
             self.write("fn ");
             self.write(&signature.name);
@@ -377,6 +464,7 @@ impl<'a> Formatter<'a> {
 
     fn format_const_decl(&mut self, const_decl: &ConstDecl) {
         self.write_indent();
+        self.format_pub(const_decl.is_pub);
         self.write("const ");
         self.write(&const_decl.name);
         self.write(": ");
@@ -437,12 +525,17 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_fn_decl(&mut self, fn_decl: &FnDecl) {
+        self.format_attributes(&fn_decl.attrs);
         self.write_indent();
-        if fn_decl.is_unsafe {
-            self.write("unsafe ");
+        self.format_pub(fn_decl.is_pub);
+        if fn_decl.is_comptime {
+            self.write("comptime ");
         }
         if fn_decl.is_iter {
             self.write("iter ");
+        }
+        if fn_decl.is_unsafe {
+            self.write("unsafe ");
         }
         if let Some(abi) = &fn_decl.extern_abi {
             self.write("extern \"");
@@ -508,7 +601,9 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_struct_decl(&mut self, struct_decl: &StructDecl) {
+        self.format_attributes(&struct_decl.attrs);
         self.write_indent();
+        self.format_pub(struct_decl.is_pub);
         self.write("struct ");
         self.write(&struct_decl.name);
         self.format_generics(&struct_decl.generics);
@@ -517,7 +612,9 @@ impl<'a> Formatter<'a> {
         self.indent();
 
         for field in &struct_decl.fields {
+            self.format_attributes(&field.attrs);
             self.write_indent();
+            self.format_pub(field.is_pub);
             self.write(&field.name);
             self.write(": ");
             self.format_ty(&field.ty);
@@ -525,8 +622,9 @@ impl<'a> Formatter<'a> {
             self.newline();
         }
 
+        self.format_assoc_types(&struct_decl.assoc_types);
         if !struct_decl.methods.is_empty() {
-            if !struct_decl.fields.is_empty() {
+            if !struct_decl.fields.is_empty() || !struct_decl.assoc_types.is_empty() {
                 self.newline();
             }
             for (i, method) in struct_decl.methods.iter().enumerate() {
@@ -541,7 +639,6 @@ impl<'a> Formatter<'a> {
             self.format_const_decl(constant);
             self.newline();
         }
-        self.format_assoc_types(&struct_decl.assoc_types);
 
         self.dedent();
         self.write_indent();
@@ -563,7 +660,9 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_enum_decl(&mut self, enum_decl: &EnumDecl) {
+        self.format_attributes(&enum_decl.attrs);
         self.write_indent();
+        self.format_pub(enum_decl.is_pub);
         self.write("enum ");
         self.write(&enum_decl.name);
         self.format_generics(&enum_decl.generics);
@@ -572,6 +671,7 @@ impl<'a> Formatter<'a> {
         self.indent();
 
         for variant in &enum_decl.variants {
+            self.format_attributes(&variant.attrs);
             self.write_indent();
             self.write(&variant.name);
             match &variant.fields {
@@ -591,7 +691,9 @@ impl<'a> Formatter<'a> {
                     self.newline();
                     self.indent();
                     for (j, field) in fields.iter().enumerate() {
+                        self.format_attributes(&field.attrs);
                         self.write_indent();
+                        self.format_pub(field.is_pub);
                         self.write(&field.name);
                         self.write(": ");
                         self.format_ty(&field.ty);
@@ -636,7 +738,9 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_trait_decl(&mut self, trait_decl: &TraitDecl) {
+        self.format_attributes(&trait_decl.attrs);
         self.write_indent();
+        self.format_pub(trait_decl.is_pub);
         self.write("trait ");
         self.write(&trait_decl.name);
         self.format_generics(&trait_decl.generics);
@@ -644,10 +748,12 @@ impl<'a> Formatter<'a> {
         self.newline();
         self.indent();
 
+        self.format_assoc_types(&trait_decl.assoc_types);
         for (i, method) in trait_decl.methods.iter().enumerate() {
-            if i > 0 {
+            if i > 0 || !trait_decl.assoc_types.is_empty() {
                 self.newline();
             }
+            self.format_attributes(&method.attrs);
             self.write_indent();
             self.write("fn ");
             self.write(&method.name);
@@ -677,7 +783,6 @@ impl<'a> Formatter<'a> {
             self.format_const_decl(constant);
             self.newline();
         }
-        self.format_assoc_types(&trait_decl.assoc_types);
 
         self.dedent();
         self.write_indent();
@@ -823,13 +928,20 @@ impl<'a> Formatter<'a> {
     /// re-parse to `n` (a mismatch that should never happen, but a
     /// formatter must never silently emit a different value than the one
     /// it read).
-    fn int_literal_source(&self, n: i64, span: Span) -> String {
+    fn int_literal_source(&self, n: i128, span: Span) -> String {
         if let Some(src) = self.source
             && span.end() <= src.len()
             && let Some(text) = src.get(span.start()..span.end())
-            && crate::parse::parse_int_literal(text) == n
         {
-            return text.to_string();
+            // A negative literal is one node only in a pattern.
+            let (sign, digits) = match text.strip_prefix('-') {
+                Some(digits) => ("-", digits.trim_start()),
+                None => ("", text),
+            };
+            let magnitude = if sign.is_empty() { n } else { -n };
+            if crate::parse::parse_int_literal(digits) == Ok(magnitude) {
+                return format!("{sign}{digits}");
+            }
         }
         n.to_string()
     }
@@ -1038,7 +1150,7 @@ impl<'a> Formatter<'a> {
             }
             Expr::Match { scrutinee, arms, .. } => self.format_match(scrutinee, arms),
             Expr::Tuple(items, _) => self.format_tuple(items),
-            Expr::Call { callee, args, .. } => self.format_call(callee, args),
+            Expr::Call { callee, type_args, args, .. } => self.format_call(callee, type_args, args),
             Expr::MethodCall { receiver, method, args, .. } => self.format_method_call(receiver, method, args),
             Expr::AssociatedCall { ty, function, args, span } => self.format_associated_call(ty, function, args, *span),
             Expr::Binary { op, left, right, .. } => self.format_binary(op, left, right),
@@ -1162,8 +1274,18 @@ impl<'a> Formatter<'a> {
         self.write(")");
     }
 
-    fn format_call(&mut self, callee: &Expr, args: &[Expr]) {
+    fn format_call(&mut self, callee: &Expr, type_args: &[Ty], args: &[Expr]) {
         self.format_expr_with_precedence(callee, 12);
+        if !type_args.is_empty() {
+            self.write("<");
+            for (i, ty) in type_args.iter().enumerate() {
+                if i > 0 {
+                    self.write(", ");
+                }
+                self.format_ty(ty);
+            }
+            self.write(">");
+        }
         self.write("(");
         for (i, arg) in args.iter().enumerate() {
             if i > 0 {

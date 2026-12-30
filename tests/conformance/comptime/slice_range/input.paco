@@ -1,0 +1,24 @@
+module main;
+
+comptime fn sum(xs: &[]i64) -> i64 {
+    let mut total = 0;
+    for i in 0..xs.len() {
+        total += xs[i];
+    }
+    total
+}
+
+comptime fn middle() -> i64 {
+    let mut buf = slice_of_zeros<i64>(4);
+    for i in 0..4 {
+        buf[i] = i;
+    }
+    let view = &buf[1..4];
+    sum(view) + sum(&view[1..2])
+}
+
+const TOTAL: i64 = comptime { middle() };
+
+fn main() {
+    print(TOTAL);
+}
