@@ -1,0 +1,39 @@
+use stdlib::io;
+
+use stdlib::process;
+
+fn show(command: &process::Command) -> Result<(), io::IoError> {
+    let status = command.status()?;
+    print(status.success());
+    match status.code() {
+        Some(code) => print("code " + int_to_string(code as i64)),
+        None => print("no code"),
+    }
+    match status.signal() {
+        Some(signal) => print("signal " + int_to_string(signal as i64)),
+        None => print("no signal"),
+    }
+    Ok(())
+}
+
+fn run() -> Result<(), io::IoError> {
+    let mut killed = process::Command::new("sh");
+    killed.arg("-c");
+    killed.arg("kill -9 $$");
+    show(&killed)?;
+
+    // The variables of this process, the ones the command sets, and stdin.
+    let mut script = process::Command::new("sh");
+    script.arg("-c");
+    script.arg("test -n \"$PATH\" && read line && echo \"$GREETING $line\"");
+    script.env("GREETING", "hello");
+    script.stdin("world\n");
+    show(&script)
+}
+
+fn main() {
+    match run() {
+        Ok(_) => print("done"),
+        Err(e) => print(e.display()),
+    }
+}

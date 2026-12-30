@@ -1,0 +1,29 @@
+// A trait's signature may name a trait declared after it.
+trait First {
+    fn go(&self, value: &dyn Second) -> i64;
+}
+
+trait Second {
+    fn get(&self) -> i64;
+}
+
+struct P {
+    n: i64,
+
+    fn go(&self, value: &dyn Second) -> i64 {
+        value.get() + 1
+    }
+
+    fn get(&self) -> i64 {
+        self.n
+    }
+}
+
+fn call(first: &dyn First, second: &dyn Second) -> i64 {
+    first.go(second)
+}
+
+fn main() {
+    let p = P { n: 3 };
+    print(call(&p, &p));
+}

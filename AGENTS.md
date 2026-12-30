@@ -28,7 +28,8 @@ doesn't compile or that contradicts the design.
 - **What Paco is for**: general-purpose programming — services, CLIs, games,
   critical flows, compilers and AI systems on one foundation, in one binary.
   **No Python interop**: the boundary is the C ABI. When two designs conflict,
-  the one that serves building AI systems end to end wins (spec §0).
+  memory safety and the single binary come first; then the one a reader can check
+  locally, then the simpler one to use, then the faster one (spec §0).
 - **Modules**: a directory is a module. Every file starts with `module <name>`
   matching the directory, then `use` imports, then items — in that order, always.
   Imports bind whole modules (`use stdlib::io` → `io::read_file(...)`); there is no
@@ -67,7 +68,10 @@ doesn't compile or that contradicts the design.
   `Box`/`Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`RwLock`, `channel`/`Sender`/`Receiver`/
   `spawn_blocking`/`TaskPanic`, and `print`/`panic` are in scope without import.
   Everything else is imported — including `Duration` (`stdlib::time`), `stdlib::io`
-  (text), `stdlib::fs` (bytes, directories, metadata) and `stdlib::math`. Full table in spec §13
+  (text), `stdlib::fs` (bytes, directories, metadata), `stdlib::process`
+  (run a program: `process::Command`), `stdlib::env` (arguments, variables),
+  `stdlib::path` (`path::join(&dir, &name)`, never `dir + "/" + name`) and
+  `stdlib::math`. Full table in spec §13
   ([RFC 0013, the prelude](https://github.com/pacolang/rfcs/blob/main/text/0013-prelude.md)).
 - **Integer overflow**: checked in debug, **wrapping** in release
   ([RFC 0006, integer overflow](https://github.com/pacolang/rfcs/blob/main/text/0006-integer-overflow.md)).
@@ -131,7 +135,8 @@ doesn't compile or that contradicts the design.
 - **Tests**: `#[test]`, `#[bench]`, `#[should_panic]` above the function, in a
   `_test.paco` file. A benchmark takes the `Bencher` the attribute brings into
   scope: `#[bench] fn bench_parse(b: &mut Bencher) { b.iter(|| parse(input)) }`.
-  A `#[test] #[should_panic]` function passes only if it panics. Assertions come
+  A `#[test] #[should_panic]` function passes only if it panics. In a project a
+  test is compiled with its whole module, private items included. Assertions come
   from `use stdlib::test;`: `test::assert_eq(add(2, 3), 5)`.
 - **Strings**: always valid UTF-8. The escapes are `\n \t \r \0 \\ \" \u{e9}` (`\'` in a
   `char`); any other is `PACO-E0105`. `s.len()` counts **bytes**; `s.chars()`

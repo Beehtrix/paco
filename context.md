@@ -4,8 +4,8 @@
 
 | Decision | Where | Record |
 |---|---|---|
-| **Positioning**: general purpose. Services, CLIs, games, critical flows, compilers and AI systems share one foundation. | [§0](docs/design/spec.md#0-philosophy) | [§0](docs/design/spec.md#0-philosophy) |
-| **Golden rule**: when two designs conflict, the one that serves building AI systems end to end wins, unless it breaks memory safety or the single binary. | [§0](docs/design/spec.md#0-philosophy) | [§0](docs/design/spec.md#0-philosophy) |
+| **Positioning**: general purpose. Services, CLIs, games, critical flows, compilers and AI systems share one foundation, between Go's simplicity and Rust's guarantees. | [§0](docs/design/spec.md#0-philosophy) | [§0](docs/design/spec.md#0-philosophy) |
+| **Tie-break**: memory safety and the single binary are never traded. After them, the design a reader can check locally wins, then the simpler one to use, then the faster one when measured. No domain wins by being that domain. | [§0](docs/design/spec.md#0-philosophy) | [#433](https://github.com/pacolang/paco/issues/433) |
 | No Python interoperation. The interop boundary is the C ABI; the framework layer is written in Paco. | [§0](docs/design/spec.md#0-philosophy), [§18](docs/design/spec.md#18-foreign-function-interface) | [§0](docs/design/spec.md#0-philosophy) |
 | Statements end in `;`; the last expression of a block without `;` is its value; bindings are immutable unless `mut`. | [§2](docs/design/spec.md#2-basic-syntax-and-mental-model) | [§2](docs/design/spec.md#2-basic-syntax-and-mental-model) |
 | Memory: ownership and move by default, borrows with inferred lifetimes, `Box` for one heap value, `Rc`/`Arc` as the explicit escape hatch. | [§3](docs/design/spec.md#3-ownership-borrowing-and-lifetimes) | [RFC 0001, ownership and borrowing](https://github.com/pacolang/rfcs/blob/main/text/0001-ownership-and-borrowing.md) |
@@ -50,6 +50,8 @@
 | `string` has `parse_uint` for a `u64`, and `parse_int_radix` and `parse_uint_radix` for a base from 2 to 36; none accepts a prefix. | [§10](docs/design/spec.md#10-strings--utf-8-guaranteed) | [#380](https://github.com/pacolang/paco/issues/380) |
 | `net::connect(host, port)` opens a TCP connection to an address literal or a DNS name. | [§13](docs/design/spec.md#13-modules-visibility-and-tooling) | [#267](https://github.com/pacolang/paco/issues/267) |
 | `stdlib::fs` works on bytes, directories and metadata; `stdlib::io` stays for text. Paths are strings. | [§13](docs/design/spec.md#13-modules-visibility-and-tooling) | [#384](https://github.com/pacolang/paco/issues/384) |
+| A path is a `string`; `stdlib::path` joins and splits it by the target's rules. A program reads its environment variables and can't set them. | [§13](docs/design/spec.md#13-modules-visibility-and-tooling) | [#385](https://github.com/pacolang/paco/issues/385) |
+| `process::Command` runs a program with no shell. Failing to start is an `Err`; starting and failing is a status. | [§13](docs/design/spec.md#13-modules-visibility-and-tooling) | [#383](https://github.com/pacolang/paco/issues/383) |
 | A closure borrows what it captures and never allocates; `move` makes it own its captures, and `fn(..)` and `move fn(..)` are different types. | [§3](docs/design/spec.md#3-ownership-borrowing-and-lifetimes) | [#273](https://github.com/pacolang/paco/issues/273) |
 | A borrow is of a place, a variable and the fields that lead to the borrowed part: different fields don't conflict, elements of one collection do, and a method call uses its whole receiver. | [§3](docs/design/spec.md#3-ownership-borrowing-and-lifetimes) | [#387](https://github.com/pacolang/paco/issues/387) |
 | Whether a value may cross into another task is a property of its type that the compiler computes; `#[task_safe]` vouches for a raw pointer. | [§3](docs/design/spec.md#3-ownership-borrowing-and-lifetimes) | [#312](https://github.com/pacolang/paco/issues/312) |

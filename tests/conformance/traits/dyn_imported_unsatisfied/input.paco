@@ -1,0 +1,11 @@
+use shapes;
+
+struct Q {
+    n: i64,
+}
+
+fn main() {
+    let q = Q { n: 3 };
+    print(shapes::dynamic(&q));
+    print(shapes::dynamic(5));
+}

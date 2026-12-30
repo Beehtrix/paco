@@ -1,0 +1,16 @@
+use stdlib::env;
+
+use stdlib::process;
+
+fn main() {
+    let args = env::args();
+    if args.len() > 1 {
+        print("after " + args[1]);
+        env::exit(3)
+    }
+    let mut command = process::Command::new(args[0].clone());
+    command.arg("replace");
+    print("before");
+    print(command.replace().display());
+    print("never printed")
+}
