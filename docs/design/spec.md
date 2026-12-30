@@ -757,12 +757,13 @@ fn first_admin(us: &[]User) -> Option<&User> {
 
 Both types carry their combinators in the prelude, written in Paco
 (`stdlib/core/option.paco`, `stdlib/core/result.paco`). Each takes `self`
-except `clone`, which takes `&self` and needs the contents to be `Clone`; the
-closures are plain `fn(..) -> ..` parameters:
+except `clone` and `eq`, which take `&self` and need the contents to be `Clone`
+and `Eq`; the closures are plain `fn(..) -> ..` parameters:
 
 | `Option<T>` | `Result<T, E>` |
 |---|---|
 | `clone(&self) -> Option<T>` (`T: Clone`) | `clone(&self) -> Result<T, E>` (`T: Clone`, `E: Clone`) |
+| `eq(&self, other: &Option<T>) -> bool` (`T: Eq`), used by `==` | `eq(&self, other: &Result<T, E>) -> bool` (`T: Eq`, `E: Eq`), used by `==` |
 | `unwrap_or(default: T) -> T` | `unwrap_or(default: T) -> T` |
 | `unwrap_or_else(f: fn() -> T) -> T` | `unwrap_or_else(f: fn(E) -> T) -> T` |
 | `map(f: fn(T) -> U) -> Option<U>` | `map(f: fn(T) -> U) -> Result<U, E>` |
@@ -1745,6 +1746,10 @@ at compile time (`comptime`) and at run time, on every backend:
 
 Strings are **always valid UTF-8**, not raw bytes. This eliminates a whole class
 of encoding bugs, at the cost of slicing needing to be char/byte aware.
+
+A literal's escapes are `\n`, `\t`, `\r`, `\0`, `\\`, the quote that delimits it and
+`\u{...}`, a Unicode scalar value in hexadecimal; any other is `PACO-E0105`
+([`tokens.md`](../grammar/tokens.md#escapes)).
 
 ```paco,body
 use stdlib::string;

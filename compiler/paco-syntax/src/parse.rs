@@ -13,6 +13,7 @@ use crate::{
         SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, UsePathKind,
         VariantFields,
     },
+    escape::literal_chars,
     lex::{Token, TokenKind},
 };
 
@@ -2673,21 +2674,7 @@ pub fn ty_span(ty: &Ty) -> Span {
 }
 
 fn decode_char(source: &str) -> char {
-    let inner = source.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(source);
-    let mut chars = inner.chars();
-    match chars.next() {
-        Some('\\') => match chars.next() {
-            Some('n') => '\n',
-            Some('t') => '\t',
-            Some('r') => '\r',
-            Some('\'') => '\'',
-            Some('\\') => '\\',
-            Some(other) => other,
-            None => '\\',
-        },
-        Some(ch) => ch,
-        None => '\0',
-    }
+    literal_chars(source, '\'').next().unwrap_or('\0')
 }
 
 /// A lexed integer literal's value: strips `_` separators, then a
@@ -2705,23 +2692,5 @@ pub(crate) fn parse_int_literal(lexeme: &str) -> Result<i128, ParseIntError> {
 }
 
 fn decode_string(source: &str) -> String {
-    let inner = source.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(source);
-    let mut output = String::new();
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            output.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => output.push('\n'),
-            Some('t') => output.push('\t'),
-            Some('r') => output.push('\r'),
-            Some('"') => output.push('"'),
-            Some('\\') => output.push('\\'),
-            Some(other) => output.push(other),
-            None => output.push('\\'),
-        }
-    }
-    output
+    literal_chars(source, '"').collect()
 }

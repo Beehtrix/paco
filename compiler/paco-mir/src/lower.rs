@@ -3505,14 +3505,7 @@ impl<'a> Lowerer<'a> {
                     }
                 },
                 None => {
-                    let operand = match self.type_of(expr) {
-                        Type::TypeValue(ty) => Operand::Constant(Constant::Type(*ty)),
-                        ty @ Type::Fn(_, _, Some(_), ..) => self.lower_c_fn_pointer_address(name, ty),
-                        ty @ Type::Fn(..) if !self.registry.consts.contains_key(name.as_str()) => {
-                            self.lower_fn_item_value(name, ty)
-                        }
-                        _ => self.lower_const(name),
-                    };
+                    let operand = self.lower_ident(name, expr);
                     let ty = self.type_of(expr);
                     let temp = self.declare_local(None, ty, false);
                     self.push(Statement::Assign(Place::Local(temp), Rvalue::Use(operand)));

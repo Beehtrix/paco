@@ -1,0 +1,1 @@
+error[PACO-E0340] input.paco:6:11: `Plain` does not satisfy `Eq`, required by `T` in `Option::eq`

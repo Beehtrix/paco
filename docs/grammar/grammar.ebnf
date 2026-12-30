@@ -675,8 +675,8 @@ Literal    = IntegerLiteral
 
 IntegerLiteral = (* 42  1_000  0xFF  0b1010 *) ;
 FloatLiteral   = (* 3.14  1.0e9 *) ;
-StringLiteral  = (* "UTF-8 text" with \n \t \r \" \\ escapes *) ;
-CharLiteral    = (* 'a'  '\n' *) ;
+StringLiteral  = (* "UTF-8 text" with \n \t \r \0 \" \\ \u{e9} escapes *) ;
+CharLiteral    = (* 'a'  '\n'  '\''  '\0'  '\u{e9}' *) ;
 BoolLiteral    = "true" | "false" ;
 ```
 

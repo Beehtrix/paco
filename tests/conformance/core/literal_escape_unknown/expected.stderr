@@ -1,0 +1,6 @@
+error[PACO-E0105] input.paco:2:13: unknown escape `\q`
+  note: the escapes are `\n`, `\t`, `\r`, `\0`, `\\`, `\"` and `\u{...}`
+error[PACO-E0105] input.paco:3:12: unknown escape `\x`
+  note: the escapes are `\n`, `\t`, `\r`, `\0`, `\\`, `\'` and `\u{...}`
+error[PACO-E0105] input.paco:4:12: `d800` is not a Unicode scalar value
+  note: the escapes are `\n`, `\t`, `\r`, `\0`, `\\`, `\"` and `\u{...}`

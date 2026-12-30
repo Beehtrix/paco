@@ -1,0 +1,7 @@
+struct Plain {
+    n: i64,
+}
+
+fn main() {
+    print(Option::Some(Plain { n: 1 }) == Option::Some(Plain { n: 1 }));
+}

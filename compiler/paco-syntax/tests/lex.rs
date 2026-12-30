@@ -343,3 +343,62 @@ fn lexer_tokenizes_every_compound_assignment_as_one_token() {
     );
     assert!(!reporter.has_errors());
 }
+
+/// Each error's text in `source` and its message.
+fn escape_errors(source: &str) -> Vec<(String, String)> {
+    let mut sources = SourceMap::new();
+    let file = sources.add_file("main.paco", source);
+    let mut reporter = Reporter::new();
+    lex(source, file, &mut reporter);
+    reporter
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.code(), "PACO-E0105", "{source}");
+            let label = diagnostic.primary();
+            (source[label.span.start()..label.span.end()].to_string(), label.message.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn lexer_accepts_every_known_escape() {
+    assert_eq!(escape_errors(r#""\n\t\r\0\\\"\u{0}\u{e9}\u{1F980}\u{10ffff}""#), []);
+    assert_eq!(escape_errors(r"'\n' '\t' '\r' '\0' '\\' '\'' '\u{e9}' '\u{10FFFF}'"), []);
+}
+
+#[test]
+fn lexer_reports_each_unknown_escape_where_it_is() {
+    let errors = escape_errors(r#""a\qb\n\é" '\"' "\'""#);
+
+    let found: Vec<_> = errors.iter().map(|(text, message)| (text.as_str(), message.as_str())).collect();
+    assert_eq!(
+        found,
+        [
+            (r"\q", r"unknown escape `\q`"),
+            (r"\é", r"unknown escape `\é`"),
+            (r#"\""#, r#"unknown escape `\"`"#),
+            (r"\'", r"unknown escape `\'`"),
+        ]
+    );
+}
+
+#[test]
+fn lexer_reports_a_malformed_code_point() {
+    for (escape, message) in [
+        (r"\u", "in braces"),
+        (r"\u{e9", "in braces"),
+        (r"\u{}", "one to six"),
+        (r"\u{1234567}", "one to six"),
+        (r"\u{xy}", "one to six"),
+        (r"\u{d800}", "`d800` is not a Unicode scalar value"),
+        (r"\u{110000}", "`110000` is not a Unicode scalar value"),
+    ] {
+        for source in [format!("\"a{escape} b\""), format!("'{escape}'")] {
+            let errors = escape_errors(&source);
+            assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+            assert_eq!(errors[0].0, escape, "{source}");
+            assert!(errors[0].1.contains(message), "{source}: {errors:?}");
+        }
+    }
+}

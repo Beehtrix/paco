@@ -20,6 +20,9 @@ prints it.
   are `Clone`, so a borrowed config field or a value used twice can be copied
   without a sentinel
   ([#257](https://github.com/pacolang/paco/issues/257)).
+- `==` and `!=` compare `Option<T>` and `Result<T, E>` values whose contents are
+  `Eq`, so `#[derive(Eq)]` works on a type that holds one
+  ([#374](https://github.com/pacolang/paco/issues/374)).
 - `%` works on floats, at compile time and on both backends: the result is C
   `fmod`, and gradients flow through it. Integers have the `wrapping_`,
   `saturating_`, `checked_` and `overflowing_` forms of `div` and `rem`, and
@@ -56,9 +59,14 @@ prints it.
 - `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
   resource behind it may be used from any task (`PACO-E0380` elsewhere)
   ([#312](https://github.com/pacolang/paco/issues/312)).
+- `\0` (NUL) and `\u{...}` (one to six hexadecimal digits) are escapes in string
+  and `char` literals ([#376](https://github.com/pacolang/paco/issues/376)).
 
 ### Changed
 
+- An unknown escape in a string or `char` literal, such as `"\q"` or `"\'"`, is
+  `PACO-E0105`. It used to lose its backslash and compile
+  ([#376](https://github.com/pacolang/paco/issues/376)).
 - A module can call the methods another module adds to a type only when it
   imports that module, directly or through another import. It used to be enough
   for any module of the program to import it
