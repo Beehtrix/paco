@@ -32,13 +32,46 @@ fn main() {
   A panic doesn't end the other tasks or the program.
 - The arguments are evaluated before the task starts, and move into it.
 - `spawn { ... }` runs a block, which takes what it names.
-- The program ends when `main` returns, also when tasks are still running. Join the
-  ones that matter.
+- `join` takes the handle: it works once.
+- When `main` returns, the program waits for the tasks still running. `env::exit` doesn't.
+
+## Scopes
+
+`scope` waits for the tasks started in it, so they can borrow what is declared outside:
+
+```paco
+module main;
+
+use stdlib::time;
+
+fn main() {
+    let words = ["a", "b", "c"];
+    let mut total = 0;
+    scope(|s| {
+        s.limit(2);
+        s.deadline(time::Duration::seconds(5));
+        let all = s.spawn(|| words.len());
+        let one = s.spawn(|| 1);
+        total = all.join().unwrap_or(0) + one.join().unwrap_or(0);
+    });
+    print(total);
+}
+```
+
+- Write the closure in the `s.spawn(..)` call. It can borrow what is outside the `scope`,
+  not what the closure given to `scope` declares (`PACO-E0602`): use `move` for that.
+- `s.limit(n)` lets `n` of those tasks run at once; the next `s.spawn` waits. Use it where
+  the number of tasks comes from outside, as in a server.
+- `s.cancel()` and `s.deadline(d)` end the tasks: each unwinds where it next waits, and
+  runs its drops. `join` then returns an `Err(p)` with `p.is_cancelled()`. A long
+  computation asks `task::cancelled()` (`use stdlib::task`).
+- A panic of a task that nobody joined becomes a panic of `scope`.
+- A bare `spawn` inside the scope is waited for and cancelled too, but can't borrow.
 
 ## Channels
 
 `channel<T>(capacity: n)` gives a sender and a receiver. A value that is sent moves
-to the receiver. `send` waits while the channel is full.
+to the receiver. `send` waits while the channel is full. The capacity is at least 1.
 
 ```paco
 module main;
@@ -138,7 +171,8 @@ fn main() {
 ## What can go to a task
 
 Not `Rc`, `Cell`, `RefCell`, a closure without `move`, an `iter fn` in progress, a raw
-pointer, or a borrow (`PACO-E0505`). Use `Arc`, `Mutex` and `move`.
+pointer, or a borrow (`PACO-E0505`). Use `Arc`, `Mutex` and `move`, or a `scope`, whose
+tasks can borrow.
 
 ```paco,error=E0505
 module main;
@@ -157,7 +191,8 @@ fn main() {
 ## Work that blocks a thread
 
 A C function or a long computation keeps its thread. Run it apart from the others with
-`spawn_blocking`, which returns the same handle:
+`spawn_blocking`, which returns the same handle. At most `PACO_BLOCKING_THREADS` of them
+run at once, 512 by default:
 
 ```paco
 module main;

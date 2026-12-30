@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::scheduler::{Runtime, SchedulerShared};
+use crate::scope::check_cancelled;
 use crate::sync::Notify;
 
 /// Drops one value in place. The compiler passes the type's generated drop
@@ -37,7 +38,6 @@ struct Queue {
 
 impl Queue {
     fn new(capacity: usize, element: Element) -> Self {
-        let capacity = capacity.max(1);
         let size = element.size.max(1);
         let layout = Layout::from_size_align(
             size.checked_mul(capacity).expect("channel capacity overflows"),
@@ -172,7 +172,7 @@ impl Clone for Sender {
 
 /// Creates a channel whose elements are `element_size` bytes, aligned for
 /// `element_align`, and dropped by `drop_fn` when the channel ends with them
-/// still queued.
+/// still queued. `capacity` is at least 1.
 pub fn channel(
     runtime: &Runtime,
     capacity: usize,
@@ -180,10 +180,11 @@ pub fn channel(
     element_align: usize,
     drop_fn: Option<ValueDrop>,
 ) -> (Sender, Receiver) {
+    assert!(capacity > 0, "a channel holds at least one value");
     let element = Element { size: element_size, align: element_align, drop_fn };
     let inner = Arc::new(Inner {
         queue: Mutex::new(Queue::new(capacity, element)),
-        capacity: capacity.max(1),
+        capacity,
         element,
         send_waiters: Mutex::new(Vec::new()),
         recv_waiters: Mutex::new(Vec::new()),
@@ -196,12 +197,18 @@ pub fn channel(
 
 impl Sender {
     /// Moves one value into the channel. The value is copied into the queue on
-    /// success, and dropped here when the channel is closed, so the caller
-    /// never drops it.
+    /// success, and dropped here when the channel is closed or the task is
+    /// cancelled, so the caller never drops it. A cancelled task is unwinding
+    /// on return, here and in [`Receiver::recv`].
     ///
     /// # Safety
     /// `value` must point to `element_size` readable, initialized bytes.
     pub unsafe fn send(&self, value: *const u8) -> bool {
+        if check_cancelled() {
+            // SAFETY: the caller guarantees `value` is one live element.
+            unsafe { drop_unwinding(self.inner.element, value) };
+            return false;
+        }
         // SAFETY: the caller's guarantee is `try_send`'s, and the value stays
         // the caller's while `try_send` returns `None`; so for the call below.
         if let Some(sent) = unsafe { self.try_send(value, None) } {
@@ -213,7 +220,13 @@ impl Sender {
             if let Some(sent) = unsafe { self.try_send(value, Some(&notify)) } {
                 return sent;
             }
-            notify.park();
+            if let Err(cancelled) = notify.park() {
+                self.stop_waiting(&notify);
+                cancelled.unwind();
+                // SAFETY: as above.
+                unsafe { drop_unwinding(self.inner.element, value) };
+                return false;
+            }
         }
     }
 
@@ -270,6 +283,9 @@ impl Receiver {
     /// # Safety
     /// `out` must point to `element_size` writable bytes.
     pub unsafe fn recv(&self, out: *mut u8) -> bool {
+        if check_cancelled() {
+            return false;
+        }
         // SAFETY: the caller's guarantee is `try_recv`'s; so for the call below.
         if let Some(received) = unsafe { self.try_recv(out, None) } {
             return received;
@@ -280,7 +296,11 @@ impl Receiver {
             if let Some(received) = unsafe { self.try_recv(out, Some(&notify)) } {
                 return received;
             }
-            notify.park();
+            if let Err(cancelled) = notify.park() {
+                self.stop_waiting(&notify);
+                cancelled.unwind();
+                return false;
+            }
         }
     }
 
@@ -337,6 +357,18 @@ unsafe fn drop_value(element: Element, value: *const u8) {
 
 /// The caller holds the channel's queue lock, so that no change is missed
 /// between finding nothing to do and waiting.
+/// [`drop_value`] in a task that is unwinding, whose drop glue would otherwise
+/// return at its first call.
+///
+/// # Safety
+/// As [`drop_value`].
+unsafe fn drop_unwinding(element: Element, value: *const u8) {
+    crate::locals::enter_cleanup();
+    // SAFETY: the caller's guarantee is the same.
+    unsafe { drop_value(element, value) };
+    crate::locals::leave_cleanup();
+}
+
 fn register(waiters: &Mutex<Vec<Notify>>, waiter: Option<&Notify>) {
     if let Some(waiter) = waiter {
         waiters.lock().expect("channel waiter lock is never held across a panic").push(waiter.clone());

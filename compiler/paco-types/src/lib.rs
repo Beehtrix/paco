@@ -11,6 +11,7 @@ mod boxes;
 mod c_values;
 mod captures;
 mod cells;
+mod channels;
 mod deprecated;
 mod dims;
 mod floats;
@@ -18,6 +19,7 @@ mod layout_queries;
 mod lints;
 mod named;
 mod repr;
+mod scopes;
 mod task_safe;
 mod traits;
 mod unions;
@@ -30,8 +32,9 @@ pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, f
 pub use layout_queries::is_layout_query;
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::generators::{GENERATOR, LENDING_GENERATOR, Lending, lending_generators};
-use paco_syntax::parse::expr_span;
+use paco_syntax::parse::{MAX_CHAIN, MAX_NESTING, expr_span};
 pub use repr::{Consts, EnumRepr, Repr, ReprSpec, enum_repr, enum_repr_spec, module_consts, struct_repr};
+pub use scopes::ScopeRole;
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath, is_generator};
 pub use traits::{
     AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_types, names_autodiff_trait, trait_name,
@@ -287,6 +290,7 @@ pub struct TypedModule<'a> {
     seen_through: HashMap<*const Expr, usize>,
     union_bases: HashSet<*const Expr>,
     captures: HashMap<*const Expr, Captures>,
+    scope_roles: HashMap<*const Expr, ScopeRole>,
     locals: paco_resolve::Locals,
     atoms: HashMap<String, AtomInfo>,
     atoms_by_local: HashMap<LocalId, Vec<String>>,
@@ -429,6 +433,11 @@ impl<'a> TypedModule<'a> {
     /// How each closure captures the outer locals its body names.
     pub fn captures(&self) -> &HashMap<*const Expr, Captures> {
         &self.captures
+    }
+
+    /// Each closure written in a call of `scope` or `Scope::spawn`.
+    pub fn scope_roles(&self) -> &HashMap<*const Expr, ScopeRole> {
+        &self.scope_roles
     }
 
     /// Each method receiver and field base that is used through the `Rc`s and
@@ -635,6 +644,7 @@ pub fn infer_module_with_imports<'a>(
             seen_through: program.seen_through.into_inner(),
             union_bases: program.union_bases.into_inner(),
             captures: program.captures.into_inner(),
+            scope_roles: program.scope_roles.into_inner(),
             locals: program.locals,
             task_types: program.task_types,
             generic_calls,
@@ -679,6 +689,7 @@ fn run_checks_with_imports(module: &Module, imports: &[(String, &Module)], repor
         }
     }
     check_derivatives(module, &program, reporter);
+    channels::check_capacities(module, &program, reporter);
     check_instantiation_limits(&program, reporter);
     for ty in program.types.borrow_mut().values_mut() {
         if has_unbound_variant_param(ty) {
@@ -1083,6 +1094,8 @@ struct Program {
     generic_calls: RefCell<task_safe::GenericCalls>,
     /// Each expression coerced to a trait object.
     coercions: RefCell<HashMap<*const Expr, Coercion>>,
+    /// How many expressions `infer_expr` is inside of; see `MAX_DEPTH`.
+    depth: std::cell::Cell<usize>,
     /// Each expression used as what its `Box`es hold.
     see_through: RefCell<HashMap<*const Expr, SeeThrough>>,
     self_types: RefCell<HashMap<*const FnDecl, Type>>,
@@ -1099,6 +1112,9 @@ struct Program {
     /// The bases of the fields that an assignment writes.
     union_writes: RefCell<HashSet<*const Expr>>,
     captures: RefCell<HashMap<*const Expr, Captures>>,
+    scope_roles: RefCell<HashMap<*const Expr, ScopeRole>>,
+    /// The functions the module being checked declares.
+    own_functions: HashSet<String>,
     /// Receivers whose method borrows the place itself, and whether by `&mut`.
     receivers: RefCell<HashMap<*const Expr, bool>>,
     /// The parameter names of the function each argument list goes to, by its
@@ -2210,6 +2226,7 @@ impl Program {
         let string_ref = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
         let bytes = Type::Slice(Box::new(Type::Int(IntWidth::U8)));
         let builtins = [
+            ("string_as_bytes", vec![string_ref.clone()], Type::Borrow { mutable: false, ty: Box::new(bytes.clone()) }),
             ("string_to_bytes", vec![string_ref.clone()], bytes.clone()),
             (
                 "string_from_bytes",
@@ -2257,7 +2274,7 @@ impl Program {
             );
         }
         let string_ref = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
-        let params = vec![string_ref, Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)];
+        let params = vec![string_ref.clone(), Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)];
         self.functions.insert(
             "string_slice_utf8".to_string(),
             FunctionSig {
@@ -2265,7 +2282,7 @@ impl Program {
                 generics: Vec::new(),
                 params: params.clone(),
                 body_params: params,
-                return_ty: Type::Enum("Option".to_string(), vec![Type::String]),
+                return_ty: Type::Enum("Option".to_string(), vec![string_ref]),
                 receiver: None,
                 requires_unsafe: false,
                 requires_comptime: false,
@@ -2281,11 +2298,19 @@ impl Program {
         let bytes_ref = Type::Borrow { mutable: false, ty: Box::new(bytes) };
         let u64_ty = Type::Int(IntWidth::U64);
         let i32_ty = Type::Int(IntWidth::I32);
+        let scope = Type::Borrow { mutable: false, ty: Box::new(Type::Struct("Scope".to_string(), Vec::new())) };
         let safe_builtins = [
             ("stderr_write", vec![Type::String], Type::Unit),
             ("rt_sleep_ns", vec![u64_ty.clone()], Type::Unit),
             ("rt_monotonic_ns", Vec::new(), u64_ty.clone()),
-            ("rt_wall_ns", Vec::new(), u64_ty),
+            ("rt_wall_ns", Vec::new(), u64_ty.clone()),
+            ("rt_scope_open", Vec::new(), u64_ty.clone()),
+            ("rt_scope_select", vec![scope.clone()], Type::Unit),
+            ("rt_scope_limit", vec![scope.clone(), u64_ty.clone()], Type::Unit),
+            ("rt_scope_deadline", vec![scope.clone(), u64_ty.clone()], Type::Unit),
+            ("rt_scope_cancel", vec![scope.clone()], Type::Unit),
+            ("rt_scope_wait", vec![scope], Type::Enum("Option".to_string(), vec![Type::String])),
+            ("rt_cancelled", Vec::new(), Type::Bool),
             ("rt_exit", vec![i32_ty.clone()], Type::Unit),
             ("fs_read_to_string", vec![string_ref.clone(), string_mut.clone()], i32_ty.clone()),
             ("fs_write_string", vec![string_ref.clone(), string_ref.clone()], i32_ty.clone()),
@@ -2312,20 +2337,28 @@ impl Program {
                 },
             );
         }
-        self.functions.insert(
-            "rt_wait_fd".to_string(),
-            FunctionSig {
-                param_names: Rc::from([]),
-                generics: Vec::new(),
-                params: vec![Type::Int(IntWidth::I32), Type::Int(IntWidth::I32)],
-                body_params: vec![Type::Int(IntWidth::I32), Type::Int(IntWidth::I32)],
-                return_ty: Type::Int(IntWidth::I32),
-                receiver: None,
-                requires_unsafe: true,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
+        let i32_ty = Type::Int(IntWidth::I32);
+        // The caller vouches for the descriptor, and for the scope's address.
+        let unsafe_builtins = [
+            ("rt_wait_fd", vec![i32_ty.clone(), i32_ty.clone()], i32_ty),
+            ("rt_scope_close", vec![u64_ty], Type::Unit),
+        ];
+        for (name, params, return_ty) in unsafe_builtins {
+            self.functions.insert(
+                name.to_string(),
+                FunctionSig {
+                    param_names: Rc::from([]),
+                    generics: Vec::new(),
+                    params: params.clone(),
+                    body_params: params,
+                    return_ty,
+                    receiver: None,
+                    requires_unsafe: true,
+                    requires_comptime: false,
+                    extern_abi: None,
+                },
+            );
+        }
     }
 
     fn register_prelude_pointer_builtins(&mut self) {
@@ -2591,7 +2624,7 @@ impl Program {
                     "Result".to_string(),
                     vec![Type::Generic("T".to_string()), Type::Struct("TaskPanic".to_string(), Vec::new())],
                 ),
-                receiver: Some(Receiver { mutable: false, by_value: false }),
+                receiver: Some(Receiver { mutable: false, by_value: true }),
                 requires_unsafe: false,
                 requires_comptime: false,
                 extern_abi: None,
@@ -2615,22 +2648,24 @@ impl Program {
         }
     }
 
-    /// A `TaskPanic` is read through this method, never through its field.
+    /// A `TaskPanic` is read through these methods, never through its fields.
     fn register_prelude_task_panic_methods(&mut self) {
-        self.methods.insert(
-            ("TaskPanic".to_string(), "message".to_string()),
-            FunctionSig {
-                param_names: Rc::from([]),
-                generics: Vec::new(),
-                params: Vec::new(),
-                body_params: vec![Type::Struct("TaskPanic".to_string(), Vec::new())],
-                return_ty: Type::String,
-                receiver: Some(Receiver { mutable: false, by_value: false }),
-                requires_unsafe: false,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
+        for (name, return_ty) in [("message", Type::String), ("is_cancelled", Type::Bool)] {
+            self.methods.insert(
+                ("TaskPanic".to_string(), name.to_string()),
+                FunctionSig {
+                    param_names: Rc::from([]),
+                    generics: Vec::new(),
+                    params: Vec::new(),
+                    body_params: vec![Type::Struct("TaskPanic".to_string(), Vec::new())],
+                    return_ty,
+                    receiver: Some(Receiver { mutable: false, by_value: false }),
+                    requires_unsafe: false,
+                    requires_comptime: false,
+                    extern_abi: None,
+                },
+            );
+        }
     }
 
     /// `Box<T>`; the rest of its methods are written in `stdlib::core`.
@@ -3191,6 +3226,7 @@ impl Program {
 
     fn collect_functions(&mut self, module: &Module, reporter: &mut Reporter) {
         check_repeated_names(module, reporter);
+        check_type_parameter_names(module, reporter);
         let declared = declared_types(module);
         for item in &module.items {
             match item {
@@ -3201,6 +3237,7 @@ impl Program {
                     let bounds = self.record_bounds(function.name.clone(), &[], function, None, &[]);
                     let signature = self.function_sig(function, None, &[], &bounds, &[], reporter);
                     self.functions.insert(function.name.clone(), signature);
+                    self.own_functions.insert(function.name.clone());
                     self.register_function_attrs(function.name.clone(), function);
                     if let Some(limit) = instantiation_limit(function) {
                         self.instantiation_limits.insert(function.name.clone(), limit);
@@ -5462,9 +5499,20 @@ fn seed_closure_params(value: &Expr, expected: Option<&Type>, context: &mut Func
     }
 }
 
+/// Deeper than any tree the parser accepts: only code built by a `comptime`
+/// function gets here.
+const MAX_DEPTH: usize = MAX_CHAIN + 4 * MAX_NESTING;
+
 fn infer_expr(expr: &Expr, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
+    let depth = program.depth.get();
+    if depth == MAX_DEPTH {
+        reporter.push(Diagnostic::error("PACO-E0117", expr_span(expr), "nesting is too deep"));
+        return Type::Error;
+    }
+    program.depth.set(depth + 1);
     let reported = reporter.diagnostics().len();
     let ty = infer_expr_uncached(expr, program, context, reporter);
+    program.depth.set(depth);
     check_arg_names(expr, reported, program, reporter);
     program.see_through.borrow_mut().remove(&(expr as *const Expr));
     program.seen_through.borrow_mut().remove(&(expr as *const Expr));
@@ -5931,6 +5979,14 @@ fn replaces_view(span: Span, instead: &str) -> Diagnostic {
         span,
         format!("cannot replace a `[]T` through a `&mut` borrow: a `&mut []T` only changes elements; {instead}"),
     )
+}
+
+/// A `string`, or a borrow of one: what `+` joins and the comparisons read.
+fn is_text(ty: &Type) -> bool {
+    match ty {
+        Type::Borrow { ty, .. } => is_text(ty),
+        ty => *ty == Type::String,
+    }
 }
 
 /// The type of the bounds of a prelude `Range`, what `a..b` makes.
@@ -7150,7 +7206,7 @@ fn infer_closure(
     context.closure_params = inner.closure_params;
     context.unresolved_closure_params = inner.unresolved_closure_params;
     context.open_lets = inner.open_lets;
-    Type::Fn(param_types, Box::new(ret), None, false, is_move)
+    Type::Fn(param_types, Box::new(ret), None, false, is_move || program.is_scoped_task(expr))
 }
 
 /// Calls `visit` with each `return` and each `?` that leaves the closure with
@@ -7485,9 +7541,11 @@ fn infer_call(
     } else if name == "spawn_blocking" {
         return infer_spawn_blocking(args, span, program, context, reporter);
     } else if name == "panic" && !program.functions.contains_key(name) {
-        for arg in args {
-            infer_expr(arg, program, context, reporter);
+        if args.len() > 1 {
+            let message = format!("panic expects at most 1 argument, found {}", args.len());
+            reporter.push(Diagnostic::error("PACO-E0305", span, message));
         }
+        infer_displayed_args(name, args, span, program, context, reporter);
         return Type::Never;
     }
 
@@ -7499,34 +7557,7 @@ fn infer_call(
                 format!("print expects 1 argument, found {}", args.len()),
             ));
         }
-        for arg in args {
-            let ty = infer_expr(arg, program, context, reporter);
-            // `print` shows a struct or an enum through its `display`.
-            let ty = strip_borrows(&ty);
-            if let Type::Struct(name, _) | Type::Enum(name, _) = ty
-                && !program.methods.contains_key(&(name.clone(), "display".to_string()))
-            {
-                let message = format!("method `display` not found for `{name}`; `print` requires one");
-                let note = if program.is_union(ty) {
-                    "read one field of a union, in an `unsafe` block, and print that".to_string()
-                } else {
-                    format!("`#[derive(Display)]` on `{name}` generates it")
-                };
-                reporter.push(Diagnostic::error("PACO-E0314", span, message).with_note(note));
-            } else if !matches!(
-                ty,
-                Type::Error | Type::Unknown | Type::Never | Type::TypeValue(_) | Type::Code | Type::Float(_)
-            ) && !matches!(ty, Type::Struct(_, args) | Type::Enum(_, args) if args.is_empty())
-                && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
-            {
-                let message = format!("`{}` does not satisfy `Display`; `print` requires it", ty.name());
-                let diagnostic = Diagnostic::error("PACO-E0340", span, message);
-                reporter.push(match reason {
-                    Some(reason) => diagnostic.with_note(reason),
-                    None => diagnostic,
-                });
-            }
-        }
+        infer_displayed_args(name, args, span, program, context, reporter);
         return Type::Unit;
     }
 
@@ -7534,6 +7565,65 @@ fn infer_call(
         return layout_queries::infer(call, name, type_args, args, span, program, context, reporter);
     }
     infer_function_signature_call(call, name, type_args, args, span, program, context, reporter)
+}
+
+/// The error of `name(..)` where `name` is a type or a constant.
+fn not_a_function(name: &str, span: Span, program: &Program) -> Option<Diagnostic> {
+    let error = |message: String| Diagnostic::error("PACO-E0302", span, message);
+    if let Some(constant) = program.consts.get(name) {
+        return Some(error(format!("`{name}` has type {} and cannot be called", constant.ty.name())));
+    }
+    if let Some(info) = program.structs.get(name) {
+        let written = if program.is_union(&Type::Struct(name.to_string(), Vec::new())) { 1 } else { info.fields.len() };
+        let fields = info.fields.iter().take(written).map(|(field, ..)| format!("{field}: .."));
+        let fields = fields.collect::<Vec<_>>().join(", ");
+        let written = if fields.is_empty() { format!("{name} {{}}") } else { format!("{name} {{ {fields} }}") };
+        return Some(error(format!("`{name}` is a type and cannot be called")).with_note(format!("write `{written}`")));
+    }
+    let is_enum = program.enums.contains_key(name);
+    is_enum.then(|| {
+        error(format!("`{name}` is a type and cannot be called"))
+            .with_note(format!("name the variant to build: `{name}::Variant`"))
+    })
+}
+
+/// The arguments of `print` and `panic`, which `callee` shows as text.
+fn infer_displayed_args(
+    callee: &str,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    for arg in args {
+        let ty = infer_expr(arg, program, context, reporter);
+        // A struct or an enum is shown through its `display`.
+        let ty = strip_borrows(&ty);
+        if let Type::Struct(type_name, _) | Type::Enum(type_name, _) = ty
+            && !program.methods.contains_key(&(type_name.clone(), "display".to_string()))
+        {
+            let message = format!("method `display` not found for `{type_name}`; `{callee}` requires one");
+            let note = if program.is_union(ty) {
+                format!("read one field of a union, in an `unsafe` block, and {callee} that")
+            } else {
+                format!("`#[derive(Display)]` on `{type_name}` generates it")
+            };
+            reporter.push(Diagnostic::error("PACO-E0314", span, message).with_note(note));
+        } else if !matches!(
+            ty,
+            Type::Error | Type::Unknown | Type::Never | Type::TypeValue(_) | Type::Code | Type::Float(_)
+        ) && !matches!(ty, Type::Struct(_, args) | Type::Enum(_, args) if args.is_empty())
+            && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
+        {
+            let message = format!("`{}` does not satisfy `Display`; `{callee}` requires it", ty.name());
+            let diagnostic = Diagnostic::error("PACO-E0340", span, message);
+            reporter.push(match reason {
+                Some(reason) => diagnostic.with_note(reason),
+                None => diagnostic,
+            });
+        }
+    }
 }
 
 fn infer_bare_variant_construction(
@@ -7557,7 +7647,12 @@ fn infer_bare_variant_construction(
         .collect();
     candidates.sort_by_key(|(enum_name, ..)| enum_name.contains("::"));
     let Some((enum_name, generics, variant)) = candidates.into_iter().next() else {
-        return Type::Unknown;
+        let Some(diagnostic) = not_a_function(name, span, program) else { return Type::Unknown };
+        for arg in args {
+            infer_expr(arg, program, context, reporter);
+        }
+        reporter.push(diagnostic);
+        return Type::Error;
     };
     let target_ty = fresh_params(Type::Enum(enum_name, generics.into_iter().map(Type::Generic).collect()));
     let mut substitutions = HashMap::new();
@@ -7593,6 +7688,7 @@ fn infer_function_signature_call(
     if program.builtin_test_asserts.contains(name) {
         return infer_test_assert_call(call, name, args, span, program, context, reporter);
     }
+    program.note_scope_body(name, args);
     if signature.requires_unsafe {
         require_unsafe(program, reporter, span, context.in_unsafe, &format!("calling `{name}`"));
     }
@@ -7643,7 +7739,7 @@ fn check_lending_callbacks(
 ) {
     for (param, arg) in signature.params.iter().zip(args) {
         let Type::Fn(lent, ret, None, ..) = param else { continue };
-        if !lent.iter().any(|ty| matches!(ty, Type::Borrow { .. })) {
+        if program.is_scope_body(arg) || !lent.iter().any(|ty| matches!(ty, Type::Borrow { .. })) {
             continue;
         }
         let may_borrow = signature.generics.iter().any(|name| {
@@ -7832,6 +7928,7 @@ fn infer_method_call(
     }
     if let Some(ty) =
         infer_object_call(receiver, &receiver_ty, receiver_borrow, method, args, span, program, context, reporter)
+            .or_else(|| scopes::check_spawn(&receiver_ty, method, args, span, program, context, reporter))
     {
         return ty;
     }
@@ -7839,9 +7936,7 @@ fn infer_method_call(
         return infer_pointer_method(&receiver_ty, *mutable, pointee, method, args, span, program, context, reporter);
     }
     if receiver_ty == Type::Error {
-        for arg in args {
-            infer_expr(arg, program, context, reporter);
-        }
+        args.iter().for_each(|arg| drop(infer_expr(arg, program, context, reporter)));
         return Type::Error;
     }
     let Some(type_name) = target_type_name(&receiver_ty) else {
@@ -9613,6 +9708,46 @@ fn check_repeated_names(module: &Module, reporter: &mut Reporter) {
     }
 }
 
+/// Reports a type parameter with the name of a type of the module, which would
+/// hide that type in part of the declaration.
+fn check_type_parameter_names(module: &Module, reporter: &mut Reporter) {
+    let types: HashMap<&str, Span> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Struct(decl) => Some((decl.name.as_str(), decl.span)),
+            Item::Enum(decl) => Some((decl.name.as_str(), decl.span)),
+            _ => None,
+        })
+        .collect();
+    if types.is_empty() {
+        return;
+    }
+    let methods = |methods: &'_ [FnDecl]| -> Vec<ast::GenericParam> {
+        methods.iter().flat_map(|method| method.generics.iter().cloned()).collect()
+    };
+    let generics = module.items.iter().flat_map(|item| match item {
+        Item::Fn(function) => function.generics.clone(),
+        Item::Struct(decl) => [decl.generics.clone(), methods(&decl.methods)].concat(),
+        Item::Enum(decl) => [decl.generics.clone(), methods(&decl.methods)].concat(),
+        Item::Methods(block) => [block.generics.clone(), methods(&block.methods)].concat(),
+        Item::Trait(decl) => {
+            decl.generics.iter().chain(decl.methods.iter().flat_map(|method| &method.generics)).cloned().collect()
+        }
+        Item::Use(_) | Item::Const(_) | Item::Extern(_) => Vec::new(),
+    });
+    for param in generics.filter(|param| !matches!(param.kind, ast::GenericParamKind::Lifetime)) {
+        if let Some(declared) = types.get(param.name.as_str()) {
+            let message = format!("type parameter `{}` has the name of a type of this module", param.name);
+            reporter.push(
+                Diagnostic::error("PACO-E0317", param.span, message)
+                    .with_secondary(*declared, "the type is declared here")
+                    .with_note("give the parameter another name"),
+            );
+        }
+    }
+}
+
 /// The type of the variable `name`, which `target` assigns to.
 fn infer_assigned_name(
     target: &Expr,
@@ -9762,6 +9897,7 @@ fn infer_binary(
         return Type::Error;
     }
     match op {
+        BinaryOp::Add if is_text(&left_ty) && is_text(&right_ty) => Type::String,
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
             if let (Type::Float(width), Type::Float(_)) = (&left_ty, &right_ty)
                 && left_ty == right_ty
@@ -9770,7 +9906,6 @@ fn infer_binary(
                 reporter.push(fp8_arithmetic_diagnostic(span, *width));
                 Type::Error
             } else if (matches!(&left_ty, Type::Int(_) | Type::Float(_)) && compatible(&left_ty, &right_ty))
-                || (op == BinaryOp::Add && left_ty == Type::String && right_ty == Type::String)
                 || (matches!(&left_ty, Type::Generic(_))
                     && left_ty == right_ty
                     && satisfies(&left_ty, operator_trait_name(op), program, Some(context)))
@@ -9789,20 +9924,18 @@ fn infer_binary(
                     ),
                 ));
                 Type::Error
-            } else if op == BinaryOp::Add && left_ty == Type::String {
+            } else if op == BinaryOp::Add && is_text(&left_ty) {
                 reporter.push(
                     Diagnostic::error(
                         "PACO-E0301",
                         span,
-                        format!("type mismatch: `+` joins two strings, found string and {}", right_ty.name()),
+                        format!(
+                            "type mismatch: `+` joins two strings, found {} and {}",
+                            left_ty.name(),
+                            right_ty.name()
+                        ),
                     )
-                    .with_note(
-                        if matches!(&right_ty, Type::Borrow { ty, .. } if **ty == Type::String) {
-                            "read the right operand through its borrow: `*x`"
-                        } else {
-                            "convert the right operand first: `x.to_string()`"
-                        },
-                    ),
+                    .with_note("convert the right operand first: `x.to_string()`"),
                 );
                 Type::Error
             } else if let Some(result) = {
@@ -10077,7 +10210,8 @@ fn infer_equality(
             Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::String | Type::Unknown | Type::Error
         )
         && compatible(strip_borrows(&left_ty), strip_borrows(&right_ty));
-    if both_borrow_primitives || !borrowed && compatible(&left_ty, &right_ty) {
+    let both_text = is_text(&left_ty) && is_text(&right_ty);
+    if both_borrow_primitives || both_text || !borrowed && compatible(&left_ty, &right_ty) {
         return Type::Bool;
     }
     if left_ty == Type::Error || right_ty == Type::Error {
@@ -10111,8 +10245,9 @@ fn infer_ordering(
     {
         reporter.push(fp8_arithmetic_diagnostic(span, *width));
         Type::Error
-    } else if (matches!(&left_ty, Type::Int(_) | Type::Char | Type::Float(_) | Type::Bool | Type::String)
-        && compatible(&left_ty, &right_ty))
+    } else if is_text(&left_ty) && is_text(&right_ty)
+        || (matches!(&left_ty, Type::Int(_) | Type::Char | Type::Float(_) | Type::Bool)
+            && compatible(&left_ty, &right_ty))
         || (matches!(&left_ty, Type::Generic(_) | Type::Tuple(_))
             && compatible(&left_ty, &right_ty)
             && satisfies(&left_ty, "Ord", program, Some(context)))
@@ -10733,12 +10868,17 @@ fn unify_mismatch_diagnostic(
             };
             with_origins(diagnostic)
         }
-        None => Diagnostic::error(
-            "PACO-E0302",
-            span,
-            format!("{prefix}type mismatch: expected {}, found {}", expected.name(), actual.name()),
-        ),
+        None => plain_mismatch(span, prefix, expected, actual),
     }
+}
+
+fn plain_mismatch(span: Span, prefix: &str, expected: &Type, actual: &Type) -> Diagnostic {
+    let message = format!("{prefix}type mismatch: expected {}, found {}", expected.name(), actual.name());
+    let diagnostic = Diagnostic::error("PACO-E0302", span, message);
+    if *expected == Type::String && is_text(actual) {
+        return diagnostic.with_note("a `&string` is part of another string; `.clone()` copies it into its own");
+    }
+    diagnostic
 }
 
 fn with_explicit_param_fix(

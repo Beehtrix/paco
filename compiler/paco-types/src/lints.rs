@@ -373,7 +373,7 @@ impl Lints<'_> {
         })
     }
 
-    /// `PACO-L0009`: `"héllo".get(0, 2)`.
+    /// `PACO-L0009`: `"héllo".get(0..2)`.
     fn check_byte_range(&mut self, receiver: &Expr, start: &Expr, end: &Expr, span: Span) {
         let Some(text) = self.known_string(receiver) else { return };
         let (Some(start), Some(end)) = (self.known_int(start), self.known_int(end)) else { return };
@@ -504,7 +504,12 @@ impl Visit for Lints<'_> {
                 );
             }
             Expr::MethodCall { receiver, method, args, span, .. } => {
-                if let ("get", [start, end]) = (method.as_str(), args.as_slice()) {
+                if let ("get", [Expr::AssociatedCall { ty: Ty::Path(path, _), args: bounds, .. }]) =
+                    (method.as_str(), args.as_slice())
+                    && path.len() == 1
+                    && path[0] == ast::RANGE_TYPE
+                    && let [start, end] = bounds.as_slice()
+                {
                     self.check_byte_range(receiver, start, end, *span);
                 }
                 if float_intrinsic_arity(method).is_some() {

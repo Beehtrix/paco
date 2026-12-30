@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::scheduler::{Runtime, SchedulerShared};
+use crate::scope::Cancelled;
 use crate::sync::Notify;
 
 /// The number of readers holding the lock.
@@ -164,10 +165,14 @@ fn spin(word: &AtomicU64, access: Access) -> bool {
 impl Runtime {
     /// Takes the lock at `word`, suspending the task (or parking the thread
     /// outside one) until it is free. Returns whether the cell is poisoned; the
-    /// caller holds the lock either way.
+    /// caller holds the lock either way, unless its task was cancelled while it
+    /// waited and is unwinding now.
     pub fn lock_cell(&self, word: &AtomicU64, access: Access) -> bool {
-        if !spin(word, access) {
-            wait(self.shared(), word, access);
+        if !spin(word, access)
+            && let Err(cancelled) = wait(self.shared(), word, access)
+        {
+            cancelled.unwind();
+            return false;
         }
         // Only a writer changes it, and none can while the caller holds the lock.
         is_poisoned(word)
@@ -203,7 +208,7 @@ fn take_or_flag(word: &AtomicU64, queue: &mut Queue, index: usize) -> bool {
     taken
 }
 
-fn wait(scheduler: &Arc<SchedulerShared>, word: &AtomicU64, access: Access) {
+fn wait(scheduler: &Arc<SchedulerShared>, word: &AtomicU64, access: Access) -> Result<(), Cancelled> {
     let address = std::ptr::from_ref(word) as usize;
     let since = Instant::now();
     let granted = Arc::new(AtomicBool::new(false));
@@ -217,36 +222,70 @@ fn wait(scheduler: &Arc<SchedulerShared>, word: &AtomicU64, access: Access) {
             if queue.waiters.is_empty() {
                 shard.remove(&address);
             }
-            return;
+            return Ok(());
         }
     }
     loop {
-        notify.park();
+        let waited = notify.park();
         // No release grants the lock to anyone while this waiter has it.
-        let taken = access == Access::Exclusive && spin(word, access);
+        let taken = waited.is_ok() && access == Access::Exclusive && spin(word, access);
         // A grant notifies before it lets go of the shard.
         let mut shard = shard(address);
         if granted.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
         let queue = shard.get_mut(&address).expect("a waiter without the lock is queued");
         let index = queue.position(&granted);
+        if waited.is_err() {
+            queue.remove(index);
+            pass_on(word, queue);
+        }
         if taken {
             queue.remove(index);
             let flags = queue.flags(None);
             change(word, |state| Some(with_flags(state, flags)));
         }
-        if taken || take_or_flag(word, queue, index) {
+        if taken || waited.is_err() || take_or_flag(word, queue, index) {
             if queue.waiters.is_empty() {
                 shard.remove(&address);
             }
-            return;
+            return waited;
         }
         // Each notification is good for one wake.
         notify = Notify::current(scheduler);
         queue.waiters[index].notify = notify.clone();
         queue.waiters[index].starved = since.elapsed() >= STARVED;
     }
+}
+
+/// Wakes the waiters a release would, if they could have the lock now: the one
+/// that has left the queue may have been woken for it, or kept them out.
+fn pass_on(word: &AtomicU64, queue: &mut Queue) {
+    let next = queue.leading_readers().max(1);
+    let mut flags = queue.flags(None);
+    let mut free = false;
+    change(word, |state| {
+        let state = with_flags(state, flags);
+        free = queue.waiters.front().is_some_and(|first| is_free(state & !WRITER_WAITING, first.access));
+        Some(state)
+    });
+    if free {
+        let woken = wake(queue, next);
+        flags = queue.flags(None);
+        change(word, |state| Some(with_flags(state, flags)));
+        woken.iter().for_each(Notify::notify);
+    }
+}
+
+/// Marks the first `count` waiters as woken, and returns those that weren't.
+fn wake(queue: &mut Queue, count: usize) -> Vec<Notify> {
+    let sleeping = queue.waiters.iter_mut().take(count).filter(|waiter| !waiter.woken);
+    sleeping
+        .map(|waiter| {
+            waiter.woken = true;
+            waiter.notify.clone()
+        })
+        .collect()
 }
 
 /// Gives back the lock at `word`, which the caller holds with `access`, and
@@ -276,11 +315,7 @@ pub fn unlock_cell(word: &AtomicU64, access: Access, poison: Poison) {
     let queue = shard.get_mut(&address).expect("a word with waiters has a queue");
     let next = queue.leading_readers().max(1);
     if !queue.waiters.iter().take(next).any(|waiter| waiter.starved) {
-        let mut woken = Vec::new();
-        for waiter in queue.waiters.iter_mut().take(next).filter(|waiter| !waiter.woken) {
-            waiter.woken = true;
-            woken.push(waiter.notify.clone());
-        }
+        let woken = wake(queue, next);
         let flags = queue.flags(None);
         change(word, |state| Some(with_flags(released(state), flags)));
         woken.iter().for_each(Notify::notify);

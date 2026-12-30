@@ -444,16 +444,28 @@ pub unsafe extern "C" fn paco_string_parse_float(s: *const PacoStr, out: *mut f6
     1
 }
 
+/// Writes the view of the bytes `start..end` of `s`, which points into `s`.
+///
 /// # Safety
 /// `s` must point to a valid `PacoStr` and `out` to writable memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn paco_string_slice_utf8(s: *const PacoStr, start: i64, end: i64, out: *mut PacoStr) -> i32 {
     // SAFETY: the caller guarantees `s` points to a valid `PacoStr`.
     let Some(slice) = text::slice_utf8(unsafe { (*s).bytes() }, start, end) else { return 0 };
-    // SAFETY: the caller guarantees `out` points to writable `PacoStr`
-    // storage, which nothing else refers to during this call.
-    write_str(unsafe { &mut *out }, slice);
+    // SAFETY: the caller guarantees `out` is writable.
+    unsafe { *out = PacoStr { ptr: slice.as_ptr(), len: slice.len() as i64 } };
     1
+}
+
+/// Writes the view of the bytes of `s`, which are its own.
+///
+/// # Safety
+/// `s` must point to a valid `PacoStr` and `out` to writable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_string_as_bytes(s: *const PacoStr, out: *mut PacoStr) {
+    // SAFETY: the caller guarantees `s` points to a valid `PacoStr` and `out`
+    // is writable.
+    unsafe { *out = PacoStr { ptr: (*s).ptr, len: (*s).len } };
 }
 
 /// Copies the string's bytes into a new `[]byte`.
@@ -700,7 +712,8 @@ unsafe fn program_args(_argc: i32, _argv: *const *const u8) -> Vec<Vec<u8>> {
 }
 
 /// The process entry the linker routes `main` to: starts the runtime, runs
-/// the compiled program and turns its result into the exit code.
+/// the compiled program, waits for the tasks it left running and turns its
+/// result into the exit code.
 ///
 /// # Safety
 /// `argv` must hold `argc` NUL-terminated strings, as the C runtime passes.
@@ -714,8 +727,14 @@ pub unsafe extern "C" fn paco_rt_main(argc: i32, argv: *const *const u8, _envp: 
     // its compiled entry point, taking nothing and returning `i64` (a test
     // build on Windows routes it to `paco_rt_no_program`, the same shape).
     let result = unsafe { __paco_entry() };
+    let panicked = paco_runtime::take_unwinding().is_some();
+    let tasks = crate::runtime().root_scope();
+    if panicked {
+        tasks.cancel();
+    }
+    tasks.wait();
     flush_stdout();
-    if paco_runtime::take_unwinding().is_some() {
+    if panicked {
         std::process::exit(101);
     }
     // SAFETY: the same program defines `__paco_entry_returns_value` as an

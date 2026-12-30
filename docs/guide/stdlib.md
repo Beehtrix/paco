@@ -68,7 +68,7 @@ use stdlib::string;
 
 fn main() {
     let line = "  name = Ana  ";
-    let parts = line.trim().split(&"=");
+    let parts = line.trim().split(&"=").collect<Vec<&string>>();
     print(parts[0].trim() + "/" + parts[1].trim());
     print("42".parse_int().unwrap_or(0) + 1);
 
@@ -82,13 +82,16 @@ fn main() {
 ```
 
 - `len()` counts bytes. `chars()` walks characters and `bytes()` bytes.
-- `split(&sep)` and `lines()` return a `Vec<string>`. `trim`, `trim_start` and
-  `trim_end` remove spaces. `contains`, `starts_with` and `ends_with` test.
+- `split(&sep)` and `lines()` iterate over the parts: use `for`, or
+  `.collect<Vec<&string>>()` to index them. `trim`, `trim_start` and `trim_end`
+  remove spaces. All of them give a `&string`, a view of the text that copies
+  nothing. Call `.clone()` on it to keep it as a `string`. `contains`, `starts_with` and `ends_with` test.
   `find(&text)` gives the byte where it starts.
 - `parse_int`, `parse_uint` and `parse_float` return an `Option`. With `_radix(16)`,
   the integer ones read another base.
-- `get(start, end)` takes a part by bytes, and is `None` when it cuts a character. A
-  string can't be indexed.
+- `get(start..end)` is a view of a part, by bytes, and is `None` when it cuts a
+  character. A string can't be indexed. `as_bytes()` is a `&[]u8` of the text, and
+  `to_bytes()` a copy to change.
 - `to_lower` and `to_upper` change ASCII letters.
 - Build a long text in a `StringBuf`. `a + b` in a loop copies it each time.
 

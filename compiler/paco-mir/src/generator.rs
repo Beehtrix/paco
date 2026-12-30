@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use paco_types::Type;
 
 use crate::layout::align_up;
-use crate::{BasicBlockId, Body, Local, Operand, Place, Rvalue, Statement, Terminator, TypeLayouts, is_slice_view};
+use crate::{BasicBlockId, Body, Local, Operand, Place, Rvalue, Statement, Terminator, TypeLayouts, is_view};
 
 /// The resume function's address, at the start of the block.
 pub const RESUME_OFFSET: i32 = 0;
@@ -335,7 +335,7 @@ fn borrowed(body: &Body, layouts: &TypeLayouts<'_>) -> Set {
         let Some(local) = storage(place) else { return };
         let ty = &body.locals[local.0 as usize].ty;
         // A field reached through a borrow is not in the local that holds it.
-        let behind = matches!(ty, Type::Borrow { .. } | Type::RawPointer { .. }) && !is_slice_view(ty);
+        let behind = matches!(ty, Type::Borrow { .. } | Type::RawPointer { .. }) && !is_view(ty);
         if matches!(place, Place::Local(_)) || !behind {
             borrowed[local.0 as usize] = true;
         }
@@ -364,6 +364,6 @@ fn is_aggregate(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
     match ty {
         Type::Struct(name, _) => layouts.has_struct(name),
         Type::Enum(..) | Type::Tuple(_) | Type::Array(_) | Type::Slice(_) | Type::String => true,
-        ty => is_slice_view(ty),
+        ty => is_view(ty),
     }
 }

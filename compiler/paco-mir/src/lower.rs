@@ -18,9 +18,9 @@ use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::UnaryOp as AstUnOp;
 use paco_syntax::ast::{
-    BinaryOp, Block, CALL_METHOD, ClosureParam, ConstDecl, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam,
-    GenericParamKind, Item, Literal, MatchArm, Module, Pat, SelectArm, SelectOperation, Stmt, StructDecl, Ty, Visit,
-    generic_names, walk_expr,
+    BinaryOp, Block, CALL_METHOD, ClosureParam, ConstDecl, EnumDecl, Expr, FOR_CURSOR_PREFIX, FOR_ITER_METHOD, FnDecl,
+    GenericParam, GenericParamKind, Item, LetStmt, Literal, MatchArm, Module, Pat, SelectArm, SelectOperation, Stmt,
+    StructDecl, Ty, Visit, generic_names, walk_expr,
 };
 use paco_syntax::parse::expr_span;
 use paco_types::{ConstPath, FloatWidth, IntWidth, Type, TypedModule};
@@ -990,6 +990,11 @@ struct Lowerer<'a> {
     give_backs: Option<Vec<GiveBack>>,
 }
 
+/// Whether `statement` binds the hidden cursor of a `for`.
+fn is_for_cursor(statement: &Stmt) -> bool {
+    matches!(statement, Stmt::Let(LetStmt { pattern: Pat::Ident(name, _), .. }) if name.starts_with(FOR_CURSOR_PREFIX))
+}
+
 impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1227,6 +1232,15 @@ impl<'a> Lowerer<'a> {
         (is_const && self.type_of(expr) == Type::String).then(|| self.lower_operand(expr))
     }
 
+    /// A `&string` of `literal`, which `lower_string_const` gave.
+    fn borrow_static(&mut self, literal: Operand) -> (Operand, Type) {
+        let ty = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
+        let view = self.declare_local(None, ty.clone(), false);
+        let place = Place::Deref { address: Box::new(literal), ty: Type::String };
+        self.push(Statement::Assign(Place::Local(view), Rvalue::Ref { mutable: false, place }));
+        (Operand::Copy(Place::Local(view)), ty)
+    }
+
     fn lower_const_path(&mut self, path: &ConstPath, expr: &Expr) -> Operand {
         match path {
             ConstPath::Own(name) => self.lower_const(name),
@@ -1354,6 +1368,9 @@ impl<'a> Lowerer<'a> {
         for statement in &block.stmts {
             let first_temp = self.locals.len();
             self.lower_statement(statement);
+            if is_for_cursor(statement) {
+                self.keep_loop_temporaries(first_temp);
+            }
             let bound: std::collections::HashSet<Local> =
                 self.scope_locals.last().expect("lower_block just pushed this scope").iter().copied().collect();
             for index in (first_temp..self.locals.len()).rev() {
@@ -1376,6 +1393,16 @@ impl<'a> Lowerer<'a> {
         self.drop_scopes_from(depth);
         self.pop_scope();
         result
+    }
+
+    /// Keeps the temporaries that `e` made in `for x in e`, the locals from
+    /// `first_temp` on, until the loop ends: `x` may borrow from them. They
+    /// are dropped after the cursor.
+    fn keep_loop_temporaries(&mut self, first_temp: usize) {
+        let locals = self.scope_locals.last_mut().expect("the loop's scope is open");
+        let temporaries = (first_temp..self.locals.len()).map(|index| Local(index as u32));
+        let temporaries: Vec<Local> = temporaries.filter(|local| !locals.contains(local)).collect();
+        locals.splice(0..0, temporaries);
     }
 
     fn lower_statement(&mut self, statement: &Stmt) {
@@ -1651,6 +1678,11 @@ impl<'a> Lowerer<'a> {
         Operand::Move(Place::Local(result_local))
     }
 
+    fn lower_task_panic_is_cancelled(&mut self, receiver: &Expr) -> Operand {
+        let base = Box::new(self.lower_place_through_borrows(receiver));
+        Operand::Copy(Place::Field { base, field: "cancelled".to_string() })
+    }
+
     /// Lowers `panic.message()`: the panic's own string, copied because a
     /// `&self` method cannot move it to the caller. `string_concat` with an
     /// empty string is the copy `string::clone` builds.
@@ -1787,6 +1819,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_join_handle_join(&mut self, receiver: &Expr, call_expr: &Expr) -> Operand {
+        // The runtime only reads the handle, which is dropped with its owner.
         let handle_operand = self.lower_handle_receiver(receiver);
 
         let result_ty = self.type_of(call_expr);
@@ -1853,10 +1886,17 @@ impl<'a> Lowerer<'a> {
 
         self.switch_to(panic_block);
         let task_panic_ty = Type::Struct("TaskPanic".to_string(), Vec::new());
+        let cancelled = self.declare_local(None, Type::Bool, false);
+        let is_cancelled = Operand::Constant(Constant::Int(2, IntWidth::I32));
+        self.push(Statement::Assign(
+            Place::Local(cancelled),
+            Rvalue::BinaryOp(BinOp::Eq, Operand::Copy(Place::Local(status_local)), is_cancelled),
+        ));
         let task_panic = self.declare_local(None, task_panic_ty.clone(), false);
+        let fields = vec![Operand::Move(Place::Local(message)), Operand::Copy(Place::Local(cancelled))];
         self.push(Statement::Assign(
             Place::Local(task_panic),
-            Rvalue::Aggregate { ty: task_panic_ty, variant: None, fields: vec![Operand::Move(Place::Local(message))] },
+            Rvalue::Aggregate { ty: task_panic_ty, variant: None, fields },
         ));
         self.push(Statement::Assign(
             Place::Local(result_local),
@@ -1903,6 +1943,7 @@ impl<'a> Lowerer<'a> {
         };
 
         let capacity = self.lower_operand(&args[0]);
+        let capacity = self.checked_capacity(capacity);
         let Type::Struct(_, sender_args) = &sender_ty else {
             panic!("`channel<T>` should type-check to a tuple of `Sender<T>` and `Receiver<T>`, found {sender_ty:?}")
         };
@@ -1954,6 +1995,29 @@ impl<'a> Lowerer<'a> {
 
         self.bind(self.binding_id(tx), sender_local);
         self.bind(self.binding_id(rx), receiver_local);
+    }
+
+    /// Panics unless a channel of this `capacity` can hold a value.
+    fn checked_capacity(&mut self, capacity: Operand) -> Operand {
+        if matches!(capacity, Operand::Constant(Constant::Int(1.., _))) {
+            return capacity;
+        }
+        let value = self.declare_local(None, Type::Int(IntWidth::I64), false);
+        self.push(Statement::Assign(Place::Local(value), Rvalue::Use(capacity)));
+        let empty = self.declare_local(None, Type::Bool, false);
+        let one = Operand::Constant(Constant::Int(1, IntWidth::I64));
+        let compare = Rvalue::BinaryOp(BinOp::Lt, Operand::Copy(Place::Local(value)), one);
+        self.push(Statement::Assign(Place::Local(empty), compare));
+        let (valid, invalid) = (self.reserve_block(), self.reserve_block());
+        self.finish_current(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::Local(empty)),
+            targets: vec![(0, valid)],
+            otherwise: invalid,
+        });
+        self.switch_to(invalid);
+        self.lower_panic(Operand::Constant(Constant::Str("channel capacity must be at least 1".to_string())));
+        self.switch_to(valid);
+        Operand::Copy(Place::Local(value))
     }
 
     /// The free variables of `expr` — every identifier it references that
@@ -2167,6 +2231,8 @@ impl<'a> Lowerer<'a> {
             thunk.evaluated_places.insert(std::ptr::from_ref(*arg), Place::Local(value_local));
         }
 
+        // A task that is cancelled already ends here, dropping what it was given.
+        thunk.emit_call(CallTarget("paco_rt_start_task".to_string()), Vec::new(), Type::Unit);
         let result_operand = match args {
             [work] if std::ptr::eq(*work, operand) => {
                 let (Operand::Copy(work) | Operand::Move(work)) = thunk.lower_operand(operand) else {
@@ -2308,7 +2374,7 @@ impl<'a> Lowerer<'a> {
             return value;
         }
         if name == "panic" && self.registry.function(name).is_none() {
-            return self.lower_explicit_panic(args.first());
+            return self.lower_explicit_panic(args.first(), expr);
         }
         if name == "print"
             && let [arg] = args.as_slice()
@@ -2353,9 +2419,12 @@ impl<'a> Lowerer<'a> {
         self.emit_call(target, args, ty)
     }
 
-    fn lower_explicit_panic(&mut self, message: Option<&Expr>) -> Operand {
+    fn lower_explicit_panic(&mut self, message: Option<&Expr>, call: &Expr) -> Operand {
         let message = match message {
-            Some(message) => self.panic_message(message),
+            Some(message) => match self.lower_displayed(message, call) {
+                Some(text) => text,
+                None => self.panic_message(message),
+            },
             None => Operand::Constant(Constant::Str("explicit panic".to_string())),
         };
         self.lower_panic(message);
@@ -2759,7 +2828,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// The text `print` shows for a value that has no text of its own: what
+    /// The text `print` and `panic` show for a value that has no text of its own: what
     /// its `display` returns. `None` for a primitive.
     fn lower_displayed(&mut self, arg: &Expr, call: &Expr) -> Option<Operand> {
         match strip_borrow(&self.type_of(arg)) {
@@ -3652,7 +3721,7 @@ impl<'a> Lowerer<'a> {
                 }
             };
             debug_assert!(held != Type::Unknown);
-            if crate::is_slice_view(&opened) {
+            if crate::is_view(&opened) {
                 // Compiled code holds a `&[]T` as the pair itself, so the
                 // pointer in the box cannot be read as one.
                 let Type::Borrow { ty: owner, .. } = &ty else { unreachable!("a view opens a borrow") };
@@ -3997,6 +4066,13 @@ impl<'a> Lowerer<'a> {
             return std::iter::once((value, scalar)).chain(self.lower_arguments(args, borrow_args)).collect();
         }
         let by_ref = matches!(self_param, Some(Ty::Borrow { .. })) && !matches!(receiver_ty, Type::Borrow { .. });
+        if by_ref
+            && matches!(self_param, Some(Ty::Borrow { mutable: false, .. }))
+            && let Some(literal) = self.lower_string_const(receiver)
+        {
+            let borrow = self.borrow_static(literal);
+            return std::iter::once(borrow).chain(self.lower_arguments(args, borrow_args)).collect();
+        }
         if by_ref {
             self.check_receiver_alignment(receiver);
         }
@@ -4353,8 +4429,7 @@ impl<'a> Lowerer<'a> {
         let (left, left_ty) = self.lower_compared(left);
         // A left operand that does not copy is a string, which the operator
         // borrows: the borrow checker keeps the right one from changing it.
-        let left =
-            if has_effects(right) && matches!(left, Operand::Copy(_)) { self.freeze(left, &left_ty) } else { left };
+        let left = if has_effects(right) && self.is_copy(&left_ty) { self.freeze(left, &left_ty) } else { left };
         let (right, _) = self.lower_compared(right);
         Rvalue::BinaryOp(lower_binary_op(*op), left, right)
     }
@@ -4528,12 +4603,10 @@ impl<'a> Lowerer<'a> {
         let call = self.typed.trait_call(expr);
         let method = call.map_or("index", |call| &call.method);
         let callee = self.callee(&receiver_ty, &type_name, method, call);
-        // `&[]T` is the element's pointer and length by value, and `&mut []T`
-        // the address of the element itself.
-        let ptr_ty = match self.type_of(expr) {
-            ty @ Type::Slice(_) => Type::Borrow { mutable: method == "index_mut", ty: Box::new(ty) },
-            _ => Type::Int(IntWidth::I64),
-        };
+        // A view is the element's pointer and length by value; any other
+        // borrow is the address of the element itself.
+        let borrow = Type::Borrow { mutable: method == "index_mut", ty: Box::new(self.type_of(expr)) };
+        let ptr_ty = if crate::is_view(&borrow) { borrow } else { Type::Int(IntWidth::I64) };
         let ptr_local = self.declare_local(None, ptr_ty, false);
         let (target, slots) = self.instance(&callee, &callee.args);
         let mut args = self.hidden_values(callee.owner, callee.function, &slots, &callee.args, &[]);
@@ -4814,6 +4887,7 @@ impl<'a> Lowerer<'a> {
             ("JoinHandle", "join") => return self.lower_join_handle_join(receiver, call_expr),
             ("Generator" | "LendingGenerator", "next") => return self.lower_generator_next(receiver, call_expr),
             ("TaskPanic", "message") => return self.lower_task_panic_message(receiver),
+            ("TaskPanic", "is_cancelled") => return self.lower_task_panic_is_cancelled(receiver),
             _ => {}
         }
 

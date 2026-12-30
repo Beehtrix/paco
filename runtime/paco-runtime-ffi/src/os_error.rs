@@ -49,6 +49,8 @@ pub(crate) const TLS_REFUSED: i64 = -23;
 /// Bytes that aren't TLS, such as a plain HTTP answer.
 pub(crate) const TLS_NOT_TLS: i64 = -24;
 pub(crate) const TLS_FAILED: i64 = -25;
+/// The task was cancelled; it is unwinding, so the program never sees this.
+pub(crate) const CANCELLED: i64 = -26;
 /// An error with no OS error number is `KIND_BASE - kind_index(kind)`.
 const KIND_BASE: i64 = -100;
 

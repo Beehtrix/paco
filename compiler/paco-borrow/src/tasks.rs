@@ -323,6 +323,28 @@ pub(super) fn check_captures_crossing(
     }
 }
 
+/// Checks what the closure of a `Scope::spawn` captures, which may borrow: that
+/// two tasks may use each value at once, and that its result may cross back.
+pub(super) fn check_scoped_captures(
+    body: &Expr,
+    span: Span,
+    program: &Program,
+    state: &OwnershipState,
+    reporter: &mut Reporter,
+) {
+    for (name, capture) in captures(body, program, state) {
+        if let Some(ty) = capture.ty {
+            let why = (capture.used_at, format!("the task captures `{name}` here"));
+            check_type_crossing(&ty, &name, span, Some(why), program, reporter);
+        }
+    }
+    if let Some(ty) = program.expr_types.get(&std::ptr::from_ref(body)) {
+        let name = ty.name();
+        let why = (span, format!("the task returns `{name}`"));
+        check_type_crossing(ty, &name, span, Some(why), program, reporter);
+    }
+}
+
 /// Checks what a `move` closure captures: it owns all of it, and any task may
 /// run it.
 pub(super) fn check_move_captures(

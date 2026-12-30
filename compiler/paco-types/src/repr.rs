@@ -237,7 +237,7 @@ pub fn enum_repr(decl: &EnumDecl, consts: &Consts<'_>) -> Result<Option<EnumRepr
 
 /// Integer literals, module constants and arithmetic on them. `visiting`
 /// holds the constants being expanded, so a cyclic one ends.
-fn evaluate(expr: &Expr, consts: &Consts<'_>, visiting: &mut HashSet<String>) -> Option<i128> {
+pub(crate) fn evaluate(expr: &Expr, consts: &Consts<'_>, visiting: &mut HashSet<String>) -> Option<i128> {
     match expr {
         Expr::Literal(Literal::Int(value), _) => Some(*value),
         Expr::Ident(name, _) => {

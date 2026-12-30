@@ -1,0 +1,9 @@
+use stdlib::time;
+
+fn main() {
+    let _ = spawn {
+        time::sleep(time::Duration::millis(20 as u64));
+        print("late")
+    };
+    print("main ends")
+}
