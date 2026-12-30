@@ -1,0 +1,18 @@
+enum Only {
+    One(i64, Option<i64>),
+}
+
+struct Point { x: i64, y: (i64, bool) }
+
+fn main() {
+    let (a, _) = (1, 2);
+    let Point { x, y: (y, _) } = Point { x: 3, y: (4, true) };
+    let Only::One(b, _) = Only::One(5, None);
+    let whole @ (c, d) = (6, 7);
+    let &(e, f) = &(8, 9);
+    let add = |(l, r): (i64, i64)| l + r;
+    print(a + x + y + b + c + d + e + f);
+    let (first, _) = whole;
+    print(first);
+    print(add((1, 2)));
+}

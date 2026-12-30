@@ -1,0 +1,32 @@
+struct Point { x: Option<i64>, y: bool }
+
+fn pair(p: (Option<i64>, bool)) -> i64 {
+    match p {
+        (Some(x), _) => x,
+        (None, true) => 0,
+    }
+}
+
+fn point(p: Point) -> i64 {
+    match p {
+        Point { x: Some(x), .. } => x,
+        Point { y: true, .. } => 0,
+    }
+}
+
+fn numbers(p: (i64, i64)) -> i64 {
+    match p {
+        (0, _) => 0,
+        (_, 0) => 1,
+    }
+}
+
+fn dead(p: (bool, bool)) -> i64 {
+    match p {
+        (true, _) => 1,
+        (false, _) => 2,
+        _ => 3,
+    }
+}
+
+fn main() {}
