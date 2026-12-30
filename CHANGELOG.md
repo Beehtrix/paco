@@ -313,6 +313,9 @@ prints it.
 
 ### Fixed
 
+- A task lets go of everything it holds, its stack included, before `join` returns.
+  A program that ended right after could be reported by a leak checker
+  ([#520](https://github.com/pacolang/paco/issues/520)).
 - A `channel<()>`, and a borrow of any `()`, no longer crash the compiler
   ([#512](https://github.com/pacolang/paco/issues/512)).
 - `let x = None;` takes its type from a later use, an assignment included, as
