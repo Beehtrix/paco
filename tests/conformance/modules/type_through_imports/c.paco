@@ -1,0 +1,20 @@
+module c;
+
+use d;
+
+pub struct Mid {
+    pub size: i64,
+    pub leaf: d::Leaf,
+
+    pub fn label(&self) -> string {
+        "mid"
+    }
+
+    pub fn leaf(&self) -> &d::Leaf {
+        &self.leaf
+    }
+}
+
+pub fn mid(n: i64) -> Mid {
+    Mid { size: n, leaf: d::Leaf { n: n + 1 } }
+}

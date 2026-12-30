@@ -989,6 +989,8 @@ Syntax notes:
 - Slices are `[]u8`, `[]i64`.
 - Defining methods **inside** the struct is the canonical form; a separate
   `methods T { ... }` block is **only** for extending a type from another module.
+  A module can call those methods when it imports the block's module, directly or
+  through another import.
   If extending a generic type, generic parameters must be explicitly declared:
   `methods<T> Vec<T> where T: Display { ... }`.
 
