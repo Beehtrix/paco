@@ -1,0 +1,4 @@
+panic at input.paco:14:9: `RefCell` is already borrowed
+   at <closure> (input.paco:14:9)
+   at conflict (input.paco:12:5)
+   at <spawned task> (input.paco:38:18)

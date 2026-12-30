@@ -2254,7 +2254,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         self.builder.position_at_end(acquired);
     }
 
-    fn unlock_cell(&self, cell: PointerValue<'ctx>) {
+    pub(crate) fn unlock_cell(&self, cell: PointerValue<'ctx>) {
         let lock = self.offset(cell, i64::from(CELL_LOCK_OFFSET));
         let store = self.builder.build_store(lock, self.int(0)).expect("store");
         store.set_alignment(8).expect("alignment");
@@ -2283,51 +2283,25 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             self.write_place(frame, destination.expect("`new` returns a value"), cell.into());
             return;
         }
+        if matches!(self.operand_ty(frame, &args[0]), Type::Int(_)) {
+            self.access_cell(frame, op, args, destination);
+            return;
+        }
         let cell = self.cell_pointer(frame, &args[0]);
         match op {
-            "lock" => {
-                self.lock_cell(frame, cell);
+            "address" => {
+                let address = self.builder.build_ptr_to_int(cell, self.i64(), "").expect("ptrtoint");
+                self.write_place(frame, destination.expect("`address` returns a value"), address.into());
+            }
+            "value" => {
                 let value = self.offset(cell, i64::from(CELL_VALUE_OFFSET));
-                self.write_place(frame, destination.expect("`lock` returns the value's address"), value.into());
+                self.write_place(frame, destination.expect("`value` returns the value's address"), value.into());
             }
-            "unlock" => self.unlock_cell(cell),
             "get" => {
-                self.lock_cell(frame, cell);
-                if let Some(place) = destination {
-                    let ty = self.place_ty(frame, place);
-                    let value = if self.is_real_aggregate(&ty) {
-                        let (size, align) = self.size_align(&ty);
-                        let copy = self.entry_alloca(frame.entry, size, align);
-                        self.memcpy(copy, self.offset(cell, i64::from(CELL_VALUE_OFFSET)), size);
-                        copy.into()
-                    } else {
-                        self.load(self.llvm_ty(&ty).expect("non-unit"), cell, i64::from(CELL_VALUE_OFFSET))
-                    };
-                    let value = self.clone_value(frame, &ty, value);
-                    self.unlock_cell(cell);
-                    self.write_place(frame, place, value);
-                } else {
-                    self.unlock_cell(cell);
-                }
-            }
-            "set" => {
-                let ty = self.operand_ty(frame, &args[1]);
-                if ty != Type::Unit {
-                    let value = self.owned_operand(frame, &args[1]);
-                    self.lock_cell(frame, cell);
-                    let old = self.glue.contains_key(&ty).then(|| {
-                        let size = self.value_size(&ty);
-                        let old = self.entry_alloca(frame.entry, size.max(8), 8);
-                        self.memcpy(old, self.offset(cell, i64::from(CELL_VALUE_OFFSET)), size);
-                        old
-                    });
-                    self.store_field(value, &ty, cell, i64::from(CELL_VALUE_OFFSET));
-                    self.unlock_cell(cell);
-                    if let (Some(old), Some(&(drop, _))) = (old, self.glue.get(&ty)) {
-                        self.call(drop, &[old.into()]);
-                        self.check_unwinding();
-                    }
-                }
+                let Some(place) = destination else { return };
+                let ty = self.place_ty(frame, place);
+                let value = self.copy_cell_value(frame, cell, &ty);
+                self.write_place(frame, place, value);
             }
             "clone" => {
                 self.atomic_add(cell, 1);
@@ -2339,6 +2313,40 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 instruction.set_alignment(8).expect("alignment");
                 instruction.set_atomic_ordering(AtomicOrdering::SequentiallyConsistent).expect("atomic");
                 self.write_place(frame, destination.expect("`strong_count` returns a value"), load);
+            }
+            other => panic!("unknown shared-cell operation `{other}`"),
+        }
+    }
+
+    /// The bytes of the value in `cell`, read out of it.
+    fn copy_cell_value(&self, frame: &Frame<'ctx, '_>, cell: PointerValue<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
+        if !self.is_real_aggregate(ty) {
+            return self.load(self.llvm_ty(ty).expect("non-unit"), cell, i64::from(CELL_VALUE_OFFSET));
+        }
+        let (size, align) = self.size_align(ty);
+        let copy = self.entry_alloca(frame.entry, size, align);
+        self.memcpy(copy, self.offset(cell, i64::from(CELL_VALUE_OFFSET)), size);
+        copy.into()
+    }
+
+    /// The operations inside one method, on the address `address` gave.
+    fn access_cell(&self, frame: &Frame<'ctx, '_>, op: &str, args: &[Operand], destination: Option<&Place>) {
+        let cell = self.as_ptr(self.operand(frame, &args[0]));
+        match op {
+            "lock" => self.lock_cell(frame, cell),
+            "unlock" => self.unlock_cell(cell),
+            "guard" => self.write_place(frame, destination.expect("`guard` returns a value"), cell.into()),
+            "value" => {
+                let value = self.offset(cell, i64::from(CELL_VALUE_OFFSET));
+                self.write_place(frame, destination.expect("`value` returns the value's address"), value.into());
+            }
+            "replace" => {
+                let Some(place) = destination else { return };
+                let ty = self.place_ty(frame, place);
+                let value = self.owned_operand(frame, &args[1]);
+                let old = self.copy_cell_value(frame, cell, &ty);
+                self.store_field(value, &ty, cell, i64::from(CELL_VALUE_OFFSET));
+                self.write_place(frame, place, old);
             }
             other => panic!("unknown shared-cell operation `{other}`"),
         }

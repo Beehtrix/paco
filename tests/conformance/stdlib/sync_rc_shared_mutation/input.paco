@@ -3,6 +3,6 @@ fn main() {
     let handle = shared.clone();
     let inner = handle.get();
     inner.set(99);
-    print(shared.get().get());
-    print(handle.get().get())
+    print(shared.get().read(|v| *v));
+    print(handle.read(|v| *v))
 }

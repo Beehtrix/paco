@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, OBJECT_VTABLE_OFFSET, SLICE_DATA_OFFSET,
-    SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, children, dyn_owner, element_size, glue_fields,
-    handle_fns, is_cell, unresolved,
+    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard,
+    OBJECT_VTABLE_OFFSET, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, children,
+    dyn_owner, element_size, glue_fields, handle_fns, is_cell, unresolved,
 };
 use paco_mir::{
     BOX_NEW, BinOp, Body, ComptimeValue, Constant, Local, Operand, Place, Profile, Rvalue, Statement, Terminator,
@@ -359,7 +359,7 @@ impl<'p, 'b> Machine<'p, 'b> {
         let result = match ty {
             Type::String | Type::Slice(_) | Type::Fn(..) => true,
             _ if is_cell(ty, self.layouts) || handle_fns(ty, self.layouts).is_some() => true,
-            _ if boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
+            _ if CellGuard::of(ty).is_some() || boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
             Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) => {
@@ -683,6 +683,17 @@ impl<'p, 'b> Machine<'p, 'b> {
     }
 
     /// Releases what the `ty` value at `address` owns.
+    /// Gives back the access that the guard at `address` holds.
+    fn release_cell(&mut self, guard: CellGuard, address: u64) -> Result<(), Error> {
+        let state = self.memory.read_u64(address)? + CELL_LOCK_OFFSET as u64;
+        let left = match guard {
+            CellGuard::Reader => self.memory.read_u64(state)? - 1,
+            CellGuard::Writer => 0,
+            CellGuard::Lock => return Ok(()),
+        };
+        self.memory.write_u64(state, left)
+    }
+
     fn drop_at(&mut self, ty: &Type, address: u64) -> Result<(), Error> {
         if !self.needs_drop(ty) {
             return Ok(());
@@ -698,6 +709,9 @@ impl<'p, 'b> Machine<'p, 'b> {
         }
         if handle_fns(ty, self.layouts).is_some() {
             return Ok(());
+        }
+        if let Some(guard) = CellGuard::of(ty) {
+            return self.release_cell(guard, address);
         }
         match ty {
             Type::Fn(..) => {
@@ -733,17 +747,13 @@ impl<'p, 'b> Machine<'p, 'b> {
                 }
                 self.memory.free(data)?;
             }
-            _ if let Some(inner) = boxed(ty, self.layouts) => {
+            _ if boxed(ty, self.layouts).is_some() || dyn_owner(ty) == Some(paco_types::BOX) => {
                 let pointer = self.memory.read_u64(address)?;
                 if pointer != 0 {
-                    self.drop_at(inner, pointer)?;
-                    self.memory.free(pointer)?;
-                }
-            }
-            _ if dyn_owner(ty) == Some(paco_types::BOX) => {
-                let pointer = self.memory.read_u64(address)?;
-                if pointer != 0 {
-                    self.drop_object_value(address, pointer)?;
+                    match boxed(ty, self.layouts) {
+                        Some(inner) => self.drop_at(inner, pointer)?,
+                        None => self.drop_object_value(address, pointer)?,
+                    }
                     self.memory.free(pointer)?;
                 }
             }
@@ -1734,28 +1744,20 @@ impl<'p, 'b> Machine<'p, 'b> {
         }
         match op {
             // Comptime runs on one thread: holding the lock is a no-op.
-            "lock" => Ok(Some((cell + CELL_VALUE_OFFSET as u64).to_le_bytes().to_vec())),
-            "unlock" => Ok(None),
+            "lock" | "unlock" => Ok(None),
+            "address" | "guard" => Ok(Some(cell.to_le_bytes().to_vec())),
+            "value" => Ok(Some((cell + CELL_VALUE_OFFSET as u64).to_le_bytes().to_vec())),
             "get" => {
                 let Some(ty) = dest_ty else { return Ok(None) };
-                let value = self.memory.read(cell + CELL_VALUE_OFFSET as u64, self.size_of(ty))?;
-                Ok(Some(self.clone_value(ty, value)?))
+                Ok(Some(self.memory.read(cell + CELL_VALUE_OFFSET as u64, self.size_of(ty))?))
             }
-            "set" => {
-                let ty = self.operand_ty(&args[1]);
-                if ty != Type::Unit {
-                    let value = self.owned_operand(&args[1])?;
-                    let address = cell + CELL_VALUE_OFFSET as u64;
-                    let old = self.memory.read(address, value.len())?;
-                    self.memory.write(address, &value)?;
-                    if self.needs_drop(&ty) {
-                        let scratch = self.memory.alloc(old.len(), false);
-                        self.memory.write(scratch, &old)?;
-                        self.drop_at(&ty, scratch)?;
-                        self.memory.free(scratch)?;
-                    }
-                }
-                Ok(None)
+            "replace" => {
+                let Some(_) = dest_ty else { return Ok(None) };
+                let value = self.owned_operand(&args[1])?;
+                let address = cell + CELL_VALUE_OFFSET as u64;
+                let old = self.memory.read(address, value.len())?;
+                self.memory.write(address, &value)?;
+                Ok(Some(old))
             }
             "clone" => {
                 let count = self.memory.read_u64(cell + CELL_COUNT_OFFSET as u64)?;

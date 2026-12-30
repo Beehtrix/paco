@@ -1,0 +1,9 @@
+module main;
+
+struct User { name: string }
+
+fn main() {
+    let u = Mutex::new(User { name: "a" + "b" });
+    let mut out: Option<&string> = None;
+    u.read(|v| { out = Some(&v.name) });
+}

@@ -1,0 +1,13 @@
+module main;
+
+struct User { name: string, visits: i64 }
+
+fn name_of(v: &User) -> &string { &v.name }
+
+fn main() {
+    let u = Mutex::new(User { name: "a" + "b", visits: 2 });
+    let r = u.read(|v| &v.name);
+    let f = u.read(|v| || v.visits);
+    let g = u.read(name_of);
+    let h = u.update(|v| &mut v.visits);
+}

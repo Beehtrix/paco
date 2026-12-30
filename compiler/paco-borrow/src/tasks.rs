@@ -15,6 +15,8 @@ enum Need {
     TaskSafe(String),
     /// Holds no borrow.
     Owned(String),
+    /// Holds no borrow and no `fn` value, because a cell holds it.
+    CellContent(String),
     /// Hidden behind a trait object that says it holds no borrow.
     HiddenOwned(String),
     /// Hidden behind a trait object that says it is task-safe.
@@ -200,6 +202,20 @@ fn require_owned(ty: &Type, span: Span, program: &Program) {
     let mut tasks = program.tasks.borrow_mut();
     tasks.types.holds_borrow(ty, &mut params);
     tasks.require(&program.item.borrow(), Need::Owned, params, span);
+}
+
+/// Checks what a new `cell` holds: `set` and `update` change it through a
+/// `&self`, so a borrow put into it would be a store nothing here sees.
+pub(super) fn check_cell_content(cell: &str, value: &Expr, program: &Program, reporter: &mut Reporter) {
+    let Some(ty) = program.expr_types.get(&std::ptr::from_ref(value)) else { return };
+    if program.tasks.borrow().types.holds_borrow_or_fn(ty) {
+        reporter.push(paco_types::cell_holds_borrow(cell, ty, expr_span(value)));
+        return;
+    }
+    let mut params = HashSet::new();
+    let mut tasks = program.tasks.borrow_mut();
+    tasks.types.holds_borrow(ty, &mut params);
+    tasks.require(&program.item.borrow(), Need::CellContent, params, expr_span(value));
 }
 
 /// A value the spawner computes and hands to a task: a borrow in the value
@@ -480,6 +496,7 @@ impl Solver<'_> {
         for (need, origin) in needs {
             let (Need::TaskSafe(param)
             | Need::Owned(param)
+            | Need::CellContent(param)
             | Need::HiddenOwned(param)
             | Need::HiddenTaskSafe(param)
             | Need::Method(param, _)) = &need;
@@ -502,6 +519,15 @@ impl Solver<'_> {
                     );
                     Diagnostic::error("PACO-E0505", call.span, message)
                 }),
+                Need::CellContent(_) => {
+                    (types.holds_borrow(ty, &mut params) || types.holds_borrow_or_fn(ty)).then(|| {
+                        let message = format!(
+                            "`{}` is stored in a cell: a borrow put into it could outlive its owner",
+                            ty.name()
+                        );
+                        Diagnostic::error("PACO-E0602", call.span, message)
+                    })
+                }
                 Need::HiddenOwned(_) => (types.holds_borrow(ty, &mut params) || types.holds_borrow_or_fn(ty))
                     .then(|| holds_borrow_as_object(ty, None, call.span)),
                 Need::HiddenTaskSafe(_) => {
@@ -512,6 +538,7 @@ impl Solver<'_> {
                 let key = (call.span.file_id().index(), call.span.start(), diagnostic.primary().message.clone());
                 let label = match need {
                     Need::HiddenOwned(_) | Need::HiddenTaskSafe(_) => "is hidden behind a trait object here",
+                    Need::CellContent(_) => "goes into a cell here",
                     _ => "crosses into a task here",
                 };
                 self.found.entry(key).or_insert(diagnostic.with_secondary(origin.0, format!("`{}` {label}", origin.1)));
@@ -520,6 +547,7 @@ impl Solver<'_> {
             for param in params {
                 let need = match need {
                     Need::Owned(_) => Need::Owned(param),
+                    Need::CellContent(_) => Need::CellContent(param),
                     Need::HiddenOwned(_) => Need::HiddenOwned(param),
                     Need::HiddenTaskSafe(_) => Need::HiddenTaskSafe(param),
                     _ => Need::TaskSafe(param),

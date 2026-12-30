@@ -24,7 +24,7 @@ fn main() {
     let text = Rc::new(RefCell::new("v1"));
     let alias = text.clone();
     alias.get().set("v2");
-    print(text.get().get());
+    print(text.read(|t| t.clone()));
 
     let mut i: i64 = 0;
     while i < 50 {
@@ -35,10 +35,10 @@ fn main() {
 
     let lock = Mutex::new("locked");
     lock.set("relocked");
-    print(lock.lock());
+    print(lock.read(|t| t.clone()));
     let rw = RwLock::new(Config { name: "r1", level: 2 });
-    rw.write(Config { name: "r2", level: 3 });
-    print(rw.read().name);
+    rw.set(Config { name: "r2", level: 3 });
+    print(rw.read(|c| c.name.clone()));
     let counter = Cell::new(1);
     counter.set(counter.get() + 1);
     print(counter.get());

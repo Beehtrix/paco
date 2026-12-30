@@ -1,0 +1,33 @@
+module main;
+
+struct User { name: string, tags: Vec<string>, visits: i64 }
+
+methods User {
+    fn label(&self) -> string { self.name + "!" }
+    fn name_ref(&self) -> &string { &self.name }
+}
+
+fn make() -> Rc<User> {
+    let mut tags = Vec::new();
+    tags.push("x" + "y");
+    Rc::new(User { name: "a" + "b", tags: tags, visits: 7 })
+}
+
+fn main() {
+    let user = make();
+    print(user.label());
+    print(user.name);
+    print(*user.name_ref());
+    print(user.tags[0]);
+    print(user.tags.len() + user.visits);
+    let nested = Arc::new(Rc::new(5));
+    print(nested.to_string());
+    let count = || user.visits + user.strong_count();
+    print(count());
+    print(make().visits);
+    print(make().tags[0].clone());
+    let shared = Rc::new(RefCell::new(1));
+    let other = shared.clone();
+    other.update(|v| *v += 1);
+    print(shared.read(|v| *v));
+}

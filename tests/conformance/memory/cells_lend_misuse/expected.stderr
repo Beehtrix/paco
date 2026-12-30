@@ -1,0 +1,9 @@
+error[PACO-E0602] input.paco:9:20: the callback of `read` returns `&string`, which would outlive what it borrows
+  note: `read` lends the argument only for the call; return an owned value, such as a `clone()`
+error[PACO-E0602] input.paco:10:20: the callback of `read` returns `fn() -> i64`, which would outlive what it borrows
+  note: `read` lends the argument only for the call; return an owned value, such as a `clone()`
+error[PACO-E0602] input.paco:11:20: the callback of `read` returns `&string`, which would outlive what it borrows
+  note: `read` lends the argument only for the call; return an owned value, such as a `clone()`
+error[PACO-E0602] input.paco:12:22: the callback of `update` returns `&mut i64`, which would outlive what it borrows
+  note: `update` lends the argument only for the call; return an owned value, such as a `clone()`
+
