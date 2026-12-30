@@ -1,0 +1,7 @@
+fn main() {
+    let mut s = "a" + "1";
+    print(s + { s = "x" + "y"; "z" });
+    let k = 3;
+    let mut f = |x: i64| x + k;
+    print(f({ f = |x: i64| x * 2; 5 }));
+}
