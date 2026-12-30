@@ -3,7 +3,7 @@ fn bump(m: &Mutex<i64>) {
 }
 
 fn get(m: &Mutex<i64>) -> i64 {
-    m.lock()
+    m.read(|v| *v)
 }
 
 fn main() {

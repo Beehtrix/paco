@@ -160,7 +160,7 @@ fn spawning_with_owned_and_shared_ownership_values_is_accepted() {
     let source = r#"
     struct Point { x: i64, y: i64 }
     fn sum(p: Point) -> i64 { p.x + p.y }
-    fn read(a: Arc<Mutex<i64>>) -> i64 { a.get().lock() }
+    fn read(a: Arc<Mutex<i64>>) -> i64 { a.read(|v| *v) }
     fn main() {
         let p = Point { x: 1, y: 2 };
         let a = Arc::new(Mutex::new(0));

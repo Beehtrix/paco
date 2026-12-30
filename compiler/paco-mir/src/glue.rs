@@ -10,6 +10,9 @@ use crate::{Body, LocalDecl, Operand, Place, Rvalue, Statement, TypeLayouts, man
 pub const CELL_COUNT_OFFSET: i32 = 0;
 pub const CELL_LOCK_OFFSET: i32 = 8;
 pub const CELL_VALUE_OFFSET: i32 = 16;
+/// The lock word of a `RefCell` while an `update` runs. Otherwise it is the
+/// number of `read`s that run.
+pub const REF_CELL_UPDATING: i64 = -1;
 /// A closure value points just past its environment's reference count, at
 /// `[thunk, drop_fn, captures...]`.
 pub const CLOSURE_HEADER: i64 = 8;
@@ -23,6 +26,44 @@ pub const VTABLE_HEADER: usize = 3;
 pub const OBJECT_VTABLE_OFFSET: i32 = 8;
 pub const SLICE_DATA_OFFSET: i32 = 0;
 pub const SLICE_LEN_OFFSET: i32 = 8;
+
+/// The access a running `read` or `update` holds on a cell: a pointer to the
+/// cell whose drop, on return or on unwinding, gives the access back. No source
+/// names its type, and nothing clones it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CellGuard {
+    /// One of a `RefCell`'s readers.
+    Reader,
+    /// A `RefCell`'s `update`.
+    Writer,
+    /// The spin lock of a `Mutex` or an `RwLock`.
+    Lock,
+}
+
+impl CellGuard {
+    const ALL: [Self; 3] = [Self::Reader, Self::Writer, Self::Lock];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reader => "$cell::Reader",
+            Self::Writer => "$cell::Writer",
+            Self::Lock => "$cell::Lock",
+        }
+    }
+
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|guard| guard.name() == name)
+    }
+
+    pub fn of(ty: &Type) -> Option<Self> {
+        let Type::Struct(name, _) = ty else { return None };
+        Self::named(name)
+    }
+
+    pub fn ty(self) -> Type {
+        Type::Struct(self.name().to_string(), Vec::new())
+    }
+}
 
 pub fn is_cell(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
     matches!(ty, Type::Struct(name, _)
@@ -129,7 +170,7 @@ impl<V> Analysis<'_, '_, V> {
             // draws the same line.
             Type::Fn(_, _, extern_abi, ..) => extern_abi.is_none(),
             _ if is_cell(ty, self.layouts) || handle_fns(ty, self.layouts).is_some() => true,
-            _ if boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
+            _ if CellGuard::of(ty).is_some() || boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
             Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) => {
@@ -247,6 +288,7 @@ pub fn reachable_types(bodies: &[(String, Body)], layouts: &TypeLayouts<'_>, see
 /// The fields glue visits for a struct or tuple, with their byte offsets.
 pub fn glue_fields(ty: &Type, layouts: &TypeLayouts<'_>) -> Vec<(Type, u64)> {
     match ty {
+        Type::Struct(..) if CellGuard::of(ty).is_some() => Vec::new(),
         Type::Struct(name, args) => layouts.struct_fields(name, args),
         Type::Tuple(items) => (0..items.len()).map(|index| layouts.tuple_field(items, index)).collect(),
         _ => Vec::new(),

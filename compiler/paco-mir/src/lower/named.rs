@@ -44,6 +44,9 @@ impl<'a> Lowerer<'a> {
 
     pub(super) fn symbolic_type_of(&self, expr: &Expr) -> Type {
         let key = std::ptr::from_ref(expr);
+        if let Some(ty) = self.seen_through.get(&key) {
+            return ty.clone();
+        }
         let coercion = self.typed.coercion(expr).filter(|_| self.uncoerced != Some(key));
         let seen = self.typed.see_through(expr).filter(|_| self.unopened == Some(key));
         let ty = match (seen, coercion) {

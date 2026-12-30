@@ -1,0 +1,4 @@
+error[PACO-E0340] input.paco:3:22: `string` does not satisfy `Copy`, required by `T` in `Cell`
+error[PACO-E0340] input.paco:5:35: `T` does not satisfy `Copy`, required by `T` in `Cell::new`
+error[PACO-E0340] input.paco:8:13: `string` does not satisfy `Copy`, required by `T` in `Cell::new`
+

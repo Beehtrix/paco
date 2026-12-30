@@ -1,0 +1,5 @@
+error[PACO-E0602] input.paco:4:16: a `RefCell` cannot hold `Option<&string>`: a borrow put into it could outlive its owner
+  note: hold an owned value: a `clone()`, an `Rc` or `Arc`, or a `move fn(..)`
+error[PACO-E0602] input.paco:5:20: a `Mutex` cannot hold `Vec<fn() -> unit>`: a borrow put into it could outlive its owner
+  note: hold an owned value: a `clone()`, an `Rc` or `Arc`, or a `move fn(..)`
+

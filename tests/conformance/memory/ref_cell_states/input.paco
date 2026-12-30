@@ -1,0 +1,48 @@
+module main;
+
+struct Saved { cell: Rc<RefCell<i64>> }
+
+methods Saved {
+    fn drop(&mut self) { print(self.cell.replace(0)) }
+}
+
+fn conflict(n: i64) {
+    let cell = Rc::new(RefCell::new(n));
+    let saved = Saved { cell: cell.clone() };
+    cell.update(|v| {
+        *v += 1;
+        cell.read(|w| print(*w));
+    });
+}
+
+struct Entry { label: string, home: Option<Rc<RefCell<Option<Entry>>>> }
+
+methods Entry {
+    fn drop(&mut self) {
+        print("drop " + self.label);
+        match &self.home {
+            Some(home) => home.set(None),
+            None => {}
+        }
+    }
+}
+
+fn main() {
+    let c = RefCell::new(4);
+    print(c.read(|a| c.read(|b| *a + *b)));
+    print(c.replace(5));
+    c.update(|v| *v *= 2);
+    print(c.read(|v| *v));
+
+    // A panic inside `update` gives the cell back before the drops run.
+    match (spawn conflict(6)).join() {
+        Ok(_) => print("no panic"),
+        Err(error) => print(error.message()),
+    }
+
+    // The old value is dropped after the swap, so its `drop` may use the cell.
+    let home: Rc<RefCell<Option<Entry>>> = Rc::new(RefCell::new(None));
+    home.set(Some(Entry { label: "first", home: Some(home.clone()) }));
+    home.set(Some(Entry { label: "second", home: None }));
+    print("end");
+}

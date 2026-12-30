@@ -162,7 +162,7 @@ impl Lowerer<'_> {
                 self.push(Statement::Assign(Place::Local(clone), Rvalue::Clone(place)));
                 Operand::Move(Place::Local(clone))
             }
-            Type::Struct(name, _) if self.shared_cell_op(name, "clone").is_some() => {
+            Type::Struct(name, _) if self.is_counted(name) => {
                 self.emit_call(CallTarget("$cell::clone".to_string()), vec![Operand::Copy(place)], erased)
             }
             Type::Struct(..) | Type::Enum(..) | Type::String => {

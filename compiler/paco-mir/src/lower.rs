@@ -1,6 +1,7 @@
 //! AST → MIR lowering.
 
 mod callee;
+mod cell;
 mod closure;
 mod equality;
 mod hash;
@@ -867,6 +868,9 @@ struct Lowerer<'a> {
     /// The coerced expression being lowered as its own `&T`, before the
     /// vtable is attached.
     uncoerced: Option<*const Expr>,
+    /// The type of each receiver and field base being lowered as the value in
+    /// an `Rc`; `evaluated_places` has the borrow of that value.
+    seen_through: HashMap<*const Expr, Type>,
     /// The expression being lowered as the `Box` it is, not as what it holds.
     unopened: Option<*const Expr>,
     /// Which alternative each or-pattern matched, by its list of alternatives.
@@ -917,6 +921,7 @@ impl<'a> Lowerer<'a> {
             source_text,
             evaluated_places: HashMap::new(),
             uncoerced: None,
+            seen_through: HashMap::new(),
             unopened: None,
             or_choices: HashMap::new(),
             give_backs: None,
@@ -1307,12 +1312,15 @@ impl<'a> Lowerer<'a> {
     /// itself, so every borrow is stripped and its referent loaded. Ordinary
     /// methods still receive the borrow.
     fn lower_handle_receiver(&mut self, receiver: &Expr) -> Operand {
-        let mut operand = self.lower_operand(receiver);
-        let mut ty = self.type_of(receiver);
+        let operand = self.lower_operand(receiver);
+        Self::follow_handle(operand, self.type_of(receiver))
+    }
+
+    /// The handle behind the borrows `ty` starts with.
+    fn follow_handle(mut operand: Operand, mut ty: Type) -> Operand {
         while let Type::Borrow { ty: referent, .. } = ty {
-            let referent = (*referent).clone();
-            operand = Operand::Copy(Place::Deref { address: Box::new(operand), ty: referent.clone() });
-            ty = referent;
+            operand = Operand::Copy(Place::Deref { address: Box::new(operand), ty: referent.as_ref().clone() });
+            ty = *referent;
         }
         operand
     }
@@ -1515,6 +1523,10 @@ impl<'a> Lowerer<'a> {
     /// through by the projection itself; one stored anywhere else (`it.data`
     /// with `data: &[]T`) is followed first.
     fn lower_projection_base(&mut self, base: &Expr) -> Place {
+        self.through_shared(base, |this| this.lower_projection_base_at(base))
+    }
+
+    fn lower_projection_base_at(&mut self, base: &Expr) -> Place {
         let ty = self.type_of(base);
         let Type::Borrow { ty: referent, .. } = &ty else { return self.lower_place(base) };
         if matches!(referent.as_ref(), Type::Borrow { .. }) {
@@ -4139,9 +4151,9 @@ impl<'a> Lowerer<'a> {
             let call_args = self.lower_operand_values(args);
             return self.emit_call(CallTarget(BOX_NEW.to_string()), call_args, ty);
         }
-        if let Some(op) = self.shared_cell_op(type_name, function) {
+        if function == "new" && self.is_cell_type(type_name) {
             let call_args = self.lower_operand_values(args);
-            return self.emit_call(CallTarget(format!("$cell::{op}")), call_args, ty);
+            return self.cell_call("new", call_args, ty);
         }
         let qualified = format!("{type_name}::{function}");
         if self.registry.function(&qualified).is_some_and(is_builtin_grad) {
@@ -4261,12 +4273,16 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_method_call(&mut self, receiver: &Expr, method: &str, args: &[Expr], call_expr: &Expr) -> Operand {
+        self.through_shared(receiver, |this| this.lower_method_call_on(receiver, method, args, call_expr))
+    }
+
+    fn lower_method_call_on(&mut self, receiver: &Expr, method: &str, args: &[Expr], call_expr: &Expr) -> Operand {
         let receiver_ty = self.symbolic_type_of(receiver);
         if let Some(trait_name) = vtable::dyn_trait_of(&receiver_ty).map(str::to_string) {
             return self.lower_dyn_method_call(receiver, &trait_name, method, args, call_expr);
         }
         if let Some((owner, trait_name)) = paco_types::dyn_owner(strip_borrow(&receiver_ty))
-            && self.shared_cell_op(owner, method).is_none()
+            && !(self.is_counted(owner) && matches!(method, "clone" | "strong_count"))
         {
             return self.lower_dyn_method_call(receiver, trait_name, method, args, call_expr);
         }
@@ -4505,8 +4521,8 @@ impl<'a> Lowerer<'a> {
             })
             .unwrap_or_else(|| panic!("method receiver has no resolvable named type: {receiver_ty:?}"));
 
-        if let Some(op) = self.shared_cell_op(&type_name, method) {
-            return self.lower_shared_cell_method(op, receiver, args, call_expr);
+        if self.is_cell_type(&type_name) || self.is_counted(&type_name) {
+            return self.lower_cell_method(&type_name, method, receiver, args, call_expr);
         }
 
         if let ("Option" | "Result", "unwrap" | "expect") = (type_name.as_str(), method)
@@ -4574,55 +4590,6 @@ impl<'a> Lowerer<'a> {
             Place::VariantField { base: Box::new(Place::Local(scrutinee)), variant: success.to_string(), index: 0 };
         let value = self.place_as_local_alias(payload, value_ty.clone());
         if self.is_copy(&value_ty) { Operand::Copy(Place::Local(value)) } else { Operand::Move(Place::Local(value)) }
-    }
-
-    fn lower_shared_cell_method(&mut self, op: &str, receiver: &Expr, args: &[Expr], call_expr: &Expr) -> Operand {
-        if let ("update", [f]) = (op, args) {
-            return self.lower_cell_update(receiver, f);
-        }
-        let held = strip_borrow(&self.type_of(receiver)).clone();
-        if crate::glue::dyn_owner(&held).is_some() {
-            return self.lower_dyn_owner_method(op, receiver, held);
-        }
-        let mut call_args = vec![self.lower_handle_receiver(receiver)];
-        call_args.extend(self.lower_operand_values(args));
-        let ty = self.type_of(call_expr);
-        self.emit_call(CallTarget(format!("$cell::{op}")), call_args, ty)
-    }
-
-    /// `cell.update(f)`: `f` gets `&mut` the value between `$cell::lock` and
-    /// `$cell::unlock`, so its read-modify-write is one critical section.
-    fn lower_cell_update(&mut self, receiver: &Expr, f: &Expr) -> Operand {
-        let cell = self.lower_handle_receiver(receiver);
-        let f_ty = self.type_of(f);
-        let Type::Fn(params, ..) = &f_ty else { panic!("`update` takes a function, found {f_ty:?}") };
-        let value_ty = params[0].clone();
-        let closure = match self.lower_operand(f) {
-            Operand::Copy(place) | Operand::Move(place) => place,
-            operand => {
-                let local = self.declare_local(None, f_ty.clone(), false);
-                self.push(Statement::Assign(Place::Local(local), Rvalue::Use(operand)));
-                Place::Local(local)
-            }
-        };
-        let value = self.emit_call(CallTarget("$cell::lock".to_string()), vec![cell.clone()], value_ty);
-        self.call_closure(closure, vec![value], Type::Unit);
-        self.emit_call(CallTarget("$cell::unlock".to_string()), vec![cell], Type::Unit)
-    }
-
-    fn shared_cell_op(&self, type_name: &str, method: &str) -> Option<&'static str> {
-        if self.registry.struct_field_order(type_name).is_some() {
-            return None;
-        }
-        match (paco_types::dyn_owner_of(type_name).unwrap_or(type_name), method) {
-            ("Rc" | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock", "new") => Some("new"),
-            ("Rc" | "Arc" | "Cell" | "RefCell", "get") | ("Mutex", "lock") | ("RwLock", "read") => Some("get"),
-            ("Cell" | "RefCell" | "Mutex", "set") | ("RwLock", "write") => Some("set"),
-            ("Mutex" | "RwLock", "update") => Some("update"),
-            ("Rc" | "Arc", "clone") => Some("clone"),
-            ("Rc" | "Arc", "strong_count") => Some("strong_count"),
-            _ => None,
-        }
     }
 
     fn emit_call(&mut self, target: CallTarget, call_args: Vec<Operand>, ty: Type) -> Operand {

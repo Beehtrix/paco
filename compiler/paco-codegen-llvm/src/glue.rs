@@ -10,8 +10,8 @@ use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use paco_mir::Body;
 use paco_mir::glue::{
-    CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, OBJECT_VTABLE_OFFSET, STATIC_ENV_COUNT, boxed, dyn_owner,
-    element_size, glue_fields, handle_fns, is_cell, owning_types, user_drop_fns,
+    CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, OBJECT_VTABLE_OFFSET,
+    STATIC_ENV_COUNT, boxed, dyn_owner, element_size, glue_fields, handle_fns, is_cell, owning_types, user_drop_fns,
 };
 use paco_types::Type;
 
@@ -269,6 +269,19 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
             let handle = g.load(g.i64().into(), address, 0);
             g.call_runtime(release, &[handle], None);
             self.after_call();
+            return;
+        }
+        if let Some(guard) = CellGuard::of(ty) {
+            let cell = g.as_ptr(g.load(g.ptr().into(), address, 0));
+            match guard {
+                CellGuard::Reader => {
+                    let readers = g.load(g.i64().into(), cell, i64::from(CELL_LOCK_OFFSET)).into_int_value();
+                    let left = g.builder.build_int_sub(readers, g.int(1), "").expect("sub");
+                    g.store(cell, i64::from(CELL_LOCK_OFFSET), left.into());
+                }
+                CellGuard::Writer => g.store(cell, i64::from(CELL_LOCK_OFFSET), g.int(0).into()),
+                CellGuard::Lock => g.unlock_cell(cell),
+            }
             return;
         }
         match ty {

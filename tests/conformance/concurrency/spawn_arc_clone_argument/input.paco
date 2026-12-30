@@ -1,5 +1,5 @@
 fn bump(m: Arc<Mutex<i64>>) {
-    let current = m.get().lock();
+    let current = m.read(|v| *v);
     m.get().set(current + 1);
 }
 
@@ -15,5 +15,5 @@ fn main() {
         Result::Ok(_) => {},
         Result::Err(e) => print(-1),
     }
-    print(m.get().lock());
+    print(m.read(|v| *v));
 }

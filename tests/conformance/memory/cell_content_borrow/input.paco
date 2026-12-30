@@ -1,0 +1,8 @@
+module main;
+
+fn main() {
+    let empty: RefCell<Option<&string>> = RefCell::new(None);
+    let callbacks: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+    let n = 3;
+    let cell = Cell::new(&n);
+}

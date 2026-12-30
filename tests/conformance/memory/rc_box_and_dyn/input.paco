@@ -1,0 +1,41 @@
+module main;
+
+trait Shape {
+    fn area(&self) -> i64;
+}
+
+struct Square {
+    side: i64,
+    name: string,
+
+    fn area(&self) -> i64 { self.side * self.side }
+}
+
+fn square(side: i64) -> Square { Square { side: side, name: "a" + "b" } }
+
+fn main() {
+    // A `Box` inside an `Rc` is looked through, and so is an `Rc` inside a `Box`.
+    let shared = Rc::new(Box::new(square(3)));
+    print(shared.area());
+    print(shared.name);
+    let owned = Box::new(Rc::new(square(4)));
+    print(owned.area());
+    print(owned.side);
+    print(owned.strong_count());
+
+    // A trait object keeps its own methods and the pointer's.
+    let shape: Rc<dyn Shape> = Rc::new(square(5));
+    let other = shape.clone();
+    print(other.area());
+    print(shape.strong_count());
+    let boxed: Rc<Box<dyn Shape>> = Rc::new(Box::new(square(6)));
+    print(boxed.area());
+
+    // A cell lends one like any other value.
+    let cell: Mutex<Box<dyn Shape>> = Mutex::new(Box::new(square(7)));
+    print(cell.read(|value| value.area()));
+    cell.set(Box::new(square(8)));
+    print(cell.read(|value| value.area()));
+    let held = RefCell::new(other);
+    print(held.read(|value| value.area()));
+}
