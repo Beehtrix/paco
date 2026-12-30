@@ -1,6 +1,8 @@
 //! AST → MIR lowering.
 
+mod callee;
 mod closure;
+mod equality;
 mod hash;
 mod named;
 mod overflow;
@@ -24,6 +26,7 @@ use crate::body::{
     Profile, QuoteTemplate, Rvalue, Statement, Terminator, UnOp,
 };
 use crate::comptime::{ComptimeKey, ComptimeValue, splice_sites};
+use crate::impls::{ImplTable, block_owner};
 use crate::layout::scalar_layout;
 use crate::type_layout::TypeLayouts;
 use closure::Captured;
@@ -75,6 +78,8 @@ fn collect_referenced_idents(expr: &Expr) -> Vec<(String, Span)> {
     collector.names
 }
 
+pub(crate) use callee::Callee;
+
 pub struct TypeRegistry<'a> {
     enums: HashMap<String, &'a EnumDecl>,
     consts: HashMap<String, &'a Expr>,
@@ -96,6 +101,9 @@ pub struct TypeRegistry<'a> {
     global_symbols: HashMap<String, String>,
     /// The generic parameters of the `methods<T> []T` block.
     slice_generics: &'a [GenericParam],
+    /// The program's qualified blocks; `None` outside the driver, where the
+    /// module being lowered is the whole program.
+    impls: Option<std::rc::Rc<ImplTable<'a>>>,
     /// User types that derive `Copy`, by plain and qualified name. Kept empty
     /// for now: the shared predicate already reports them, but MIR treating a
     /// derived type as `Copy` exposes a drop-glue leak for `Vec<V>`
@@ -122,6 +130,7 @@ impl<'a> TypeRegistry<'a> {
             imported_symbols: HashMap::new(),
             global_symbols: HashMap::new(),
             slice_generics: &[],
+            impls: None,
             copy_types: std::collections::HashSet::new(),
         };
         registry.collect_module(module, "");
@@ -158,15 +167,7 @@ impl<'a> TypeRegistry<'a> {
                     }
                 }
                 Item::Methods(block) => {
-                    let owner = match &block.target {
-                        Ty::Path(path, _) | Ty::Generic { path, .. } => match path.as_slice() {
-                            [owner] => Some(owner.clone()),
-                            _ => None,
-                        },
-                        Ty::Slice(..) => Some(paco_types::SLICE_TYPE_NAME.to_string()),
-                        _ => None,
-                    };
-                    if let Some(owner) = owner
+                    if let Some(owner) = block_owner(&block.target)
                         && !is_primitive_type_name(&owner)
                     {
                         for method in &block.methods {
@@ -213,12 +214,9 @@ impl<'a> TypeRegistry<'a> {
                 }
                 Item::Struct(decl) => (decl.name.clone(), &decl.methods),
                 Item::Enum(decl) => (decl.name.clone(), &decl.methods),
-                Item::Methods(block) => match &block.target {
-                    Ty::Path(path, _) | Ty::Generic { path, .. } if path.len() == 1 => {
-                        (path[0].clone(), &block.methods)
-                    }
-                    Ty::Slice(..) => (paco_types::SLICE_TYPE_NAME.to_string(), &block.methods),
-                    _ => continue,
+                Item::Methods(block) => match block_owner(&block.target) {
+                    Some(owner) => (owner, &block.methods),
+                    None => continue,
                 },
                 _ => continue,
             };
@@ -252,6 +250,14 @@ impl<'a> TypeRegistry<'a> {
     pub fn with_own_qualifier(mut self, qualifier: &str) -> Self {
         self.own_qualifier = qualifier.to_string();
         self
+    }
+
+    pub fn set_impls(&mut self, impls: std::rc::Rc<ImplTable<'a>>) {
+        self.impls = Some(impls);
+    }
+
+    pub fn impls(&self) -> Option<&ImplTable<'a>> {
+        self.impls.as_deref()
     }
 
     pub fn with_global_symbols(mut self, symbols: HashMap<String, String>) -> Self {
@@ -400,6 +406,7 @@ impl<'a> TypeRegistry<'a> {
                 }
             }
             Ty::Slice(inner, _) => Type::Slice(Box::new(self.resolve_ty_identity_with_generics(inner, generics))),
+            Ty::Borrow { ty, .. } if matches!(ty.as_ref(), Ty::Dyn { .. }) => paco_types::dyn_pair(),
             Ty::Borrow { mutable, ty, .. } => {
                 Type::Borrow { mutable: *mutable, ty: Box::new(self.resolve_ty_identity_with_generics(ty, generics)) }
             }
@@ -413,6 +420,9 @@ impl<'a> TypeRegistry<'a> {
                     self.owner_generics(&key).iter().filter(|param| param.kind != GenericParamKind::Lifetime).collect();
                 if params.is_empty() {
                     if crate::type_layout::is_builtin_handle(&key) && !self.structs.contains_key(&key) {
+                        if let [Ty::Dyn { .. }] = args.as_slice() {
+                            return Type::Struct(paco_types::dyn_owner_name(&key), Vec::new());
+                        }
                         return Type::Struct(
                             key,
                             args.iter().map(|arg| self.resolve_ty_identity_with_generics(arg, generics)).collect(),
@@ -598,7 +608,7 @@ impl InstantiationRegistry {
     /// common case, keeping every existing non-generic call site's
     /// `CallTarget` name unchanged), and returns the symbol name the call
     /// site's own `CallTarget` should use.
-    fn record(&self, method_name: &str, type_args: &[Type]) -> String {
+    pub fn record(&self, method_name: &str, type_args: &[Type]) -> String {
         if type_args.is_empty() {
             return method_name.to_string();
         }
@@ -702,15 +712,7 @@ pub fn collect_symbols(module: &Module, prefix: &str) -> HashMap<String, String>
                 }
             }
             Item::Methods(block) => {
-                let owner = match &block.target {
-                    Ty::Path(path, _) | Ty::Generic { path, .. } => match path.as_slice() {
-                        [owner] => Some(owner.clone()),
-                        _ => None,
-                    },
-                    Ty::Slice(..) => Some(paco_types::SLICE_TYPE_NAME.to_string()),
-                    _ => None,
-                };
-                if let Some(owner) = owner
+                if let Some(owner) = block_owner(&block.target)
                     && !is_primitive_type_name(&owner)
                 {
                     for method in &block.methods {
@@ -862,12 +864,11 @@ struct Lowerer<'a> {
     /// by the copy of the target that reads it, so `v[next()] += 1` calls
     /// `next` once.
     evaluated_places: HashMap<*const Expr, Place>,
-    /// The place being lowered as an assignment's target or as what a `&mut`
-    /// borrows: `index_mut`, not `index`, finds it when it is a `[]T`.
-    written_place: *const Expr,
     /// The coerced expression being lowered as its own `&T`, before the
     /// vtable is attached.
     uncoerced: Option<*const Expr>,
+    /// The expression being lowered as the `Box` it is, not as what it holds.
+    unopened: Option<*const Expr>,
     /// Which alternative each or-pattern matched, by its list of alternatives.
     or_choices: HashMap<*const Pat, Local>,
     /// Set while binding an arm with a guard: how to return what the pattern
@@ -915,8 +916,8 @@ impl<'a> Lowerer<'a> {
             evaluated: HashMap::new(),
             source_text,
             evaluated_places: HashMap::new(),
-            written_place: std::ptr::null(),
             uncoerced: None,
+            unopened: None,
             or_choices: HashMap::new(),
             give_backs: None,
         }
@@ -1237,8 +1238,7 @@ impl<'a> Lowerer<'a> {
                             return;
                         }
                     };
-                    let ty =
-                        if self.typed.coercion(value).is_some() { paco_types::dyn_pair() } else { self.type_of(value) };
+                    let ty = self.type_of(value);
                     let rvalue = self.lower_rvalue(value);
                     let local = self.declare_local(Some(name), ty, let_stmt.mutable);
                     self.at(expr_span(value), |this| this.push(Statement::Assign(Place::Local(local), rvalue)));
@@ -2229,13 +2229,13 @@ impl<'a> Lowerer<'a> {
         let (target, symbolic, slots) = match callee {
             Some(callee) => {
                 let own_args = self.own_generic_args(expr);
-                let (key, slots) = self.instance_of(None, Some(callee), &own_args);
+                let (key, slots) = self.instance_of(&[], Some(callee), &own_args);
                 (CallTarget(self.instantiations.record(&self.registry.symbol(name), &key)), own_args, slots)
             }
             None => (CallTarget(self.registry.symbol(name)), Vec::new(), Vec::new()),
         };
         let lowered = self.lower_arguments(args, false);
-        let mut args = self.hidden_values(None, callee, &slots, &symbolic, &lowered);
+        let mut args = self.hidden_values(&[], callee, &slots, &symbolic, &lowered);
         args.extend(lowered.into_iter().map(|(operand, _)| operand));
         let ty = self.type_of(expr);
         let destination = if matches!(ty, Type::Unit) {
@@ -2259,7 +2259,7 @@ impl<'a> Lowerer<'a> {
         let [Expr::Ident(name, _), inputs] = args else { unreachable!("checked by the type checker") };
         let callee = self.registry.function(name).expect("`grad` names a function");
         let own_args = self.own_generic_args(&args[0]);
-        let (key, slots) = self.instance_of(None, Some(callee), &own_args);
+        let (key, slots) = self.instance_of(&[], Some(callee), &own_args);
         let target = self.instantiations.record(&self.registry.symbol(name), &key);
         let lowered: Vec<(Operand, Type)> = match (callee.params.len(), inputs) {
             (1, input) => vec![(self.lower_operand(input), self.type_of(input))],
@@ -2277,7 +2277,7 @@ impl<'a> Lowerer<'a> {
                     .collect()
             }
         };
-        let mut call_args = self.hidden_values(None, Some(callee), &slots, &own_args, &lowered);
+        let mut call_args = self.hidden_values(&[], Some(callee), &slots, &own_args, &lowered);
         call_args.extend(lowered.into_iter().map(|(operand, _)| operand));
         let ty = self.type_of(call_expr);
         self.emit_call(CallTarget(format!("{GRAD_PREFIX}{target}")), call_args, ty)
@@ -2390,8 +2390,11 @@ impl<'a> Lowerer<'a> {
     /// operands are two separate call arguments, never wrapped in one).
     fn lower_eq_condition(&mut self, ne: bool, left: &Expr, right: &Expr, call_expr: &Expr) -> Operand {
         let op = if ne { BinaryOp::Ne } else { BinaryOp::Eq };
-        if matches!(self.type_of(left), Type::Struct(..) | Type::Enum(..)) {
+        if matches!(strip_borrow(&self.type_of(left)), Type::Struct(..) | Type::Enum(..)) {
             return self.lower_eq_method(ne, left, right, call_expr);
+        }
+        if matches!(strip_borrow(&self.type_of(left)), Type::Tuple(_)) {
+            return self.lower_native_eq(ne, left, right);
         }
         let (mut left_operand, left_ty) = self.lower_compared(left);
         if has_effects(right) && matches!(left_operand, Operand::Copy(_)) {
@@ -2494,7 +2497,7 @@ impl<'a> Lowerer<'a> {
         match ty {
             Type::Int(_) | Type::Bool | Type::Char | Type::Float(_) => self.primitive_to_string(operand, ty),
             Type::String => operand,
-            other => Operand::Constant(Constant::Str(format!("<{}>", other.name()))),
+            other => Operand::Constant(Constant::Str(format!("<{}>", paco_syntax::ast::written_name(&other.name())))),
         }
     }
 
@@ -2509,7 +2512,7 @@ impl<'a> Lowerer<'a> {
                 let operand = self.lower_operand(expr);
                 self.describe_value(operand, &ty)
             }
-            other => Operand::Constant(Constant::Str(format!("<{}>", other.name()))),
+            other => Operand::Constant(Constant::Str(format!("<{}>", paco_syntax::ast::written_name(&other.name())))),
         }
     }
 
@@ -3402,6 +3405,67 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// What the built-in `Box` type `ty` holds, if it is one.
+    fn boxed<'t>(&self, ty: &'t Type) -> Option<&'t Type> {
+        crate::glue::boxed(ty, self.layouts)
+    }
+
+    /// Whether `expr` is used here as what its boxes hold.
+    fn opens_box(&self, expr: &Expr) -> bool {
+        self.typed.see_through(expr).is_some() && self.unopened != Some(std::ptr::from_ref(expr))
+    }
+
+    /// The place `expr`, a `Box` itself, is in, through a `self` taken by
+    /// borrow.
+    fn lower_box_place(&mut self, expr: &Expr) -> Place {
+        match self.borrowed_self(expr) {
+            Some(local) => {
+                let ty = self.type_of(expr);
+                Place::Deref { address: Box::new(Operand::Copy(local.place)), ty }
+            }
+            None => self.lower_place(expr),
+        }
+    }
+
+    /// The place `expr`'s boxes lead to: the value they hold, or, for a
+    /// borrow of them, the pointer to it, which is a borrow of the value.
+    fn lower_opened(&mut self, expr: &Expr) -> Place {
+        let typed = self.typed;
+        let boxes = typed.see_through(expr).map_or(0, |seen| seen.boxes);
+        let outer = self.unopened.replace(std::ptr::from_ref(expr));
+        let mut ty = self.type_of(expr);
+        let mut place = self.lower_box_place(expr);
+        self.unopened = outer;
+        for _ in 0..boxes {
+            let (held, opened) = match &ty {
+                Type::Borrow { mutable, ty } => {
+                    let held = self.boxed(ty).expect("the type checker found a `Box`").clone();
+                    (held.clone(), Type::Borrow { mutable: *mutable, ty: Box::new(held) })
+                }
+                ty => {
+                    let held = self.boxed(ty).expect("the type checker found a `Box`").clone();
+                    (held.clone(), held)
+                }
+            };
+            debug_assert!(held != Type::Unknown);
+            if crate::is_slice_view(&opened) {
+                // Compiled code holds a `&[]T` as the pair itself, so the
+                // pointer in the box cannot be read as one.
+                let Type::Borrow { ty: owner, .. } = &ty else { unreachable!("a view opens a borrow") };
+                let owner = Place::Deref { address: Box::new(Operand::Copy(place)), ty: owner.as_ref().clone() };
+                let held = Place::Deref { address: Box::new(Operand::Copy(owner)), ty: held };
+                let view = self.declare_local(None, opened.clone(), false);
+                self.push(Statement::Assign(Place::Local(view), Rvalue::Ref { place: held, mutable: false }));
+                place = Place::Local(view);
+                ty = opened;
+                continue;
+            }
+            place = Place::Deref { address: Box::new(Operand::Copy(place)), ty: opened.clone() };
+            ty = opened;
+        }
+        place
+    }
+
     fn lower_place(&mut self, expr: &Expr) -> Place {
         self.at(expr_span(expr), |this| this.lower_place_at(expr))
     }
@@ -3415,7 +3479,6 @@ impl<'a> Lowerer<'a> {
         } else {
             self.evaluate_place_operands(target, has_effects(value));
             let rvalue = self.lower_rvalue(value);
-            self.written_place = std::ptr::from_ref(target);
             (self.lower_place(target), rvalue)
         };
         let span = if matches!(place, Place::Index { .. }) { expr_span(target) } else { expr_span(value) };
@@ -3472,6 +3535,9 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
+            Expr::Unary { op: AstUnOp::Deref, expr: pointer, .. } if self.boxed(&self.type_of(pointer)).is_some() => {
+                self.evaluate_place_operands(pointer, effects)
+            }
             Expr::Unary { op: AstUnOp::Deref, expr: pointer, .. } => {
                 if effects || has_effects(pointer) {
                     self.evaluate_now(pointer);
@@ -3491,6 +3557,9 @@ impl<'a> Lowerer<'a> {
         if let Some(local) = self.evaluated.remove(&std::ptr::from_ref(expr)) {
             return Place::Local(local);
         }
+        if self.opens_box(expr) {
+            return self.lower_opened(expr);
+        }
         match expr {
             Expr::Ident(name, _) => match self.try_resolve(expr) {
                 Some(local) => local.place,
@@ -3505,14 +3574,7 @@ impl<'a> Lowerer<'a> {
                     }
                 },
                 None => {
-                    let operand = match self.type_of(expr) {
-                        Type::TypeValue(ty) => Operand::Constant(Constant::Type(*ty)),
-                        ty @ Type::Fn(_, _, Some(_), ..) => self.lower_c_fn_pointer_address(name, ty),
-                        ty @ Type::Fn(..) if !self.registry.consts.contains_key(name.as_str()) => {
-                            self.lower_fn_item_value(name, ty)
-                        }
-                        _ => self.lower_const(name),
-                    };
+                    let operand = self.lower_ident(name, expr);
                     let ty = self.type_of(expr);
                     let temp = self.declare_local(None, ty, false);
                     self.push(Statement::Assign(Place::Local(temp), Rvalue::Use(operand)));
@@ -3543,6 +3605,10 @@ impl<'a> Lowerer<'a> {
                 Operand::Copy(place) | Operand::Move(place) => place,
                 Operand::Constant(_) => panic!("a unit-returning call has no place"),
             },
+            Expr::Unary { op: AstUnOp::Deref, expr: inner, .. } if self.boxed(&self.type_of(inner)).is_some() => {
+                let ty = self.type_of(expr);
+                Place::Deref { address: Box::new(Operand::Copy(self.lower_box_place(inner))), ty }
+            }
             Expr::Unary { op: AstUnOp::Deref, expr: inner, .. } => {
                 let (Type::RawPointer { ty, .. } | Type::Borrow { ty, .. }) = self.type_of(inner) else {
                     panic!("`*` applied to a non-pointer type reached MIR lowering");
@@ -3636,7 +3702,18 @@ impl<'a> Lowerer<'a> {
     fn lower_receiver(&mut self, receiver: &Expr) -> Operand {
         match self.borrowed_self(receiver) {
             Some(held) => Operand::Copy(held.place),
-            None => self.lower_operand(receiver),
+            None => {
+                let ty = self.type_of(receiver);
+                // An aggregate operand is its own address; a pointer-sized
+                // handle's has to be taken.
+                if !matches!(&ty, Type::Struct(name, _) if !self.layouts.has_struct(name)) {
+                    return self.lower_operand(receiver);
+                }
+                let place = self.lower_place(receiver);
+                let borrow = self.declare_local(None, Type::Borrow { mutable: true, ty: Box::new(ty) }, false);
+                self.push(Statement::Assign(Place::Local(borrow), Rvalue::Ref { mutable: true, place }));
+                Operand::Copy(Place::Local(borrow))
+            }
         }
     }
 
@@ -3682,10 +3759,10 @@ impl<'a> Lowerer<'a> {
 
     fn lower_operand(&mut self, expr: &Expr) -> Operand {
         let typed = self.typed;
-        if let Some(trait_name) = typed.coercion(expr)
+        if let Some(coercion) = typed.coercion(expr)
             && self.uncoerced != Some(expr as *const Expr)
         {
-            return self.lower_dyn_coercion(expr, trait_name);
+            return self.lower_dyn_coercion(expr, coercion);
         }
         self.at(expr_span(expr), |this| this.lower_operand_at(expr))
     }
@@ -3697,6 +3774,10 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(place) = self.evaluated_places.get(&std::ptr::from_ref(expr)) {
             let place = place.clone();
+            return if self.is_copy(&self.type_of(expr)) { Operand::Copy(place) } else { Operand::Move(place) };
+        }
+        if self.opens_box(expr) {
+            let place = self.lower_opened(expr);
             return if self.is_copy(&self.type_of(expr)) { Operand::Copy(place) } else { Operand::Move(place) };
         }
         match expr {
@@ -3767,12 +3848,15 @@ impl<'a> Lowerer<'a> {
             }
             Expr::AssociatedCall { ty, function, args, .. } => self.lower_associated_call(ty, function, args, expr),
             Expr::MethodCall { receiver, method, args, .. } => self.lower_method_call(receiver, method, args, expr),
-            Expr::Try { expr: operand, .. } => self.lower_try(operand),
+            Expr::Try { expr: operand, .. } => self.lower_try(expr, operand),
             Expr::Assign { target, value, op, .. } => self.lower_assign_expr(target, value, op.is_some()),
             Expr::StructLiteral { ty, fields, .. } => self.lower_struct_literal(ty, fields, expr),
             _ => {
                 let ty = self.type_of(expr);
                 let place = self.lower_place(expr);
+                if ty == Type::Unit && matches!(place, Place::Deref { .. }) {
+                    return Operand::Constant(Constant::Unit);
+                }
                 if matches!(place, Place::Index { .. }) && self.is_copy(&ty) {
                     let temp = self.declare_local(None, ty, false);
                     self.push(Statement::Assign(Place::Local(temp), Rvalue::Use(Operand::Copy(place))));
@@ -3786,8 +3870,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// An identifier: a local, a unit enum variant, a const generic, a type
-    /// value, a C function's address or a `const`.
+    /// Whether `name` is a `self` read as the borrow `ty` while its local holds
+    /// the value: a method that borrows a `Copy` receiver is passed a copy.
+    fn is_borrow_of_copied_self(&self, name: &str, ty: &Type, held: &Type) -> bool {
+        name == "self" && matches!(ty, Type::Borrow { ty, .. } if **ty == *held)
+    }
+
     /// The local of a `self` the method takes by borrow, when `expr` names it.
     /// The checker gives such a `self` its referent's type; the local holds
     /// the borrow.
@@ -3797,10 +3885,18 @@ impl<'a> Lowerer<'a> {
         (matches!(local.ty, Type::Borrow { .. }) && !matches!(self.type_of(expr), Type::Borrow { .. })).then_some(local)
     }
 
+    /// An identifier: a local, a unit enum variant, a const generic, a type
+    /// value, a C function's address or a `const`.
     fn lower_ident(&mut self, name: &str, expr: &Expr) -> Operand {
         match self.try_resolve(expr) {
             Some(local) => {
                 let ty = self.type_of(expr);
+                if self.is_borrow_of_copied_self(name, &ty, &local.ty) {
+                    let temp = self.declare_local(None, ty, false);
+                    let borrow = Rvalue::Ref { mutable: false, place: local.place };
+                    self.push(Statement::Assign(Place::Local(temp), borrow));
+                    return Operand::Copy(Place::Local(temp));
+                }
                 if self.is_copy(&ty) && self.borrowed_self(expr).is_some() {
                     return Operand::Copy(Place::Deref { address: Box::new(Operand::Copy(local.place)), ty });
                 }
@@ -3823,10 +3919,13 @@ impl<'a> Lowerer<'a> {
 
     fn lower_rvalue(&mut self, expr: &Expr) -> Rvalue {
         let typed = self.typed;
-        if let Some(trait_name) = typed.coercion(expr)
+        if let Some(coercion) = typed.coercion(expr)
             && self.uncoerced != Some(expr as *const Expr)
         {
-            return Rvalue::Use(self.lower_dyn_coercion(expr, trait_name));
+            return Rvalue::Use(self.lower_dyn_coercion(expr, coercion));
+        }
+        if self.opens_box(expr) {
+            return Rvalue::Use(self.lower_operand(expr));
         }
         self.at(expr_span(expr), |this| this.lower_rvalue_at(expr))
     }
@@ -3876,9 +3975,6 @@ impl<'a> Lowerer<'a> {
             Expr::Borrow { mutable, expr: inner, .. } => {
                 if let Some(view) = self.lower_subslice(inner) {
                     return view;
-                }
-                if *mutable {
-                    self.written_place = std::ptr::from_ref(inner.as_ref());
                 }
                 let place = self.lower_place(inner);
                 match &place {
@@ -3935,9 +4031,9 @@ impl<'a> Lowerer<'a> {
             return Rvalue::Use(self.lower_short_circuit(*op == BinaryOp::And, left, right));
         }
         if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
-            && matches!(self.type_of(left), Type::Struct(..) | Type::Enum(..))
+            && matches!(strip_borrow(&self.type_of(left)), Type::Struct(..) | Type::Enum(..))
         {
-            let by_ref = self.method_takes_ref_operand(left, "cmp", right);
+            let by_ref = self.method_takes_ref_operand(left, "cmp", right, expr);
             let order = self.lower_method_call_with(
                 left,
                 "cmp",
@@ -3948,14 +4044,18 @@ impl<'a> Lowerer<'a> {
             );
             return Rvalue::BinaryOp(lower_binary_op(*op), order, Operand::Constant(Constant::Int(0, IntWidth::I64)));
         }
-        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && matches!(self.type_of(left), Type::Struct(..) | Type::Enum(..))
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            && matches!(strip_borrow(&self.type_of(left)), Type::Struct(..) | Type::Enum(..))
         {
             return Rvalue::Use(self.lower_eq_method(*op == BinaryOp::Ne, left, right, expr));
+        }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && matches!(strip_borrow(&self.type_of(left)), Type::Tuple(_)) {
+            return Rvalue::Use(self.lower_native_eq(*op == BinaryOp::Ne, left, right));
         }
         if let Some(method) = binary_operator_method_name(*op)
             && type_name_of(&self.type_of(left)).is_some()
         {
-            let by_ref = self.method_takes_ref_operand(left, method, right);
+            let by_ref = self.method_takes_ref_operand(left, method, right, expr);
             return Rvalue::Use(self.lower_method_call_with(
                 left,
                 method,
@@ -3992,7 +4092,7 @@ impl<'a> Lowerer<'a> {
     /// `left != right` its negation; the right operand is borrowed when
     /// `eq` takes `&Self`, as for any overloaded operator.
     fn lower_eq_method(&mut self, ne: bool, left: &Expr, right: &Expr, call_expr: &Expr) -> Operand {
-        let by_ref = self.method_takes_ref_operand(left, "eq", right);
+        let by_ref = self.method_takes_ref_operand(left, "eq", right, call_expr);
         let equal =
             self.lower_method_call_with(left, "eq", std::slice::from_ref(right), call_expr, by_ref, Some(Type::Bool));
         if !ne {
@@ -4004,6 +4104,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_associated_call(&mut self, ty: &Ty, function: &str, args: &[Expr], call_expr: &Expr) -> Operand {
+        let typed = self.typed;
+        if let Some(call) = typed.trait_call(call_expr) {
+            if call.receiver_is_argument {
+                let (receiver, args) = args.split_first().expect("the type checker requires the receiver");
+                return self.lower_method_call_with(receiver, function, args, call_expr, false, None);
+            }
+            return self.lower_trait_function(ty, call, args, call_expr);
+        }
         let type_name = associated_call_type_name(ty);
         if self.registry.variant_index(&type_name, function).is_none() {
             return self.lower_plain_associated_call(&type_name, function, args, call_expr);
@@ -4019,6 +4127,10 @@ impl<'a> Lowerer<'a> {
         call_expr: &Expr,
     ) -> Operand {
         let ty = self.type_of(call_expr);
+        if type_name == paco_types::BOX && function == "new" && self.registry.struct_field_order(type_name).is_none() {
+            let call_args = self.lower_operand_values(args);
+            return self.emit_call(CallTarget(BOX_NEW.to_string()), call_args, ty);
+        }
         if let Some(op) = self.shared_cell_op(type_name, function) {
             let call_args = self.lower_operand_values(args);
             return self.emit_call(CallTarget(format!("$cell::{op}")), call_args, ty);
@@ -4032,7 +4144,7 @@ impl<'a> Lowerer<'a> {
         }
         let base_target = self.registry.symbol(&qualified);
         let (owner, callee, symbolic) = match self.registry.function(&qualified) {
-            Some(callee) => (None, Some(callee), self.own_generic_args(call_expr)),
+            Some(callee) => (&[][..], Some(callee), self.own_generic_args(call_expr)),
             None => {
                 let mut symbolic = match self.typed.call_target(call_expr) {
                     Some(target) => nominal_type_args(&self.symbolic(target)).to_vec(),
@@ -4040,7 +4152,7 @@ impl<'a> Lowerer<'a> {
                 };
                 symbolic.extend(self.own_generic_args(call_expr));
                 let callee = self.registry.find_method_decl(type_name, function).map(|(decl, _)| decl);
-                (Some(type_name), callee, symbolic)
+                (self.registry.owner_generics(type_name), callee, symbolic)
             }
         };
         let (key, slots) = self.instance_of(owner, callee, &symbolic);
@@ -4048,20 +4160,7 @@ impl<'a> Lowerer<'a> {
         let lowered = self.lower_operands(args);
         let mut call_args = self.hidden_values(owner, callee, &slots, &symbolic, &lowered);
         call_args.extend(lowered.into_iter().map(|(operand, _)| operand));
-
-        let destination = if matches!(ty, Type::Unit) {
-            None
-        } else {
-            Some(Place::Local(self.declare_local(None, ty.clone(), false)))
-        };
-        let resume = self.reserve_block();
-        self.finish_current(Terminator::Call { target, args: call_args, destination: destination.clone(), resume });
-        self.switch_to(resume);
-        match destination {
-            Some(place) if self.is_copy(&ty) => Operand::Copy(place),
-            Some(place) => Operand::Move(place),
-            None => Operand::Constant(Constant::Unit),
-        }
+        self.emit_call(target, call_args, ty)
     }
 
     fn lower_enum_variant_construction(&mut self, function: &str, args: &[Expr], call_expr: &Expr) -> Operand {
@@ -4103,20 +4202,10 @@ impl<'a> Lowerer<'a> {
         if self.is_copy(&result_ty) { Operand::Copy(Place::Local(temp)) } else { Operand::Move(Place::Local(temp)) }
     }
 
-    /// Calls a structurally-dispatched `index(&self, i: Idx) -> &Output`
-    /// method (Paco has no `impl Trait for Type` — the structural
-    /// trait satisfaction, same `program.methods`-by-name lookup
-    /// `lower_method_call` already uses for ordinary calls) and returns its
-    /// pointer result as an `Operand`, for `lower_place` to wrap in
-    /// `Place::Deref`.
-    ///
-    /// Both a read and a write use `index`, so a type that exposes
-    /// `index_mut` but no `index` passes type-checking yet has no working
-    /// assignment target. Only a `[]T` element tells them apart: `index`
-    /// returns a `&[]T`, a copy of the element's pointer and length, and a
-    /// write has to reach the element itself.
+    /// The address `base[index]` names: what `index` of the receiver's
+    /// `Index` block returns, or `index_mut` of its `IndexMut` one when
+    /// `expr` is assigned to.
     fn lower_index_dispatch_address(&mut self, expr: &Expr, base: &Expr, index: &[Expr]) -> Operand {
-        let written = std::ptr::eq(self.written_place, expr);
         let receiver_operand = self.lower_operand(base);
         let index_operand = match index {
             [single] => self.lower_operand(single),
@@ -4128,34 +4217,22 @@ impl<'a> Lowerer<'a> {
                 Operand::Move(Place::Local(tuple))
             }
         };
-        self.emit_index_dispatch(base, receiver_operand, index_operand, self.type_of(expr), written)
-    }
-
-    /// Emits the `index(&self, i)` call once the receiver and index operands
-    /// have been evaluated, and returns the element's address.
-    fn emit_index_dispatch(
-        &mut self,
-        base: &Expr,
-        receiver_operand: Operand,
-        index_operand: Operand,
-        element: Type,
-        written: bool,
-    ) -> Operand {
-        let receiver_ty = self.type_of(base);
+        let receiver_ty = self.symbolic_type_of(base);
         let type_name = type_name_of(&receiver_ty).unwrap_or_else(|| {
             panic!("indexing receiver has no resolvable named type and no built-in `[]T` layout: {receiver_ty:?}")
         });
-        let is_slice = matches!(element, Type::Slice(_));
-        let mutable = is_slice && written;
-        let method = if mutable { "index_mut" } else { "index" };
-        let ptr_ty = if is_slice { Type::Borrow { mutable, ty: Box::new(element) } } else { Type::Int(IntWidth::I64) };
+        let call = self.typed.trait_call(expr);
+        let method = call.map_or("index", |call| &call.method);
+        let callee = self.callee(&receiver_ty, &type_name, method, call);
+        // `&[]T` is the element's pointer and length by value, and `&mut []T`
+        // the address of the element itself.
+        let ptr_ty = match self.type_of(expr) {
+            ty @ Type::Slice(_) => Type::Borrow { mutable: method == "index_mut", ty: Box::new(ty) },
+            _ => Type::Int(IntWidth::I64),
+        };
         let ptr_local = self.declare_local(None, ptr_ty, false);
-        let base_target = self.registry.symbol(&format!("{type_name}::{method}"));
-        let symbolic = nominal_type_args(&self.symbolic_type_of(base)).to_vec();
-        let callee = self.registry.find_method_decl(&type_name, method).map(|(decl, _)| decl);
-        let (key, slots) = self.instance_of(Some(&type_name), callee, &symbolic);
-        let target = CallTarget(self.instantiations.record(&base_target, &key));
-        let mut args = self.hidden_values(Some(&type_name), callee, &slots, &symbolic, &[]);
+        let (target, slots) = self.instance(&callee, &callee.args);
+        let mut args = self.hidden_values(callee.owner, callee.function, &slots, &callee.args, &[]);
         args.push(receiver_operand);
         args.push(index_operand);
         let resume = self.reserve_block();
@@ -4166,17 +4243,24 @@ impl<'a> Lowerer<'a> {
 
     /// Whether `receiver.method(operand)` takes a `&Self` parameter that the
     /// operator form passes a value to.
-    fn method_takes_ref_operand(&self, receiver: &Expr, method: &str, operand: &Expr) -> bool {
-        type_name_of(&self.type_of(receiver))
-            .and_then(|name| self.registry.find_method_decl(&name, method))
-            .and_then(|(decl, _)| decl.params.get(1))
+    fn method_takes_ref_operand(&self, receiver: &Expr, method: &str, operand: &Expr, call_expr: &Expr) -> bool {
+        let receiver_ty = self.symbolic_type_of(receiver);
+        type_name_of(&receiver_ty)
+            .and_then(|name| self.callee(&receiver_ty, &name, method, self.typed.trait_call(call_expr)).function)
+            .and_then(|decl| decl.params.get(1))
             .is_some_and(|param| matches!(param.ty, Ty::Borrow { mutable: false, .. }))
             && !matches!(self.type_of(operand), Type::Borrow { .. })
     }
 
     fn lower_method_call(&mut self, receiver: &Expr, method: &str, args: &[Expr], call_expr: &Expr) -> Operand {
-        if let Some(trait_name) = vtable::dyn_trait_of(&self.symbolic_type_of(receiver)).map(str::to_string) {
+        let receiver_ty = self.symbolic_type_of(receiver);
+        if let Some(trait_name) = vtable::dyn_trait_of(&receiver_ty).map(str::to_string) {
             return self.lower_dyn_method_call(receiver, &trait_name, method, args, call_expr);
+        }
+        if let Some((owner, trait_name)) = paco_types::dyn_owner(strip_borrow(&receiver_ty))
+            && self.shared_cell_op(owner, method).is_none()
+        {
+            return self.lower_dyn_method_call(receiver, trait_name, method, args, call_expr);
         }
         let receiver_ty = self.type_of(receiver);
         if method == "clone" && matches!(strip_borrow(&receiver_ty), Type::Fn(..)) {
@@ -4338,7 +4422,10 @@ impl<'a> Lowerer<'a> {
             // The same choice the type checker made: an iterator is its own cursor.
             let receiver_ty = self.type_of(receiver);
             let has = |method: &str| {
-                type_name_of(&receiver_ty).is_some_and(|name| self.registry.find_method_decl(&name, method).is_some())
+                type_name_of(&receiver_ty).is_some_and(|name| {
+                    self.registry.find_method_decl(&name, method).is_some()
+                        || self.has_block_method(&receiver_ty, method)
+                })
             };
             let method = paco_types::for_iter_method(&receiver_ty);
             if has("next") || !has(method) {
@@ -4346,7 +4433,22 @@ impl<'a> Lowerer<'a> {
             }
             return self.lower_method_call_with(receiver, method, args, call_expr, borrow_args, result_ty);
         }
+        let typed = self.typed;
+        let trait_call = typed.trait_call(call_expr);
+        if let Some(value) = trait_call.and_then(|call| self.lower_reference_clone(receiver, call)) {
+            return value;
+        }
         let mut receiver_ty = self.type_of(receiver);
+        let block = trait_call.and_then(|call| {
+            let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
+            self.trait_callee(&self.symbolic_type_of(receiver), &call.trait_id, &args, &call.method)
+        });
+        if let Some(callee) = block {
+            return self.lower_callee(callee, receiver, args, call_expr, borrow_args, result_ty);
+        }
+        if let Some(value) = self.lower_native_trait_method(receiver, &receiver_ty, method, args) {
+            return value;
+        }
         if self.is_primitive_intrinsic(&receiver_ty, method) {
             // These read their receiver's value, so a borrow is followed first.
             let value = self.lower_handle_receiver(receiver);
@@ -4419,20 +4521,8 @@ impl<'a> Lowerer<'a> {
         if self.is_intrinsic(&type_name, method) {
             return self.lower_dim_intrinsic(receiver, method, args, call_expr);
         }
-        let base_target = self.registry.symbol(&format!("{type_name}::{method}"));
-        let mut symbolic = nominal_type_args(&self.symbolic_type_of(receiver)).to_vec();
-        symbolic.extend(self.own_generic_args(call_expr));
-        let callee = self.registry.find_method_decl(&type_name, method).map(|(decl, _)| decl);
-        let (key, slots) = self.instance_of(Some(&type_name), callee, &symbolic);
-        let target = CallTarget(self.instantiations.record(&base_target, &key));
-
-        let self_param = callee.and_then(|callee| callee.params.first()).map(|param| &param.ty);
-        let lowered = self.lower_receiver_and_arguments(receiver, receiver_ty, self_param, args, borrow_args);
-        let mut call_args = self.hidden_values(Some(&type_name), callee, &slots, &symbolic, &lowered);
-        call_args.extend(lowered.into_iter().map(|(operand, _)| operand));
-
-        let ty = result_ty.unwrap_or_else(|| self.type_of(call_expr));
-        self.emit_call(target, call_args, ty)
+        let callee = self.callee(&self.symbolic_type_of(receiver), &type_name, method, trait_call);
+        self.lower_callee(callee, receiver, args, call_expr, borrow_args, result_ty)
     }
 
     /// Inlined so a failed check reports the caller's location.
@@ -4482,6 +4572,10 @@ impl<'a> Lowerer<'a> {
         if let ("update", [f]) = (op, args) {
             return self.lower_cell_update(receiver, f);
         }
+        let held = strip_borrow(&self.type_of(receiver)).clone();
+        if crate::glue::dyn_owner(&held).is_some() {
+            return self.lower_dyn_owner_method(op, receiver, held);
+        }
         let mut call_args = vec![self.lower_handle_receiver(receiver)];
         call_args.extend(self.lower_operand_values(args));
         let ty = self.type_of(call_expr);
@@ -4512,7 +4606,7 @@ impl<'a> Lowerer<'a> {
         if self.registry.struct_field_order(type_name).is_some() {
             return None;
         }
-        match (type_name, method) {
+        match (paco_types::dyn_owner_of(type_name).unwrap_or(type_name), method) {
             ("Rc" | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock", "new") => Some("new"),
             ("Rc" | "Arc" | "Cell" | "RefCell", "get") | ("Mutex", "lock") | ("RwLock", "read") => Some("get"),
             ("Cell" | "RefCell" | "Mutex", "set") | ("RwLock", "write") => Some("set"),
@@ -4539,7 +4633,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn lower_try(&mut self, operand: &Expr) -> Operand {
+    fn lower_try(&mut self, expr: &Expr, operand: &Expr) -> Operand {
         let operand_ty = self.type_of(operand);
         let Type::Enum(_, type_args) = &operand_ty else {
             panic!("`?` operand is not an enum-typed Result: {operand_ty:?}");
@@ -4576,19 +4670,17 @@ impl<'a> Lowerer<'a> {
         let converted_operand = if dst_err_ty == src_err_ty {
             err_operand
         } else {
-            let dst_name = type_name_of(&dst_err_ty)
-                .unwrap_or_else(|| panic!("`?` error type has no resolvable named type: {dst_err_ty:?}"));
-            let target = CallTarget(self.registry.symbol(&format!("{dst_name}::from")));
-            let destination = Place::Local(self.declare_local(None, dst_err_ty.clone(), false));
-            let resume = self.reserve_block();
-            self.finish_current(Terminator::Call {
-                target,
-                args: vec![err_operand],
-                destination: Some(destination.clone()),
-                resume,
-            });
-            self.switch_to(resume);
-            if self.is_copy(&dst_err_ty) { Operand::Copy(destination) } else { Operand::Move(destination) }
+            let typed = self.typed;
+            let call = typed.trait_call(expr).expect("the type checker found the conversion");
+            let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
+            let callee = self
+                .trait_callee(&dst_err_ty, &call.trait_id, &args, &call.method)
+                .unwrap_or_else(|| panic!("no `From` block converts {src_err_ty:?} to {dst_err_ty:?}"));
+            let (target, slots) = self.instance(&callee, &callee.args);
+            let lowered = [(err_operand, src_err_ty)];
+            let mut call_args = self.hidden_values(callee.owner, callee.function, &slots, &callee.args, &lowered);
+            call_args.extend(lowered.into_iter().map(|(operand, _)| operand));
+            self.emit_call(target, call_args, dst_err_ty)
         };
 
         let err_result_local = self.declare_local(None, expected_return.clone(), false);
@@ -5047,6 +5139,9 @@ fn unresolved_generic<'t>(ty: &'t Type, registry: &TypeRegistry<'_>) -> Option<&
         _ => None,
     }
 }
+
+/// The call `Box::new(value)` lowers to.
+pub const BOX_NEW: &str = "$box::new";
 
 /// Prefix of the call a `grad(f, inputs)` lowers to, followed by `f`'s symbol.
 pub const GRAD_PREFIX: &str = "$grad:";

@@ -1,0 +1,2 @@
+error[PACO-E0368] input.paco:9:1: `methods Money: Display` cannot be written
+  note: `Money` satisfies `Display` without the block

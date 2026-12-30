@@ -1,0 +1,2 @@
+error[PACO-E0340] input.paco:14:11: `Celsius` does not satisfy `Display`, required by `T` in `show`
+  note: its `display` is `fn(&self) -> i64`, but `Display` declares `fn(&self) -> string`

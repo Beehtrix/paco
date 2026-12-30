@@ -1,0 +1,45 @@
+trait Shape {
+    fn area(&self) -> i64;
+}
+
+struct Noisy {
+    id: i64,
+    name: string,
+
+    pub fn area(&self) -> i64 {
+        self.id
+    }
+
+    pub fn drop(&mut self) {
+        print(self.name);
+    }
+}
+
+fn make(id: i64, name: string) -> Box<dyn Shape> {
+    Box::new(Noisy { id: id, name: name })
+}
+
+fn view(shape: &dyn Shape) -> i64 {
+    shape.area()
+}
+
+fn fails() {
+    let shape = make(6, "dropped by the panic");
+    panic("stop");
+}
+
+fn main() {
+    let mut shapes: Vec<Box<dyn Shape>> = Vec::new();
+    shapes.push(make(1, "one"));
+    shapes.push(make(2, "two"));
+    print(view(&shapes[1]));
+    print(view(&make(5, "temporary")));
+    let mut slot = make(3, "replaced");
+    slot = make(4, "replacement");
+    print(slot.area());
+    match (spawn fails()).join() {
+        Result::Ok(_) => print("finished"),
+        Result::Err(_) => print("panicked"),
+    }
+    print("end");
+}

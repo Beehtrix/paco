@@ -1,0 +1,16 @@
+#[derive(Copy)]
+struct Money {
+    cents: i64,
+
+    fn add(&self, other: Money) -> Money {
+        Money { cents: self.cents + other.cents }
+    }
+}
+
+fn element<T: Numeric>(value: T) -> T {
+    value
+}
+
+fn main() {
+    print(element(Money { cents: 5 }).cents);
+}

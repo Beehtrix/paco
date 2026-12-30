@@ -1,0 +1,43 @@
+#[derive(Eq, Hash)]
+struct Position {
+    file: string,
+    line: i64,
+}
+
+#[derive(Eq, Hash)]
+struct Empty {}
+
+#[derive(Eq, Hash)]
+enum Kind {
+    Unit,
+    Other,
+    Pair(i64, string),
+    Named {
+        at: Position,
+        tags: Vec<string>,
+        parent: Option<i64>
+    },
+}
+
+fn named(line: i64, tag: string, parent: Option<i64>) -> Kind {
+    let mut tags: Vec<string> = Vec::new();
+    tags.push(tag);
+    Kind::Named { at: Position { file: "main", line }, tags, parent }
+}
+
+fn main() {
+    let a = Position { file: "ma" + "in", line: 3 };
+    print(a.hash() == Position { file: "main", line: 3 }.hash());
+    print(a.hash() == Position { file: "main", line: 4 }.hash());
+    print(a.file);
+    print(Empty {} == Empty {} && Empty {}.hash() == Empty {}.hash());
+    print(Kind::Unit.hash() == Kind::Unit.hash());
+    print(Kind::Unit.hash() == Kind::Other.hash());
+    print(Kind::Pair(1, "x").hash() == Kind::Pair(1, "x").hash());
+    print(Kind::Pair(1, "x").hash() == Kind::Pair(1, "y").hash());
+    let full = named(1, "t", Option::Some(9));
+    print(full == named(1, "t", Option::Some(9)));
+    print(full.hash() == named(1, "t", Option::Some(9)).hash());
+    print(full.hash() == named(1, "u", Option::Some(9)).hash());
+    print(full.hash() == named(1, "t", Option::None).hash());
+}

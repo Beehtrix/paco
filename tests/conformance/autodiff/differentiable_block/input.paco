@@ -1,0 +1,45 @@
+use stdlib::autodiff;
+
+#[derive(Copy)]
+struct Vec2 {
+    x: f64,
+    y: f64,
+
+    fn add(&self, other: Vec2) -> Vec2 {
+        Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+}
+
+methods Vec2: autodiff::Differentiable {
+    type Tangent = Vec2;
+
+    fn zero_tangent(&self) -> Vec2 {
+        Vec2 { x: 0.0, y: 0.0 }
+    }
+
+    fn move_by(&mut self, offset: &Vec2) {
+        self.x += offset.x;
+        self.y += offset.y;
+    }
+}
+
+fn need<T: autodiff::Differentiable>(value: T) -> string {
+    "differentiable"
+}
+
+#[differentiable]
+fn energy(p: &Vec2) -> f64 {
+    p.x * p.x + p.y * p.y
+}
+
+fn main() {
+    let p = Vec2 { x: 3.0, y: 4.0 };
+    let single: f32 = 1.5;
+    print(need(p));
+    print(need(single));
+    print(need((single, p)));
+    let (value, gradient) = autodiff::grad(energy, &p);
+    print(value);
+    print(gradient.x);
+    print(gradient.y);
+}

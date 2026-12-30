@@ -1,0 +1,80 @@
+use stdlib::test;
+
+#[derive(Eq)]
+enum Fault {
+    Empty,
+    Bad(string),
+}
+
+#[derive(Eq)]
+struct Token {
+    text: string,
+    suffix: Option<string>,
+    value: Result<i64, Fault>,
+}
+
+struct NoCase {
+    n: i64,
+
+    // Equality of its own, so the comparison has to go through `eq`.
+    fn eq(&self, other: &NoCase) -> bool {
+        self.n % 10 == other.n % 10
+    }
+}
+
+fn token(suffix: Option<string>, value: Result<i64, Fault>) -> Token {
+    Token { text: "1", suffix, value }
+}
+
+fn same<T: Eq>(a: &T, b: &T) -> bool {
+    *a == *b
+}
+
+fn main() {
+    print("option");
+    let none: Option<i64> = Option::None;
+    print(Option::Some(1) == Option::Some(1));
+    print(Option::Some(1) == Option::Some(2));
+    print(Option::Some(1) == none);
+    print(none == Option::Some(1));
+    print(none == Option::None);
+    print(Option::Some(1) != none);
+
+    print("result");
+    let ok: Result<i64, string> = Result::Ok(1);
+    let err: Result<i64, string> = Result::Err("no");
+    print(ok == Result::Ok(1));
+    print(ok == Result::Ok(2));
+    print(ok == err);
+    print(err == ok);
+    print(err == Result::Err("n" + "o"));
+    print(err != Result::Err("yes"));
+
+    print("derived");
+    let a = token(Option::Some("u8"), Result::Ok(1));
+    print(a == token(Option::Some("u" + "8"), Result::Ok(1)));
+    print(a == token(Option::None, Result::Ok(1)));
+    print(a == token(Option::Some("u8"), Result::Err(Fault::Empty)));
+    let bad = token(Option::None, Result::Err(Fault::Bad("x")));
+    print(bad == token(Option::None, Result::Err(Fault::Bad("x"))));
+    print(bad == token(Option::None, Result::Err(Fault::Bad("y"))));
+
+    print("nested");
+    let deep: Option<Option<i64>> = Option::Some(Option::None);
+    print(deep == Option::Some(Option::None));
+    print(deep == Option::None);
+    print(Option::Some(NoCase { n: 3 }) == Option::Some(NoCase { n: 13 }));
+    let mut v: Vec<Option<string>> = Vec::new();
+    v.push(Option::Some("a"));
+    v.push(Option::None);
+    let absent: Option<string> = Option::None;
+    print(v.contains(&absent));
+    print(v.contains(&Option::Some("b")));
+    print(same(&v[0], &Option::Some("a")));
+    print(Option::Some(v) == Option::None);
+
+    // Comparing borrows both sides.
+    print(ok.is_ok() && err.is_err() && a.suffix.is_some());
+    test::assert_eq(7, 7);
+    test::assert_eq(Option::Some(7), Option::Some(7));
+}

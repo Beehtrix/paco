@@ -256,6 +256,7 @@ pub struct EnumDecl {
     pub variants: Vec<EnumVariant>,
     pub methods: Vec<FnDecl>,
     pub consts: Vec<ConstDecl>,
+    pub assoc_types: Vec<AssocTypeDecl>,
     pub is_pub: bool,
     pub attrs: Vec<Attribute>,
     pub span: Span,
@@ -344,9 +345,71 @@ pub struct AssocTypeDecl {
 pub struct MethodsBlock {
     pub generics: Vec<GenericParam>,
     pub target: Ty,
+    /// The trait of a qualified block, `methods T: Trait<Args> { .. }`. Its
+    /// methods are named by `qualified_method_name`, so two blocks that both
+    /// define `from` never collide.
+    pub trait_ref: Option<Ty>,
     pub methods: Vec<FnDecl>,
     pub consts: Vec<ConstDecl>,
+    /// `type Name = Ty;` members, which only a qualified block may have.
+    pub assoc_types: Vec<AssocTypeDecl>,
     pub span: Span,
+}
+
+impl MethodsBlock {
+    /// Names each method after the block's trait. Run once the target and the
+    /// trait hold no splice; running it again changes nothing.
+    pub fn qualify_methods(&mut self) {
+        let Some(trait_ref) = &self.trait_ref else { return };
+        let mut qualifier = crate::fmt::format_ty(trait_ref);
+        // Blocks for `Box<i64>` and `Box<string>` are told apart by the
+        // target; `Box<T>` is every `Box`, and needs no mention.
+        let covers_every_instance = match &self.target {
+            Ty::Generic { args, .. } => {
+                let mut seen = Vec::new();
+                args.iter().all(|arg| match arg {
+                    Ty::Path(path, _) if path.len() == 1 && self.generics.iter().any(|param| param.name == path[0]) => {
+                        let fresh = !seen.contains(&&path[0]);
+                        seen.push(&path[0]);
+                        fresh
+                    }
+                    Ty::Expand(..) => true,
+                    _ => false,
+                })
+            }
+            _ => true,
+        };
+        if !covers_every_instance {
+            qualifier = format!("{qualifier} for {}", crate::fmt::format_ty(&self.target));
+        }
+        // Dropping a value looks its destructor up by the type alone, so it
+        // keeps the plain name whichever block declares it.
+        if qualifier == "Drop" {
+            return;
+        }
+        for method in &mut self.methods {
+            method.name = qualified_method_name(&qualifier, base_method_name(&method.name));
+        }
+    }
+}
+
+/// `<From<IoError>>::from`: the name of a method of a qualified block.
+pub fn qualified_method_name(qualifier: &str, method: &str) -> String {
+    format!("<{qualifier}>::{method}")
+}
+
+/// The name a method is written with, without the trait of its block.
+pub fn base_method_name(name: &str) -> &str {
+    match name.rfind(">::") {
+        Some(end) if name.starts_with('<') => &name[end + 3..],
+        _ => name,
+    }
+}
+
+/// The type and the method of a method's symbol, `Type::method` or
+/// `Type::<Trait<Args>>::method`.
+pub fn split_method_symbol(symbol: &str) -> Option<(&str, &str)> {
+    symbol.split_once("::<").map(|(ty, _)| (ty, &symbol[ty.len() + 2..])).or_else(|| symbol.rsplit_once("::"))
 }
 
 /// Which grammar form (RFC 0012, modules and visibility) a `UseDecl.path` was parsed from: plain
@@ -712,6 +775,9 @@ pub enum Ty {
     Const(Box<Expr>, Span),
     DynDim(Span),
     Expand(String, Span),
+    /// `Item = T`, only as an argument of a bound: the bound's associated
+    /// type `Item` must be `T`.
+    AssocBinding(String, Box<Ty>, Span),
     /// `?b`: a dimension chosen by the producer, opened by the consumer.
     Existential(String, Span),
     /// `#(expr)` in a type position, only meaningful inside a `quote { ..
@@ -719,6 +785,23 @@ pub enum Ty {
     /// (to a `Value::Type`) when the template is spliced, becoming a
     /// `Ty::Path` in the resulting `Code`.
     Splice(Box<Expr>, Span),
+}
+
+/// Separates the written name of a type from what makes it unique in the
+/// program, when another module declares a type of the same name.
+pub const UNIQUE_NAME_MARKER: char = '$';
+
+/// `name`, a type's name or path with its arguments, as the source writes it.
+pub fn written_name(name: &str) -> String {
+    let mut written = String::with_capacity(name.len());
+    let mut hidden = false;
+    for c in name.chars() {
+        hidden = c == UNIQUE_NAME_MARKER || hidden && (c.is_alphanumeric() || c == '_');
+        if !hidden {
+            written.push(c);
+        }
+    }
+    written
 }
 
 pub trait Visit {
@@ -761,6 +844,17 @@ pub trait MutVisit {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         walk_expr_mut(self, expr);
     }
+
+    fn visit_fn_decl_mut(&mut self, function: &mut FnDecl) {
+        walk_fn_decl_mut(self, function);
+    }
+
+    /// Each type written in an item or an expression, outermost only:
+    /// `walk_ty_mut` goes into its parts.
+    fn visit_ty_mut(&mut self, _ty: &mut Ty) {}
+
+    /// Each pattern, outermost only: `walk_pat_mut` goes into its parts.
+    fn visit_pat_mut(&mut self, _pattern: &mut Pat) {}
 }
 
 pub fn walk_module<V: Visit + ?Sized>(visitor: &mut V, module: &Module) {
@@ -925,33 +1019,147 @@ pub fn walk_module_mut<V: MutVisit + ?Sized>(visitor: &mut V, module: &mut Modul
 
 pub fn walk_item_mut<V: MutVisit + ?Sized>(visitor: &mut V, item: &mut Item) {
     match item {
-        Item::Fn(function) => walk_block_mut(visitor, &mut function.body),
+        Item::Fn(function) => visitor.visit_fn_decl_mut(function),
         Item::Struct(decl) => {
-            for method in &mut decl.methods {
-                walk_block_mut(visitor, &mut method.body);
+            walk_generics_mut(visitor, &mut decl.generics);
+            for field in &mut decl.fields {
+                visitor.visit_ty_mut(&mut field.ty);
             }
-            for constant in &mut decl.consts {
-                visitor.visit_expr_mut(&mut constant.value);
-            }
+            walk_assoc_types_mut(visitor, &mut decl.assoc_types);
+            walk_members_mut(visitor, &mut decl.methods, &mut decl.consts);
         }
         Item::Enum(decl) => {
-            for method in &mut decl.methods {
-                walk_block_mut(visitor, &mut method.body);
+            walk_generics_mut(visitor, &mut decl.generics);
+            for variant in &mut decl.variants {
+                match &mut variant.fields {
+                    VariantFields::Unit => {}
+                    VariantFields::Tuple(types) => types.iter_mut().for_each(|ty| visitor.visit_ty_mut(ty)),
+                    VariantFields::Struct(fields) => {
+                        fields.iter_mut().for_each(|field| visitor.visit_ty_mut(&mut field.ty));
+                    }
+                }
             }
-            for constant in &mut decl.consts {
-                visitor.visit_expr_mut(&mut constant.value);
-            }
+            walk_members_mut(visitor, &mut decl.methods, &mut decl.consts);
         }
         Item::Methods(decl) => {
-            for method in &mut decl.methods {
-                walk_block_mut(visitor, &mut method.body);
+            walk_generics_mut(visitor, &mut decl.generics);
+            visitor.visit_ty_mut(&mut decl.target);
+            if let Some(ty) = &mut decl.trait_ref {
+                visitor.visit_ty_mut(ty);
             }
-            for constant in &mut decl.consts {
-                visitor.visit_expr_mut(&mut constant.value);
+            walk_assoc_types_mut(visitor, &mut decl.assoc_types);
+            walk_members_mut(visitor, &mut decl.methods, &mut decl.consts);
+        }
+        Item::Const(constant) => walk_const_mut(visitor, constant),
+        Item::Trait(decl) => {
+            walk_generics_mut(visitor, &mut decl.generics);
+            for method in &mut decl.methods {
+                walk_signature_mut(visitor, &mut method.generics, &mut method.params, &mut method.return_ty);
+                if let Some(body) = &mut method.body {
+                    walk_block_mut(visitor, body);
+                }
+            }
+            walk_assoc_types_mut(visitor, &mut decl.assoc_types);
+            walk_members_mut(visitor, &mut [], &mut decl.consts);
+        }
+        Item::Extern(block) => {
+            for function in &mut block.functions {
+                walk_signature_mut(visitor, &mut function.generics, &mut function.params, &mut function.return_ty);
             }
         }
-        Item::Const(constant) => visitor.visit_expr_mut(&mut constant.value),
-        Item::Trait(_) | Item::Use(_) | Item::Extern(_) => {}
+        Item::Use(_) => {}
+    }
+}
+
+/// A function's signature, then its body.
+pub fn walk_fn_decl_mut<V: MutVisit + ?Sized>(visitor: &mut V, function: &mut FnDecl) {
+    walk_signature_mut(visitor, &mut function.generics, &mut function.params, &mut function.return_ty);
+    walk_block_mut(visitor, &mut function.body);
+}
+
+fn walk_members_mut<V: MutVisit + ?Sized>(visitor: &mut V, methods: &mut [FnDecl], consts: &mut [ConstDecl]) {
+    for method in methods {
+        visitor.visit_fn_decl_mut(method);
+    }
+    for constant in consts {
+        walk_const_mut(visitor, constant);
+    }
+}
+
+fn walk_const_mut<V: MutVisit + ?Sized>(visitor: &mut V, constant: &mut ConstDecl) {
+    visitor.visit_ty_mut(&mut constant.ty);
+    visitor.visit_expr_mut(&mut constant.value);
+}
+
+fn walk_assoc_types_mut<V: MutVisit + ?Sized>(visitor: &mut V, types: &mut [AssocTypeDecl]) {
+    for ty in types.iter_mut().filter_map(|decl| decl.default.as_mut()) {
+        visitor.visit_ty_mut(ty);
+    }
+}
+
+fn walk_signature_mut<V: MutVisit + ?Sized>(
+    visitor: &mut V,
+    generics: &mut [GenericParam],
+    params: &mut [Param],
+    return_ty: &mut Option<Ty>,
+) {
+    walk_generics_mut(visitor, generics);
+    for param in params {
+        visitor.visit_pat_mut(&mut param.pattern);
+        visitor.visit_ty_mut(&mut param.ty);
+    }
+    if let Some(ty) = return_ty {
+        visitor.visit_ty_mut(ty);
+    }
+}
+
+fn walk_generics_mut<V: MutVisit + ?Sized>(visitor: &mut V, generics: &mut [GenericParam]) {
+    for param in generics {
+        if let GenericParamKind::Const(ty) | GenericParamKind::ConstPack(ty) = &mut param.kind {
+            visitor.visit_ty_mut(ty);
+        }
+        param.bounds.iter_mut().for_each(|bound| visitor.visit_ty_mut(bound));
+    }
+}
+
+/// The types `ty` is made of.
+pub fn walk_ty_mut<V: MutVisit + ?Sized>(visitor: &mut V, ty: &mut Ty) {
+    match ty {
+        Ty::Generic { args, .. } | Ty::Tuple(args, _) => args.iter_mut().for_each(|arg| visitor.visit_ty_mut(arg)),
+        Ty::Slice(ty, _) | Ty::Borrow { ty, .. } | Ty::RawPointer { ty, .. } | Ty::AssocBinding(_, ty, _) => {
+            visitor.visit_ty_mut(ty);
+        }
+        Ty::Fn { params, return_ty, .. } => {
+            params.iter_mut().for_each(|param| visitor.visit_ty_mut(param));
+            if let Some(ty) = return_ty {
+                visitor.visit_ty_mut(ty);
+            }
+        }
+        Ty::Const(expr, _) | Ty::Splice(expr, _) => visitor.visit_expr_mut(expr),
+        Ty::Path(..)
+        | Ty::Dyn { .. }
+        | Ty::Infer(_)
+        | Ty::Never(_)
+        | Ty::DynDim(_)
+        | Ty::Expand(..)
+        | Ty::Existential(..) => {}
+    }
+}
+
+/// The patterns `pattern` is made of.
+pub fn walk_pat_mut<V: MutVisit + ?Sized>(visitor: &mut V, pattern: &mut Pat) {
+    match pattern {
+        Pat::Tuple(items, _) | Pat::Enum { fields: items, .. } | Pat::Or(items, _) => {
+            items.iter_mut().for_each(|item| visitor.visit_pat_mut(item));
+        }
+        Pat::Struct { fields, .. } => fields.iter_mut().for_each(|(_, pattern)| visitor.visit_pat_mut(pattern)),
+        Pat::Range { start, end, .. } => {
+            visitor.visit_pat_mut(start);
+            visitor.visit_pat_mut(end);
+        }
+        Pat::Binding { pattern, .. } | Pat::Reference { pattern, .. } => visitor.visit_pat_mut(pattern),
+        Pat::Splice(expr, _) => visitor.visit_expr_mut(expr),
+        Pat::Ident(..) | Pat::Wildcard(_) | Pat::Literal(..) => {}
     }
 }
 
@@ -959,6 +1167,10 @@ pub fn walk_block_mut<V: MutVisit + ?Sized>(visitor: &mut V, block: &mut Block) 
     for statement in &mut block.stmts {
         match statement {
             Stmt::Let(statement) => {
+                visitor.visit_pat_mut(&mut statement.pattern);
+                if let Some(ty) = &mut statement.ty {
+                    visitor.visit_ty_mut(ty);
+                }
                 if let Some(value) = &mut statement.value {
                     visitor.visit_expr_mut(value);
                 }
@@ -991,29 +1203,20 @@ pub fn walk_expr_mut<V: MutVisit + ?Sized>(visitor: &mut V, expr: &mut Expr) {
         }
         Expr::Match { scrutinee, arms, .. } => {
             visitor.visit_expr_mut(scrutinee);
-            for arm in arms {
-                if let Some(guard) = &mut arm.guard {
-                    visitor.visit_expr_mut(guard);
-                }
-                visitor.visit_expr_mut(&mut arm.body);
-            }
+            arms.iter_mut().for_each(|arm| walk_arm_mut(visitor, arm));
         }
-        Expr::Call { callee, args, .. } => {
+        Expr::Call { callee, type_args, args, .. } => {
             visitor.visit_expr_mut(callee);
-            for arg in args {
-                visitor.visit_expr_mut(arg);
-            }
+            type_args.iter_mut().for_each(|ty| visitor.visit_ty_mut(ty));
+            args.iter_mut().for_each(|arg| visitor.visit_expr_mut(arg));
         }
         Expr::MethodCall { receiver, args, .. } => {
             visitor.visit_expr_mut(receiver);
-            for arg in args {
-                visitor.visit_expr_mut(arg);
-            }
+            args.iter_mut().for_each(|arg| visitor.visit_expr_mut(arg));
         }
-        Expr::AssociatedCall { args, .. } => {
-            for arg in args {
-                visitor.visit_expr_mut(arg);
-            }
+        Expr::AssociatedCall { ty, args, .. } => {
+            visitor.visit_ty_mut(ty);
+            args.iter_mut().for_each(|arg| visitor.visit_expr_mut(arg));
         }
         Expr::Binary { left, right, .. } => {
             visitor.visit_expr_mut(left);
@@ -1037,16 +1240,19 @@ pub fn walk_expr_mut<V: MutVisit + ?Sized>(visitor: &mut V, expr: &mut Expr) {
             }
         }
         Expr::Spawn { expr, .. } | Expr::Comptime { expr, .. } | Expr::Splice(expr, _) => visitor.visit_expr_mut(expr),
-        Expr::Closure { body, .. } => visitor.visit_expr_mut(body),
+        Expr::Closure { params, body, .. } => {
+            for param in params {
+                visitor.visit_pat_mut(&mut param.pattern);
+                if let Some(ty) = &mut param.ty {
+                    visitor.visit_ty_mut(ty);
+                }
+            }
+            visitor.visit_expr_mut(body);
+        }
         Expr::Quote(body, _) => match body.as_mut() {
             QuoteBody::Item(item) => visitor.visit_item_mut(item),
             QuoteBody::Expr(expr) | QuoteBody::Field(_, expr) => visitor.visit_expr_mut(expr),
-            QuoteBody::Arm(arm) => {
-                if let Some(guard) = &mut arm.guard {
-                    visitor.visit_expr_mut(guard);
-                }
-                visitor.visit_expr_mut(&mut arm.body);
-            }
+            QuoteBody::Arm(arm) => walk_arm_mut(visitor, arm),
         },
         Expr::Select { arms, default, .. } => {
             for arm in arms {
@@ -1058,7 +1264,8 @@ pub fn walk_expr_mut<V: MutVisit + ?Sized>(visitor: &mut V, expr: &mut Expr) {
             }
         }
         Expr::Yield(expr, _) => visitor.visit_expr_mut(expr),
-        Expr::StructLiteral { fields, .. } => {
+        Expr::StructLiteral { ty, fields, .. } => {
+            visitor.visit_ty_mut(ty);
             for (_, value) in fields {
                 visitor.visit_expr_mut(value);
             }
@@ -1070,8 +1277,20 @@ pub fn walk_expr_mut<V: MutVisit + ?Sized>(visitor: &mut V, expr: &mut Expr) {
             }
         }
         Expr::Try { expr, .. } => visitor.visit_expr_mut(expr),
-        Expr::Cast { expr, .. } => visitor.visit_expr_mut(expr),
+        Expr::Cast { expr, ty, .. } => {
+            visitor.visit_expr_mut(expr);
+            visitor.visit_ty_mut(ty);
+        }
     }
+}
+
+/// A match arm's pattern, then its guard and its body.
+pub fn walk_arm_mut<V: MutVisit + ?Sized>(visitor: &mut V, arm: &mut MatchArm) {
+    visitor.visit_pat_mut(&mut arm.pattern);
+    if let Some(guard) = &mut arm.guard {
+        visitor.visit_expr_mut(guard);
+    }
+    visitor.visit_expr_mut(&mut arm.body);
 }
 
 pub fn visit_template_ty_splices(body: &QuoteBody, f: &mut dyn FnMut(&Expr)) {
@@ -1085,7 +1304,10 @@ pub fn visit_template_ty_splices(body: &QuoteBody, f: &mut dyn FnMut(&Expr)) {
                         self.ty(arg);
                     }
                 }
-                Ty::Slice(inner, _) | Ty::Borrow { ty: inner, .. } | Ty::RawPointer { ty: inner, .. } => self.ty(inner),
+                Ty::AssocBinding(_, inner, _)
+                | Ty::Slice(inner, _)
+                | Ty::Borrow { ty: inner, .. }
+                | Ty::RawPointer { ty: inner, .. } => self.ty(inner),
                 Ty::Fn { params, return_ty, .. } => {
                     for param in params {
                         self.ty(param);
@@ -1109,6 +1331,10 @@ pub fn visit_template_ty_splices(body: &QuoteBody, f: &mut dyn FnMut(&Expr)) {
         fn visit_item(&mut self, item: &Item) {
             if let Item::Methods(block) = item {
                 self.ty(&block.target);
+                if let Some(trait_ref) = &block.trait_ref {
+                    self.ty(trait_ref);
+                }
+                block.assoc_types.iter().filter_map(|assoc| assoc.default.as_ref()).for_each(|ty| self.ty(ty));
             }
             walk_item(self, item);
         }

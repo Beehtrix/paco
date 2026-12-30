@@ -1,0 +1,67 @@
+use ops_a;
+use ops_b;
+
+// Three modules declare `Op` and `Kind`, with different sizes, fields, methods
+// and variants. Each use means the type of the module that names it.
+struct Op {
+    a: string,
+    b: string,
+
+    fn drop(&mut self) { print("drop " + self.a); }
+}
+
+#[derive(Display)]
+enum Kind {
+    Only,
+}
+
+// `ops_a` has a trait of this name.
+struct Shown {
+    text: string,
+
+    fn shown(&self) -> string { self.text.clone() }
+}
+
+fn count<T>(v: &Vec<T>) -> i64 { v.len() }
+
+fn main() {
+    print(ops_a::f());
+    print(ops_b::f());
+    let mine = Op { a: "mine", b: "too" };
+    print(mine.b);
+    print(Kind::Only);
+
+    for op in ops_a::list() {
+        print(op.x);
+        print(op.show());
+    }
+    let list = ops_b::list();
+    for op in &list {
+        print(op.w);
+        print(op.show());
+    }
+    print(ops_a::kind(&ops_a::Kind::Big(5)) + ops_a::kind(&ops_a::Kind::Small));
+    print(ops_b::kind(&ops_b::Kind::Text("text", 1)));
+    print(ops_b::kind(&ops_b::Kind::Small));
+
+    // Generic code, instantiated with each of them in and out of its module.
+    print(count(&ops_a::list()) + count(&list) + ops_a::len_of(&list));
+    let mut own: Vec<Op> = Vec::new();
+    own.push(Op { a: "in a vec", b: "" });
+    print(ops_a::len_of(&own));
+    let pair = ops_a::pair(Op { a: "inner", b: "" });
+    print(pair.op.x);
+    print(pair.left.a);
+    print(ops_a::same(3));
+    print(ops_a::list().contains(&ops_a::Op::new(2)));
+    print(list.contains(&ops_b::Op { y: "two!", z: 0, w: 0 }));
+    print(comptime { type_name(Op) });
+
+    print(ops_a::show_it(&Shown { text: "shown" }));
+
+    let lit = ops_b::Op { y: "lit", z: 6, w: 9 };
+    print(lit);
+    print(ops_a::from_b(&lit).x);
+    let ops_b::Op { y, .. } = lit.clone();
+    print(y);
+}

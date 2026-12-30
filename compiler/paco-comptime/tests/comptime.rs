@@ -45,6 +45,7 @@ fn file_io_inside_comptime_is_rejected() {
 fn writing_a_file_or_reading_stdin_inside_comptime_is_rejected() {
     for (call, what) in [
         (r#"fs_write_string(&"x", &"y")"#, "file I/O"),
+        (r#"rt_fs_remove_file(&"x")"#, "file I/O"),
         (r#"let mut out: string = ""; stdin_read_to_string(&mut out)"#, "reading stdin"),
         (r#"let mut out: string = ""; stdin_read_line(&mut out)"#, "reading stdin"),
     ] {

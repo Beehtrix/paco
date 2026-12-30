@@ -126,6 +126,48 @@ fn adding_a_file_to_a_projects_root_module_invalidates_the_entry() {
     assert_eq!(link_count() - links, 2);
 }
 
+const LIBRARY_MAIN: &str = "use example.com/team/lib;\n\nfn main() {\n    print(lib::version());\n}\n";
+
+fn library_manifest(path: &str) -> String {
+    format!("module = \"app\"\n\n[dependencies]\n\"example.com/team/lib\" = {{ path = \"{path}\" }}\n")
+}
+
+#[test]
+fn pointing_a_dependency_elsewhere_in_paco_mod_invalidates_the_entry() {
+    let project = Project::new(&[("paco.mod", &library_manifest("one")), ("main.paco", LIBRARY_MAIN)]);
+    for (name, version) in [("one", 1), ("two", 2)] {
+        fs::create_dir_all(project.path(name).join("src")).unwrap();
+        let source = format!("pub fn version() -> i64 {{\n    {version}\n}}\n");
+        fs::write(project.path(name).join("src").join("lib.paco"), source).unwrap();
+    }
+    let (_dir, cache) = fresh_cache(Policy::default());
+    let links = link_count();
+    build_cached(&project.path("main.paco"), &cache, "test").unwrap();
+    let first = build_cached(&project.path("main.paco"), &cache, "test").unwrap();
+    assert_eq!(link_count() - links, 1, "an unchanged project is a cache hit");
+    assert_eq!(run(&first.binary), "1\n");
+
+    fs::write(project.path("paco.mod"), library_manifest("two")).unwrap();
+    let second = build_cached(&project.path("main.paco"), &cache, "test").unwrap();
+    assert_eq!(run(&second.binary), "2\n");
+}
+
+#[test]
+fn a_compiler_range_added_to_paco_mod_is_checked_despite_the_cached_binary() {
+    let main = "fn main() {\n    print(1);\n}\n";
+    let too_new = "module = \"app\"\npaco = \">=99.0\"\n";
+    let edited = Project::new(&[("paco.mod", "module = \"app\"\n"), ("main.paco", main)]);
+    let created = Project::new(&[("main.paco", main)]);
+    for project in [edited, created] {
+        let (_dir, cache) = fresh_cache(Policy::default());
+        build_cached(&project.path("main.paco"), &cache, "test").unwrap();
+        fs::write(project.path("paco.mod"), too_new).unwrap();
+        let error =
+            build_cached(&project.path("main.paco"), &cache, "test").err().expect("the range excludes this paco");
+        assert!(error.contains(">=99.0"), "{error}");
+    }
+}
+
 #[test]
 fn a_different_compiler_version_does_not_reuse_entries() {
     let project = Project::new(&[("main.paco", MAIN), ("helper.paco", &helper(3))]);

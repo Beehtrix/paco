@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, AtomicRmwOp, FuncRef, GlobalValue, InstBuilder, MemFlagsData, Signature, SourceLoc, StackSlotData,
-    StackSlotKind, TrapCode, UserFuncName, Value, types,
+    AbiParam, AtomicRmwOp, FuncRef, GlobalValue, InstBuilder, MemFlagsData, Signature, SourceLoc, StackSlot,
+    StackSlotData, StackSlotKind, TrapCode, UserFuncName, Value, types,
 };
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
@@ -18,12 +18,13 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 
 use drop::Glue;
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
-    STATIC_ENV_COUNT,
+    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET,
+    SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed,
 };
 
 use paco_mir::{
-    BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, Statement, Terminator, TypeLayouts, UnOp,
+    BOX_NEW, BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, Statement, Terminator, TypeLayouts,
+    UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
 
@@ -250,8 +251,10 @@ fn define_all<M: Module>(
         })
         .collect();
     let all_bodies: Vec<(String, Body)> = bodies.iter().chain(imports).cloned().collect();
-    let user_drops: HashMap<Type, FuncId> =
-        paco_mir::glue::user_drop_fns(&all_bodies).into_iter().map(|(ty, name)| (ty, func_ids[&name])).collect();
+    let user_drops: HashMap<Type, FuncId> = paco_mir::glue::user_drop_fns(&all_bodies, layouts)
+        .into_iter()
+        .map(|(ty, name)| (ty, func_ids[&name]))
+        .collect();
     let glue = drop::build_glue(module, bodies, layouts, &user_drops)?;
 
     let mut ctx = module.make_context();
@@ -307,9 +310,9 @@ fn clif_type(ty: &Type) -> Option<types::Type> {
         // struct/enum, a `[]T`-typed local's `Variable` holds the
         // descriptor's own address, not the descriptor itself.
         Type::Slice(_) | Type::String => Some(types::I64),
-        // A borrow is the address of what it points at. `&[]T` is an aggregate
+        // A borrow is the address of what it points at. A view is an aggregate
         // like `[]T` (see `is_real_aggregate`): the address of its own
-        // `[data_ptr, len]` pair. `&mut []T` is the address of its owner's.
+        // `[data_ptr, len]` pair.
         Type::Borrow { .. } | Type::RawPointer { .. } | Type::Fn(..) => Some(types::I64),
         other => panic!("codegen for this type is not implemented yet: {other:?}"),
     }
@@ -483,7 +486,7 @@ struct Ctx<'a> {
     glue: &'a Glue,
     glue_refs: HashMap<Type, (FuncRef, FuncRef)>,
     /// Set while a local owns a value that still has to be dropped.
-    flags: Vec<Option<Variable>>,
+    flags: Vec<Option<Flag>>,
     params: &'a HashMap<String, Vec<Type>>,
     panics: PanicSites,
 }
@@ -495,8 +498,37 @@ impl Ctx<'_> {
 
     fn set_flag(&self, builder: &mut FunctionBuilder, local: paco_mir::Local, owned: bool) {
         if let Some(flag) = self.flags[local.0 as usize] {
-            let value = builder.ins().iconst(types::I8, i64::from(owned));
-            builder.def_var(flag, value);
+            flag.set(builder, owned);
+        }
+    }
+}
+
+/// Whether a local owns a value that still has to be dropped.
+#[derive(Clone, Copy)]
+enum Flag {
+    Variable(Variable),
+    Slot(StackSlot),
+}
+
+impl Flag {
+    fn set(self, builder: &mut FunctionBuilder, owned: bool) {
+        let value = builder.ins().iconst(types::I8, i64::from(owned));
+        match self {
+            Flag::Variable(variable) => builder.def_var(variable, value),
+            Flag::Slot(slot) => {
+                let address = builder.ins().stack_addr(types::I64, slot, 0);
+                builder.ins().store(MemFlagsData::trusted(), value, address, 0);
+            }
+        }
+    }
+
+    fn get(self, builder: &mut FunctionBuilder) -> Value {
+        match self {
+            Flag::Variable(variable) => builder.use_var(variable),
+            Flag::Slot(slot) => {
+                let address = builder.ins().stack_addr(types::I64, slot, 0);
+                builder.ins().load(types::I8, MemFlagsData::trusted(), address, 0)
+            }
         }
     }
 }
@@ -530,7 +562,7 @@ fn is_real_aggregate(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
         // today, eventually `slice_of_zeros`'s own codegen — returns an
         // address, matching `Rvalue::Aggregate`'s convention for structs).
         || matches!(ty, Type::Slice(_) | Type::String)
-        || paco_mir::is_shared_view(ty)
+        || paco_mir::is_slice_view(ty)
 }
 
 pub fn compile_function<M: Module>(
@@ -573,7 +605,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 43] = [
+const RUNTIME_INTRINSICS: [&str; 54] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -615,6 +647,17 @@ const RUNTIME_INTRINSICS: [&str; 43] = [
     "rt_tcp_read",
     "rt_tcp_read_string",
     "rt_tcp_write",
+    "rt_fs_read",
+    "rt_fs_write",
+    "rt_fs_list",
+    "rt_fs_create_dir",
+    "rt_fs_create_new_dir",
+    "rt_fs_remove_file",
+    "rt_fs_remove_dir_all",
+    "rt_fs_rename",
+    "rt_fs_metadata",
+    "rt_fs_canonical",
+    "rt_fs_set_executable",
     "rt_os_error_kind",
     "rt_os_error_message",
 ];
@@ -901,8 +944,7 @@ fn compile_function_with<M: Module>(
             .unwrap_or_else(|error| panic!("failed to define a string constant: {error}"));
         strings.insert(text.to_string(), module.declare_data_in_func(data_id, builder.func));
     }
-    let flags: Vec<Option<Variable>> =
-        body.locals.iter().map(|local| glue.needs_drop(&local.ty).then(|| builder.declare_var(types::I8))).collect();
+    let flags = ownership_flags(&mut builder, body, glue);
     let glue_refs = glue
         .all()
         .map(|(ty, (drop_id, clone_id))| {
@@ -923,8 +965,7 @@ fn compile_function_with<M: Module>(
                 cx.sret_addr = Some(params.remove(0));
             }
             for flag in cx.flags.iter().flatten() {
-                let zero = builder.ins().iconst(types::I8, 0);
-                builder.def_var(*flag, zero);
+                flag.set(&mut builder, false);
             }
             let mut param_locals = body.locals[..body.param_count]
                 .iter()
@@ -998,6 +1039,23 @@ fn compile_unwind_block(builder: &mut FunctionBuilder, cx: &Ctx) {
             builder.ins().return_(&[placeholder])
         }
     };
+}
+
+/// A flag for each of `body`'s locals whose type needs a drop.
+fn ownership_flags(builder: &mut FunctionBuilder, body: &Body, glue: &Glue) -> Vec<Option<Flag>> {
+    let flag_count = body.locals.iter().filter(|local| glue.needs_drop(&local.ty)).count();
+    body.locals
+        .iter()
+        .map(|local| {
+            glue.needs_drop(&local.ty).then(|| {
+                if flag_count <= MAX_REGISTER_OWNERS {
+                    Flag::Variable(builder.declare_var(types::I8))
+                } else {
+                    Flag::Slot(builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 1, 0)))
+                }
+            })
+        })
+        .collect()
 }
 
 /// Where each of `body`'s locals lives: nowhere for a unit, a stack slot for
@@ -1104,6 +1162,39 @@ fn compile_discriminant(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) 
     }
 }
 
+fn compile_vtable<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    ty: &Type,
+    methods: &[String],
+    func_ids: &HashMap<String, FuncId>,
+    cx: &Ctx,
+) -> Value {
+    // Writable only so a position-independent executable's loader can
+    // relocate the addresses; nothing writes to it.
+    let data_id = module
+        .declare_anonymous_data(true, false)
+        .unwrap_or_else(|error| panic!("failed to declare a vtable: {error}"));
+    let mut description = DataDescription::new();
+    // Explicit bytes, not `define_zeroinit`: zero-initialised data goes to
+    // `.bss`, where the relocations below cannot land.
+    let (size, align) = cx.layouts.size_align(ty);
+    let mut bytes = vec![0; 8 * (VTABLE_HEADER + methods.len())];
+    bytes[8..16].copy_from_slice(&size.to_ne_bytes());
+    bytes[16..24].copy_from_slice(&align.to_ne_bytes());
+    description.define(bytes.into_boxed_slice());
+    let methods = methods.iter().enumerate().map(|(index, name)| {
+        (VTABLE_HEADER + index, *func_ids.get(name).unwrap_or_else(|| panic!("undeclared function `{name}`")))
+    });
+    for (index, func_id) in cx.glue.drop_fn(ty).map(|drop| (0, drop)).into_iter().chain(methods) {
+        let func_ref = module.declare_func_in_data(func_id, &mut description);
+        description.write_function_addr(8 * index as u32, func_ref);
+    }
+    module.define_data(data_id, &description).unwrap_or_else(|error| panic!("failed to define a vtable: {error}"));
+    let table = module.declare_data_in_func(data_id, builder.func);
+    builder.ins().symbol_value(types::I64, table)
+}
+
 fn compile_rvalue<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
@@ -1182,27 +1273,7 @@ fn compile_rvalue<M: Module>(
             function_address(module, builder, func_id)
         }
         Rvalue::StaticEnv(thunk) => compile_static_env(module, builder, thunk, func_ids),
-        Rvalue::Vtable(functions) => {
-            // Writable only so a position-independent executable's loader can
-            // relocate the addresses; nothing writes to it.
-            let data_id = module
-                .declare_anonymous_data(true, false)
-                .unwrap_or_else(|error| panic!("failed to declare a vtable: {error}"));
-            let mut description = DataDescription::new();
-            // Explicit bytes, not `define_zeroinit`: zero-initialised data goes to
-            // `.bss`, where the relocations below cannot land.
-            description.define(vec![0; 8 * functions.len()].into_boxed_slice());
-            for (index, name) in functions.iter().enumerate() {
-                let func_id = *func_ids.get(name).unwrap_or_else(|| panic!("undeclared function `{name}`"));
-                let func_ref = module.declare_func_in_data(func_id, &mut description);
-                description.write_function_addr(8 * index as u32, func_ref);
-            }
-            module
-                .define_data(data_id, &description)
-                .unwrap_or_else(|error| panic!("failed to define a vtable: {error}"));
-            let table = module.declare_data_in_func(data_id, builder.func);
-            builder.ins().symbol_value(types::I64, table)
-        }
+        Rvalue::Vtable { ty, methods } => compile_vtable(module, builder, ty, methods, func_ids, cx),
     }
 }
 
@@ -1347,7 +1418,7 @@ fn store_field(
         // that address's 8 bytes into the field, leaving the descriptor's
         // `len` half as uninitialized stack garbage.
         Type::Slice(_) | Type::String => copy_bytes(builder, value, dest_addr, offset, 16),
-        ty if paco_mir::is_shared_view(ty) => copy_bytes(builder, value, dest_addr, offset, 16),
+        ty if paco_mir::is_slice_view(ty) => copy_bytes(builder, value, dest_addr, offset, 16),
         _ => {
             builder.ins().store(MemFlagsData::trusted(), value, dest_addr, offset);
         }
@@ -1456,23 +1527,27 @@ fn compile_owned_operand(builder: &mut FunctionBuilder, operand: &Operand, cx: &
     }
 }
 
-/// Whether `place` is a field or payload of a local this frame owns, reached
-/// through aggregates without a `Drop` of their own: moving it out may take
+/// Whether `place` is a field or payload of a local this frame owns, or what a
+/// `Box` in one holds, reached through aggregates without a `Drop` of their own: moving it out may take
 /// its bytes, since the local then drops the zeroed hole as nothing.
 fn owned_projection(place: &Place, cx: &Ctx) -> bool {
+    let owned = |place: &Place| match place {
+        Place::Local(local) => !cx.body.is_load_alias(*local),
+        place => owned_projection(place, cx),
+    };
+    if let Place::Deref { address, .. } = place
+        && let Operand::Copy(pointer) = address.as_ref()
+    {
+        return boxed(&place_ty(pointer, cx), cx.layouts).is_some() && owned(pointer);
+    }
     let (Place::Field { base, .. } | Place::VariantField { base, .. }) = place else { return false };
     let base_ty = place_ty(base, cx);
-    let owned = match &base_ty {
+    let aggregate = match &base_ty {
         Type::Struct(name, _) => cx.layouts.has_struct(name),
         Type::Enum(..) | Type::Tuple(_) => true,
         _ => false,
     };
-    owned
-        && cx.layouts.live_offset(&base_ty).is_none()
-        && match base.as_ref() {
-            Place::Local(local) => !cx.body.is_load_alias(*local),
-            base => owned_projection(base, cx),
-        }
+    aggregate && cx.layouts.live_offset(&base_ty).is_none() && owned(base)
 }
 
 /// Moves the `ty` value at `addr` out: copies its bytes, then zeroes them,
@@ -1502,7 +1577,7 @@ fn take_at(builder: &mut FunctionBuilder, addr: Value, ty: &Type, cx: &Ctx) -> O
 /// unless `then_unwind` is false, for a caller that checks later itself.
 fn drop_local_if_owned(builder: &mut FunctionBuilder, local: paco_mir::Local, cx: &Ctx, then_unwind: bool) {
     let Some(flag) = cx.flags[local.0 as usize] else { return };
-    let owned = builder.use_var(flag);
+    let owned = flag.get(builder);
     let drop_block = builder.create_block();
     let done = builder.create_block();
     builder.ins().brif(owned, drop_block, &[], done, &[]);
@@ -1694,7 +1769,7 @@ fn read_place(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
                 // field's own address, not a scalar load through it.
                 Type::Struct(ref name, _) if cx.layouts.has_struct(name) => addr,
                 Type::Enum(_, _) | Type::Tuple(_) | Type::Slice(_) | Type::String => addr,
-                ref ty if paco_mir::is_shared_view(ty) => addr,
+                ref ty if paco_mir::is_slice_view(ty) => addr,
                 _ => {
                     let clif_ty = clif_type(&ty).unwrap_or_else(|| panic!("cannot load a unit-typed field: {ty:?}"));
                     builder.ins().load(clif_ty, MemFlagsData::trusted(), addr, 0)
@@ -2431,6 +2506,19 @@ fn compile_builtin_call<M: Module>(
         compile_cell_call(module, builder, op, args, destination, cx);
         return true;
     }
+    if name == BOX_NEW {
+        let ty = operand_ty(&args[0], cx);
+        let count = builder.ins().iconst(types::I64, 1);
+        let size = builder.ins().iconst(types::I64, value_size(&ty, cx).max(1) as i64);
+        let address =
+            call_runtime(module, builder, "paco_calloc", &[types::I64, types::I64], types::I64, &[count, size]);
+        if ty != Type::Unit {
+            let value = compile_owned_operand(builder, &args[0], cx);
+            store_field(builder, value, &ty, address, 0, cx.layouts);
+        }
+        write_place(builder, destination.expect("`Box::new` returns a value"), address, cx);
+        return true;
+    }
     if !RUNTIME_INTRINSICS.contains(&name) {
         return false;
     }
@@ -2479,6 +2567,9 @@ fn compile_builtin_call<M: Module>(
         "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
         | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
         | "rt_tcp_write" => {
+            compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
+        }
+        _ if name.starts_with("rt_fs_") => {
             compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
         }
         "stderr_write" | "slice_sort" | "rt_sleep_ns" | "rt_exit" => call_void(module, builder, &runtime_name, &values),
@@ -2727,7 +2818,7 @@ fn rvalue_strings<'a>(rvalue: &'a Rvalue, out: &mut Vec<&'a str>) {
         }
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
-        | Rvalue::Vtable(_)
+        | Rvalue::Vtable { .. }
         | Rvalue::StaticEnv(_)
         | Rvalue::DropGlue(_)
         | Rvalue::Quote { .. } => {}

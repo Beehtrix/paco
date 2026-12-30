@@ -36,15 +36,16 @@ status = "active"
 lint = false
 
 [E0355]
-message_template = "`{type_name}` has no `index_mut` method; index assignment requires `fn index_mut(&mut self, i: Idx) -> &mut Output`"
+message_template = "`{type}` does not support index assignment: it does not satisfy `IndexMut`"
 severity = "error"
 explanation = """
-Assigning through `a[i] = v` for a non-slice type calls its `fn index_mut(&mut self, i: Idx) -> &mut \
-Output` method. The type has none -- it may still support reading with `[]` through a separate \
-`index` method, since a type can expose one without the other."""
-cause = "A value whose type defines no `index_mut` method was assigned to with `a[i] = v`."
-fix = "Define `index_mut` on the type, or assign through a method that takes the value directly."
+Assigning through `a[i] = v` on a type that is not a slice calls `index_mut` of the type's \
+`IndexMut<Idx>`. A type satisfies it through a `methods T: IndexMut<Idx>` block. It may still support \
+reading with `[]` through `Index<Idx>`, since the two are separate traits."""
+cause = "A value whose type has no `IndexMut` block for this index type was assigned to with `a[i] = v`."
+fix = "Write a `methods T: IndexMut<Idx>` block, or assign through a method that takes the value directly."
 spec_ref = "docs/design/spec.md#7-metaprogramming-special-traits--comptime"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
 introduced_in = "vec-index-assignment"
 status = "active"
 lint = false
@@ -112,23 +113,26 @@ explanation = """
 A call like `Vec::new()` or `Map::new()` does not say what its collection holds. An unannotated `let` \
 bound to it takes that type from the first later use that determines it: `v.push(1)`, an argument \
 of a known type, a struct field. When nothing in the function determines it, the binding's type is \
-left incomplete, shown with `_` in the message, and the compiler cannot lay the value out."""
-cause = "An unannotated `let` holds a value whose generic parameter no later use determines."
-fix = "Annotate the binding (`let v: Vec<i64> = Vec::new();`), or use it in a way that fixes the type."
+left incomplete, shown with `_` in the message, and the compiler cannot lay the value out. The operands \
+of a comparison complete each other (`x == Option::None`), so two that both leave the type open, as in \
+`Option::None == Option::None`, have the same problem."""
+cause = "An unannotated `let` holds a value whose generic parameter no later use determines, or neither operand of a comparison determines it."
+fix = "Annotate the binding (`let v: Vec<i64> = Vec::new();`), or use it in a way that fixes the type. Bind an operand to an annotated `let` first."
 spec_ref = "docs/design/spec.md#collection-construction"
 introduced_in = "first-beta"
 status = "active"
 lint = false
 
 [E0361]
-message_template = "`dyn {trait}` is only usable behind a borrow: `&dyn {trait}` or `&mut dyn {trait}`"
+message_template = "`dyn {name}` is only usable behind `&`, `&mut`, `Box`, `Rc` or `Arc`"
 severity = "error"
 explanation = """
-A `dyn Trait` value's concrete type, and so its size, is known only at run time. A borrow of one is \
-the value's address plus its vtable, so `&dyn Trait` and `&mut dyn Trait` have a fixed size; \
-`dyn Trait` on its own, or as a generic argument such as `Rc<dyn Trait>`, does not."""
-cause = "A type names `dyn Trait` outside `&dyn Trait` or `&mut dyn Trait`."
-fix = "Borrow it: `&dyn Trait` or `&mut dyn Trait`. For one type known at compile time, use a generic `T: Trait`."
+A `dyn Trait` value's concrete type, and so its size, is known only at run time. A pointer to one is \
+the value's address plus its vtable, so `&dyn Trait`, `&mut dyn Trait`, `Box<dyn Trait>`, `Rc<dyn Trait>` \
+and `Arc<dyn Trait>` have a fixed size. `dyn Trait` on its own, or as another generic argument such as \
+`Vec<dyn Trait>`, does not, and neither does the value inside a `Box<dyn Trait>`."""
+cause = "A type names `dyn Trait` outside those five pointers, or the code moves, copies or replaces the value inside a `Box<dyn Trait>`."
+fix = "Own it with `Box<dyn Trait>`, share it with `Rc<dyn Trait>` or `Arc<dyn Trait>`, or borrow it with `&dyn Trait` or `&mut dyn Trait`. For one type known at compile time, use a generic `T: Trait`."
 spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
 introduced_in = "dyn-trait"
 status = "active"
@@ -164,14 +168,62 @@ introduced_in = "dyn-trait"
 status = "active"
 lint = false
 
+[E0367]
+message_template = "neither `{type}` nor `{trait}` is declared in this module"
+severity = "error"
+explanation = """
+A `methods T: Trait` block belongs in the module that declares the type or in the one that declares the \
+trait. Anywhere else, two modules could each write a different block for the same pair, and what a \
+program does would depend on which one it imports."""
+cause = "A `methods T: Trait` block was written in a module that declares neither the type nor the trait."
+fix = "Move the block to the module of the type or of the trait, or wrap the type in a struct of your own."
+spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0003-methods.md"
+introduced_in = "trait-signatures"
+status = "active"
+lint = false
+
+[E0368]
+message_template = "`{block}` overlaps `{other}`"
+severity = "error"
+explanation = """
+At most one implementation of a trait applies to a type. Two `methods T: Trait` blocks overlap when some \
+choice of their type parameters makes their types and trait arguments equal; Paco has no specialisation, \
+so neither is preferred. A block is also rejected when the type already satisfies the trait through its \
+own methods, when the trait is a property the compiler computes (`Copy`, `Numeric`, `Float`), when the \
+block names a reference type, and when it gives `Iter` to a type whose items borrow the iterator."""
+cause = "A `methods T: Trait` block would be a second way to satisfy the trait, or the trait can't be satisfied by a block."
+fix = "Remove one of the two, or make their types or trait arguments distinct."
+spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
+introduced_in = "trait-signatures"
+status = "active"
+lint = false
+
+[E0369]
+message_template = "`{method}` on `{type}` is ambiguous: {traits} each define it"
+severity = "error"
+explanation = """
+A call on a concrete type looks at the type's own methods first and then at its `methods T: Trait` \
+blocks. When several blocks define the name, the argument types choose between instantiations of one \
+generic trait. If none fits, or more than one does, the call has to name the trait."""
+cause = "Several `methods T: Trait` blocks define the method and the arguments do not single one out."
+fix = "Write the call as `Trait<Args>::method(value, args)`."
+spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
+introduced_in = "trait-signatures"
+status = "active"
+lint = false
+
 [E0364]
 message_template = "`{from}` cannot coerce to `{to}`: `{type}` takes its extent `{param}` as a hidden argument"
 severity = "error"
 explanation = """
 A method of a type with a `dim` parameter, or with a `const` parameter bound to `Dyn`, receives \
 that dimension's value as a hidden `i64` argument (spec §9). A call through `dyn Trait` passes only \
-the value's address and the arguments the trait declares, so the method would never receive it."""
-cause = "A `&T` is passed, bound, or returned where `&dyn Trait` is expected, and `T` has a `dim` parameter or a `const` parameter that is not a literal extent."
+the value's address and the arguments the trait declares, so the method would never receive it. \
+A slice is refused for the same reason: a `&[]T` is an address and a length."""
+cause = "A `&T` is passed, bound, or returned where `&dyn Trait` is expected, and `T` is a slice, or has a `dim` parameter or a `const` parameter that is not a literal extent."
 fix = "Give the `const` parameter a literal extent, or use a generic `T: Trait` instead of `dyn`."
 spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
 introduced_in = "dyn-trait"
@@ -422,13 +474,17 @@ message_template = "`{type}` does not satisfy `{trait}`, required by `{param}` i
 severity = "error"
 explanation = """
 A type parameter's trait bound is checked where the item is used. Primitives \
-satisfy the operator traits natively (FP8 has none); other types satisfy a \
-trait by having all of its methods. Two cases need more: `Eq` and `Ord` need \
-`other: &Self` on a type that is not `Copy`, and an iterator whose items borrow \
-the iterator itself never satisfies `Iter`."""
+satisfy the operator traits natively (FP8 has none). Another type satisfies a \
+trait without type parameters when its own methods have the trait's names, \
+receivers, parameter types and return types; methods added by another module, \
+or less visible than the type, do not count. A trait with type parameters, or \
+with no required method, needs a `methods T: Trait` block. `Copy`, `Numeric` \
+and `Float` are computed by the compiler, and an iterator whose items borrow \
+the iterator itself never satisfies `Iter`. The same code reports a \
+`methods T: Trait` block that does not match its trait."""
 cause = "A generic item was used with a type argument that lacks a bound its parameter requires."
-fix = "Use a type that satisfies the bound, or convert the value first."
-spec_ref = "docs/design/spec.md"
+fix = "Give the method the trait's signature, write the `methods T: Trait` block, or use a type that satisfies the bound."
+spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
 introduced_in = "phase-13"
 status = "active"
 lint = false
@@ -941,6 +997,21 @@ introduced_in = "numeric-literal-forms-and-bitwise-ops"
 status = "active"
 lint = false
 
+[E0105]
+message_template = "unknown escape `\\{character}`"
+severity = "error"
+explanation = """
+In a string or `char` literal, a `\\` starts an escape: `\\n` (newline), `\\t` (tab), `\\r` (carriage \
+return), `\\0` (NUL), `\\\\` (a backslash), `\\"` in a string, `\\'` in a `char`, and `\\u{...}` with the one \
+to six hexadecimal digits of a Unicode scalar value. Any other escape is an error, and so is a \
+`\\u{...}` that names no character: a surrogate (`D800` to `DFFF`) or a value above `10FFFF`."""
+cause = "A string or `char` literal has a `\\` that isn't followed by one of the escapes above."
+fix = "Write `\\\\` for a backslash, or `\\u{...}` for a character that has no escape of its own."
+spec_ref = "docs/grammar/tokens.md"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0110]
 message_template = "expected item declaration"
 severity = "error"
@@ -1067,9 +1138,9 @@ lint = false
 message_template = "cannot mutate immutable `{name}`"
 severity = "error"
 explanation = """
-Mutability belongs to the binding. Assigning to a binding, taking `&mut` of it, or calling a `&mut self` method on it requires `let mut`."""
-cause = "The binding (or the place behind it) was declared without `mut`."
-fix = "Declare the binding with `let mut`, or borrow it mutably from a mutable owner."
+Mutability belongs to the binding. Assigning to a binding, taking `&mut` of it, or calling a `&mut self` method on it requires `let mut`. A `&mut []T` changes elements and never replaces the buffer it views: `*r = other` through one is rejected, also in a generic function called with a `[]T`."""
+cause = "The binding (or the place behind it) was declared without `mut`, or a `[]T` was replaced through a `&mut` borrow of it."
+fix = "Declare the binding with `let mut`, or borrow it mutably from a mutable owner. To replace a `[]T`, assign to its owner, or call `Vec::set` for an element."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0002-mutability.md"
 introduced_in = "phase-2"
@@ -1141,9 +1212,9 @@ lint = false
 message_template = "recursive by-value field in `{name}`"
 severity = "error"
 explanation = """
-A struct that contains itself by value would have infinite size. Recursion must go through an owning indirection such as `Rc<T>` or `Vec<T>`."""
+A struct that contains itself by value would have infinite size. Recursion must go through an owning indirection such as `Box<T>`, `Rc<T>` or `Vec<T>`."""
 cause = "A struct field's type contains the struct itself, directly or through other by-value fields."
-fix = "Wrap the recursive field in `Rc<T>`, `Vec<T>` or `Option<Rc<T>>`."
+fix = "Wrap the recursive field in `Box<T>`, `Option<Box<T>>`, `Rc<T>` or `Vec<T>`."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0001-ownership-and-borrowing.md"
 introduced_in = "phase-3"
@@ -1255,9 +1326,11 @@ lint = false
 message_template = "no conversion from {from} to {to} exists"
 severity = "error"
 explanation = """
-When the operand's error type differs from the function's, `?` converts it with `From::from`. No `from` conversion is defined between these two types."""
-cause = "The error types differ and the destination type has no `from` accepting the source type."
-fix = "Add `fn from(e: Source) -> Self` to the destination error type, or map the error before `?`."
+When the operand's error type differs from the function's, `?` converts it with `From::from`. The \
+destination type satisfies `From<Source>` only through a `methods Dest: From<Source>` block, and there \
+is none for this source type. A plain method called `from` does not count."""
+cause = "The error types differ and no `methods Dest: From<Source>` block exists."
+fix = "Write `methods Dest: From<Source> { fn from(e: Source) -> Dest { ... } }`, or map the error before `?`."
 spec_ref = "docs/design/spec.md#4-explicit-errors-and-absence"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0005-error-handling.md"
 introduced_in = "phase-4"
@@ -1345,22 +1418,25 @@ message_template = "invalid slice index"
 severity = "error"
 explanation = """
 A `[]T` is indexed with exactly one `i64`, or borrowed over a `Range<i64>`:
-`&buf[a..b]` is a `&[]T`."""
-cause = "A slice was indexed with several indices or with an index of another type, or a range of it was used without `&` or borrowed with `&mut`."
-fix = "Index with a single `i64`, converting with `as` if needed, and write `&` before a range."
+`&buf[a..b]` is a `&[]T` and `&mut buf[a..b]` a `&mut []T`."""
+cause = "A slice was indexed with several indices or with an index of another type, or a range of it was used without `&` or `&mut`."
+fix = "Index with a single `i64`, converting with `as` if needed, and write `&` or `&mut` before a range."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "phase-6"
 status = "active"
 lint = false
 
 [E0332]
-message_template = "type `{type_name}` does not support indexing"
+message_template = "`{type}` does not support indexing: it does not satisfy `Index`"
 severity = "error"
 explanation = """
-Indexing a non-slice type calls its `fn index(&self, i: Idx) -> &Output` method. The type has none."""
-cause = "A value whose type defines no `index` method was indexed with `[]`."
-fix = "Define `index` on the type, or call a method that returns the element."
+`v[i]` on a type that is not a slice calls `index` of the type's `Index<Idx>`, where `Idx` is the type \
+of `i`. `Index` has a type parameter, so a type satisfies it through a `methods T: Index<Idx>` block; \
+a plain method called `index` does not count."""
+cause = "A value whose type has no `Index` block for this index type was indexed with `[]`."
+fix = "Write `methods T: Index<Idx> { type Output = ...; fn index(&self, i: Idx) -> &Output { ... } }`, or call a method that returns the element."
 spec_ref = "docs/design/spec.md#7-metaprogramming-special-traits--comptime"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
 introduced_in = "phase-6"
 status = "active"
 lint = false
@@ -1384,9 +1460,10 @@ lint = false
 message_template = "`{type_name}` has no `{method}` method; this operator requires one"
 severity = "error"
 explanation = """
-Operators on user types dispatch to a method of the matching operator trait (`add`, `sub`, `mul`, `div`, `rem`, `neg`, `eq`)."""
-cause = "An operator was applied to a type that does not define the corresponding method."
-fix = "Define the operator's method on the type."
+Operators on user types dispatch to a method of the matching operator trait (`add`, `sub`, `mul`, `div`, `rem`, `neg`, `eq`). Two tuples compare element by \
+element, so each element's type has to satisfy `Eq`."""
+cause = "An operator was applied to a type that does not define the corresponding method, or `==` to a tuple with an element that cannot be compared."
+fix = "Define the operator's method on the type, or derive it: `#[derive(Eq)]`."
 spec_ref = "docs/design/spec.md#7-metaprogramming-special-traits--comptime"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0013-prelude.md"
 introduced_in = "phase-6"
@@ -1542,7 +1619,7 @@ lint = false
 message_template = "cannot move out of `{place}`: it is {reason}; borrow it or `clone()` it"
 severity = "error"
 explanation = """
-Only a local the code owns, or a field path of one, can be moved from. A place behind a borrow, inside a collection or captured by a closure belongs to someone else, so reading it as an owned value would leave the real owner's storage invalid."""
+Only a local the code owns, a field path of one, or `*b` for an owned `Box`, can be moved from. A place behind a borrow, inside a collection or captured by a closure belongs to someone else, so reading it as an owned value would leave the real owner's storage invalid."""
 cause = "A non-`Copy` value was read out of a borrow, a collection element or a closure capture in a position that needs an owned value."
 fix = "Borrow the value with `&`, borrow the place explicitly (`&v[i]`, `&r.field`), or call `clone()` to make an owned copy."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
@@ -1554,7 +1631,7 @@ lint = false
 message_template = "`{name}` cannot cross into another task: {reason}"
 severity = "error"
 explanation = """
-A spawned task may run on another worker thread, concurrently with the code that spawned it and after that code's stack frame is gone. Values shared across that boundary must be safe to use from two tasks at once: owned, not borrowed, and free of `Rc`, `Cell`, `RefCell`, `fn` values (a closure without `move`), `dyn Trait` borrows, generators and bare raw pointers. A type parameter is judged by the type each call gives it."""
+A spawned task may run on another worker thread, concurrently with the code that spawned it and after that code's stack frame is gone. Values shared across that boundary must be safe to use from two tasks at once: owned, not borrowed, and free of `Rc`, `Cell`, `RefCell`, `fn` values (a closure without `move`), `dyn Trait` borrows, `Rc<dyn Trait>`, generators and bare raw pointers. A type parameter is judged by the type each call gives it. `Box<dyn Trait>` and `Arc<dyn Trait>` may always cross, so the value is checked when it is made into one."""
 cause = "A `spawn` argument, a captured value, a channel element or a task result holds a borrow or a part that only works inside one task."
 fix = "Use `Arc` for shared ownership and `Arc<Mutex<T>>` when both tasks write. Write `move` on a closure, and `move fn(..)` as its type. Wrap a raw pointer in a struct marked `#[task_safe]`."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
@@ -1578,8 +1655,8 @@ lint = false
 message_template = "borrow of local `{name}` is stored in `{holder}`, which outlives it"
 severity = "error"
 explanation = """
-Storing a borrow in a value that lives longer than the borrowed owner leaves the holder pointing at dropped storage. A closure written without `move` borrows what it captures and lives in the block that wrote it, so it cannot leave that block, and a `move` closure cannot capture a borrow."""
-cause = "A borrow of a local is stored in a binding, field or collection that is still used after the owner's scope ends, including on a later loop iteration."
+Storing a borrow in a value that lives longer than the borrowed owner leaves the holder pointing at dropped storage. A closure written without `move` borrows what it captures and lives in the block that wrote it, so it cannot leave that block, and a `move` closure cannot capture a borrow. `Box<dyn Trait>`, `Rc<dyn Trait>` and `Arc<dyn Trait>` hide the type they hold, so a value that holds a borrow cannot become one. A borrow of part of what a reference parameter points to cannot be stored in that same value either: the caller could change the part while it is borrowed."""
+cause = "A borrow of a local is stored in a binding, field or collection that is still used after the owner's scope ends, including on a later loop iteration, or a value that holds a borrow is made into an owned trait object."
 fix = "Store an owned value, shorten the holder's lifetime, keep the owner alive for as long as the holder is used, or write `move` on the closure."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "1.0.0"
@@ -1602,9 +1679,9 @@ lint = false
 message_template = "cannot borrow `{name}` as {mutable|shared} because it is already borrowed by `{holder}`"
 severity = "error"
 explanation = """
-A value may have any number of shared borrows or exactly one mutable borrow, never both and never two mutable ones. The existing borrow is still live at this point."""
+A place, a variable or a field reached from it, may have any number of shared borrows or exactly one mutable borrow, never both and never two mutable ones. The existing borrow is of this place, of one that contains it or of one inside it, and is still live at this point. Different fields of one value do not conflict, but a method call on the value uses all of it, and an element counts as its whole collection."""
 cause = "A new borrow conflicts in mutability with a borrow that is used later."
-fix = "End the existing borrow before taking the new one, or make both shared."
+fix = "End the existing borrow before taking the new one, make both shared, or borrow only the fields each one needs."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "1.0.0"
 status = "active"

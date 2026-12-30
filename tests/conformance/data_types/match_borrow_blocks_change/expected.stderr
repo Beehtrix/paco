@@ -1,4 +1,4 @@
-error[PACO-E0607] input.paco:9:17: cannot assign to `self` while it is borrowed
+error[PACO-E0607] input.paco:9:17: cannot assign to `self.held` while it is borrowed
   note at input.paco:7:15: first borrow is here
   note at input.paco:10:23: borrow is still used here
 error[PACO-E0604] input.paco:22:13: cannot borrow `words` as mutable because it is already borrowed by `word`

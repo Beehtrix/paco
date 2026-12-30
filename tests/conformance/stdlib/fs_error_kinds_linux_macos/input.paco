@@ -1,0 +1,42 @@
+use stdlib::fs;
+
+use stdlib::io;
+
+fn kind(e: &io::IoError) -> string {
+    let name = match e.kind {
+        io::ErrorKind::NotFound => "not found",
+        io::ErrorKind::AlreadyExists => "already exists",
+        io::ErrorKind::IsADirectory => "is a directory",
+        io::ErrorKind::NotADirectory => "not a directory",
+        io::ErrorKind::DirectoryNotEmpty => "directory not empty",
+        io::ErrorKind::InvalidInput => "invalid input",
+        io::ErrorKind::InvalidData => "invalid data",
+        _ => "other",
+    };
+    match &e.path {
+        Some(path) => path.clone() + ": " + name,
+        None => name,
+    }
+}
+
+fn show<T>(result: Result<T, io::IoError>) {
+    match result {
+        Ok(_) => print("ok"),
+        Err(e) => print(kind(&e)),
+    }
+}
+
+fn main() {
+    show(fs::read(&"."));
+    show(fs::write(&".", &slice_of_zeros<u8>(1)));
+    show(io::write_file(&"file", &"text"));
+    show(fs::create_dir(&"file/child"));
+    show(fs::remove_dir_all(&"file"));
+    show(fs::create_dir(&"full/child"));
+    show(fs::create_dir(&"from"));
+    show(fs::rename(&"file", &"from"));
+    show(fs::rename(&"from", &"full"));
+    show(fs::remove_dir_all(&"full"));
+    show(fs::remove_dir_all(&"from"));
+    show(fs::remove_file(&"file"));
+}

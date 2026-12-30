@@ -64,10 +64,10 @@ doesn't compile or that contradicts the design.
 - **Prelude**: `Option`/`Result` and their variants, `Range`/`RangeInclusive`,
   the operator traits (`Add`, `Display`, `Iter`, `Index`, `From`...),
   `Vec`/`Map`/`Set`/`StringBuf`,
-  `Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`RwLock`, `channel`/`Sender`/`Receiver`/
+  `Box`/`Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`RwLock`, `channel`/`Sender`/`Receiver`/
   `spawn_blocking`/`TaskPanic`, and `print`/`panic` are in scope without import.
   Everything else is imported — including `Duration` (`stdlib::time`), `stdlib::io`
-  and `stdlib::math`. Full table in spec §13
+  (text), `stdlib::fs` (bytes, directories, metadata) and `stdlib::math`. Full table in spec §13
   ([RFC 0013, the prelude](https://github.com/pacolang/rfcs/blob/main/text/0013-prelude.md)).
 - **Integer overflow**: checked in debug, **wrapping** in release
   ([RFC 0006, integer overflow](https://github.com/pacolang/rfcs/blob/main/text/0006-integer-overflow.md)).
@@ -79,10 +79,14 @@ doesn't compile or that contradicts the design.
   `unwrap_or`, `unwrap_or_else`, `map`, `and_then` on both; `ok_or`/`ok_or_else`
   on `Option`; `map_err`, `ok` on `Result`.
 - **Memory**: ownership + move by default. Borrows `&` (shared/immutable) and
-  `&mut` (mutable); aliasing rule: N `&` XOR one `&mut`. Lifetimes are inferred —
+  `&mut` (mutable); aliasing rule: N `&` XOR one `&mut`, per place: `self.a` and
+  `self.b` can be used together, but `self.method()` uses all of `self` and
+  `v[i]` all of `v`. Lifetimes are inferred —
   only annotate `'a` when the compiler asks. No hidden clones: moving a
   non-`Copy` value out of `*r`, `r.field`, `v[i]` or a capture is `PACO-E0504`;
-  borrow it or write `.clone()`. Escape hatch: `Rc<T>` / `Arc<T>`
+  borrow it or write `.clone()`. `Box<T>` owns one value on the heap: use it for a
+  type that contains itself (`Add(Box<Expr>, Box<Expr>)`). `&b` is accepted where a
+  `&T` is expected, and `*b` moves the value out. Escape hatch: `Rc<T>` / `Arc<T>`
   using `Cell`, `RefCell`, `Mutex`, or `RwLock` for interior mutability.
   Deterministic cleanup (RAII) at scope exit.
 - **Blocking calls**: a foreign call occupies its OS thread. Wrap it in
@@ -103,21 +107,31 @@ doesn't compile or that contradicts the design.
 - **Methods**: defined **inside** the `struct`/`enum` block. Receivers:
   `&self` (reads — the common case), `&mut self` (mutates), `self` (consumes —
   rare). To extend a type defined in another module, use a separate
-  `methods T { ... }` block. **No inheritance** — compose with traits and structs.
-- **Traits + dyn**: **implicit** satisfaction (a type satisfies a trait if it has
-  the methods; no `implements` clause), checked **statically**. Use `&dyn Trait`
+  `methods T { ... }` block; those methods can be called but never satisfy a
+  trait. **No inheritance** — compose with traits and structs.
+- **Traits + dyn**: **implicit** satisfaction, checked **statically**: a type
+  satisfies a trait when its own methods have the trait's full signatures. A
+  trait with type parameters (`From<T>`, `Index<Idx>`) or with no required method
+  takes a block, `methods AppError: From<IoError> { fn from(e: IoError) -> AppError
+  { ... } }`, in the module of the type or of the trait. Use `&dyn Trait`
   or `&mut dyn Trait` for dynamic dispatch (vtable, visible cost): a `&T` coerces
-  to one when `T` has the trait's methods with the trait's signatures.
+  to one when `T` has the trait's methods with the trait's signatures. To own the
+  value use `Box<dyn Trait>`, `Rc<dyn Trait>` or `Arc<dyn Trait>`, which a `Box<T>`,
+  `Rc<T>` or `Arc<T>` coerces to: `Vec<Box<dyn Shape>>`. The value then holds no
+  borrow, and behind `Box` and `Arc` it must be task-safe.
 - **Generics**: `fn f<T>(v: T)`, bounds via `T: Trait`. Monomorphized (zero cost).
 - **Metaprogramming**: `comptime` (compile-time execution, type introspection,
   code generation) + special traits (`Add`, `Index`, `Display`, `Iter`...).
-  Derives via attribute: `#[derive(Display, Clone, Eq)]`.
+  Derives via attribute: `#[derive(Display, Clone, Eq, Hash)]`. On a generic
+  type, each type parameter is bounded by the derived trait. A `Map` key or a
+  `Set` element needs `Eq` and `Hash`; a tuple has both when its elements do.
 - **Tests**: `#[test]`, `#[bench]`, `#[should_panic]` above the function, in a
   `_test.paco` file. A benchmark takes the `Bencher` the attribute brings into
   scope: `#[bench] fn bench_parse(b: &mut Bencher) { b.iter(|| parse(input)) }`.
   A `#[test] #[should_panic]` function passes only if it panics. Assertions come
   from `use stdlib::test;`: `test::assert_eq(add(2, 3), 5)`.
-- **Strings**: always valid UTF-8. `s.len()` counts **bytes**; `s.chars()`
+- **Strings**: always valid UTF-8. The escapes are `\n \t \r \0 \\ \" \u{e9}` (`\'` in a
+  `char`); any other is `PACO-E0105`. `s.len()` counts **bytes**; `s.chars()`
   iterates characters; `s.bytes()` iterates bytes. Byte slicing validates
   character boundaries. `==` on strings compares by **value** (contents), not by
   pointer; `<`/`>` order them byte by byte. `a + b` on two strings is a new
@@ -125,7 +139,8 @@ doesn't compile or that contradicts the design.
   `Map::get`/`contains_key` and `Set::contains` borrow the key: `m.get(&k)`.
   With `use stdlib::string;`: `split(&sep)`, `lines()`, `trim()`,
   `contains`/`starts_with`/`ends_with`, `find(&needle)` (a byte offset),
-  `to_lower`/`to_upper` (ASCII only), `parse_int()` and `parse_float()` (both
+  `to_lower`/`to_upper` (ASCII only), `parse_int()`, `parse_uint()`,
+  `parse_int_radix(16)`, `parse_uint_radix(16)` and `parse_float()` (all
   return `Option`).
 - **Iterating**: `for x in &c` binds `&T`, `for x in &mut c` binds `&mut T`, and
   `for x in c` binds `T` and consumes `c`. `get`, `first` and `last` return a
@@ -201,7 +216,8 @@ happens to be useful for one type.
   raw pointer crosses only when marked `#[task_safe]`.
 - Don't build inheritance hierarchies; they don't exist. Share behavior via traits.
 - Prefer defining methods inside the `struct`. Use a separate `methods T {}`
-  block **only** to extend a type from another module.
+  block **only** to extend a type from another module, and `methods T: Trait {}`
+  only where the implicit rule can't satisfy the trait.
 - `match` is exhaustive — covering every case is not style, it's a compiler
   requirement. A `match` on `&E` or `&mut E` uses `E`'s patterns and binds each
   payload as a borrow (`&P` or `&mut P`): read a number with `*n`. So does a
@@ -237,12 +253,14 @@ Ownership and borrowing (`paco-borrow`):
 - `PACO-E0505` — a value that cannot cross into another task (a borrow, an
   `Rc`/`Cell`/`RefCell`, a non-`move` closure); share it through `Arc`.
 - `PACO-E0601` — a borrow that outlives its owner.
-- `PACO-E0602` — a borrow stored in a holder that outlives its owner.
+- `PACO-E0602` — a borrow stored in a holder that outlives its owner, or in the
+  value it borrows from through a reference parameter.
 - `PACO-E0603` — an ambiguous returned reference lifetime; name it with `'a`.
-- `PACO-E0604` — a borrow that conflicts with a live borrow of the same value.
-- `PACO-E0605` — one call passing two conflicting borrows of one value.
+- `PACO-E0604` — a borrow that conflicts with a live borrow of the same place, of
+  one that contains it or of one inside it.
+- `PACO-E0605` — one call passing two conflicting borrows of one place.
 - `PACO-E0606` — moving a value that is still borrowed.
-- `PACO-E0607` — assigning to a value that is still borrowed.
+- `PACO-E0607` — assigning to a place that is still borrowed.
 - `PACO-E0608` — calling a `fn` value through `&`; take it by value or through
   `&mut`, or declare it `move fn`.
 

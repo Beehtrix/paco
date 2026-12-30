@@ -188,6 +188,62 @@ fn a_fetched_dependencys_item_is_usable_after_use() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "42\n");
 }
 
+#[test]
+fn a_paco_lock_that_no_longer_matches_the_cache_is_reported_despite_the_cached_binary() {
+    let repo =
+        throwaway_dependency_repo("e2e_stale_lock_repo", "v1.0.0", &[("json.paco", "pub fn value() -> i64 { 42 }\n")]);
+    let cache_root = scratch::dir("e2e_stale_lock_cache");
+    let binaries = scratch::dir("e2e_stale_lock_binaries");
+    let program_dir = scratch::dir("e2e_stale_lock_program");
+    let fetched = pkg_cache::fetch_into_cache(
+        &cache_root,
+        "example.com/team/json",
+        "v1.0.0",
+        RefKind::TagOrBranch,
+        repo.to_str().unwrap(),
+        None,
+    )
+    .unwrap();
+    fs::write(
+        program_dir.join("paco.mod"),
+        "module = \"example.com/myprogram\"\n\n[dependencies]\n\"example.com/team/json\" = \"v1.0.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        program_dir.join("main.paco"),
+        "use example.com/team/json;\n\nfn main() {\n    print(json::value())\n}\n",
+    )
+    .unwrap();
+    let run_locked_at = |commit: &str| {
+        manifest::Lockfile {
+            packages: vec![manifest::LockedPackage {
+                path: "example.com/team/json".to_string(),
+                tag: Some("v1.0.0".to_string()),
+                commit: commit.to_string(),
+                ..Default::default()
+            }],
+        }
+        .write(&program_dir.join("paco.lock"))
+        .unwrap();
+        paco()
+            .arg("run")
+            .arg(program_dir.join("main.paco"))
+            .env("PACO_PKG_CACHE", &*cache_root)
+            .env("PACO_CACHE", &*binaries)
+            .output()
+            .unwrap()
+    };
+
+    let output = run_locked_at(&fetched.commit);
+    assert!(output.status.success(), "paco run failed: {}", String::from_utf8_lossy(&output.stderr));
+
+    let other = "0".repeat(40);
+    let output = run_locked_at(&other);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "ran the cached binary: {}", String::from_utf8_lossy(&output.stdout));
+    assert!(stderr.contains(&format!("paco.lock expects `{other}`")), "{stderr}");
+}
+
 // --- Compiler version range (git-module-fetch 6b.2) ---
 
 #[test]

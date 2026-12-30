@@ -1,4 +1,5 @@
-//! The error-code vocabulary shared by `stdlib::io` and `stdlib::net`.
+//! The error-code vocabulary shared by `stdlib::io`, `stdlib::fs` and
+//! `stdlib::net`.
 //!
 //! A fallible operation returns `0` on success or an error code: a positive
 //! code is the OS error number, and the negative ones below name conditions
@@ -24,11 +25,13 @@ pub(crate) const NAME_NOT_RESOLVED: i64 = -8;
 const KIND_BASE: i64 = -100;
 
 /// `stdlib::io::ErrorKind`'s variants, in order. Keep the two in step.
-const KINDS: [ErrorKind; 16] = [
+const KINDS: [ErrorKind; 18] = [
     ErrorKind::NotFound,
     ErrorKind::PermissionDenied,
     ErrorKind::AlreadyExists,
     ErrorKind::IsADirectory,
+    ErrorKind::NotADirectory,
+    ErrorKind::DirectoryNotEmpty,
     ErrorKind::AddrInUse,
     ErrorKind::AddrNotAvailable,
     ErrorKind::ConnectionRefused,

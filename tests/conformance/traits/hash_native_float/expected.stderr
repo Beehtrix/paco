@@ -1,0 +1,4 @@
+error[PACO-E0340] input.paco:3:5: `(i64, float)` does not satisfy `Hash`, required by `T` in `Set::insert`
+  note: its element `float` does not
+error[PACO-E0340] input.paco:4:11: `(i64, float)` does not satisfy `Hash`, required by `Self` in `Hash::hash`
+  note: its element `float` does not

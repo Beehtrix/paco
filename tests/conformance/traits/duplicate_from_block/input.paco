@@ -1,0 +1,17 @@
+struct Meters {
+    value: i64,
+}
+
+methods Meters: From<i64> {
+    fn from(value: i64) -> Meters {
+        Meters { value: value }
+    }
+}
+
+methods Meters: From<i64> {
+    fn from(value: i64) -> Meters {
+        Meters { value: value * 1000 }
+    }
+}
+
+fn main() {}

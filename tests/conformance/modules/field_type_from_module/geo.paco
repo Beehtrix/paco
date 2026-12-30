@@ -1,0 +1,56 @@
+module geo;
+
+#[derive(Copy)]
+pub struct Inner {
+    v: i64,
+
+    pub fn ok(&self) -> bool {
+        self.v == 0
+    }
+}
+
+pub enum Unit {
+    Metre,
+    Mile,
+
+    pub fn name(&self) -> string {
+        match self {
+            Unit::Metre => "metre",
+            Unit::Mile => "mile",
+        }
+    }
+}
+
+pub struct Pair<T> {
+    pub left: T,
+    pub right: T,
+
+    pub fn last(self) -> T {
+        self.right
+    }
+}
+
+pub struct Outer {
+    pub inner: Inner,
+    pub unit: Unit,
+    pub pair: Pair<Inner>,
+    pub list: Vec<Inner>,
+    pub maybe: Option<Inner>,
+}
+
+pub enum Shape {
+    Point(Inner),
+    Line {
+        ends: Pair<Inner>
+    },
+}
+
+pub fn make() -> Outer {
+    let mut list = Vec::new();
+    list.push(Inner { v: 1 });
+    Outer { inner: Inner { v: 0 }, unit: Unit::Mile, pair: Pair { left: Inner { v: 0 }, right: Inner { v: 1 } }, list, maybe: Option::Some(Inner { v: 0 }) }
+}
+
+pub fn line() -> Shape {
+    Shape::Line { ends: Pair { left: Inner { v: 1 }, right: Inner { v: 0 } } }
+}

@@ -1,2 +1,3 @@
-error[PACO-E0361] input.paco:5:9: `dyn Shape` is only usable behind a borrow: `&dyn Shape` or `&mut dyn Shape`
+error[PACO-E0361] input.paco:5:9: `dyn Shape` is only usable behind `&`, `&mut`, `Box`, `Rc` or `Arc`
   note: its size depends on the value's concrete type, known only at run time
+

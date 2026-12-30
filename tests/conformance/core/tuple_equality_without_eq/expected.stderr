@@ -1,0 +1,3 @@
+error[PACO-E0334] input.paco:6:11: `(i64, Point)` cannot be compared: it does not satisfy `Eq`
+  note: its element `Point` does not: it has no method `eq`
+error[PACO-E0301] input.paco:7:11: type mismatch: cannot compare (i64, i64) and (i64, string)

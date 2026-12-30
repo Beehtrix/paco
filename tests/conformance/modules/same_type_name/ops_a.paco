@@ -1,0 +1,63 @@
+module ops_a;
+
+use ops_b;
+
+pub struct Op {
+    pub x: i64,
+
+    pub fn new(x: i64) -> Op { Op { x: x } }
+
+    pub fn show(&self) -> string { "a" }
+
+    pub fn eq(&self, other: &Op) -> bool { self.x == other.x }
+}
+
+pub enum Kind {
+    Small,
+    Big(i64),
+}
+
+struct Hidden {
+    n: i64,
+}
+
+pub struct Pair<T> {
+    pub left: T,
+    pub op: Op,
+}
+
+pub fn f() -> i64 {
+    let o = Op { x: 1 };
+    let h = Hidden { n: 10 };
+    o.x + h.n
+}
+
+pub fn list() -> Vec<Op> {
+    let mut v = Vec::new();
+    v.push(Op::new(1));
+    v.push(Op::new(2));
+    v
+}
+
+pub fn kind(k: &Kind) -> i64 {
+    match k {
+        Kind::Small => 1,
+        Kind::Big(n) => *n,
+    }
+}
+
+pub fn pair<T>(left: T) -> Pair<T> { Pair { left: left, op: Op::new(7) } }
+
+pub trait Shown {
+    fn shown(&self) -> string;
+}
+
+pub fn show_it<T: Shown>(value: &T) -> string { value.shown() }
+
+// Its own `Op` and the one of a module it imports, in one body.
+pub fn from_b(o: &ops_b::Op) -> Op { Op { x: o.z } }
+
+pub fn len_of<T>(v: &Vec<T>) -> i64 { v.len() }
+
+// A type parameter hides the type of the same name.
+pub fn same<Op>(value: Op) -> Op { value }

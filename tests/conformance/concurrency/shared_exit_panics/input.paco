@@ -1,0 +1,130 @@
+// A drop that panics on a shared exit unwinds the frame: what it still owns is
+// dropped, the value it was about to return first, and the caller sees the panic.
+// `few` is too small for its exits to share their drops; the others are not.
+struct Noisy {
+    id: i64,
+
+    fn drop(&mut self) {
+        print("drop " + self.id.to_string());
+    }
+}
+
+fn step(id: i64, fail_at: i64) -> Result<Noisy, string> {
+    if id == fail_at {
+        return Err("failed at " + id.to_string());
+    }
+    Ok(Noisy { id: id })
+}
+
+struct Fragile {
+    id: i64,
+
+    fn drop(&mut self) {
+        print("fragile " + self.id.to_string());
+        panic("drop failed");
+    }
+}
+
+fn give(id: i64, fail_at: i64) -> Result<Noisy, Noisy> {
+    if id == fail_at {
+        return Err(Noisy { id: 100 + id });
+    }
+    Ok(Noisy { id: id })
+}
+
+fn few(fail_at: i64) -> Result<Noisy, Noisy> {
+    let a = give(1, fail_at)?;
+    let fragile = Fragile { id: 0 };
+    let b = give(2, fail_at)?;
+    let c = give(3, fail_at)?;
+    Ok(c)
+}
+
+fn many(fail_at: i64) -> Result<Noisy, Noisy> {
+    let v1 = give(1, fail_at)?;
+    let v2 = give(2, fail_at)?;
+    let v3 = give(3, fail_at)?;
+    let v4 = give(4, fail_at)?;
+    let v5 = give(5, fail_at)?;
+    let v6 = give(6, fail_at)?;
+    let v7 = give(7, fail_at)?;
+    let v8 = give(8, fail_at)?;
+    let fragile = Fragile { id: 0 };
+    let v9 = give(9, fail_at)?;
+    let v10 = give(10, fail_at)?;
+    let v11 = give(11, fail_at)?;
+    let v12 = give(12, fail_at)?;
+    let v13 = give(13, fail_at)?;
+    let v14 = give(14, fail_at)?;
+    let v15 = give(15, fail_at)?;
+    let v16 = give(16, fail_at)?;
+    Ok(v16)
+}
+
+fn boom(id: i64, at: i64) -> Result<Noisy, Noisy> {
+    if id == at {
+        panic("call failed at " + id.to_string());
+    }
+    Ok(Noisy { id: id })
+}
+
+fn calls(at: i64) -> Result<Noisy, Noisy> {
+    let v1 = boom(1, at)?;
+    let v2 = boom(2, at)?;
+    let v3 = boom(3, at)?;
+    let v4 = boom(4, at)?;
+    let v5 = boom(5, at)?;
+    let v6 = boom(6, at)?;
+    let v7 = boom(7, at)?;
+    let v8 = boom(8, at)?;
+    let v9 = boom(9, at)?;
+    let v10 = boom(10, at)?;
+    let v11 = boom(11, at)?;
+    let v12 = boom(12, at)?;
+    let v13 = boom(13, at)?;
+    let v14 = boom(14, at)?;
+    let v15 = boom(15, at)?;
+    let v16 = boom(16, at)?;
+    Ok(v2)
+}
+
+fn report(handle: JoinHandle<Result<Noisy, Noisy>>) {
+    match handle.join() {
+        Ok(result) => match result {
+            Ok(n) => print("ok " + n.id.to_string()),
+            Err(n) => print("err " + n.id.to_string()),
+        },
+        Err(e) => print(e.message()),
+    }
+}
+
+fn main() {
+    for fail_at in 1..5 {
+        print("few " + fail_at.to_string());
+        report(spawn few(fail_at));
+    }
+    for fail_at in 1..2 {
+        print("many " + fail_at.to_string());
+        report(spawn many(fail_at));
+    }
+    for fail_at in 8..10 {
+        print("many " + fail_at.to_string());
+        report(spawn many(fail_at));
+    }
+    for fail_at in 16..18 {
+        print("many " + fail_at.to_string());
+        report(spawn many(fail_at));
+    }
+    for at in 1..3 {
+        print("calls " + at.to_string());
+        report(spawn calls(at));
+    }
+    for at in 9..10 {
+        print("calls " + at.to_string());
+        report(spawn calls(at));
+    }
+    for at in 16..18 {
+        print("calls " + at.to_string());
+        report(spawn calls(at));
+    }
+}

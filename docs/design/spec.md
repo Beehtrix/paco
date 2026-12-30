@@ -202,7 +202,8 @@ a struct without the derive, a `string` or a `[]T` is rejected where it is requi
 Only a value the code owns can be moved: a local, a field of one, or a temporary.
 Reading a non-`Copy` value as an owned one out of `*r`, `r.field`, `v[i]`, a
 borrowed `self` or a closure's capture is `PACO-E0504`, and the compiler never
-inserts a clone to make it work:
+inserts a clone to make it work. Calling a method that takes `self` on a borrow,
+`r.into_name()`, reads `*r` the same way:
 
 ```paco
 fn first(names: &Vec<string>) -> string {
@@ -268,13 +269,20 @@ and has type `&[]T`. The index is a `Range<i64>`. The view borrows what `buf`
 borrows, so a function that receives `buf` as `&[]T` may return a part of it.
 The range fits when `0 <= a`, `a <= b` and `b <= buf.len()`; otherwise the borrow
 panics in every profile, as an index out of bounds does. `&buf[n..n]` is an empty
-view, also when `n` is the length. `buf[a..b]` without the `&` is `PACO-E0331`:
-it would be an owned `[]T`. `&mut buf[a..b]` is `PACO-E0331` until
-[#351](https://github.com/pacolang/paco/issues/351) decides what it means to
-assign through it. A gradient does not flow through a view of a range
-(`PACO-E0811`).
+view, also when `n` is the length. `&mut buf[a..b]` is a `&mut []T` over the same
+range, under the same rules, and borrows `buf` mutably. `buf[a..b]` without the
+`&` is `PACO-E0331`: it would be an owned `[]T`. A gradient does not flow through
+a view of a range (`PACO-E0811`).
 
-`&[]T` is represented as a fat pointer — data pointer plus length — so indexing
+A `&mut []T` changes elements and never replaces the buffer: it may cover only a
+part of an allocation, so there is no owner to give another buffer to.
+`*r = other` with `r: &mut []T` is `PACO-E0307`, and so is a call of a generic
+function that does it with a type parameter that is a `[]T`, `mem::replace`
+included. Assign to the owner instead (`buf = other`, `self.data = other`).
+`rows[0] = other` on a `Vec<[]T>` writes through `index_mut`, so it is rejected
+too; `rows.set(0, other)` replaces the element.
+
+`&[]T` and `&mut []T` are represented as a fat pointer — data pointer plus length — so indexing
 through a borrow costs one indirection, not two. See
 [RFC 0009, arrays and slices](https://github.com/pacolang/rfcs/blob/main/text/0009-arrays-and-slices.md).
 
@@ -289,6 +297,36 @@ fn append(b: &mut StringBuf, c: char) { b.push(c) } // mutable borrow
 
 Aliasing rule: **either many shared `&` borrows, or a single `&mut`.** This is
 what guarantees safety without a GC.
+
+The rule is about **places**: a variable, and the fields that lead from it to
+the part that is borrowed. Two places conflict when one is the other or contains
+it, so different fields of one value can be used together:
+
+```paco
+struct Lexer {
+    input: Vec<i64>,
+    tokens: Vec<i64>,
+
+    fn run(&mut self) {
+        for c in &self.input {       // borrows `self.input`
+            self.tokens.push(*c);    // borrows `self.tokens`: accepted
+        }
+    }
+}
+```
+
+- A borrow of `a.b` conflicts with using `a`, `a.b` or `a.b.c`, and not with
+  using `a.x`. Using is borrowing, reading or assigning (`PACO-E0604`,
+  `PACO-E0605`, `PACO-E0607`).
+- `v[i]`, and anything reached through it, is the place `v`: two elements of one
+  collection conflict.
+- A method call borrows its receiver. `self.tokens.push(x)` borrows
+  `self.tokens`; `self.add(x)` borrows all of `self`, whatever `add` does.
+- What a call returns borrows the whole place the call was given.
+- A closure captures whole variables, and moving a field out of a variable moves
+  the variable (`PACO-E0606`).
+- A borrow that one iteration of a loop leaves in a variable from outside the
+  loop is still live when the next iteration starts.
 
 A function used as a value has one of two types, `fn(A) -> R` and
 `move fn(A) -> R`: see "Closures" below.
@@ -335,6 +373,10 @@ it borrows from:
   outside the loop whose body declares `t`;
 - storing it through a reference parameter (`fn fill(v: &mut Vec<&i64>)`),
   which always outlives the function's own locals;
+- storing a borrow of part of what a reference parameter points to in that same
+  value (`self.last = &self.items[0]` with `&mut self`): the caller would go on
+  changing `items` without knowing it is borrowed. An element of a field that is
+  itself a `&[]T` belongs to someone else, and can be stored;
 - handing it to another task — as a `spawn` argument, a local a `spawn { }`
   block captures, or the value of `Sender::send` — since
   the task may outlive the frame it borrows from (`PACO-E0505`;
@@ -482,7 +524,40 @@ Representation:
 19. An `extern "C" fn` value is a bare code address, and a closure is never one
     (`PACO-E0358`).
 
-### Escape hatch: reference counting
+### Escape hatch: `Box` and reference counting
+
+`Box<T>` owns one `T` on the heap. It is not `Copy`, dropping it drops the value
+and frees the memory, and it is `Clone` when `T` is. Use it for a type that
+contains itself, and to own a value behind a trait (§6):
+
+```paco
+enum Expr {
+    Num(i64),
+    Add(Box<Expr>, Box<Expr>),
+}
+
+fn eval(e: &Expr) -> i64 {
+    match e {
+        Expr::Num(n) => *n,
+        Expr::Add(a, b) => eval(a) + eval(b),
+    }
+}
+```
+
+1. A type may contain itself only behind `Box`, `Rc`, `Arc`, `Vec`, `[]T`, `Map`
+   or `Set`, or an `Option` of one of those. Contained inline it would have no
+   finite size (`PACO-E0315`).
+2. `Box::new(value)` makes a box and `b.into_inner()` takes the value back out.
+3. A box is used like the value in it. Field access, method calls and indexing
+   see through it, and where a type is expected `&Box<T>` is accepted as `&T` and
+   `&mut Box<T>` as `&mut T`. Changing the value, or calling a `&mut self` method
+   on it, needs a `mut` binding of the box (`PACO-E0307`).
+4. `*b` is the value itself, a place of type `T`. `*b = v` replaces it.
+   `let x = *b;` moves it out and uses the box up, like `into_inner`, when `b` is
+   an owned local; `(*b).field` moves out one field. Through `&Box<T>` neither is
+   allowed (`PACO-E0504`). A `match` on the value is written `match *b`.
+5. Seeing through a box never moves: `b.field` read as an owned value, or a `self`
+   method called on `b`, is `PACO-E0504` unless the value is `Copy`. Write the `*`.
 
 When ownership gets in the way (graphs, shared structures), use `Rc<T>`
 (single-thread) or `Arc<T>` (multi-thread). Explicit, so the cost is visible.
@@ -510,13 +585,14 @@ implement and no annotation, except for raw pointers (rule 2).
    - `Rc<T>`, `Cell<T>` or `RefCell<T>`;
    - a `fn(..)` value, whatever it was made from. A `move fn(..)` value is
      task-safe, and so is an `extern "C" fn` value, which is a plain address;
-   - `&dyn Trait` or `&mut dyn Trait`;
+   - `&dyn Trait`, `&mut dyn Trait` or `Rc<dyn Trait>`;
    - `Generator<T>`;
    - a raw pointer, unless rule 2 applies.
 
-   Every other type is task-safe, `Arc<T>`, `Mutex<T>`, `RwLock<T>`, the
+   Every other type is task-safe, `Box<T>`, `Arc<T>`, `Mutex<T>`, `RwLock<T>`, the
    collections, `Sender<T>`, `Receiver<T>` and `JoinHandle<T>` of a task-safe
-   `T` included.
+   `T` included. `Box<dyn Trait>` and `Arc<dyn Trait>` always are, because what they
+   hide was checked when they were made (§6).
 2. A raw pointer says nothing about who else holds the address. A struct that
    wraps one says it with `#[task_safe]`, which makes its raw-pointer fields
    count as task-safe; its other fields are still checked. Like an `unsafe`
@@ -587,7 +663,9 @@ struct Span {
 ```
 
 `drop` runs before the value's fields are dropped; fields drop in declaration
-order, enum payloads and slice elements in order.
+order, enum payloads and slice elements in order. It runs wherever the owner is,
+in the module that declares the type or in another, and a generic type has one
+`drop` per instance.
 
 ### Collection construction
 
@@ -755,12 +833,13 @@ fn first_admin(us: &[]User) -> Option<&User> {
 
 Both types carry their combinators in the prelude, written in Paco
 (`stdlib/core/option.paco`, `stdlib/core/result.paco`). Each takes `self`
-except `clone`, which takes `&self` and needs the contents to be `Clone`; the
-closures are plain `fn(..) -> ..` parameters:
+except `clone` and `eq`, which take `&self` and need the contents to be `Clone`
+and `Eq`; the closures are plain `fn(..) -> ..` parameters:
 
 | `Option<T>` | `Result<T, E>` |
 |---|---|
 | `clone(&self) -> Option<T>` (`T: Clone`) | `clone(&self) -> Result<T, E>` (`T: Clone`, `E: Clone`) |
+| `eq(&self, other: &Option<T>) -> bool` (`T: Eq`), used by `==` | `eq(&self, other: &Result<T, E>) -> bool` (`T: Eq`, `E: Eq`), used by `==` |
 | `unwrap_or(default: T) -> T` | `unwrap_or(default: T) -> T` |
 | `unwrap_or_else(f: fn() -> T) -> T` | `unwrap_or_else(f: fn(E) -> T) -> T` |
 | `map(f: fn(T) -> U) -> Option<U>` | `map(f: fn(T) -> U) -> Result<U, E>` |
@@ -787,16 +866,21 @@ trait From<Src> {
 }
 ```
 
-Implement it by defining a `from` associated function inside your error enum or
-struct. Implicit trait satisfaction applies — no `implements` clause is needed:
+`From` has a type parameter, so a type satisfies it with one qualified block for
+each source type (§6):
 
 ```paco
 enum AppError {
     Io(IoError),
     Parse(ParseError),
+}
 
-    fn from(e: IoError) -> Self    { AppError::Io(e) }
-    fn from(e: ParseError) -> Self { AppError::Parse(e) }
+methods AppError: From<IoError> {
+    fn from(e: IoError) -> AppError { AppError::Io(e) }
+}
+
+methods AppError: From<ParseError> {
+    fn from(e: ParseError) -> AppError { AppError::Parse(e) }
 }
 
 fn load() -> Result<Config, AppError> {
@@ -806,8 +890,10 @@ fn load() -> Result<Config, AppError> {
 }
 ```
 
-No `.map_err(...)` needed. If no `From` implementation covers the required
-conversion, the compiler reports a type error at the `?` site.
+No `.map_err(...)` needed. When the operand's error type is the function's own,
+the error is returned as it is and `From` is not consulted. Otherwise the
+function's error type must satisfy `From` of the operand's; nothing else is
+tried, and a missing block is `PACO-E0324` at the `?`.
 
 An `io::IoError` carries `kind: io::ErrorKind`, the operating system's
 `message` and the `path` when the operation had one; `error_kind` and
@@ -923,7 +1009,9 @@ the referent: the arms use `E`'s patterns, each name is bound to a borrow of its
 part, `&P` through `&E` and `&mut P` through `&mut E`, and the borrow is not
 moved. Nested patterns see through every borrow on the way. The names keep the
 matched value borrowed while they are used. A `match` whose arms are only names,
-`_` and reference patterns matches the borrow itself.
+`_` and reference patterns matches the borrow itself. A tuple of borrows is
+matched the same way, element by element, and `self` in one is the borrow its
+method declares: both sides of `match (self, other)` bind borrows.
 
 A `match` on a place its value can't be moved out of (`self.field` in a method
 taking `&self` or `&mut self`, `v[i]`, a captured local) borrows the place in the
@@ -948,16 +1036,19 @@ fn grow(shape: &mut Shape) {
 
 ## 6. Traits and implicit interfaces
 
-**A type satisfies an interface without declaring that it implements it** — it
-just needs the methods. Methods are defined **inside** the type's block; a
-separate `methods T { ... }` block extends a type defined elsewhere.
+**A type satisfies an interface without declaring that it implements it**: it
+needs the trait's methods, with the trait's signatures. Methods are defined
+**inside** the type's block; a separate `methods T { ... }` block extends a type
+defined elsewhere, and a `methods T: Trait { ... }` block satisfies a trait
+explicitly where the implicit rule can't.
 
 ```paco
 trait Sink {
     fn write(&mut self, data: &[]u8) -> Result<i64, Error>;
 }
 
-// No "implements Sink" clause. If File has the method, it satisfies Sink.
+// No "implements Sink" clause. File has the method with Sink's signature, so it
+// satisfies Sink.
 pub struct File {
     path: string,
 
@@ -994,6 +1085,82 @@ Syntax notes:
   If extending a generic type, generic parameters must be explicitly declared:
   `methods<T> Vec<T> where T: Display { ... }`.
 
+### How a type satisfies a trait
+
+No trait is satisfied by default. How one is satisfied depends on its kind:
+
+| Kind | Traits | Satisfied by |
+|---|---|---|
+| Property | `Copy`, `Numeric`, `Float` | a predicate the compiler computes over the type; methods never satisfy one |
+| Structural | traits without type parameters that have a required method | the type's own methods, or a qualified block |
+| Generic | traits with type parameters: `From<T>`, `Into<T>`, `Index<Idx>`, `IndexMut<Idx>` | a qualified block |
+| Marker | traits with no required method | a qualified block, which may be empty: `methods T: Marker {}` |
+
+A required method is one the trait declares without a default body.
+
+**Structural.** `T` satisfies the trait when, for each required method, `T` has an
+inherent method with the same name, receiver, parameter types and return type once
+`Self` is replaced by `T`. The inherent methods are those in the type's block and in
+`methods T { ... }` blocks of the module that defines `T`. Methods another module
+adds can be called where that module is imported, and never count towards a trait.
+On a `pub` type only `pub` methods count, except `drop`, which is the destructor
+whatever its visibility. An associated type comes from the type's `type Name = ...`;
+without one it is inferred when exactly one required method mentions it.
+
+**Qualified blocks.** A block that names a trait after the type satisfies that trait:
+
+```paco
+methods Celsius: From<Fahrenheit> {
+    fn from(f: Fahrenheit) -> Celsius { Celsius { value: (f.value - 32.0) / 1.8 } }
+}
+```
+
+The block defines the trait's required methods and associated types, may redefine
+the others, and defines nothing else. Its members are as visible as the trait and
+take no `pub`. An associated type declared there belongs to that trait only. A
+structural trait may have a block too: it is how a type satisfies two traits whose
+method names collide, and how a type from another module satisfies a trait of yours.
+
+A block is written in the module that defines the type or in the one that defines the
+trait; anywhere else is `PACO-E0367`. Two blocks that some choice of type parameters
+makes equal, such as `methods<T> Wrap<T>: From<T>` and `methods Wrap<i64>: From<i64>`,
+are `PACO-E0368`: there is no specialisation. So is a block for a trait the type
+already satisfies through its own methods, for a property, or for a reference type.
+
+**Calls.** Through a bound (`T: From<X>`, then `T::from(x)`) or `dyn`, the trait
+decides which method runs. On a concrete type, `value.method(args)` and
+`Type::function(args)` look at the inherent methods first and then at the qualified
+blocks. When the candidates come from several instantiations of one generic trait,
+the argument types choose. If none or more than one remains, the call is
+`PACO-E0369`, and it names the trait: `Trait<Args>::method(value, args)`. There is no
+other overloading: two inherent methods with one name are `PACO-E0314`.
+
+**Bounds.** A bound keeps its trait arguments, so `T: From<X>` and `T: From<Y>` are
+different bounds. A bound may fix an associated type: `I: Iter<Item = i64>` accepts an
+iterator whose `Item` is `i64`, and `Item = Self::Item` or `Item = B::Item` names the
+associated type of another parameter.
+
+**Primitives and references.** The compiler supplies the traits of the primitive types:
+`Add`, `Sub`, `Mul`, `Div`, `Rem` and `Neg` on the numeric types that have the
+operator, `Add` on `string`, `Eq` and `Ord` on the integers, `bool`, `char`, `string`
+and the floats, `Hash` on the same types except the floats, and `Display` and `Clone`
+on all of them. A tuple satisfies `Eq` when each of its elements does, and the same goes
+for `Hash` and `Clone`, whose `clone` clones the elements in order. The methods of `Eq`, `Ord` and `Hash` can be called on them directly
+(`a.cmp(&b)`) or through a bound; `cmp` on a primitive is -1, 0 or 1, and on floats it
+follows the IEEE total order, as `sort()` does. Calling a method through a reference looks through to the referent
+(`r.clone()` on a `&User` gives a `User`). A bound is stricter, and a reference type
+satisfies only these:
+
+| Trait | `&T` | `&mut T` |
+|---|---|---|
+| `Copy`, `Clone` | yes, copying the reference | no |
+| `Display`, `Hash`, `Call` | when `T` does | when `T` does |
+| `Eq`, `Ord` | when `T` does, comparing the referents | no |
+| `Iter` | no | when `T` does, with the same `Item` |
+| every other trait | no | no |
+
+A function that should accept a `&User` for another trait takes `&T` with `T: Trait`.
+
 ### Passing a concrete type where a `dyn Trait` is expected
 
 ```paco
@@ -1003,19 +1170,50 @@ serve(&model, rx)                 // serve expects &dyn Model
 
 A borrow of a concrete type coerces to a borrow of a trait object — `&T` to
 `&dyn Trait`, and `&mut T` to `&mut dyn Trait` — whenever `T` satisfies that
-trait. This is the one implicit conversion in the language, and it is not free:
+trait. An owner coerces the same way, at the same places: `Box<T>` to
+`Box<dyn Trait>`, `Rc<T>` to `Rc<dyn Trait>` and `Arc<T>` to `Arc<dyn Trait>`.
+This is the one implicit conversion in the language, and it is not free:
 the coercion attaches a vtable pointer, which is the visible cost `dyn` already
-advertises. It happens only at a borrow, never on an owned value.
+advertises. It happens only behind one of those five, never on a bare value.
 
-`T` satisfies the trait here when it has each of the trait's methods with the
-trait's own signature (`PACO-E0363`), since a call through `dyn` passes exactly
-the arguments the trait declares. For the same reason a type whose methods take
+```paco
+let mut shapes: Vec<Box<dyn Shape>> = Vec::new();
+shapes.push(Box::new(Rect { w: 2, h: 4 }));
+shapes.push(Box::new(Square { side: 2 }));
+for s in &shapes { total += s.area() }
+```
+
+A `T` that does not satisfy the trait is `PACO-E0363`: a call through `dyn` passes
+exactly the arguments the trait declares. For the same reason a type whose methods take
 a dimension as a hidden argument (§9: a `dim` parameter, or a `const` one bound
-to `Dyn`) does not coerce (`PACO-E0364`). `dyn Trait` has no size of its own,
-so it is written only behind `&` or `&mut` (`PACO-E0361`). A trait can be used
-as `dyn` when a vtable can hold each of its methods: a `&self` or `&mut self`
-receiver, no type parameters, and no `Self` outside the receiver. A trait that
-has type parameters of its own cannot (`PACO-E0362`).
+to `Dyn`) does not coerce (`PACO-E0364`), and neither does a slice, whose borrow
+carries its length. `dyn Trait` has no size of its own, so it is written only
+behind `&`, `&mut`, `Box`, `Rc` or `Arc` (`PACO-E0361`). A trait can be used as
+`dyn` when a vtable can hold each of its methods: a `&self` or `&mut self`
+receiver, no type parameters, and no `Self` outside the receiver. A trait that has
+type parameters of its own cannot (`PACO-E0362`).
+
+What an owned trait object allows:
+
+1. A `&mut self` method is called through a `mut` binding of a `Box<dyn Trait>`,
+   and never through `Rc` or `Arc`, which share their value (`PACO-E0307`).
+2. `&Box<dyn Trait>` is accepted as `&dyn Trait`, and `&mut Box<dyn Trait>` as
+   `&mut dyn Trait`. `clone()` on an `Rc<dyn Trait>` or `Arc<dyn Trait>` copies the
+   pointer, as always.
+3. Nothing can handle the hidden value itself, whose size is not known:
+   `into_inner`, `clone` on the box, and reading or assigning `*b` are
+   `PACO-E0361`.
+4. The hidden type is forgotten, so the coercion checks what the rest of the
+   program no longer can. It holds no borrow (`PACO-E0602`), and behind `Box` and
+   `Arc` it is task-safe (`PACO-E0505`). So `Box<dyn Trait>` and `Arc<dyn Trait>`
+   may cross into any task, and `Rc<dyn Trait>`, which may hide anything that holds
+   no borrow, never does (§3). In a generic function both are checked at each call.
+5. `&dyn Trait` and `&mut dyn Trait` put no condition on the type and never cross
+   into a task. Share an `Arc<dyn Trait>` instead.
+
+A `Box<T>` is one pointer to the value. A trait object is two: the data and the
+vtable, whose first three slots are the destructor, the size and the alignment of
+the hidden type.
 
 Interfaces are **implicitly satisfied** but **statically checked**. For dynamic
 polymorphism use `dyn Trait` (visible cost: vtable); for static use generics
@@ -1037,7 +1235,7 @@ struct Vec2 {
     x: f64,
     y: f64,
 
-    fn add(&self, other: &Vec2) -> Vec2 {   // satisfies the `Add` trait
+    fn add(&self, other: Vec2) -> Vec2 {   // `Add` declares `fn add(&self, other: Self) -> Self`
         Vec2 { x: self.x + other.x, y: self.y + other.y }
     }
 }
@@ -1052,7 +1250,7 @@ in the prelude (§13).
 compiler rather than through a `methods` block in the standard library. `1 + 2`,
 `a == b` and `n.to_string()` work on primitives because the compiler knows they
 do, not because someone wrote `methods i64 { ... }`. A user-defined type
-satisfies the same traits the ordinary way, by having the methods (§6), and
+satisfies the same traits the ordinary way (§6), and
 becomes indistinguishable at the use site. `string` satisfies `Add`: `a + b` on
 two strings is a new string holding `a`'s bytes followed by `b`'s, and both
 operands are only read, so neither is moved.
@@ -1060,13 +1258,15 @@ operands are only read, so neither is moved.
 An overloaded binary operator `a op b` is the call `a.method(b)`, and its operands
 follow the method's parameters: the left operand is borrowed for a `&self`
 receiver, the right operand is moved when the parameter is `Self` by value and the
-type is not `Copy`, and borrowed when the parameter is `&Self` (the form above).
-Comparing must not consume, so a non-`Copy` type satisfies `Eq` or `Ord` only when
-its `eq` or `cmp` takes `other: &Self`. The
+type is not `Copy`, and borrowed when the parameter is `&Self`. Comparing must not
+consume, so `eq` and `cmp` take `other: &Self`. The
 ordering operators `<`, `<=`, `>`, `>=` on a type with `fn cmp(&self, other: &Self) -> i64`
 evaluate `a.cmp(b)` against `0`, as `Ord` requires; a type without `cmp` cannot be
 ordered. On a struct or enum, `a == b` is `a.eq(b)` and `a != b` is `!a.eq(b)`, as
-`Eq` requires; a struct or enum without `eq` cannot be compared. `==` and `!=` on
+`Eq` requires; a struct or enum without `eq` cannot be compared. Two tuples of the
+same type compare element by element, left to right, stopping at the first difference;
+an element that does not satisfy `Eq` makes the comparison `PACO-E0334`. Neither
+tuple is moved. `==` and `!=` on
 two borrows of a primitive compare the values. Of the primitives,
 the integers, the floats except FP8, `char`, `bool` (`false < true`) and `string`
 (byte by byte) satisfy `Ord`.
@@ -1100,6 +1300,13 @@ struct User {
     age:  i64,
 }
 ```
+
+The block a derive generates for a type with parameters declares them, each type
+parameter bounded by the derived trait as well as by the type's own bounds:
+`#[derive(Clone)] struct Pair<T>` generates `methods<T: Clone> Pair<T>`, so a
+`Pair<T>` has `clone` when `T` does. A `const` or `dim` parameter takes no bound, and
+a template that writes its own parameters, `methods<..> #(t)`, keeps them. `type_name(t)`
+is the name without the parameters.
 
 Typical uses are generated parsers and serializers: the generation runs at
 compile time, so it costs nothing at run time.
@@ -1655,7 +1862,22 @@ trait Index<Idx> {
 ```
 
 `type Output;` is an **associated type**: declared by the trait, supplied by the
-type that satisfies it. Indexing is not valid on strings (§10,
+type that satisfies it. `Index` and `IndexMut` have a type parameter, so each takes a
+qualified block (§6), and a type may have several:
+
+```paco
+methods Grid: Index<(i64, i64)> {
+    type Output = f64;
+
+    fn index(&self, at: (i64, i64)) -> &f64 {
+        let (row, col) = at;
+        &self.cells[row * self.width + col]
+    }
+}
+```
+
+`v[i] = x` calls `index_mut` of `IndexMut<Idx>`; a type without that block is
+`PACO-E0355`, and reading `v[i]` without an `Index` block is `PACO-E0332`. Indexing is not valid on strings (§10,
 [RFC 0010, strings](https://github.com/pacolang/rfcs/blob/main/text/0010-strings.md)).
 
 ### Numeric literals
@@ -1663,7 +1885,9 @@ type that satisfies it. Indexing is not valid on strings (§10,
 A numeric literal has no type of its own. It takes the type its context
 expects: a `let` annotation, a parameter, the other operand of a binary
 operator, a field, an assignment's target, a return type, an element of a typed
-collection or, in a pattern, the matched value. With no context it is `i64` (integer) or `f64` (float).
+collection or, in a pattern, the matched value. A borrow passes the context on:
+the `2` of `&2` is a `u8` where a `&u8` is expected. With no context it is `i64`
+(integer) or `f64` (float).
 
 ```paco
 fn scale(x: f32) -> f32 { x * 2.0 }   // 2.0 is an f32
@@ -1744,6 +1968,10 @@ at compile time (`comptime`) and at run time, on every backend:
 Strings are **always valid UTF-8**, not raw bytes. This eliminates a whole class
 of encoding bugs, at the cost of slicing needing to be char/byte aware.
 
+A literal's escapes are `\n`, `\t`, `\r`, `\0`, `\\`, the quote that delimits it and
+`\u{...}`, a Unicode scalar value in hexadecimal; any other is `PACO-E0105`
+([`tokens.md`](../grammar/tokens.md#escapes)).
+
 ```paco,body
 use stdlib::string;
 
@@ -1797,6 +2025,11 @@ let slice = &raw[0..3];   // &[]u8, whether or not it cuts a character
   `to_lower` and `to_upper` change ASCII letters only; `parse_int()` and
   `parse_float()` return `Option<i64>` and `Option<f64>` for a string that is
   exactly one number, with `parse_float` correctly rounded.
+- `parse_uint() -> Option<u64>` reads decimal digits with an optional `+`, and
+  `parse_int_radix(radix)` and `parse_uint_radix(radix)` read the digits of a
+  base from 2 to 36, letters in either case; another base panics. None of the
+  integer methods accepts a prefix such as `0x`, an underscore or a space, and
+  an empty string, a sign alone or a value that does not fit is `None`.
 - Separate types keep the cost visible: you always know whether you're dealing
   with bytes, code points, or graphemes (the latter via a library).
 
@@ -1965,12 +2198,12 @@ problem the language creates.
 | Desugaring targets | `Option`, `Some`, `None`, `Result`, `Ok`, `Err`, `Range`, `RangeInclusive` |
 | Traits the compiler resolves | `From`, `Into`, `Display`, `Clone`, `Copy`, `Drop`, `Eq`, `Ord`, `Hash`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `IndexMut`, `Iter`, `Call`, `Numeric` |
 | Collections | `Vec`, `Map`, `Set`, `StringBuf` |
-| Ownership escape hatches | `Rc`, `Arc`, `Cell`, `RefCell`, `Mutex`, `RwLock` |
+| Ownership escape hatches | `Box`, `Rc`, `Arc`, `Cell`, `RefCell`, `Mutex`, `RwLock` |
 | Concurrency | `channel`, `Sender`, `Receiver`, `spawn_blocking`, `TaskPanic` |
 | Free functions | `print`, `panic` |
 
 Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`),
-I/O (`stdlib::io`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
+I/O (`stdlib::io`), the file system (`stdlib::fs`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
 (`stdlib::autodiff`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
@@ -1995,12 +2228,33 @@ other traits it resolves.
   `ErrorKind::BrokenPipe`; for `print` it still ends the program on Unix, with
   `SIGPIPE`.
 
+`stdlib::io` reads and writes text, and `stdlib::fs` works on bytes and on the
+file system itself. A path is a `string`. Every function returns an
+`io::IoError` with the path when it fails, and runs on the calling thread: wrap
+it in `spawn_blocking` when the file system may be slow.
+
+| Function of `stdlib::fs` | What it does |
+|---|---|
+| `read(&path) -> Result<[]u8, IoError>`, `write(&path, &data)` | A whole file, as bytes. `write` creates the file or replaces what it held. |
+| `list(&path) -> Result<Vec<string>, IoError>` | The names in a directory, without `.` and `..`, in byte order. A name that isn't UTF-8 is `InvalidData`. |
+| `create_dir(&path)` | Creates the directory and the parents it lacks. One that exists is not an error. |
+| `create_new_dir(&path)` | Creates one directory; one that exists is `AlreadyExists`. |
+| `remove_file(&path)`, `remove_dir_all(&path)` | The second removes everything in the directory and doesn't follow symbolic links. |
+| `rename(&from, &to)` | Replaces `to` when it is a file, atomically. It fails across file systems. The error's path is `from` when nothing is there, and `to` otherwise. |
+| `metadata(&path) -> Result<Metadata, IoError>` | `is_file`, `is_dir`, `len` and `modified` (a `time::SystemTime`), following symbolic links. |
+| `exists(&path) -> bool` | Whether `metadata` succeeds. |
+| `canonical(&path) -> Result<string, IoError>` | The absolute path with symbolic links resolved. On Windows it has no `\\?\` prefix when the path is valid without one. |
+| `set_executable(&path)` | Lets everyone who can read the file run it. On Windows it only checks that the file exists. |
+
 `Bencher` is not imported either; the `#[bench]` attribute brings it into scope
 the way a parameter would.
 
 `Map<K, V>` and `Set<K>` are hash tables: their keys satisfy `Hash + Eq`, which
-every integer type, `bool`, `char` and `string` do natively (floats do not), and a
-user type does by declaring `fn hash(&self) -> u64`. `insert`, `get`,
+every integer type, `bool`, `char` and `string` do natively (floats do not), as does
+a tuple of such types. A user type does with `#[derive(Eq, Hash)]`, which hashes the
+fields `eq` compares, or by declaring `fn hash(&self) -> u64`, which can combine
+its fields as `(self.a.hash(), self.b.hash()).hash()`. Equal keys must hash equally.
+`Option<T>` and `Vec<T>` satisfy `Eq` and `Hash` when `T` does. `insert`, `get`,
 `get_or_insert`, `remove` and `contains_key` take expected constant time.
 `Map::remove(&mut self, key: &K) -> Option<V>` returns the value it took out
 and leaves a tombstone, so keys that collided past the removed slot remain
@@ -2079,7 +2333,7 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
 | Generators | §8 | `iter fn ... yield` (lightweight synchronous generator) |
 | Low mental cost | §2, §8 | Immutable by default, light syntax, no async/await |
 | Explicit ownership | §3 | Ownership + move semantics |
-| Easier borrowing | §3 | Aggressive lifetime inference + `Rc`/`Arc` |
+| Easier borrowing | §3 | Aggressive lifetime inference + `Box`/`Rc`/`Arc` |
 | Explicit errors and absence | §4 | `Result`, `Option`, `?`, no `null`/exceptions |
 | Pattern matching | §5 | Exhaustive `match`, guards, bindings |
 | Strong enums | §5 | Enums with data (sum types) |
@@ -2116,14 +2370,16 @@ pub enum Error {
     ShapeMismatch,
     Closed,
 
-    fn from(e: SendError) -> Self { Error::Closed }
-
     pub fn describe(&self) -> string {
         match self {
             Error::ShapeMismatch => "shape mismatch",
             Error::Closed        => "channel closed",
         }
     }
+}
+
+methods Error: From<SendError> {
+    fn from(e: SendError) -> Error { Error::Closed }
 }
 
 trait Model {

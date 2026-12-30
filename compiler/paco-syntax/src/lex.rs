@@ -3,6 +3,8 @@
 use paco_diag::{Diagnostic, Reporter};
 use paco_span::{FileId, Span};
 
+use crate::escape::read_escape;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TokenKind {
     Fn,
@@ -248,16 +250,12 @@ impl Lexer<'_, '_> {
     }
 
     fn string(&mut self, start: usize) {
-        let mut escaped = false;
+        let mut escapes = Vec::new();
         while let Some(ch) = self.peek() {
-            if escaped {
-                escaped = false;
-                self.advance();
-                continue;
-            }
             match ch {
                 '\\' => {
-                    escaped = true;
+                    escapes.push(self.offset);
+                    self.advance();
                     self.advance();
                 }
                 '"' => break,
@@ -275,7 +273,20 @@ impl Lexer<'_, '_> {
         }
 
         self.advance();
+        for escape in escapes {
+            self.check_escape(escape, '"');
+        }
         self.push(TokenKind::String, start);
+    }
+
+    /// `PACO-E0105`: the escape at `start`, in a literal delimited by `quote`,
+    /// has to be one the language defines.
+    fn check_escape(&mut self, start: usize, quote: char) {
+        let (value, len) = read_escape(&self.source[start..self.offset], quote);
+        let Err(message) = value else { return };
+        let span = Span::new(self.file_id, start, start + len);
+        let known = format!("the escapes are `\\n`, `\\t`, `\\r`, `\\0`, `\\\\`, `\\{quote}` and `\\u{{...}}`");
+        self.reporter.push(Diagnostic::error("PACO-E0105", span, message).with_note(known));
     }
 
     fn number(&mut self, start: usize) {
@@ -422,23 +433,27 @@ impl Lexer<'_, '_> {
     /// identifier is not immediately followed by a closing `'`.
     fn looks_like_char_literal(&self) -> bool {
         match self.peek() {
-            Some('\\') => self.peek_at(2) == Some('\''),
+            Some('\\') => {
+                let rest = &self.source[self.offset..];
+                let (_, len) = read_escape(rest, '\'');
+                rest[len..].starts_with('\'')
+            }
             Some('\'') | None => false,
             Some(_) => self.peek_next() == Some('\''),
         }
     }
 
-    fn peek_at(&self, ahead: usize) -> Option<char> {
-        self.source[self.offset..].chars().nth(ahead)
-    }
-
     fn char_literal(&mut self, start: usize) {
-        if self.peek() == Some('\\') {
+        let content = self.offset;
+        let escaped = self.peek() == Some('\\');
+        if escaped {
+            self.offset += read_escape(&self.source[content..], '\'').1;
+        } else {
             self.advance();
         }
         self.advance();
-        if self.peek() == Some('\'') {
-            self.advance();
+        if escaped {
+            self.check_escape(content, '\'');
         }
         self.push(TokenKind::Char, start);
     }

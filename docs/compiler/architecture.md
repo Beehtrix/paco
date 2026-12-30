@@ -366,21 +366,20 @@ Traits are **implicitly satisfied, statically checked**
 ([RFC 0004, traits](https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md)). For each
 trait obligation `T: Trait`, the solver:
 
-1. Looks up `Trait`'s required signatures.
-2. Looks up `T`'s methods (in the type's own block plus in any in-scope
-   `methods T { ... }` block).
-3. Checks structural conformance: every required method exists with a
-   compatible signature, where `self` parameters unify with `T`.
+1. Picks the trait's kind: a property the compiler computes (`Copy`, `Numeric`,
+   `Float`), structural, generic or marker (spec §6).
+2. For a primitive, a tuple or a reference, reads the native table in
+   `paco-types/src/traits.rs`.
+3. Looks for a `methods T: Trait<Args>` block in the module's table of blocks,
+   its own and the imported ones.
+4. For a structural trait with no block, compares each required signature,
+   after `Self := T`, with `T`'s inherent methods from the module that defines
+   `T`.
 
-Compatibility rules and ambiguity policy follow
-[RFC 0004, traits](https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md). When two in-scope
-`methods T` blocks both provide a method of the same name with overlapping
-signatures, the compiler errors (no silent winner) and lists the candidates.
-
-> Coherence — preventing two libraries from quietly satisfying the same trait
-> with conflicting methods — is the hardest sub-problem here. Restrict
-> ambiguous cases early (requirements §5); generalise once the rules have
-> survived real codebases.
+A block must be in the type's module or the trait's (`PACO-E0367`) and must not
+unify with another (`PACO-E0368`), so two libraries can't satisfy one trait for
+one type in different ways. The symbol of a block's method is
+`{Type}::<{Trait}<{Args}>>::{method}`.
 
 ### 10.4 Generics and monomorphization
 
@@ -583,6 +582,11 @@ the following implicit-in-HIR constructs becomes an explicit MIR instruction:
 A reviewer reading MIR can answer: *where does this destructor run?* and
 *what does this dispatch cost?* — directly from the IR, without consulting the
 source.
+
+Lowering gives every exit its own `Return` and its own `drop`s. Right before
+code generation, `paco_mir::share_exits` merges the exits of a function that has
+many values to drop: they jump to one `Return` through the `drop`s they have in
+common, in the same order.
 
 ### 13.3 Layout decisions
 

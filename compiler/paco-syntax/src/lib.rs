@@ -2,6 +2,7 @@
 
 pub mod ast;
 pub mod doc_comments;
+mod escape;
 pub mod fmt;
 pub mod iteration;
 pub mod lex;

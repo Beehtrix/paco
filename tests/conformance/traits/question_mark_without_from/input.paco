@@ -1,0 +1,26 @@
+enum ParseError {
+    Bad,
+}
+
+enum AppError {
+    Parse,
+}
+
+methods AppError {
+    fn from(value: ParseError) -> AppError {
+        AppError::Parse
+    }
+}
+
+fn parse() -> Result<i64, ParseError> {
+    Result::Err(ParseError::Bad)
+}
+
+fn run() -> Result<i64, AppError> {
+    let value = parse()?;
+    Result::Ok(value)
+}
+
+fn main() {
+    run();
+}

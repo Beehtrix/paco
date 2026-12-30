@@ -1,0 +1,30 @@
+module main;
+
+#[derive(Copy)]
+struct Point {
+    x: i64,
+
+    fn doubled(self) -> i64 { self.x * 2 }
+}
+
+struct User {
+    name: string,
+
+    fn into_name(self) -> string { self.name }
+}
+
+fn main() {
+    // A `Copy` value is copied into `self`, and a clone is the caller's to give.
+    let p = Point { x: 4 };
+    let r = &p;
+    print(r.doubled());
+    let small = Some(3);
+    let s = &small;
+    print(s.unwrap());
+    let word = Some("a" + "b");
+    let w = &word;
+    print(w.clone().unwrap());
+    print(word.unwrap());
+    let user = User { name: "c" + "d" };
+    print(user.into_name());
+}

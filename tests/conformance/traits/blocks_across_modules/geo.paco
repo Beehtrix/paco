@@ -1,0 +1,43 @@
+module geo;
+
+pub struct Point {
+    pub x: i64,
+
+    pub fn display(&self) -> string {
+        "P" + self.x.to_string()
+    }
+}
+
+pub trait Area {
+    fn area(&self) -> i64;
+}
+
+methods Point: Area {
+    fn area(&self) -> i64 {
+        self.x * 2
+    }
+}
+
+methods Point: From<i64> {
+    fn from(x: i64) -> Point {
+        Point { x: x }
+    }
+}
+
+pub fn total<T: Area>(items: Vec<T>) -> i64 {
+    let mut sum = 0;
+    for item in &items {
+        sum += item.area();
+    }
+    sum
+}
+
+pub fn own() -> i64 {
+    let mut points: Vec<Point> = Vec::new();
+    points.push(Point { x: 21 });
+    total(points)
+}
+
+pub fn make<T: From<i64>>(x: i64) -> T {
+    T::from(x)
+}

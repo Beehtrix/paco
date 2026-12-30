@@ -14,12 +14,13 @@ pub mod pkg_cache;
 pub mod safetensors;
 #[cfg(test)]
 mod scratch;
+mod type_names;
 
 use clap::{Parser, Subcommand};
 use paco_diag::{Diagnostic, Reporter, Severity};
 use paco_span::{SourceMap, Span};
 use paco_syntax::{
-    ast::{AttributeArg, Expr, FnDecl, Item, Literal, Module, Ty, UsePathKind},
+    ast::{AttributeArg, Expr, FnDecl, GenericParam, GenericParamKind, Item, Literal, Module, Ty, UsePathKind},
     lex::{Token, TokenKind, lex, lex_with_comments},
     parse::{expr_span, parse_module},
 };
@@ -491,7 +492,11 @@ fn shapes_file(file: PathBuf, format: Format) -> Result<DriverOutput, String> {
             .collect();
         match format {
             Format::Human => {
-                stdout.push_str(&format!("{file}:{line} {}: {}\n", row.name, row.ty.name()));
+                stdout.push_str(&format!(
+                    "{file}:{line} {}: {}\n",
+                    row.name,
+                    paco_syntax::ast::written_name(&row.ty.name())
+                ));
                 for (name, origin_file, origin_line) in &origins {
                     stdout.push_str(&format!("  {name} bound at {origin_file}:{origin_line}\n"));
                 }
@@ -511,7 +516,7 @@ fn shapes_file(file: PathBuf, format: Format) -> Result<DriverOutput, String> {
                     "{{\"file\":{},\"line\":{line},\"name\":{},\"type\":{},\"names\":[{}]}}\n",
                     json_text(&file),
                     json_text(&row.name),
-                    json_text(&row.ty.name()),
+                    json_text(&paco_syntax::ast::written_name(&row.ty.name())),
                     names.join(",")
                 ));
             }
@@ -697,6 +702,19 @@ fn function_is_generic(typed: &paco_types::TypedModule<'_>, function: &FnDecl) -
         || function.params.iter().any(|param| typed.type_of_param(param).is_some_and(type_contains_generic))
 }
 
+/// Whether `function` is a method of a qualified block with parameters of its
+/// own, which its signature need not mention (`methods<T> Any: Accepts<T>`).
+fn in_generic_block(module: &Module, function: &FnDecl) -> bool {
+    paco_mir::impls::is_qualified(function)
+        && module.items.iter().any(|item| match item {
+            Item::Methods(block) => {
+                !paco_syntax::ast::generic_names(&block.generics).is_empty()
+                    && block.methods.iter().any(|method| std::ptr::eq(method, function))
+            }
+            _ => false,
+        })
+}
+
 fn type_contains_generic(ty: &paco_types::Type) -> bool {
     use paco_types::Type;
     match ty {
@@ -746,7 +764,7 @@ fn module_owns_method<'a>(module: &'a Module, type_name: &str, method_name: &str
         })
         .unwrap_or_default();
     module.items.iter().find_map(|item| match item {
-        Item::Methods(block) if simple_ty_name(&block.target) == type_name => {
+        Item::Methods(block) if paco_mir::impls::block_owner(&block.target).as_deref() == Some(type_name) => {
             block.methods.iter().find(|method| method.name == method_name).map(|method| {
                 let generics = if matches!(block.target, Ty::Slice(..)) {
                     paco_syntax::ast::generic_names(&block.generics)
@@ -784,10 +802,9 @@ fn qualified_module_functions<'a>(module: &'a Module, qualifier: &str) -> Vec<(S
                 }
             }
             Item::Methods(block) => {
-                let type_name = simple_ty_name(&block.target);
                 for method in &block.methods {
-                    let name = format!("{type_name}::{}", method.name);
-                    let name = if paco_mir::is_primitive_type_name(&type_name) { name } else { prefix(&name) };
+                    let name = paco_mir::impls::method_symbol(qualifier, block, method)
+                        .unwrap_or_else(|| panic!("`methods` on a type without a name: {:?}", block.target));
                     functions.push((name, method));
                 }
             }
@@ -830,6 +847,8 @@ fn extern_signatures(module: &Module, qualifier: &str, layouts: &paco_mir::TypeL
 
 struct DiscoveredFile {
     qualifier: String,
+    /// Whether the module is part of the standard library.
+    is_std: bool,
     module: Module,
     qualified_heads: Vec<(String, Span)>,
 }
@@ -1261,7 +1280,12 @@ fn discover_one(
             format!("cannot find module `stdlib::core`: expected a directory at `{}`", core_dir.display())
         })?;
         resolved.insert(core_dir);
-        discovered.push(DiscoveredFile { qualifier: "core".to_string(), module, qualified_heads: Vec::new() });
+        discovered.push(DiscoveredFile {
+            qualifier: "core".to_string(),
+            is_std: true,
+            module,
+            qualified_heads: Vec::new(),
+        });
         return Ok(());
     }
 
@@ -1306,7 +1330,8 @@ fn discover_one(
 
     resolved.insert(file_path);
     let qualifier = use_path.last().expect("use path is never empty").clone();
-    discovered.push(DiscoveredFile { qualifier, module, qualified_heads });
+    let is_std = decl.kind == UsePathKind::Plain && use_path[0] == "stdlib";
+    discovered.push(DiscoveredFile { qualifier, is_std, module, qualified_heads });
     Ok(())
 }
 
@@ -1614,14 +1639,6 @@ fn load_prelude_from(std_root: &std::path::Path, sources: &mut SourceMap) -> Res
     Ok(Some(Module { name: None, items: merged_items, span: paco_span::Span::new_root(0, 0) }))
 }
 
-fn simple_ty_name(ty: &Ty) -> String {
-    match ty {
-        Ty::Path(path, _) | Ty::Generic { path, .. } if path.len() == 1 => path[0].clone(),
-        Ty::Slice(..) => paco_types::SLICE_TYPE_NAME.to_string(),
-        _ => panic!("methods block target must be a simple named type: {ty:?}"),
-    }
-}
-
 fn build_file(file: PathBuf, options: BuildOptions) -> Result<DriverOutput, String> {
     let output = file.with_extension(std::env::consts::EXE_EXTENSION);
     let compilation = compile(&file, options, &output)?;
@@ -1698,8 +1715,8 @@ pub fn build_cached(file: &std::path::Path, cache: &cache::Cache, compiler: &str
     entry
 }
 
-/// What a successful build printed at compile time and every source file
-/// it read.
+/// What a successful build printed at compile time and every source and
+/// project file it read.
 pub(crate) struct Compilation {
     pub(crate) stdout: String,
     pub(crate) stderr: String,
@@ -1745,6 +1762,24 @@ fn compile(file: &std::path::Path, options: BuildOptions, output: &std::path::Pa
     compile_parsed_module(module, heads, &file, sources, reporter, None, options, output)
 }
 
+/// Adds every file the build read to the inputs of its cache entry.
+fn add_source_inputs(inputs: &mut Vec<cache::Input>, sources: &SourceMap) {
+    for index in 0.. {
+        let id = paco_span::FileId::new(index);
+        let (Some(name), Some(text)) = (sources.file_name(id), sources.source(id)) else { break };
+        let path = fs::canonicalize(name).unwrap_or_else(|_| PathBuf::from(name));
+        // A file added next to it can join its module (spec §13), so its directory's listing is an input too.
+        if let Some(dir) = path.parent().filter(|dir| dir.is_dir())
+            && !inputs.iter().any(|input| input.path == dir)
+        {
+            inputs.push(cache::Input::directory(dir.to_path_buf()));
+        }
+        if !inputs.iter().any(|input| input.path == path) {
+            inputs.push(cache::Input::file(path, text.as_bytes()));
+        }
+    }
+}
+
 /// Runs the resolve → prelude → lower → codegen → link pipeline `compile`
 /// runs, against an already-built `module` instead of one read fresh from
 /// a single file on disk — `compile`'s own analogue of how
@@ -1759,7 +1794,7 @@ fn compile(file: &std::path::Path, options: BuildOptions, output: &std::path::Pa
 /// for `check_program_at`.
 #[allow(clippy::too_many_arguments)]
 fn compile_parsed_module(
-    module: Module,
+    mut module: Module,
     qualified_heads: Vec<(String, Span)>,
     file: &std::path::Path,
     mut sources: SourceMap,
@@ -1774,9 +1809,11 @@ fn compile_parsed_module(
 
     let entry_dir =
         use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
+    // Hashed before they are read, so an edit during the build makes the entry stale.
+    let mut inputs = cache::project_inputs(&entry_dir);
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
-    let discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -1792,6 +1829,7 @@ fn compile_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
+    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
         imports.push((String::new(), prelude_module));
@@ -1834,6 +1872,7 @@ fn compile_parsed_module(
         externs.extend(paco_mir::autodiff::runtime_externs());
     }
     paco_mir::lower_c_abi(&mut bodies, &mut externs, &layouts);
+    paco_mir::share_exits(&mut bodies, &layouts);
 
     let target = paco_mir::Target { triple: Some(triple.clone()), profile };
     let object_paths = write_object_files(backend, externs, &layouts, &sources, &bodies, &target, output)?;
@@ -1857,21 +1896,8 @@ fn compile_parsed_module(
     link_result?;
     LINKS.with(|links| links.set(links.get() + 1));
 
-    let mut inputs: Vec<cache::Input> = vec![cache::Input::directory(stdlib_root().join("core"))];
-    for index in 0.. {
-        let id = paco_span::FileId::new(index);
-        let (Some(name), Some(text)) = (sources.file_name(id), sources.source(id)) else { break };
-        let path = fs::canonicalize(name).unwrap_or_else(|_| PathBuf::from(name));
-        // A file added next to it can join its module (spec §13), so its directory's listing is an input too.
-        if let Some(dir) = path.parent().filter(|dir| dir.is_dir())
-            && !inputs.iter().any(|input| input.path == dir)
-        {
-            inputs.push(cache::Input::directory(dir.to_path_buf()));
-        }
-        if !inputs.iter().any(|input| input.path == path) {
-            inputs.push(cache::Input::file(path, text.as_bytes()));
-        }
-    }
+    inputs.push(cache::Input::directory(stdlib_root().join("core")));
+    add_source_inputs(&mut inputs, &sources);
     // A successful build still runs `emit()` when there are warnings (e.g.
     // the moved-`stdlib`-module deprecation, task 4.1) — otherwise nothing
     // would ever surface a warning that did not also fail the build.
@@ -2009,6 +2035,7 @@ fn module_contexts<'a>(
         });
         context_imports.push(Vec::new());
     }
+    share_impls(&mut contexts);
     let tasks: Vec<_> = contexts
         .iter()
         .zip(context_imports)
@@ -2020,6 +2047,15 @@ fn module_contexts<'a>(
         .collect();
     paco_borrow::check_task_needs(&tasks, reporter);
     if reporter.has_errors() { Err(()) } else { Ok(contexts) }
+}
+
+/// Lets every module's lowering reach the qualified blocks of all of them.
+fn share_impls(contexts: &mut [ModuleContext<'_>]) {
+    let modules: Vec<_> = contexts.iter().map(|context| (&context.typed, context.symbol_prefix.as_str())).collect();
+    let impls = std::rc::Rc::new(paco_mir::ImplTable::new(&modules));
+    for context in contexts {
+        context.registry.set_impls(impls.clone());
+    }
 }
 
 fn emit_object(
@@ -2065,7 +2101,9 @@ fn check_file(file: PathBuf) -> Result<DriverOutput, String> {
     modules.extend(discovered.iter().map(|file| &file.module));
     modules.extend(prelude.as_ref());
     if !reporter.has_errors()
-        && (lowering::has_comptime(&modules) || modules.iter().any(|module| find_grad_call(module).is_some()))
+        && (lowering::has_comptime(&modules)
+            || lowering::may_replace_view(&modules)
+            || modules.iter().any(|module| find_grad_call(module).is_some()))
     {
         let mut imports = visible_imports(&module, &discovered);
         imports.extend(prelude.as_ref().map(|prelude| (String::new(), prelude)));
@@ -2253,7 +2291,7 @@ fn check_parsed_module(
         use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
-    let discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -2269,7 +2307,9 @@ fn check_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
-    let (module, prelude) = if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
+    let (mut module, prelude) =
+        if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
+    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
     let mut prelude_tasks = paco_borrow::TaskSummary::default();
     if !discovered.iter().any(|discovered_file| discovered_file.qualifier == "core")
         && let Some(prelude_module) = &prelude
@@ -2409,10 +2449,32 @@ pub fn expand_derives(
         .map(|(expanded, _)| expanded)
 }
 
-struct DeriveRequest {
+struct DeriveRequest<'m> {
     function: String,
+    /// The derived trait, as the module being expanded names it.
+    trait_path: Vec<String>,
     ty: paco_types::Type,
+    generics: &'m [GenericParam],
     span: Span,
+}
+
+impl DeriveRequest<'_> {
+    /// Declares the type's own parameters on the `methods` block a derive
+    /// generated for it, each type parameter bounded by the derived trait too:
+    /// `methods<T: Clone> Pair<T> { .. }`.
+    fn declare_generics(&self, item: &mut Item) {
+        let Item::Methods(block) = item else { return };
+        if !block.generics.is_empty() {
+            return;
+        }
+        block.generics = self.generics.to_vec();
+        for param in block.generics.iter_mut().filter(|param| param.kind == GenericParamKind::Type) {
+            let declared = |bound: &Ty| matches!(bound, Ty::Path(path, _) if *path == self.trait_path);
+            if !param.bounds.iter().any(declared) {
+                param.bounds.push(Ty::Path(self.trait_path.clone(), self.span));
+            }
+        }
+    }
 }
 
 fn expand_derives_with_output(
@@ -2424,25 +2486,30 @@ fn expand_derives_with_output(
     // `#[derivable(..)]` most often lives on a prelude trait declaration
     // (e.g. `Display`), not the user's own module, so every import's own
     // traits are scanned too, not just `module`'s.
-    let mut derivable = paco_hir::derivable_traits(module);
+    let mut derivable: HashMap<String, (String, Vec<String>)> = paco_hir::derivable_traits(module)
+        .into_iter()
+        .map(|(trait_name, fn_name)| (trait_name.clone(), (fn_name, vec![trait_name])))
+        .collect();
     for (qualifier, imported) in imports {
         derivable.extend(paco_hir::derivable_traits(imported).into_iter().map(|(trait_name, fn_name)| {
-            let fn_name = if qualifier.is_empty() {
+            let (fn_name, trait_path) = if qualifier.is_empty() {
                 let prefix = imported.name.as_ref().map_or("core", |decl| decl.name.as_str());
-                format!("{prefix}::{fn_name}")
+                (format!("{prefix}::{fn_name}"), vec![trait_name.clone()])
             } else {
-                format!("{qualifier}::{fn_name}")
+                let path = qualifier.split("::").chain([trait_name.as_str()]).map(str::to_string).collect();
+                (format!("{qualifier}::{fn_name}"), path)
             };
-            (trait_name, fn_name)
+            (trait_name, (fn_name, trait_path))
         }));
     }
     let mut requests = Vec::new();
     for item in &module.items {
-        let (attrs, ty) = match item {
-            Item::Struct(decl) => (&decl.attrs, paco_types::Type::Struct(decl.name.clone(), Vec::new())),
-            Item::Enum(decl) => (&decl.attrs, paco_types::Type::Enum(decl.name.clone(), Vec::new())),
+        let (attrs, name, generics, is_enum) = match item {
+            Item::Struct(decl) => (&decl.attrs, &decl.name, &decl.generics, false),
+            Item::Enum(decl) => (&decl.attrs, &decl.name, &decl.generics, true),
             _ => continue,
         };
+        let ty = paco_types::nominal_self_type(name, generics, is_enum);
         for attr in attrs.iter().filter(|attr| attr.name == "derive") {
             for arg in &attr.args {
                 let paco_syntax::ast::AttributeArg::Path(path, span) = arg else { continue };
@@ -2451,9 +2518,13 @@ fn expand_derives_with_output(
                     continue;
                 }
                 match derivable.get(trait_name) {
-                    Some(function) => {
-                        requests.push(DeriveRequest { function: function.clone(), ty: ty.clone(), span: *span })
-                    }
+                    Some((function, trait_path)) => requests.push(DeriveRequest {
+                        function: function.clone(),
+                        trait_path: trait_path.clone(),
+                        ty: ty.clone(),
+                        generics,
+                        span: *span,
+                    }),
                     None => reporter.push(Diagnostic::error(
                         "PACO-E0353",
                         *span,
@@ -2520,6 +2591,7 @@ fn derive_items(
             drops,
         });
     }
+    share_impls(&mut contexts);
     let layouts = paco_mir::TypeLayouts::from_module_with_imports(&slice, imports);
     let mut modules: Vec<&Module> = vec![&slice];
     modules.extend(imports.iter().map(|(_, imported)| *imported));
@@ -2563,7 +2635,10 @@ fn derive_items(
         output.stderr.push_str(&evaluation.stderr);
         match evaluation.value {
             paco_mir::ComptimeValue::Code(body) => match *body {
-                paco_syntax::ast::QuoteBody::Item(item) => items.push(item),
+                paco_syntax::ast::QuoteBody::Item(mut item) => {
+                    request.declare_generics(&mut item);
+                    items.push(item);
+                }
                 _ => {
                     return Err(fail(reporter, format!("`{}` produced an expression, not an item", request.function)));
                 }
