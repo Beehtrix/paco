@@ -1,0 +1,36 @@
+module main;
+
+use stdlib::autodiff;
+
+struct Cells {
+    data: []f64,
+    type Tangent = Cells;
+
+    fn zero_tangent(&self) -> Cells {
+        Cells { data: slice_of_zeros<f64>(self.data.len()) }
+    }
+
+    fn move_by(&mut self, offset: &Cells) {
+        for i in 0..self.data.len() {
+            self.data[i] = self.data[i] + offset.data[i];
+        }
+    }
+}
+
+fn total(xs: &[]f64) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..xs.len() {
+        sum = sum + xs[i];
+    }
+    sum
+}
+
+#[differentiable]
+fn loss(cells: Cells) -> f64 {
+    total(&cells.data[1..3])
+}
+
+fn main() {
+    let (value, gradient) = autodiff::grad(loss, Cells { data: slice_of_zeros<f64>(4) });
+    print(value);
+}

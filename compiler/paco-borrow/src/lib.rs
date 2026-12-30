@@ -1154,8 +1154,15 @@ fn receiver_type_name_from_expr(receiver: &Expr, scope: &EscapeScope, program: &
 
 fn local_borrow_owner_from_expr(expr: &Expr, scope: &EscapeScope, program: &Program) -> Option<Owner> {
     match expr {
-        Expr::Borrow { expr, .. } => local_borrow_owner_from_place(expr, scope, program)
-            .or_else(|| escape_expr_ty(expr, scope, program).map(|_| Owner::temporary())),
+        Expr::Borrow { expr, .. } => local_borrow_owner_from_place(expr, scope, program).or_else(|| {
+            let value = indexed_value(expr);
+            match escape_expr_ty(value, scope, program)? {
+                Ty::Borrow { .. } if !std::ptr::eq(value, expr.as_ref()) => {
+                    local_borrow_owner_from_expr(value, scope, program)
+                }
+                _ => Some(Owner::temporary()),
+            }
+        }),
         Expr::Ident(..) => scope.origins.get(&program.locals.expr(expr)?).cloned(),
         Expr::Call { callee, args, .. } => {
             let Expr::Ident(function_name, _) = callee.as_ref() else {
@@ -1428,6 +1435,15 @@ fn extend_place_path(expr: &Expr, path: &mut Vec<String>) -> bool {
         }
         Expr::Unary { op: UnaryOp::Deref, expr, .. } => extend_place_path(expr, path),
         _ => true,
+    }
+}
+
+/// The value `expr` indexes when it isn't a place, `make()` in `make()[0..2]`,
+/// or `expr` itself. A borrow of an element or a range borrows this value.
+fn indexed_value(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Index { base, .. } if place_root(base).is_none() => base,
+        _ => expr,
     }
 }
 
@@ -3334,16 +3350,7 @@ struct BorrowOrigin {
 
 fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
     match expr {
-        Expr::Borrow { mutable, expr, span } => borrow_owners_or_temporary(expr, *mutable, program, state)
-            .into_iter()
-            .map(|(owner, mutable)| BorrowOrigin {
-                owner,
-                mutable,
-                created_at: *span,
-                local_escape: false,
-                field_path: None,
-            })
-            .collect(),
+        Expr::Borrow { mutable, expr, span } => borrow_expr_origins(expr, *mutable, *span, program, state),
         Expr::Ident(..) => state
             .get(expr)
             .filter(|binding| {
@@ -3430,6 +3437,32 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
         }
         _ => Vec::new(),
     }
+}
+
+/// The origins of `&expr` or `&mut expr`.
+fn borrow_expr_origins(
+    expr: &Expr,
+    mutable: bool,
+    span: Span,
+    program: &Program,
+    state: &OwnershipState,
+) -> Vec<BorrowOrigin> {
+    // An element or a range of what a call returned as a borrow is borrowed
+    // from the call's own origins: `&view(&buf)[0..2]` borrows `buf`.
+    let value = indexed_value(expr);
+    if !std::ptr::eq(value, expr) && matches!(expr_ty(value, program, state), Some(Ty::Borrow { .. })) {
+        return borrow_origins_from_expr(value, program, state);
+    }
+    borrow_owners_or_temporary(expr, mutable, program, state)
+        .into_iter()
+        .map(|(owner, mutable)| BorrowOrigin {
+            owner,
+            mutable,
+            created_at: span,
+            local_escape: false,
+            field_path: None,
+        })
+        .collect()
 }
 
 fn call_borrow_origins(
@@ -3727,7 +3760,7 @@ fn borrow_owners_or_temporary(
     let owners = borrow_owners(expr, mutable, state);
     if !owners.is_empty() {
         owners
-    } else if !matches!(expr, Expr::Literal(..)) && expr_ty(expr, program, state).is_some() {
+    } else if !matches!(expr, Expr::Literal(..)) && expr_ty(indexed_value(expr), program, state).is_some() {
         vec![(Owner::temporary(), mutable)]
     } else {
         Vec::new()

@@ -1,0 +1,4 @@
+error[PACO-E0331] input.paco:5:17: a range of a slice must be borrowed: write `&` before it
+error[PACO-E0331] input.paco:6:21: a range of a slice can only be borrowed with `&`, not `&mut`
+error[PACO-E0331] input.paco:8:17: a slice range must be `Range<i64>`, found Range<i32>
+

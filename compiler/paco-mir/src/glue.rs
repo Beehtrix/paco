@@ -150,7 +150,8 @@ fn body_types(body: &Body, out: &mut Vec<Type>) {
                         Rvalue::Clone(place)
                         | Rvalue::Ref { place, .. }
                         | Rvalue::Discriminant(place)
-                        | Rvalue::SliceLen(place) => place_types(place, out),
+                        | Rvalue::SliceLen(place)
+                        | Rvalue::Subslice { place, .. } => place_types(place, out),
                         Rvalue::Use(Operand::Copy(place) | Operand::Move(place)) => place_types(place, out),
                         _ => {}
                     }
