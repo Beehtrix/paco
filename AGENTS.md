@@ -63,7 +63,7 @@ doesn't compile or that contradicts the design.
   without payloads, whose variants may then have values: `Red = 4`); structs
   cross by pointer, never by value. Export with `pub extern "C" fn`.
 - **Prelude**: `Option`/`Result` and their variants, `Range`/`RangeInclusive`,
-  the operator traits (`Add`, `Display`, `Iter`, `Index`, `From`...),
+  the operator traits (`Add`, `Display`, `Iter`, `FromIter`, `Index`, `From`...),
   `Vec`/`Map`/`Set`/`StringBuf`,
   `Box`/`Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`RwLock`, `channel`/`Sender`/`Receiver`/
   `spawn_blocking`/`TaskPanic`, and `print`/`panic` are in scope without import.
@@ -108,6 +108,11 @@ doesn't compile or that contradicts the design.
   stays held (spec §3).
 - **Synchronous generators**: `iter fn name() -> T { ... yield x ... }`. Pulled by
   the consumer (`for x in name()`), with no task cost. `yield` only appears here.
+- **Iterators**: every type with `next` has `map`, `filter`, `take`, `skip`,
+  `enumerate`, `zip`, `chain` (lazy, no allocation) and `collect<Vec<T>>()`, `fold`,
+  `count`, `last`, `nth`, `find`, `position`, `any`, `all`, `min`, `max`.
+  `v.iter()` yields `&T`, so `filter` and `find` see `&&T`: fields and methods work
+  (`|u| u.admin`), a comparison needs `**x`. Return an adaptor with a `move` closure.
 - **Methods**: defined **inside** the `struct`/`enum` block. Receivers:
   `&self` (reads — the common case), `&mut self` (mutates), `self` (consumes —
   rare). To extend a type defined in another module, use a separate

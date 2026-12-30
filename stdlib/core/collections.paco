@@ -163,6 +163,18 @@ pub struct Vec<T> {
         self.data[j] = moved
     }
 
+    /// Moves the elements to a buffer with no room to spare.
+    fn shrink(&mut self) {
+        if self.cap > self.len {
+            let mut new_data: []T = slice_of_zeros<T>(self.len);
+            for i in 0..self.len {
+                new_data[i] = slice_take(&mut self.data, i);
+            }
+            self.data = new_data;
+            self.cap = self.len
+        }
+    }
+
     /// Room for `extra` more elements: a full buffer doubles until they fit,
     /// and its elements move to the new one rather than being copied and
     /// dropped.
@@ -224,6 +236,26 @@ pub struct SliceIter<T> {
         self.pos = self.pos + 1;
         Option::Some(&self.data[self.pos - 1])
     }
+
+    /// The elements it has left, last one first.
+    pub fn rev(self) -> RevSliceIter<T> {
+        RevSliceIter { data: self.data, start: self.pos, len: self.len }
+    }
+}
+
+/// Walks a slice from its element `len - 1` down to `start`, borrowing each one.
+pub struct RevSliceIter<T> {
+    data: &[]T,
+    start: i64,
+    len: i64,
+
+    pub fn next(&mut self) -> Option<&T> {
+        if self.start >= self.len {
+            return Option::None;
+        }
+        self.len = self.len - 1;
+        Option::Some(&self.data[self.len])
+    }
 }
 
 /// `SliceIter` with a `&mut` borrow of each element.
@@ -239,6 +271,27 @@ pub struct SliceIterMut<T> {
         }
         self.pos = self.pos + 1;
         Option::Some(&mut self.data[self.pos - 1])
+    }
+
+    /// The elements it has left, last one first.
+    pub fn rev(self) -> RevSliceIterMut<T> {
+        RevSliceIterMut { start: self.pos, len: self.len, data: self.data }
+    }
+}
+
+/// `RevSliceIter` with a `&mut` borrow of each element.
+pub struct RevSliceIterMut<T> {
+    data: &mut []T,
+    start: i64,
+    len: i64,
+
+    #[builtin(detached)]
+    pub fn next(&mut self) -> Option<&mut T> {
+        if self.start >= self.len {
+            return Option::None;
+        }
+        self.len = self.len - 1;
+        Option::Some(&mut self.data[self.len])
     }
 }
 
@@ -664,6 +717,14 @@ pub struct StringBuf {
         let n = string_len_bytes(&s);
         self.reserve(n);
         let _ = bytes_write_string(&mut self.bytes, self.len, &s);
+        self.len = self.len + n;
+    }
+
+    /// `push_str` of a string the caller keeps.
+    fn push_borrowed(&mut self, s: &string) {
+        let n = string_len_bytes(s);
+        self.reserve(n);
+        let _ = bytes_write_string(&mut self.bytes, self.len, s);
         self.len = self.len + n;
     }
 
