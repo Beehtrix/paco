@@ -1,0 +1,34 @@
+module main;
+
+struct Hold<T> { value: T }
+
+fn hold<T>(value: T) -> Hold<T> {
+    Hold { value: value }
+}
+
+fn grow<T>(v: &mut Vec<T>, value: T) {
+    v.push(value)
+}
+
+fn main() {
+    let mut v = Vec::new();
+    let r = &mut v;
+
+    // Each call keeps `r` no longer than its result is used.
+    for i in 0..3 { grow(r, i) }
+    let held = hold(r);
+    held.value.push(3);
+    r.push(4);
+
+    let mut all = Vec::new();
+    all.push(r);
+    all[0].push(5);
+    print(all.len());
+    r.push(6);
+    print(v);
+
+    let mut range = 0..9;
+    let it = &mut range;
+    print(it.take(2).count());
+    print(it.next());
+}

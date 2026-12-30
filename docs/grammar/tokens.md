@@ -151,7 +151,7 @@ nested generic argument list such as `Vec<Vec<i64>>` closes one `>` at a time.
 #[should_panic]
 #[derive(Display, Clone, Eq)]
 #[allow(unhandled_result)]
-#[repr(C)]
+#[repr(C, align(64))]
 ```
 
 `@` is **not** an attribute sigil. It means pattern binding and nothing else

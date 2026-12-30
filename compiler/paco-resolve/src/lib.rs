@@ -6,7 +6,8 @@ use paco_span::Span;
 
 use paco_diag::{Diagnostic, Reporter};
 use paco_syntax::ast::{
-    Block, Expr, FnDecl, GenericParam, Item, LetStmt, Module, Pat, QuoteBody, Stmt, Visit, walk_expr,
+    Block, ConstDecl, Expr, FnDecl, GenericParam, Item, LetStmt, Module, OFFSET_OF, Pat, QuoteBody, SelectOperation,
+    Stmt, Visit, walk_expr,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +24,9 @@ const PRELUDE_VALUES: &[&str] = &[
     "spawn_blocking",
     "slice_of_zeros",
     "hash_of",
+    "size_of",
+    "align_of",
+    "offset_of",
     "slice_sort_native",
     "slice_take",
     "value_replace",
@@ -163,6 +167,13 @@ fn check_reserved_declarations(module: &Module, reporter: &mut Reporter) {
         match item {
             Item::Fn(function) => {
                 check_reserved_name(&function.name, function.span, reporter);
+                if function.name == OFFSET_OF {
+                    reporter.push(Diagnostic::error(
+                        "PACO-E0379",
+                        function.span,
+                        "`offset_of` is a prelude function whose argument is the name of a field; choose another name",
+                    ));
+                }
             }
             Item::Const(decl) => check_reserved_name(&decl.name, decl.span, reporter),
             Item::Struct(decl) => {
@@ -333,22 +344,36 @@ impl Resolver<'_, '_> {
             match item {
                 Item::Fn(function) => self.function(function, &[]),
                 Item::Struct(decl) => {
+                    self.constants(&decl.consts);
                     for method in &decl.methods {
                         self.function(method, &decl.generics);
                     }
                 }
                 Item::Enum(decl) => {
+                    self.constants(&decl.consts);
                     for method in &decl.methods {
                         self.function(method, &decl.generics);
                     }
                 }
                 Item::Methods(block) => {
+                    self.constants(&block.consts);
                     for method in &block.methods {
                         self.function(method, &block.generics);
                     }
                 }
-                Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
+                Item::Const(decl) => self.constants(std::slice::from_ref(decl)),
+                Item::Trait(_) | Item::Use(_) | Item::Extern(_) => {}
             }
+        }
+    }
+
+    /// An initializer has no parameters; a `comptime` block in it can still
+    /// bind locals.
+    fn constants(&mut self, constants: &[ConstDecl]) {
+        for constant in constants {
+            self.scopes = vec![Scope::new()];
+            self.expr(&constant.value);
+            self.scopes.clear();
         }
     }
 
@@ -497,17 +522,13 @@ impl Resolver<'_, '_> {
             Expr::Select { arms, default, .. } => {
                 for arm in arms {
                     self.scopes.push(Scope::new());
-                    match &arm.operation {
-                        Expr::Assign { target, value, .. } => {
-                            self.expr(value);
-                            if let Expr::Ident(name, span) = target.as_ref() {
-                                if let Some(reporter) = self.reporter.as_deref_mut() {
-                                    check_reserved_name(name, *span, reporter);
-                                }
-                                self.bind(name, *span, None, &mut HashMap::new());
-                            }
-                        }
-                        other => self.expr(other),
+                    match arm.waits_for() {
+                        Some(SelectOperation::Timeout { limit }) => self.expr(limit),
+                        _ => self.expr(&arm.operation),
+                    }
+                    if let Some(binding) = &arm.binding {
+                        self.reserve_pattern(binding);
+                        self.bind_pattern(binding, None, &mut HashMap::new());
                     }
                     self.block(&arm.body);
                     self.scopes.pop();

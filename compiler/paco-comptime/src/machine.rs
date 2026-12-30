@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard,
+    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, CellRelease,
     OBJECT_VTABLE_OFFSET, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, children,
     dyn_owner, element_size, glue_fields, handle_fns, is_cell, unresolved,
 };
@@ -686,10 +686,10 @@ impl<'p, 'b> Machine<'p, 'b> {
     /// Gives back the access that the guard at `address` holds.
     fn release_cell(&mut self, guard: CellGuard, address: u64) -> Result<(), Error> {
         let state = self.memory.read_u64(address)? + CELL_LOCK_OFFSET as u64;
-        let left = match guard {
-            CellGuard::Reader => self.memory.read_u64(state)? - 1,
-            CellGuard::Writer => 0,
-            CellGuard::Lock => return Ok(()),
+        let left = match guard.release() {
+            CellRelease::Reader => self.memory.read_u64(state)? - 1,
+            CellRelease::Writer => 0,
+            CellRelease::Unlock(_) => return Ok(()),
         };
         self.memory.write_u64(state, left)
     }
@@ -1052,7 +1052,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                 let address = self.pointer(address)?;
                 self.memory.read(address, self.size_of(ty))
             }
-            Rvalue::RawAlloc { size } => Ok(self.scratch(*size as usize).to_le_bytes().to_vec()),
+            Rvalue::RawAlloc { size, .. } => Ok(self.scratch(*size as usize).to_le_bytes().to_vec()),
             Rvalue::Ref { place, .. } => Ok(self.place_address(place)?.0.to_le_bytes().to_vec()),
             Rvalue::FuncAddr(name) => Ok(self.function_pointer(name).to_le_bytes().to_vec()),
             Rvalue::DropGlue(_) => Ok(0u64.to_le_bytes().to_vec()),
@@ -1451,11 +1451,11 @@ impl<'p, 'b> Machine<'p, 'b> {
             | "paco_rt_recv"
             | "paco_rt_sender_close"
             | "paco_rt_receiver_close"
-            | "paco_rt_receiver_is_ready" => return Err(not_allowed("using a channel")),
+            | "paco_rt_select" => return Err(not_allowed("using a channel")),
             "paco_rt_generator_new" | "paco_rt_generator_next" | "paco_rt_generator_yield" => {
                 return Err(not_allowed("running a generator (`iter fn`)"));
             }
-            "paco_calloc" | "paco_alloc" => self.paco_alloc(name, args)?,
+            "paco_calloc" | "paco_calloc_aligned" | "paco_alloc" => self.paco_alloc(name, args)?,
             "paco_free" => {
                 let pointer = self.pointer(&args[0])?;
                 self.memory.free(pointer)?;
@@ -1592,7 +1592,8 @@ impl<'p, 'b> Machine<'p, 'b> {
 
     fn paco_alloc(&mut self, name: &str, args: &[Operand]) -> Result<Option<Vec<u8>>, Error> {
         let size = match args {
-            [count, size] => {
+            // Every allocation starts at an address aligned for any type.
+            [count, size] | [count, size, _, _] => {
                 (self.int_operand(count, &Type::Int(IntWidth::I64))?
                     * self.int_operand(size, &Type::Int(IntWidth::I64))?) as usize
             }
@@ -1756,8 +1757,11 @@ impl<'p, 'b> Machine<'p, 'b> {
             cell = self.memory.read_u64(cell)?;
         }
         match op {
-            // Comptime runs on one thread: holding the lock is a no-op.
-            "lock" | "unlock" => Ok(None),
+            // Comptime runs on one thread and ends at a panic: a lock is always
+            // free and never poisoned.
+            "lock_shared" | "lock_exclusive" => Ok(Some(0i64.to_le_bytes().to_vec())),
+            "unlock_shared" | "unlock_exclusive" | "unlock_clear" => Ok(None),
+            "is_poisoned" => Ok(Some(vec![0])),
             "address" | "guard" => Ok(Some(cell.to_le_bytes().to_vec())),
             "value" => Ok(Some((cell + CELL_VALUE_OFFSET as u64).to_le_bytes().to_vec())),
             "get" => {

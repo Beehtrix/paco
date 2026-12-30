@@ -38,6 +38,42 @@ impl Body {
         self.spans.get(block).and_then(|spans| spans.terminator).unwrap_or(self.span)
     }
 
+    /// For each block, whether control can get to it from the entry.
+    pub fn reached(&self) -> Vec<bool> {
+        let mut reached = vec![false; self.blocks.len()];
+        let mut pending = vec![0];
+        while let Some(index) = pending.pop() {
+            if std::mem::replace(&mut reached[index], true) {
+                continue;
+            }
+            match &self.blocks[index].terminator {
+                Terminator::Goto(target) => pending.push(target.0 as usize),
+                Terminator::SwitchInt { targets, otherwise, .. } => {
+                    pending.extend(targets.iter().map(|(_, target)| target).chain([otherwise]).map(|id| id.0 as usize));
+                }
+                Terminator::Call { resume, .. } | Terminator::CallIndirect { resume, .. } => {
+                    pending.push(resume.0 as usize);
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        }
+        reached
+    }
+
+    /// Empties the blocks control never gets to. What follows `panic(..)` or
+    /// `return` in an expression is lowered as if there were a value, and
+    /// there is none to generate code from.
+    pub fn clear_unreached(&mut self) {
+        for (index, reached) in self.reached().into_iter().enumerate() {
+            if !reached {
+                self.blocks[index] = BasicBlock { statements: Vec::new(), terminator: Terminator::Unreachable };
+                if let Some(spans) = self.spans.get_mut(index) {
+                    spans.statements.clear();
+                }
+            }
+        }
+    }
+
     /// Whether `local` only views memory owned elsewhere: it is assigned an
     /// `Rvalue::Load` (a closure's or a task's capture), which codegen writes
     /// without taking ownership, so nothing may be moved out of it.
@@ -294,14 +330,16 @@ pub enum Rvalue {
         address: Operand,
         ty: Type,
     },
-    /// Allocates `size` bytes of scratch stack storage and produces its
-    /// address — a raw, type-less buffer for compiler-internal marshaling
+    /// Allocates `size` bytes of scratch stack storage, whose byte `offset` is
+    /// at a multiple of `align`, and produces its address — a raw, type-less buffer for compiler-internal marshaling
     /// (a spawn thunk's packed captures buffer, one 8-byte slot per
     /// captured scalar — see `Lowerer::lower_spawn_via`'s own scoping
     /// note), not a real Paco value or a place any Paco-level pattern
     /// ever names.
     RawAlloc {
         size: u64,
+        align: u64,
+        offset: u64,
     },
     /// The address of the named top-level function — resolved the same
     /// way `Terminator::Call`'s `CallTarget` already is (by-name, against

@@ -69,7 +69,7 @@ The codebase has three layers; the architecture only governs the first two.
 | Layer    | Language  | Repository path | Responsibility                              |
 |----------|-----------|-----------------|---------------------------------------------|
 | Compiler | Rust      | `compiler/`     | Translate `.paco` to a native binary.       |
-| Runtime  | Rust + asm| `runtime/`      | M:N scheduler, channels, growable stacks.   |
+| Runtime  | Rust + asm| `runtime/`      | M:N scheduler, channels, fixed-size stacks. |
 | Stdlib   | Paco      | `stdlib/`       | `core`, `collections`, `io`, `math`.        |
 
 The compiler links the runtime into every emitted binary (§17). The stdlib is
@@ -824,12 +824,22 @@ distribution file `PACO-E0805`. The native libraries Rust's standard
 library needs on each target are checked against these lines by
 `paco-link/tests/native_static_libs.rs`.
 
+**Symbols.** `LinkRequest::strip` says what the linker leaves out. A release
+build passes `Strip::All` (`--strip-all` for ELF, `-S -x` for Mach-O), and with
+`--symbols` `Strip::Debug` (`--strip-debug`, `-S`), which still drops the runtime's
+debug information. Debug builds pass `Strip::None`, because panic traces read the
+tables, and `PACO_SANITIZE` builds ignore it, because the reports read them. PE has no names in the
+executable. Mach-O keeps the exported names, which `-x` doesn't cover. On x86-64
+Linux a one-line release program went from 5,253,864 to 878,872 bytes.
+
 **Targets.** `--target <arch>-unknown-linux` (and the default, the host's
 architecture) is completed to `-musl` or `-gnu` by the link mode; an
 explicit `-musl`/`-gnu` suffix selects the mode. Both code generators
 receive the completed triple. `x86_64` and `aarch64` are supported from
 either host; cross-compiled programs are tested under `qemu-<arch>` when it
-is installed (`paco_test_harness::run_for_target`). Every compiled
+is installed (`paco_test_harness::run_for_target`). A program that starts
+another one of its architecture also needs qemu registered with the kernel
+(`qemu-user-binfmt` on Debian and Ubuntu). Every compiled
 conformance program printed the same output on `aarch64` (static, both
 backends, debug and release, under qemu 10.0) as on `x86_64` when checked
 on 2026-09-24, so no case has a per-target expectation.
@@ -1022,6 +1032,7 @@ program's.
 | `test --bench` | `test`: `name`, `status`, `ns_per_iter`, `iterations` | `passed`, `failed` |
 | `fmt` | `format`: `file`, `changed`, and `formatted` without `--write` | |
 | `explain` | `explain`: `code`, `message_template`, `severity`, `explanation`, `cause`, `fix`, `spec_ref`, `status` | |
+| `guide` | `guide`: `topic`, `text`, and for the overview `topics`, each with `name` and `summary` | |
 | `shapes` | `shape`: `file`, `line`, `name`, `ty`, `names` | |
 | `get`, `mod tidy` | `dependency`: `module`, `version`, `action` | |
 | `fix` | `fixed`: `file` | |

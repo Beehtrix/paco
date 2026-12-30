@@ -1,0 +1,50 @@
+module shapes;
+
+pub trait Area {
+    fn area(&self) -> i64;
+}
+
+pub struct Sq {
+    pub n: i64,
+
+    pub fn area(&self) -> i64 {
+        self.n * self.n
+    }
+
+    pub fn new(n: i64) -> Sq {
+        Sq { n }
+    }
+}
+
+pub enum Kind {
+    Big(i64),
+    Small,
+}
+
+pub struct Holder<T> {
+    pub value: T,
+
+    fn drop(&mut self) {
+        print("drop");
+    }
+}
+
+pub fn id<T>(x: T) -> T {
+    x
+}
+
+pub fn hold<T>(value: T) -> Holder<T> {
+    Holder { value }
+}
+
+pub fn area(a: &dyn Area) -> i64 {
+    a.area()
+}
+
+pub fn kind(n: i64) -> Kind {
+    if n > 1 {
+        Kind::Big(n)
+    } else {
+        Kind::Small
+    }
+}

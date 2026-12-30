@@ -9,9 +9,11 @@ use std::{
 pub mod cache;
 mod deep_stack;
 pub mod git;
+mod guide;
 mod json;
 mod lowering;
 pub mod manifest;
+mod module_names;
 pub mod pkg_cache;
 pub mod safetensors;
 #[cfg(test)]
@@ -27,7 +29,7 @@ use paco_span::{SourceMap, Span};
 use paco_syntax::{
     ast::{AttributeArg, Expr, FnDecl, GenericParam, GenericParamKind, Item, Literal, Module, Ty, UsePathKind},
     lex::{Token, TokenKind, lex, lex_with_comments},
-    parse::{expr_span, parse_module},
+    parse::{expr_span, parse_module, parse_written_module},
 };
 use serde_json::json;
 
@@ -54,6 +56,9 @@ pub enum Commands {
         path: Option<PathBuf>,
         #[arg(long)]
         release: bool,
+        /// Keeps the symbol table in a release binary, for profilers and debuggers.
+        #[arg(long, requires = "release")]
+        symbols: bool,
         #[arg(long)]
         target: Option<String>,
         /// Overrides the backend `--release` implies.
@@ -113,6 +118,11 @@ pub enum Commands {
     /// Prints what a diagnostic code means, its cause and its fix.
     Explain {
         code: String,
+    },
+    /// Prints the guide to writing Paco: an overview, or one of its topics.
+    Guide {
+        /// A topic the overview lists, such as `ownership`.
+        topic: Option<String>,
     },
     /// Prints the type of every `let` that has dimensions, and where each
     /// dimension name was bound.
@@ -185,6 +195,8 @@ pub enum LinkChoice {
 
 pub struct BuildOptions {
     pub release: bool,
+    /// Keeps the symbol table, which a release build drops.
+    pub symbols: bool,
     pub target: Option<String>,
     pub backend: BackendChoice,
     pub link: Option<LinkChoice>,
@@ -359,7 +371,7 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
                 )),
             }
         }
-        Commands::Build { path, release, target, backend, link, sysroot, search_dir, extra_objects } => {
+        Commands::Build { path, release, symbols, target, backend, link, sysroot, search_dir, extra_objects } => {
             // Without the LLVM backend a plain `--release` builds with Cranelift; an explicit `--backend llvm` fails.
             let cranelift_release = release && backend.is_none() && !cfg!(feature = "llvm");
             let backend = backend.unwrap_or(if release && !cranelift_release {
@@ -370,7 +382,16 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
             let sysroot = sysroot.or_else(|| std::env::var_os("PACO_SYSROOT").map(PathBuf::from));
             let mut output = build_file(
                 path.unwrap_or_else(|| PathBuf::from("main.paco")),
-                BuildOptions { release, target, backend, link, sysroot, search_dirs: search_dir, extra_objects },
+                BuildOptions {
+                    release,
+                    symbols,
+                    target,
+                    backend,
+                    link,
+                    sysroot,
+                    search_dirs: search_dir,
+                    extra_objects,
+                },
             )?;
             if cranelift_release {
                 output.stderr.insert_str(0, CRANELIFT_RELEASE_NOTE);
@@ -380,6 +401,9 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
         Commands::Check { file } => check_file(file),
         Commands::Explain { code } => {
             explain_in(REGISTRY, &code).map(|stdout| DriverOutput { stdout, stderr: String::new() })
+        }
+        Commands::Guide { topic } => {
+            guide::guide(topic.as_deref()).map(|stdout| DriverOutput { stdout, stderr: String::new() })
         }
         Commands::Shapes { file } => shapes_file(file),
         Commands::Test { path, filter, backend, bench } => {
@@ -806,6 +830,12 @@ fn extern_signatures(module: &Module, qualifier: &str, layouts: &paco_mir::TypeL
 }
 
 struct DiscoveredFile {
+    /// The file or directory the module was read from.
+    path: PathBuf,
+    /// The path of the module each `use` in it names, in order.
+    uses: Vec<PathBuf>,
+    /// The module as the first `use` of it names it: `stdlib::io`.
+    use_path: String,
     qualifier: String,
     /// Whether the module is part of the standard library.
     is_std: bool,
@@ -913,9 +943,9 @@ fn resolve_moved_std_module(
     ctx: &DiscoveryContext<'_>,
     sources: &SourceMap,
     reporter: &mut Reporter,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Option<String>), String> {
     if entry_is_within_stdlib(ctx.entry_dir) {
-        return Ok(use_path_to_file(&["stdlib".to_string(), old_module.to_string()], ctx.entry_dir));
+        return Ok((use_path_to_file(&["stdlib".to_string(), old_module.to_string()], ctx.entry_dir), None));
     }
     let library_path = library_module_path(new_module);
     let library_line = format!("use {library_path};");
@@ -934,9 +964,9 @@ fn resolve_moved_std_module(
         format!("`use stdlib::{old_module}` is deprecated; replace it with `{library_line}` (the `{new_module}::` qualifier)"),
     ));
     if ctx.project.is_none() {
-        return Ok(use_path_to_file(&["stdlib".to_string(), old_module.to_string()], ctx.entry_dir));
+        return Ok((use_path_to_file(&["stdlib".to_string(), old_module.to_string()], ctx.entry_dir), None));
     }
-    resolve_domain_use_path(ctx.project, &library_domain_segments(new_module))
+    resolve_domain_use_path(ctx.project, &library_domain_segments(new_module)).map(|(file, key)| (file, Some(key)))
 }
 
 /// `PACO-E0306` ("type is not supported yet: {path}") whose unresolved
@@ -1024,11 +1054,15 @@ fn stdlib_methods() -> HashMap<(String, String), String> {
     defined_in
 }
 
-fn parse_file(
-    path: &std::path::Path,
-    sources: &mut SourceMap,
-    reporter: &mut Reporter,
-) -> Result<(Module, Vec<(String, Span)>), String> {
+/// A parsed file, before it joins the rest of its module.
+struct ParsedFile {
+    module: Module,
+    qualified_heads: Vec<(String, Span)>,
+    /// The first `extern` or `unsafe` in it.
+    native_code: Option<Span>,
+}
+
+fn parse_file(path: &std::path::Path, sources: &mut SourceMap, reporter: &mut Reporter) -> Result<ParsedFile, String> {
     let source = fs::read_to_string(path).map_err(|error| format!("failed to read `{}`: {error}", path.display()))?;
     parse_source(path, source, sources, reporter)
 }
@@ -1053,7 +1087,7 @@ fn parse_module_dir(
     let mut merged = Module { name: None, items: Vec::new(), span: Span::new_root(0, 0) };
     let mut heads = Vec::new();
     for path in paths {
-        let (module, file_heads) = parse_file(&path, sources, reporter)?;
+        let ParsedFile { module, qualified_heads: file_heads, .. } = parse_file(&path, sources, reporter)?;
         if let (Some(decl), Some(expected)) = (&module.name, expected)
             && decl.name != expected
         {
@@ -1163,7 +1197,7 @@ fn parse_source(
     source: String,
     sources: &mut SourceMap,
     reporter: &mut Reporter,
-) -> Result<(Module, Vec<(String, Span)>), String> {
+) -> Result<ParsedFile, String> {
     let file_id = sources.add_file(path.display().to_string(), source);
     let source_ref = sources.source(file_id).unwrap_or("");
     let (tokens, comments) = lex_with_comments(source_ref, file_id, reporter);
@@ -1182,12 +1216,19 @@ fn parse_source(
         return Err(reporter.emit_to_string(sources));
     }
     let heads = qualified_heads(&tokens, &module);
+    add_bencher(&mut module, sources, reporter)?;
+    let native_code =
+        tokens.iter().find(|token| matches!(token.kind, TokenKind::Extern | TokenKind::Unsafe)).map(|token| token.span);
+    Ok(ParsedFile { module, qualified_heads: heads, native_code })
+}
+
+/// Adds `Bencher` to a module that has a `#[bench]` function.
+fn add_bencher(module: &mut Module, sources: &mut SourceMap, reporter: &mut Reporter) -> Result<(), String> {
     if module.items.iter().any(|item| matches!(item, Item::Fn(function) if has_attribute(function, "bench"))) {
-        let (bencher, _) =
-            parse_source(std::path::Path::new(BENCHER_FILE), BENCHER_SOURCE.to_string(), sources, reporter)?;
-        module.items.extend(bencher.items);
+        let bencher = parse_source(std::path::Path::new(BENCHER_FILE), BENCHER_SOURCE.to_string(), sources, reporter)?;
+        module.items.extend(bencher.module.items);
     }
-    Ok((module, heads))
+    Ok(())
 }
 
 /// What every recursive step of `use`-discovery needs but never mutates:
@@ -1198,6 +1239,25 @@ fn parse_source(
 struct DiscoveryContext<'a> {
     entry_dir: &'a std::path::Path,
     project: Option<&'a Result<ProjectManifest, String>>,
+    /// The first `extern` or `unsafe` found in each dependency that `ffi` in
+    /// `paco.mod` doesn't list. Reported once every module is read.
+    untrusted: std::cell::RefCell<Vec<(String, Span)>>,
+}
+
+impl DiscoveryContext<'_> {
+    fn check_native_code(&self, dependency: &str, native_code: Option<Span>) {
+        let trusted = self
+            .project
+            .and_then(|project| project.as_ref().ok())
+            .is_some_and(|project| project.manifest.ffi.iter().any(|entry| entry == dependency));
+        let mut untrusted = self.untrusted.borrow_mut();
+        if let Some(span) = native_code
+            && !trusted
+            && !untrusted.iter().any(|(reported, _)| reported == dependency)
+        {
+            untrusted.push((dependency.to_string(), span));
+        }
+    }
 }
 
 fn discover_used_files(
@@ -1206,19 +1266,51 @@ fn discover_used_files(
     project: Option<&Result<ProjectManifest, String>>,
     sources: &mut SourceMap,
     reporter: &mut Reporter,
-) -> Result<Vec<DiscoveredFile>, String> {
+) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>), String> {
     let mut discovered: Vec<DiscoveredFile> = Vec::new();
     let mut resolved: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut on_stack: Vec<PathBuf> = Vec::new();
-    let ctx = DiscoveryContext { entry_dir, project };
+    let ctx = DiscoveryContext { entry_dir, project, untrusted: Default::default() };
 
-    for item in &entry_module.items {
-        if let Item::Use(decl) = item {
-            discover_one(decl, &ctx, &mut discovered, &mut resolved, &mut on_stack, sources, reporter)?;
-        }
+    let uses = discover_uses(entry_module, &ctx, &mut discovered, &mut resolved, &mut on_stack, sources, reporter)?;
+    for (dependency, span) in ctx.untrusted.into_inner() {
+        reporter.push(
+            Diagnostic::error(
+                "PACO-E1010",
+                span,
+                format!("`{dependency}` uses `extern` or `unsafe`, and this project does not allow it"),
+            )
+            .with_note(format!("add \"{dependency}\" to `ffi` in paco.mod if you trust it to run native code")),
+        );
     }
+    Ok((discovered, uses))
+}
 
-    Ok(discovered)
+/// Discovers what each `use` in `module` names, and returns their paths.
+fn discover_uses(
+    module: &Module,
+    ctx: &DiscoveryContext<'_>,
+    discovered: &mut Vec<DiscoveredFile>,
+    resolved: &mut std::collections::HashSet<PathBuf>,
+    on_stack: &mut Vec<PathBuf>,
+    sources: &mut SourceMap,
+    reporter: &mut Reporter,
+) -> Result<Vec<PathBuf>, String> {
+    let mut uses = Vec::new();
+    let mut bound: HashMap<&str, PathBuf> = HashMap::new();
+    for item in &module.items {
+        let Item::Use(decl) = item else { continue };
+        let path = discover_one(decl, ctx, discovered, resolved, on_stack, sources, reporter)?;
+        let name = module_names::bound_name(decl);
+        if bound.insert(name, path.clone()).is_some_and(|other| other != path) {
+            reporter.push(
+                Diagnostic::error("PACO-E1006", decl.span, format!("`{name}` already names another imported module"))
+                    .with_note(format!("give one of them another name: `use {} as ..`", decl.path.join("::"))),
+            );
+        }
+        uses.push(path);
+    }
+    Ok(uses)
 }
 
 fn discover_one(
@@ -1229,40 +1321,46 @@ fn discover_one(
     on_stack: &mut Vec<PathBuf>,
     sources: &mut SourceMap,
     reporter: &mut Reporter,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let use_path = &decl.path;
     if use_path.len() == 2 && use_path[0] == "stdlib" && use_path[1] == "core" {
         let core_dir = stdlib_root().join("core");
         if resolved.contains(&core_dir) {
-            return Ok(());
+            return Ok(core_dir);
         }
         let module = load_prelude_from(&stdlib_root(), sources)?.ok_or_else(|| {
             format!("cannot find module `stdlib::core`: expected a directory at `{}`", core_dir.display())
         })?;
-        resolved.insert(core_dir);
+        resolved.insert(core_dir.clone());
         discovered.push(DiscoveredFile {
+            path: core_dir.clone(),
+            uses: Vec::new(),
+            use_path: use_path.join("::"),
             qualifier: "core".to_string(),
             is_std: true,
             module,
             qualified_heads: Vec::new(),
         });
-        return Ok(());
+        return Ok(core_dir);
     }
 
     let module_dir = match decl.kind {
         UsePathKind::Domain => project_module_dir(ctx.project, use_path),
         UsePathKind::Plain => None,
     };
-    let file_path = match (&module_dir, decl.kind) {
-        (Some(dir), _) => dir.clone(),
+    let (file_path, dependency) = match (&module_dir, decl.kind) {
+        (Some(dir), _) => (dir.clone(), None),
         (None, UsePathKind::Plain) => match moved_std_module(use_path) {
             Some((old, new)) => resolve_moved_std_module(old, new, decl.span, ctx, sources, reporter)?,
-            None => use_path_to_file(use_path, ctx.entry_dir),
+            None => (use_path_to_file(use_path, ctx.entry_dir), None),
         },
-        (None, UsePathKind::Domain) => resolve_domain_use_path(ctx.project, use_path)?,
+        (None, UsePathKind::Domain) => {
+            let (file, dependency) = resolve_domain_use_path(ctx.project, use_path)?;
+            (file, Some(dependency))
+        }
     };
     if resolved.contains(&file_path) {
-        return Ok(());
+        return Ok(file_path);
     }
     if on_stack.contains(&file_path) {
         return Err(format!("circular `use` involving `{}`", file_path.display()));
@@ -1279,20 +1377,30 @@ fn discover_one(
     on_stack.push(file_path.clone());
     let (module, qualified_heads) = match &module_dir {
         Some(dir) => parse_module_dir(dir, None, use_path.last().map(String::as_str), sources, reporter)?,
-        None => parse_file(&file_path, sources, reporter)?,
-    };
-    for item in &module.items {
-        if let Item::Use(decl) = item {
-            discover_one(decl, ctx, discovered, resolved, on_stack, sources, reporter)?;
+        None => {
+            let file = parse_file(&file_path, sources, reporter)?;
+            if let Some(dependency) = &dependency {
+                ctx.check_native_code(dependency, file.native_code);
+            }
+            (file.module, file.qualified_heads)
         }
-    }
+    };
+    let uses = discover_uses(&module, ctx, discovered, resolved, on_stack, sources, reporter)?;
     on_stack.pop();
 
-    resolved.insert(file_path);
+    resolved.insert(file_path.clone());
     let qualifier = use_path.last().expect("use path is never empty").clone();
     let is_std = decl.kind == UsePathKind::Plain && use_path[0] == "stdlib";
-    discovered.push(DiscoveredFile { qualifier, is_std, module, qualified_heads });
-    Ok(())
+    discovered.push(DiscoveredFile {
+        path: file_path.clone(),
+        uses,
+        use_path: use_path.join("::"),
+        qualifier,
+        is_std,
+        module,
+        qualified_heads,
+    });
+    Ok(file_path)
 }
 
 /// A project's `paco.mod`/`paco.lock`/package cache, loaded once per
@@ -1424,10 +1532,11 @@ fn check_compiler_version(project: Option<&Result<ProjectManifest, String>>) -> 
 /// build against the wrong code) — then resolves the unmatched remainder
 /// (or, if empty, the dependency's own last declared segment) via
 /// `use_path_to_file` rooted at `<cache_dir>/src/` or `<local_dir>/src/`.
+/// Returns the matched dependency's `paco.mod` key with the file.
 fn resolve_domain_use_path(
     project: Option<&Result<ProjectManifest, String>>,
     path: &[String],
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, String), String> {
     let joined = path.join(".");
     let not_fetched = || {
         format!(
@@ -1451,7 +1560,7 @@ fn resolve_domain_use_path(
 
     if let manifest::DependencySource::Path(local_path) = source {
         let local_dir = project.project_dir.join(local_path);
-        return Ok(use_path_to_file(&effective_path(remainder), &local_dir.join("src")));
+        return Ok((use_path_to_file(&effective_path(remainder), &local_dir.join("src")), dependency_path.clone()));
     }
 
     let key = source.cache_key().expect("every DependencySource besides Path has a cache key");
@@ -1471,15 +1580,22 @@ fn resolve_domain_use_path(
             locked.commit
         ));
     }
-    Ok(use_path_to_file(&effective_path(remainder), &cache_dir.join("src")))
+    Ok((use_path_to_file(&effective_path(remainder), &cache_dir.join("src")), dependency_path.clone()))
+}
+
+/// Gives every module, then every type, of the program a name no other has,
+/// and returns each new name with the written one.
+fn unique_names(entry: &mut Module, uses: &[PathBuf], discovered: &mut [DiscoveredFile]) -> Vec<(String, String)> {
+    let mut written = module_names::resolve_imports(entry, uses, discovered);
+    written.extend(type_names::make_unique(entry, discovered));
+    written
 }
 
 fn direct_imports<'a>(module: &Module, discovered: &'a [DiscoveredFile]) -> Vec<(String, &'a Module)> {
     let mut imports = Vec::new();
     for item in &module.items {
         let Item::Use(decl) = item else { continue };
-        let bound_name =
-            decl.alias.clone().unwrap_or_else(|| decl.path.last().expect("use path is never empty").clone());
+        let bound_name = module_names::bound_name(decl).clone();
         let target_qualifier = decl.path.last().expect("use path is never empty");
         if let Some(found) = discovered.iter().find(|file| &file.qualifier == target_qualifier) {
             imports.push((bound_name, &found.module));
@@ -1605,7 +1721,7 @@ fn load_prelude_from(std_root: &std::path::Path, sources: &mut SourceMap) -> Res
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(format!("failed to read `{}`: {error}", path.display())),
         };
-        let (module, _) = parse_source(&path, source, sources, &mut reporter)?;
+        let ParsedFile { module, .. } = parse_source(&path, source, sources, &mut reporter)?;
         merged_items.extend(module.items);
     }
 
@@ -1677,6 +1793,7 @@ pub fn build_cached(file: &std::path::Path, cache: &cache::Cache, compiler: &str
 fn debug_options(backend: BackendChoice) -> BuildOptions {
     BuildOptions {
         release: false,
+        symbols: false,
         target: None,
         backend,
         link: None,
@@ -1796,7 +1913,7 @@ fn compile_parsed_module(
     options: BuildOptions,
     output: &std::path::Path,
 ) -> Result<Compilation, String> {
-    let BuildOptions { release, target: requested_target, backend, link, sysroot, search_dirs, extra_objects } =
+    let BuildOptions { release, symbols, target: requested_target, backend, link, sysroot, search_dirs, extra_objects } =
         options;
     let profile = if release { paco_mir::Profile::Release } else { paco_mir::Profile::Debug };
 
@@ -1806,7 +1923,8 @@ fn compile_parsed_module(
     let mut inputs = cache::project_inputs(&project_root(&entry_dir).unwrap_or_else(|| entry_dir.clone()));
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
-    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let (mut discovered, uses) =
+        discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -1822,7 +1940,7 @@ fn compile_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
-    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
+    reporter.write_names(unique_names(&mut module, &uses, &mut discovered));
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
         imports.push((String::new(), prelude_module));
@@ -1842,11 +1960,12 @@ fn compile_parsed_module(
 
     let mut layout_imports = imports.clone();
     layout_imports.extend(discovered.iter().map(|file| (file.qualifier.clone(), &file.module)));
-    let layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
+    let mut layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
     let mut externs = program_extern_signatures(&module, &discovered, &layouts);
     let mut module_contexts = module_contexts(&module, &imports, &discovered, prelude.as_ref(), &mut reporter)
         .map_err(|_| emit_with_hints(&mut reporter, &sources))?;
     label_origins(&mut module_contexts, &sources);
+    layouts.set_impls(module_contexts[0].registry.shared_impls());
     let mut modules: Vec<&Module> = vec![&module];
     modules.extend(discovered.iter().map(|file| &file.module));
     modules.extend(prelude.as_ref());
@@ -1881,6 +2000,11 @@ fn compile_parsed_module(
         target: &triple,
         sysroot: sysroot.as_deref(),
         debug: profile == paco_mir::Profile::Debug,
+        strip: match (release, symbols) {
+            (false, _) => paco_link::Strip::None,
+            (true, true) => paco_link::Strip::Debug,
+            (true, false) => paco_link::Strip::All,
+        },
     })
     .map_err(|error| if error.starts_with("error[") { error } else { format!("link error: {error}") });
     for path in &object_paths {
@@ -2120,17 +2244,19 @@ fn finish_check(program: CheckedProgram, build: Option<paco_mir::Profile>) -> Re
         && (build.is_some()
             || lowering::has_comptime(&modules)
             || lowering::may_replace_view(&modules)
+            || lowering::has_packed(&modules)
             || modules.iter().any(|module| find_grad_call(module).is_some()))
     {
         let mut imports = visible_imports(&module, &discovered);
         imports.extend(prelude.as_ref().map(|prelude| (String::new(), prelude)));
         let mut layout_imports = imports.clone();
         layout_imports.extend(discovered.iter().map(|file| (file.qualifier.clone(), &file.module)));
-        let layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
+        let mut layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
         let mut externs = program_extern_signatures(&module, &discovered, &layouts);
         let mut contexts = module_contexts(&module, &imports, &discovered, prelude.as_ref(), &mut reporter)
             .map_err(|_| emit(&reporter, &sources))?;
         label_origins(&mut contexts, &sources);
+        layouts.set_impls(contexts[0].registry.shared_impls());
         let lowered = lowering::lower_evaluating_comptime(
             &contexts,
             &layouts,
@@ -2164,7 +2290,7 @@ fn format_file(file: PathBuf, write: bool) -> Result<DriverOutput, String> {
         return Err(emit(&reporter, &sources));
     }
 
-    let module = parse_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
+    let module = parse_written_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
     for span in paco_syntax::doc_comments::misplaced_doc_comments(&module, source_ref, &comments) {
         reporter.push(Diagnostic::error(
             "PACO-E0116",
@@ -2286,7 +2412,7 @@ fn check_text(source: String, file: PathBuf, use_resolution_dir: Option<PathBuf>
         return Err(emit(&reporter, &sources));
     }
 
-    let module = parse_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
+    let mut module = parse_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
     for span in paco_syntax::doc_comments::misplaced_doc_comments(&module, source, &comments) {
         reporter.push(Diagnostic::error(
             "PACO-E0116",
@@ -2298,6 +2424,7 @@ fn check_text(source: String, file: PathBuf, use_resolution_dir: Option<PathBuf>
         return Err(emit(&reporter, &sources));
     }
     let heads = qualified_heads(&tokens, &module);
+    add_bencher(&mut module, &mut sources, &mut reporter)?;
     let (module, heads) = merge_project_siblings(&file, module, heads, &mut sources, &mut reporter)?;
 
     check_parsed_module(module, heads, &file, sources, reporter, use_resolution_dir)
@@ -2325,7 +2452,8 @@ fn check_parsed_module(
         use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
-    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let (mut discovered, uses) =
+        discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -2343,7 +2471,7 @@ fn check_parsed_module(
     let prelude = load_prelude(&mut sources)?;
     let (mut module, prelude) =
         if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
-    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
+    reporter.write_names(unique_names(&mut module, &uses, &mut discovered));
     let mut prelude_tasks = paco_borrow::TaskSummary::default();
     if !discovered.iter().any(|discovered_file| discovered_file.qualifier == "core")
         && let Some(prelude_module) = &prelude
@@ -2635,7 +2763,8 @@ fn derive_items(
         });
     }
     share_impls(&mut contexts);
-    let layouts = paco_mir::TypeLayouts::from_module_with_imports(&slice, imports);
+    let mut layouts = paco_mir::TypeLayouts::from_module_with_imports(&slice, imports);
+    layouts.set_impls(contexts[0].registry.shared_impls());
     let mut modules: Vec<&Module> = vec![&slice];
     modules.extend(imports.iter().map(|(_, imported)| *imported));
     let (structs, enums) = lowering::type_decls(&modules);
@@ -2790,7 +2919,8 @@ fn push_dependency(module: &str, version: Option<&str>, action: &str) {
 }
 
 /// `paco new`: `<name>/` with the `paco.mod` `paco mod init <name>` writes
-/// and a `main.paco` declaring `module <name>` (AGENTS.md's file layout).
+/// a `main.paco` declaring `module <name>` (AGENTS.md's file layout), and an
+/// `AGENTS.md` that sends a coding agent to `paco guide`.
 fn run_new(name: &str) -> Result<DriverOutput, String> {
     if !is_identifier(name) {
         return Err(format!(
@@ -2809,6 +2939,9 @@ fn run_new(name: &str) -> Result<DriverOutput, String> {
     let main_path = dir.join("main.paco");
     fs::write(&main_path, format!("module {name};\n\nfn main() {{\n    print(\"Hello, world!\")\n}}\n"))
         .map_err(|error| format!("failed to write `{}`: {error}", main_path.display()))?;
+    let agents_path = dir.join("AGENTS.md");
+    fs::write(&agents_path, guide::PROJECT_AGENTS)
+        .map_err(|error| format!("failed to write `{}`: {error}", agents_path.display()))?;
     Ok(DriverOutput {
         stdout: format!("created `{name}`; run it with `cd {name}` and `paco run`\n"),
         stderr: String::new(),
@@ -2979,6 +3112,10 @@ fn run_fix(path: Option<PathBuf>) -> Result<DriverOutput, String> {
     for new_module in &used_modules {
         if manifest::longest_prefix_match(&manifest.dependencies, &library_domain_segments(new_module)).is_none() {
             updated = add_dependency_line(&updated, &library_module_path(new_module), LIBRARY_DEFAULT_VERSION);
+            // The library is an `extern` binding, and the project already ran it as part of `stdlib`.
+            if *new_module == "blas" {
+                updated = add_ffi_entry(&updated, &library_module_path(new_module));
+            }
             manifest_changed = true;
         }
     }
@@ -3071,6 +3208,51 @@ fn add_dependency_line(manifest_text: &str, dependency_path: &str, version: &str
     updated
 }
 
+/// Adds `dependency_path` to `manifest_text`'s `ffi` array, or an `ffi` line
+/// above its first table when it has none.
+fn add_ffi_entry(manifest_text: &str, dependency_path: &str) -> String {
+    let mut updated = manifest_text.to_string();
+    let mut table_start = manifest_text.len();
+    let mut line_start = 0;
+    for line in manifest_text.split_inclusive('\n') {
+        if line.trim_start().starts_with('[') {
+            table_start = line_start;
+            break;
+        }
+        let is_ffi = line.split_once('=').is_some_and(|(key, _)| key.trim() == "ffi");
+        // The array can open on a later line than the key.
+        if is_ffi && let Some(bracket) = manifest_text[line_start..].find('[') {
+            let inside = line_start + bracket + 1;
+            let separator = if manifest_text[inside..].trim_start().starts_with(']') { "" } else { ", " };
+            updated.insert_str(inside, &format!("\"{dependency_path}\"{separator}"));
+            return updated;
+        }
+        line_start += line.len();
+    }
+    // Next to the other fields, before the blank line above the table.
+    let fields_end = manifest_text[..table_start].trim_end().len();
+    updated.insert_str(fields_end, &format!("\nffi = [\"{dependency_path}\"]"));
+    updated
+}
+
+#[cfg(test)]
+mod add_ffi_entry_tests {
+    use super::add_ffi_entry;
+
+    #[test]
+    fn an_entry_joins_the_array_or_starts_one_above_the_first_table() {
+        let tables = "\n[dependencies]\n\"a.b/c\" = \"v1\"\n";
+        for (before, after) in [
+            ("module = \"m\"\n", "module = \"m\"\nffi = [\"a.b/c\"]\n"),
+            ("module = \"m\"\nffi = []\n", "module = \"m\"\nffi = [\"a.b/c\"]\n"),
+            ("ffi = [\"x.y/z\"]\nmodule = \"m\"\n", "ffi = [\"a.b/c\", \"x.y/z\"]\nmodule = \"m\"\n"),
+            ("module = \"m\"\nffi = [\n    \"x.y/z\",\n]\n", "module = \"m\"\nffi = [\"a.b/c\", \n    \"x.y/z\",\n]\n"),
+        ] {
+            assert_eq!(add_ffi_entry(&format!("{before}{tables}"), "a.b/c"), format!("{after}{tables}"));
+        }
+    }
+}
+
 /// Rewrites one file's moved `use` lines, the `numerics::` qualifier (when
 /// applicable) and `.add`/`.sub`/`.mul` calls on a `Tensor` receiver;
 /// returns whether it changed anything. The method-call rewrite is
@@ -3116,7 +3298,7 @@ fn fix_paco_file(
 
     let prelude = load_prelude(&mut sources).ok().flatten();
     if let Some(loaded_project) = project
-        && let Ok(discovered) =
+        && let Ok((discovered, _)) =
             discover_used_files(entry_dir, &module, Some(loaded_project), &mut sources, &mut Reporter::new())
     {
         let mut imports = visible_imports(&module, &discovered);
@@ -3175,9 +3357,6 @@ fn collect_operator_rewrites(
                     "mul" => Some("checked_mul"),
                     _ => None,
                 };
-                if new_method.is_some() {
-                    eprintln!("DEBUG method={method} receiver_type={:?}", self.typed.type_of(receiver));
-                }
                 if let Some(new_method) = new_method
                     && receiver_is_tensor(self.typed, receiver)
                     && let Some((start, end)) =
@@ -3468,7 +3647,7 @@ pub fn build_test_binary(
 ) -> Result<(PathBuf, Vec<String>), String> {
     let mut sources = SourceMap::new();
     let mut reporter = Reporter::new();
-    let (module, heads) = parse_file(test_file, &mut sources, &mut reporter)?;
+    let ParsedFile { module, qualified_heads: heads, .. } = parse_file(test_file, &mut sources, &mut reporter)?;
     let names = test_function_names(&module, if bench { "bench" } else { "test" });
 
     let colocated = !is_integration_test_file(test_file, project_dir);
@@ -3518,7 +3697,8 @@ fn compile_test_binary(
             let (files, others) = tested_files(test_file, &test_module, in_project)?;
             inputs = others;
             for file in files {
-                let (tested, tested_heads) = parse_file(&file, &mut sources, &mut reporter)?;
+                let ParsedFile { module: tested, qualified_heads: tested_heads, .. } =
+                    parse_file(&file, &mut sources, &mut reporter)?;
                 module.name = module.name.or(tested.name);
                 module.items.extend(tested.items);
                 heads.extend(tested_heads);
@@ -3528,7 +3708,7 @@ fn compile_test_binary(
         }
     };
 
-    let (main_module, main_heads) = parse_source(
+    let ParsedFile { module: main_module, qualified_heads: main_heads, .. } = parse_source(
         std::path::Path::new(TEST_MAIN_FILE),
         synthesize_test_main(names, &should_panic, bench),
         &mut sources,
@@ -3749,7 +3929,7 @@ mod domain_resolution_tests {
         cache_root: PathBuf,
     ) -> Result<ProjectManifest, String> {
         Ok(ProjectManifest {
-            manifest: manifest::Manifest { module: "m".to_string(), dependencies, paco: None },
+            manifest: manifest::Manifest { module: "m".to_string(), dependencies, paco: None, ffi: Vec::new() },
             lock: manifest::Lockfile { packages },
             cache_root: cache_root.clone(),
             project_dir: cache_root,
@@ -3811,12 +3991,14 @@ mod domain_resolution_tests {
             root.to_path_buf(),
         );
 
-        let resolved = resolve_domain_use_path(Some(&project), &path(&["example", "com", "team", "json"])).unwrap();
+        let (resolved, dependency) =
+            resolve_domain_use_path(Some(&project), &path(&["example", "com", "team", "json"])).unwrap();
 
         assert_eq!(
             resolved,
             pkg_cache::cache_dir_for(&root, "example.com/team/json", "v1.0.0").join("src").join("json.paco")
         );
+        assert_eq!(dependency, "example.com/team/json");
     }
 
     #[test]
@@ -3838,7 +4020,7 @@ mod domain_resolution_tests {
             root.to_path_buf(),
         );
 
-        let resolved =
+        let (resolved, _) =
             resolve_domain_use_path(Some(&project), &path(&["example", "com", "team", "toolkit", "helper"])).unwrap();
 
         assert_eq!(
@@ -3862,7 +4044,7 @@ mod domain_resolution_tests {
             root.to_path_buf(),
         );
 
-        let resolved = resolve_domain_use_path(Some(&project), &path(&["example", "com", "team", "dev"])).unwrap();
+        let (resolved, _) = resolve_domain_use_path(Some(&project), &path(&["example", "com", "team", "dev"])).unwrap();
 
         assert_eq!(
             resolved,
@@ -3885,7 +4067,8 @@ mod domain_resolution_tests {
             root.to_path_buf(),
         );
 
-        let resolved = resolve_domain_use_path(Some(&project), &path(&["example", "com", "team", "pinned"])).unwrap();
+        let (resolved, _) =
+            resolve_domain_use_path(Some(&project), &path(&["example", "com", "team", "pinned"])).unwrap();
 
         assert_eq!(
             resolved,
@@ -3905,7 +4088,8 @@ mod domain_resolution_tests {
             root.to_path_buf(),
         );
 
-        let resolved = resolve_domain_use_path(Some(&project), &path(&["example", "com", "team", "local"])).unwrap();
+        let (resolved, _) =
+            resolve_domain_use_path(Some(&project), &path(&["example", "com", "team", "local"])).unwrap();
 
         assert_eq!(resolved, local_dir.join("src").join("local.paco"));
     }
@@ -4168,14 +4352,14 @@ mod test_file_visibility_tests {
         let production_file = dir.join("amount.paco");
         let mut sources = SourceMap::new();
         let mut reporter = Reporter::new();
-        let (production_module, heads) = parse_source(
+        let ParsedFile { module: production_module, qualified_heads: heads, .. } = parse_source(
             &production_file,
             "fn private_helper() -> i64 { 42 }\n".to_string(),
             &mut sources,
             &mut reporter,
         )
         .unwrap();
-        let (test_module, _) = parse_source(
+        let ParsedFile { module: test_module, .. } = parse_source(
             &dir.join("amount_test.paco"),
             "fn call_helper() -> i64 {\n    private_helper()\n}\n".to_string(),
             &mut sources,
@@ -4202,10 +4386,10 @@ mod test_file_visibility_tests {
 
         let mut sources = SourceMap::new();
         let mut reporter = Reporter::new();
-        let (production_module, heads) =
+        let ParsedFile { module: production_module, qualified_heads: heads, .. } =
             parse_source(&production_file, fs::read_to_string(&production_file).unwrap(), &mut sources, &mut reporter)
                 .unwrap();
-        let (test_module, _) = parse_source(
+        let ParsedFile { module: test_module, .. } = parse_source(
             &dir.join("amount_test.paco"),
             "fn call_helper() -> i64 {\n    private_helper()\n}\n".to_string(),
             &mut sources,

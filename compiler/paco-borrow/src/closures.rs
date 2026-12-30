@@ -145,41 +145,23 @@ pub(super) fn closure_origins(
 }
 
 pub(super) fn check_closure(closure: &Expr, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
-    let Expr::Closure { params, body, is_move, span } = closure else { return };
+    let Expr::Closure { body, is_move, span, .. } = closure else { return };
     let span = *span;
     let captures = program.captures_of(closure, body, state);
     let errors = reporter.diagnostics().len();
 
-    let mut inner = state.clone();
-    inner.loop_boundaries.clear();
-    inner.loop_exits.clear();
-    inner.return_body = None;
-    inner.reachable = true;
-    inner.push_scope(span);
-    let param_owners = bind_params(closure, params, program, &mut inner);
-    let exclusive = captures
-        .iter()
-        .filter(|(_, mode)| *mode == CaptureMode::RefMut)
-        .filter_map(|(id, _)| state.binding_by_id(Some(*id)))
-        .flat_map(|binding| {
-            let own = Owner::local(Some(binding.id), binding.name.clone());
-            std::iter::once(own).chain(binding.borrows.iter().map(|borrow| borrow.owner.clone()))
-        })
-        .collect();
-    let frame = Rc::new(ClosureFrame {
-        outer: state.clone(),
-        params: param_owners,
-        is_move: *is_move,
-        exclusive,
-        span,
-        stored: RefCell::default(),
-    });
-    inner.closure = Some(frame.clone());
-    declare_envs(body, program, &mut inner);
-    consume_expr(body, program, &mut inner, reporter);
-    if inner.reachable {
-        check_closure_result(&frame, body, program, &inner, reporter);
-        check_closure_stores(&frame, &inner, reporter);
+    let mut entry = state.clone();
+    let (mut inner, stored) = check_call_of(closure, &captures, &entry, program, reporter);
+    let mut carried = carry_stored(&mut entry, &stored, span);
+    let mut kept = stored;
+    // A borrow that one call leaves in a captured local is live when the next
+    // one starts, so the body is checked again until no call leaves a new one.
+    while carried {
+        let (again, stored) =
+            check_again(program, reporter, |again| check_call_of(closure, &captures, &entry, program, again));
+        inner = again;
+        carried = carry_stored(&mut entry, &stored, span);
+        kept.extend(stored);
     }
     report_captures_moved_by_the_closure(&captures, state, &inner, reporter);
 
@@ -204,11 +186,73 @@ pub(super) fn check_closure(closure: &Expr, program: &Program, state: &mut Owner
             }
         }
     }
-    for (id, borrow) in frame.stored.take() {
+    for (id, borrow) in kept {
         if let Some(binding) = state.binding_by_id_mut(Some(id)) {
             binding.borrows.push(borrow);
         }
     }
+}
+
+/// Checks one call of `closure`, started in the state `entry`. Returns the state
+/// at its end and the borrows it stored in outer locals.
+fn check_call_of(
+    closure: &Expr,
+    captures: &[(LocalId, CaptureMode)],
+    entry: &OwnershipState,
+    program: &Program,
+    reporter: &mut Reporter,
+) -> (OwnershipState, Vec<(LocalId, BorrowBinding)>) {
+    let Expr::Closure { params, body, is_move, span } = closure else { return (entry.clone(), Vec::new()) };
+    let span = *span;
+    let mut inner = entry.clone();
+    inner.loop_boundaries.clear();
+    inner.loop_exits.clear();
+    inner.return_body = None;
+    inner.reachable = true;
+    inner.push_scope(span);
+    let param_owners = bind_params(closure, params, program, &mut inner);
+    let exclusive = captures
+        .iter()
+        .filter(|(_, mode)| *mode == CaptureMode::RefMut)
+        .filter_map(|(id, _)| entry.binding_by_id(Some(*id)))
+        .flat_map(|binding| {
+            let own = Owner::local(Some(binding.id), binding.name.clone());
+            std::iter::once(own).chain(binding.borrows.iter().map(|borrow| borrow.owner.clone()))
+        })
+        .collect();
+    let frame = Rc::new(ClosureFrame {
+        outer: entry.clone(),
+        params: param_owners,
+        is_move: *is_move,
+        exclusive,
+        span,
+        stored: RefCell::default(),
+    });
+    inner.closure = Some(frame.clone());
+    declare_envs(body, program, &mut inner);
+    consume_expr(body, program, &mut inner, reporter);
+    if inner.reachable {
+        check_closure_result(&frame, body, program, &inner, reporter);
+        check_closure_stores(&frame, &inner, reporter);
+    }
+    let stored = frame.stored.take();
+    (inner, stored)
+}
+
+/// Adds the borrows a call left in outer locals to the state the next call
+/// starts in, in use for as long as the closure is, and returns whether there
+/// was a new one.
+fn carry_stored(entry: &mut OwnershipState, stored: &[(LocalId, BorrowBinding)], span: Span) -> bool {
+    let mut carried = false;
+    for (id, borrow) in stored {
+        if let Some(binding) = entry.binding_by_id_mut(Some(*id))
+            && !holds_borrow(&binding.borrows, borrow)
+        {
+            binding.borrows.push(BorrowBinding { last_use: end_of_span(span), ..borrow.clone() });
+            carried = true;
+        }
+    }
+    carried
 }
 
 /// Binds a closure's parameters. One that may hold a borrow holds one of a

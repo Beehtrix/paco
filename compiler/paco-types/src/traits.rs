@@ -190,6 +190,8 @@ pub struct AssocEntry {
     pub args: Vec<Type>,
     pub name: String,
     pub ty: Type,
+    /// What `ty` can name of the type parameters of the block, or of `target`.
+    pub projections: Vec<Projection>,
 }
 
 /// `param::name`, the associated type a bound gives a type parameter.
@@ -210,7 +212,15 @@ pub(crate) enum Member {
     Found(String, Option<TraitCall>),
     Missing,
     /// Several blocks define it, and the arguments do not pick one.
-    Ambiguous(Vec<String>),
+    Ambiguous(Definers),
+}
+
+/// Who defines an ambiguous method.
+pub(crate) enum Definers {
+    /// Qualified blocks, by the trait of each.
+    Traits(Vec<String>),
+    /// Imported modules that add an inherent method to another module's type.
+    Modules(Vec<String>),
 }
 
 /// Why a type does not satisfy a trait, when there is more to say.
@@ -572,21 +582,41 @@ impl Program {
 
     /// The projections `bounds` leaves to each instance: those no bound fixes.
     pub(crate) fn open_projections(&self, bounds: &[(String, Vec<Bound>)]) -> Vec<Projection> {
-        let mut open = Vec::new();
-        for (param, bounds) in bounds {
-            for bound in bounds {
-                let assoc = self.trait_heads.get(&bound.id).into_iter().flat_map(|head| &head.assoc);
-                for name in assoc.filter(|name| !bound.assoc.iter().any(|(fixed, _)| fixed == *name)) {
-                    open.push(Projection {
-                        param: param.clone(),
-                        trait_id: bound.id.clone(),
-                        args: bound.args.clone(),
-                        name: name.clone(),
-                    });
-                }
-            }
-        }
-        open
+        let open = bounds.iter().flat_map(|(param, bounds)| bounds.iter().map(move |bound| (param, bound)));
+        let open = open.flat_map(|(param, bound)| {
+            let fixed = |name: &str| bound.assoc.iter().any(|(fixed, _)| fixed == name);
+            self.bound_projections(param, bound).into_iter().filter(move |projection| !fixed(&projection.name))
+        });
+        open.collect()
+    }
+
+    /// Every `P::Name` that `bounds` lets a declaration write.
+    pub(crate) fn named_projections(&self, bounds: &[(String, Vec<Bound>)]) -> Vec<Projection> {
+        let all = bounds.iter().flat_map(|(param, bounds)| bounds.iter().map(move |bound| (param, bound)));
+        all.flat_map(|(param, bound)| self.bound_projections(param, bound)).collect()
+    }
+
+    fn bound_projections(&self, param: &str, bound: &Bound) -> Vec<Projection> {
+        let assoc = self.trait_heads.get(&bound.id).into_iter().flat_map(|head| &head.assoc);
+        let of_bound = assoc.map(|name| Projection {
+            param: param.to_string(),
+            trait_id: bound.id.clone(),
+            args: bound.args.clone(),
+            name: name.clone(),
+        });
+        of_bound.collect()
+    }
+
+    /// Every `P::Name` that the fields of the struct or enum `name` can write.
+    fn type_projections(&self, name: &str) -> Vec<Projection> {
+        self.type_bounds.get(name).map_or_else(Vec::new, |bounds| self.named_projections(bounds))
+    }
+
+    /// Those of each struct and enum this module declares.
+    pub(crate) fn own_type_projections(&self) -> Vec<(String, Vec<Projection>)> {
+        let own = self.type_bounds.keys().filter(|name| self.own_types.contains(*name));
+        let projections = own.map(|name| (name.clone(), self.type_projections(name)));
+        projections.filter(|(_, projections)| !projections.is_empty()).collect()
     }
 
     /// `module`'s own qualified blocks.
@@ -630,6 +660,7 @@ impl Program {
                         args: info.args.clone(),
                         name: name.clone(),
                         ty,
+                        projections: self.named_projections(&info.bounds),
                     });
                 }
             }
@@ -653,6 +684,7 @@ impl Program {
                             args: Vec::new(),
                             name: name.clone(),
                             ty: assoc,
+                            projections: self.type_projections(type_name),
                         });
                     }
                 }
@@ -1143,7 +1175,7 @@ impl Program {
     /// `P::Name` its `bounds` let it name.
     pub(crate) fn bind_projections(
         &self,
-        bounds: &Bounds,
+        bounds: &[(String, Vec<Bound>)],
         bindings: &mut HashMap<String, Type>,
         scope: Option<&HashMap<String, Vec<Bound>>>,
     ) {
@@ -1561,7 +1593,11 @@ impl Program {
         arg_types: &mut dyn FnMut() -> Vec<Type>,
     ) -> Member {
         let table = if has_receiver { &self.methods } else { &self.associated };
-        if table.contains_key(&(type_name.to_string(), method.to_string())) {
+        let key = (type_name.to_string(), method.to_string());
+        if let Some(modules) = self.added_by.get(&key).filter(|modules| modules.len() > 1) {
+            return Member::Ambiguous(Definers::Modules(modules.clone()));
+        }
+        if table.contains_key(&key) {
             return Member::Found(method.to_string(), None);
         }
         let mut found = Vec::new();
@@ -1603,9 +1639,9 @@ impl Program {
                     inherits: None,
                 }),
             ),
-            _ => Member::Ambiguous(
+            _ => Member::Ambiguous(Definers::Traits(
                 found.iter().map(|(info, _, _, bound)| info.bound().substituted(bound).text()).collect(),
-            ),
+            )),
         }
     }
 

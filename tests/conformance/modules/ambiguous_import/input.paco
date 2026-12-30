@@ -1,0 +1,7 @@
+use one::util;
+
+use two::util;
+
+fn main() {
+    print(util::make().n);
+}

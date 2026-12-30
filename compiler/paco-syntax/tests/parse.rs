@@ -1748,3 +1748,43 @@ fn a_chain_has_a_limit_and_siblings_do_not_add_up() {
     }
     assert_eq!(codes_of_body(&"x = f(1 + 2 + 3, 4 + 5);".repeat(5000)), Vec::<String>::new());
 }
+
+/// The diagnostics of `source`, each as its code and the text it points at.
+fn codes(source: &str) -> Vec<String> {
+    let mut reporter = Reporter::new();
+    let tokens = lex(source, paco_span::FileId::ROOT, &mut reporter);
+    let _ = parse_module(&tokens, &mut reporter);
+    let at = |span: paco_span::Span| &source[span.start()..span.end()];
+    reporter.diagnostics().iter().map(|d| format!("{} {}", d.code(), at(d.primary().span))).collect()
+}
+
+#[test]
+fn a_splice_belongs_inside_a_quote() {
+    for source in [
+        "fn #(n)() {}",
+        "fn f() { #(n) }",
+        "fn f() { a.#(n) }",
+        "fn f() { T::#(n)() }",
+        "fn f(x: #(n)) {}",
+        "fn f() { S { #(n) } }",
+        "fn f() { match a { #(n) => 1 } }",
+    ] {
+        assert_eq!(codes(source), ["PACO-E0365 #(n)"], "{source}");
+    }
+    assert_eq!(codes("fn f() { quote { #(#(n)) } }"), ["PACO-E0365 #(n)"]);
+    assert!(codes("fn f() { quote { #(g(quote { #(n) })) } }").is_empty());
+}
+
+#[test]
+fn every_list_takes_a_trailing_comma() {
+    for source in [
+        "struct S<T,> { a: T, }",
+        "enum E { A(i64, i64,), B { x: i64, }, }",
+        "fn f(a: (i64, i64,), b: Map<i64, i64,>, c: fn(i64,) -> i64,) {}",
+        "fn f() { S { a: 1, }; }",
+        "fn f() { let (a, b,) = (1, 2,); S { a, }; h<i64,>(1,); }",
+        "fn f() { match e { E::A(a, b,) => a, E::B { x, } => x, } }",
+    ] {
+        assert!(codes(source).is_empty(), "{source}: {:?}", codes(source));
+    }
+}

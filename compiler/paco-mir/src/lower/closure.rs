@@ -7,6 +7,7 @@
 use paco_types::CaptureMode;
 
 use super::*;
+use crate::layout::ALLOCATOR_ALIGN;
 
 /// A local of an enclosing function that a body refers to.
 #[derive(Clone)]
@@ -63,16 +64,24 @@ impl Lowerer<'_> {
         self.outlined.push((thunk_name.clone(), thunk));
 
         let size = COUNT_SIZE + dims_offset + dims.len() as i64 * 8;
+        let captured = slots.iter().filter(|slot| !slot.by_ref).map(|slot| self.layouts.align_of(&slot.outer.ty));
+        let align = captured.max().unwrap_or(1).max(8);
         let header = if is_move {
             // Zeroed, so that writing a capture has no old value to drop.
-            let block = self.emit_call(CallTarget("paco_calloc".to_string()), vec![int(1), int(size)], I64);
+            let block = if align > ALLOCATOR_ALIGN {
+                let args = vec![int(1), int(size), int(align as i64), int(COUNT_SIZE)];
+                self.emit_call(CallTarget("paco_calloc_aligned".to_string()), args, I64)
+            } else {
+                self.emit_call(CallTarget("paco_calloc".to_string()), vec![int(1), int(size)], I64)
+            };
             let (Operand::Copy(Place::Local(header)) | Operand::Move(Place::Local(header))) = block else {
                 unreachable!("`paco_calloc` returns a value")
             };
             header
         } else {
             let buffer = self.declare_local(None, I64, false);
-            self.push(Statement::Assign(Place::Local(buffer), Rvalue::RawAlloc { size: size as u64 }));
+            let storage = Rvalue::RawAlloc { size: size as u64, align, offset: COUNT_SIZE as u64 };
+            self.push(Statement::Assign(Place::Local(buffer), storage));
             buffer
         };
         let env = self.offset_address(header, COUNT_SIZE);

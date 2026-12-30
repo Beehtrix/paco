@@ -344,6 +344,14 @@ fn main() {
 }
 
 #[test]
+fn select_arms_round_trip_through_parse_and_fmt() {
+    let source = "fn main() {\n    select {\n        v = rx.recv() => print(v),\n        _ = tx.send(Item { id: 1 }) => {\n            \
+                  stop();\n        }\n        timeout(limit) => match state {\n            _ => 1,\n        },\n        \
+                  default => {}\n    }\n}\n";
+    assert_eq!(format_module(&parse_source(source), Some(source)), source);
+}
+
+#[test]
 fn a_struct_literal_keeps_its_parentheses_only_where_the_header_needs_them() {
     let source = "fn main() {
     if s == (S { n: 1 }) {}
