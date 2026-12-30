@@ -10,8 +10,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use paco_mir::glue::{
-    CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, OBJECT_VTABLE_OFFSET,
-    STATIC_ENV_COUNT, boxed, dyn_owner, glue_fields, handle_fns, is_cell, owning_types,
+    CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, CellRelease, OBJECT_VTABLE_OFFSET,
+    STATIC_ENV_COUNT, boxed, crosses_tasks, dyn_owner, glue_fields, handle_fns, is_cell, owning_types,
 };
 use paco_mir::{Body, TypeLayouts};
 use paco_types::Type;
@@ -292,7 +292,7 @@ impl<M: Module> Emitter<'_, '_, M> {
             return;
         }
         if let Some(guard) = CellGuard::of(ty) {
-            release_cell(builder, guard, addr);
+            release_cell(self.module, builder, guard, addr);
             return;
         }
         match ty {
@@ -361,9 +361,7 @@ impl<M: Module> Emitter<'_, '_, M> {
                 let exit = builder.create_block();
                 builder.ins().brif(cell, live, &[], exit, &[]);
                 builder.switch_to_block(live);
-                let one = builder.ins().iconst(types::I64, 1);
-                let previous =
-                    builder.ins().atomic_rmw(types::I64, MemFlagsData::trusted(), AtomicRmwOp::Sub, cell, one);
+                let previous = crate::add_to_count(builder, cell, -1, crosses_tasks(ty));
                 let last = builder.ins().icmp_imm_s(IntCC::Equal, previous, 1);
                 builder.ins().brif(last, release, &[], exit, &[]);
                 builder.switch_to_block(release);
@@ -458,8 +456,7 @@ impl<M: Module> Emitter<'_, '_, M> {
                 let exit = builder.create_block();
                 builder.ins().brif(cell, live, &[], exit, &[]);
                 builder.switch_to_block(live);
-                let one = builder.ins().iconst(types::I64, 1);
-                builder.ins().atomic_rmw(types::I64, MemFlagsData::trusted(), AtomicRmwOp::Add, cell, one);
+                crate::add_to_count(builder, cell, 1, crosses_tasks(ty));
                 builder.ins().jump(exit, &[]);
                 builder.switch_to_block(exit);
             }
@@ -473,15 +470,15 @@ impl<M: Module> Emitter<'_, '_, M> {
 }
 
 /// Gives back the access that the guard at `addr` holds.
-fn release_cell(builder: &mut FunctionBuilder, guard: CellGuard, addr: Value) {
+fn release_cell<M: Module>(module: &mut M, builder: &mut FunctionBuilder, guard: CellGuard, addr: Value) {
     let cell = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
-    let left = match guard {
-        CellGuard::Reader => {
+    let left = match guard.release() {
+        CellRelease::Reader => {
             let readers = builder.ins().load(types::I64, MemFlagsData::trusted(), cell, CELL_LOCK_OFFSET);
             builder.ins().iadd_imm_s(readers, -1)
         }
-        CellGuard::Writer => builder.ins().iconst(types::I64, 0),
-        CellGuard::Lock => return crate::unlock_cell(builder, cell),
+        CellRelease::Writer => builder.ins().iconst(types::I64, 0),
+        CellRelease::Unlock(unlock) => return crate::call_unlock(module, builder, cell, unlock),
     };
     builder.ins().store(MemFlagsData::trusted(), left, cell, CELL_LOCK_OFFSET);
 }

@@ -50,17 +50,15 @@ pub(crate) struct TaskEntry {
     stack: StackFrame,
 }
 
-// SAFETY: the coroutine and the `StackFrame` are the only fields that aren't `Send`.
-// The frame's one pointer stays null: a task's stack has no outer one. The
-// coroutine's stack holds
-// what the task owns. `Rc`, `Cell` and `RefCell` share `Arc`'s and `Mutex`'s
-// representation (an atomic count, a lock around every access), so they may
-// cross threads; a borrow may not, and paco-borrow rejects only a captured
-// local of reference type, not every borrow a spawn passes (#142). The
-// scheduler's thread-locals are reset around every resumption, and the
-// task's `Locals` swapped in and out with it, all read through
-// `#[inline(never)]` accessors, so no thread-local address is cached on the
-// stack when the task resumes on another worker. The `Locals` hold only
+// SAFETY: the coroutine and the `StackFrame` are the only fields that aren't
+// `Send`. The frame's one pointer stays null: a task's stack has no outer one.
+// The coroutine's stack holds what the task owns. An `Rc`, a `Cell` or a
+// `RefCell` on it is used by no other task (`PACO-E0505`), and the `coroutine`
+// mutex orders the workers that run this one, so its plain count and state are
+// never raced on. The scheduler's thread-locals are reset around every
+// resumption, and the task's `Locals` swapped in and out with it, all read
+// through `#[inline(never)]` accessors, so no thread-local address is cached on
+// the stack when the task resumes on another worker. The `Locals` hold only
 // addresses of heap slots and autodiff tapes, which any thread may use, the
 // functions that release the tapes, and the message of a panic unwinding.
 unsafe impl Send for TaskEntry {}

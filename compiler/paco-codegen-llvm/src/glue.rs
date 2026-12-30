@@ -10,8 +10,9 @@ use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use paco_mir::Body;
 use paco_mir::glue::{
-    CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, OBJECT_VTABLE_OFFSET,
-    STATIC_ENV_COUNT, boxed, dyn_owner, element_size, glue_fields, handle_fns, is_cell, owning_types, user_drop_fns,
+    CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, CellRelease, OBJECT_VTABLE_OFFSET,
+    STATIC_ENV_COUNT, boxed, crosses_tasks, dyn_owner, element_size, glue_fields, handle_fns, is_cell, owning_types,
+    user_drop_fns,
 };
 use paco_types::Type;
 
@@ -199,6 +200,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
         &self,
         pointer: PointerValue<'ctx>,
         header_offset: i64,
+        atomic: bool,
         is_drop: bool,
         release: impl FnOnce(PointerValue<'ctx>),
     ) {
@@ -210,14 +212,14 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
         g.builder.position_at_end(live);
         let header = g.offset(pointer, header_offset);
         if is_drop {
-            let previous = g.atomic_add(header, -1);
+            let previous = g.add_to_count(header, -1, atomic);
             let last = g.builder.build_int_compare(IntPredicate::EQ, previous, g.int(1), "").expect("icmp");
             let release_block = g.block(self.function);
             g.builder.build_conditional_branch(last, release_block, exit).expect("br");
             g.builder.position_at_end(release_block);
             release(header);
         } else {
-            g.atomic_add(header, 1);
+            g.add_to_count(header, 1, atomic);
         }
         g.builder.build_unconditional_branch(exit).expect("br");
         g.builder.position_at_end(exit);
@@ -273,14 +275,14 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
         }
         if let Some(guard) = CellGuard::of(ty) {
             let cell = g.as_ptr(g.load(g.ptr().into(), address, 0));
-            match guard {
-                CellGuard::Reader => {
+            match guard.release() {
+                CellRelease::Reader => {
                     let readers = g.load(g.i64().into(), cell, i64::from(CELL_LOCK_OFFSET)).into_int_value();
                     let left = g.builder.build_int_sub(readers, g.int(1), "").expect("sub");
                     g.store(cell, i64::from(CELL_LOCK_OFFSET), left.into());
                 }
-                CellGuard::Writer => g.store(cell, i64::from(CELL_LOCK_OFFSET), g.int(0).into()),
-                CellGuard::Lock => g.unlock_cell(cell),
+                CellRelease::Writer => g.store(cell, i64::from(CELL_LOCK_OFFSET), g.int(0).into()),
+                CellRelease::Unlock(unlock) => g.call_unlock(cell, unlock),
             }
             return;
         }
@@ -288,7 +290,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
             Type::Fn(..) => {
                 let env = g.as_ptr(g.load(g.ptr().into(), address, 0));
                 self.unless_static(env, || {
-                    self.refcounted(env, -CLOSURE_HEADER, true, |header| {
+                    self.refcounted(env, -CLOSURE_HEADER, true, true, |header| {
                         self.drop_through(g.offset(env, i64::from(CLOSURE_DROP_FN)), env);
                         g.call_runtime("paco_free", &[header.into()], None);
                     })
@@ -317,7 +319,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
             }),
             _ if is_cell(ty, g.layouts) || dyn_owner(ty).is_some() => {
                 let cell = g.as_ptr(g.load(g.ptr().into(), address, 0));
-                self.refcounted(cell, 0, true, |cell| {
+                self.refcounted(cell, 0, crosses_tasks(ty), true, |cell| {
                     if dyn_owner(ty).is_some() {
                         self.drop_object_value(address, g.offset(cell, i64::from(CELL_VALUE_OFFSET)));
                     } else if let Type::Struct(_, args) = ty
@@ -344,7 +346,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
         match ty {
             Type::Fn(..) => {
                 let env = g.as_ptr(g.load(g.ptr().into(), address, 0));
-                self.unless_static(env, || self.refcounted(env, -CLOSURE_HEADER, false, |_| {}));
+                self.unless_static(env, || self.refcounted(env, -CLOSURE_HEADER, true, false, |_| {}));
             }
             Type::String | Type::Slice(_) => {
                 let data = g.as_ptr(g.load(g.ptr().into(), address, 0));
@@ -379,7 +381,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
             _ if dyn_owner(ty) == Some(paco_types::BOX) => g.store(address, 0, g.ptr().const_null().into()),
             _ if is_cell(ty, g.layouts) || dyn_owner(ty).is_some() => {
                 let cell = g.as_ptr(g.load(g.ptr().into(), address, 0));
-                self.refcounted(cell, 0, false, |_| {});
+                self.refcounted(cell, 0, crosses_tasks(ty), false, |_| {});
             }
             Type::Enum(..) => self.each_variant(ty, address, false),
             _ => self.each_owned_field(glue_fields(ty, g.layouts), address, false),

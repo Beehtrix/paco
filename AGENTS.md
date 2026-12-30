@@ -109,8 +109,10 @@ doesn't compile or that contradicts the design.
   `tx.send(x)?`, `rx.recv()`, `tx.close()`, and `select { ... }` (with optional `default =>`).
   A read-modify-write on shared state is `m.update(|v| *v += 1)`, which holds
   the lock across the closure; `read` then `set` is two critical sections and
-  loses updates. Don't block inside `read` or `update`, and don't use the same
-  `Mutex` or `RwLock` in its own closure: the lock spins (spec §3).
+  loses updates. `RwLock` readers run together. Blocking in the closure is allowed
+  and keeps the lock held; using the same `Mutex` or `RwLock` in its own closure
+  waits forever. A panic inside `update` poisons it: `read`, `update` and `replace`
+  then panic, `set` recovers, `is_poisoned()` tells (spec §3).
 - **Synchronous generators**: `iter fn name() -> T { ... yield x ... }`. Pulled by
   the consumer (`for x in name()`), with no task cost. `yield` only appears here.
 - **Iterators**: every type with `next` has `map`, `filter`, `take`, `skip`,

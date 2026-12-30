@@ -10,6 +10,10 @@ prints it.
 
 ### Added
 
+- Several tasks can `read` one `RwLock` at a time, and a waiting writer goes before
+  the readers that arrive after it. A panic inside the `update` of a `Mutex` or
+  `RwLock` poisons it: `read`, `update` and `replace` then panic, `set` recovers and
+  `is_poisoned` tells ([#275](https://github.com/pacolang/paco/issues/275)).
 - A stack overflow in a task or a generator prints `fatal: stack overflow in a task`
   with the stack's size and ends the process, where it used to die of a bare signal.
   `PACO_TASK_STACK=<bytes>` sets the size, 1 MiB by default. On Linux 6.13 and later
@@ -141,6 +145,10 @@ prints it.
 
 ### Changed
 
+- A task that waits for a `Mutex` or `RwLock` is suspended and leaves its worker to
+  other tasks, where it used to spin, so blocking inside `read` or `update` no longer
+  wastes a processor. `Rc`, `Cell` and `RefCell` take no lock and use no atomic
+  operation ([#275](https://github.com/pacolang/paco/issues/275)).
 - `paco test` keeps the binary of each test file in the build cache, so a file
   whose sources didn't change isn't compiled again. Its tests always run. A file
   with many tests also compiles faster: 200 tests went from 18.9 to 3.6 seconds
