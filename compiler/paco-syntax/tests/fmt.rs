@@ -195,3 +195,11 @@ fn quote_splices_of_names_lists_patterns_and_arms_survive_a_format_round_trip() 
     }
     assert_eq!(format_module(&parse_source(&first), Some(&first)), first);
 }
+
+#[test]
+fn formats_enum_variant_values() {
+    let formatted = format_module(&parse_source("enum Color{Red=4,Green,Blue=1+8}"), None);
+
+    assert!(formatted.contains("Red = 4,"), "{formatted}");
+    assert!(formatted.contains("Blue = 1 + 8"), "{formatted}");
+}

@@ -175,7 +175,8 @@ EnumDecl = "enum" Identifier [ GenericParams ] [ WhereClause ]
    (ADR 0002). Variants are exported with the enum; they take no `pub`. *)
 EnumMember = { OuterAttribute } ( EnumVariant | [ "pub" ] ( FunctionDecl | ConstDecl | TypeAliasDecl ) ) ;
 
-EnumVariant = Identifier [ "(" [ VariantFieldList ] ")" ] [ "," ] ;
+(* The value needs a `#[repr]` on the enum and excludes a payload (spec §18). *)
+EnumVariant = Identifier [ "(" [ VariantFieldList ] ")" ] [ "=" Expr ] [ "," ] ;
 
 VariantFieldList = VariantField { "," VariantField } [ "," ] ;
 

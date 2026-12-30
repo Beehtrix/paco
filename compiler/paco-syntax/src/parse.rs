@@ -641,9 +641,11 @@ impl Parser<'_, '_> {
         } else {
             VariantFields::Unit
         };
+        let discriminant = if self.matches(TokenKind::Equal) { Some(self.expr()?) } else { None };
         Ok(EnumVariant {
             name,
             fields,
+            discriminant,
             attrs: Vec::new(),
             span: Span::new(self.previous().span.file_id(), start, self.previous().span.end()),
         })

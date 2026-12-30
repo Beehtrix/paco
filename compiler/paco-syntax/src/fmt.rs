@@ -605,6 +605,10 @@ impl<'a> Formatter<'a> {
                     self.write("}");
                 }
             }
+            if let Some(discriminant) = &variant.discriminant {
+                self.write(" = ");
+                self.format_expr(discriminant);
+            }
             self.write(",");
             self.newline();
         }
