@@ -77,6 +77,10 @@ prints it.
   range that doesn't fit panics with its bounds and the length. `&[]T` is now a
   data pointer and a length in compiled code, not a pointer to its owner's
   ([#350](https://github.com/pacolang/paco/issues/350)).
+- `io::write`, `io::write_bytes` and `io::write_err` write without adding a
+  line break, and `io::flush` empties the buffer that `write` and `print` share.
+  Each returns its error; a closed pipe is `ErrorKind::BrokenPipe`
+  ([#379](https://github.com/pacolang/paco/issues/379)).
 - `&mut buf[a..b]` borrows a range of a `[]T`, or of a `&mut []T`, as a
   `&mut []T`, under the same bounds rule
   ([#351](https://github.com/pacolang/paco/issues/351)).
