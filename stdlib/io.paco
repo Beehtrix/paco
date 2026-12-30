@@ -133,6 +133,39 @@ fn without_newline(line: string) -> Option<string> {
     string_slice_utf8(&line, 0, len - 1)
 }
 
+/// Writes `text` to stdout and adds nothing, unlike `print`. The two share one
+/// buffer, so their output appears in the order of the calls; `flush` writes it
+/// out. An error may come from writing out earlier output, and what the buffer
+/// held is then lost.
+pub fn write(text: &string) -> Result<(), IoError> {
+    written(stdout_write_string(text))
+}
+
+/// Like `write`, for bytes that need not be UTF-8.
+pub fn write_bytes(data: &[]u8) -> Result<(), IoError> {
+    written(stdout_write_bytes(data))
+}
+
+/// Writes out what `write`, `write_bytes` and `print` have buffered. That also
+/// happens when the program waits and when it ends, without reporting an error.
+pub fn flush() -> Result<(), IoError> {
+    written(stdout_flush())
+}
+
+/// Writes `text` to stderr and adds nothing, unlike `print_err`. Stderr has no
+/// buffer.
+pub fn write_err(text: &string) -> Result<(), IoError> {
+    written(stderr_write_string(text))
+}
+
+fn written(code: i32) -> Result<(), IoError> {
+    if code == 0 {
+        Result::Ok(())
+    } else {
+        Result::Err(without_path(code))
+    }
+}
+
 pub fn print_err(message: string) {
     stderr_write(message)
 }

@@ -40,6 +40,10 @@ prints it.
   range that doesn't fit panics with its bounds and the length. `&[]T` is now a
   data pointer and a length in compiled code, not a pointer to its owner's
   ([#350](https://github.com/pacolang/paco/issues/350)).
+- `io::write`, `io::write_bytes` and `io::write_err` write without adding a
+  line break, and `io::flush` empties the buffer that `write` and `print` share.
+  Each returns its error; a closed pipe is `ErrorKind::BrokenPipe`
+  ([#379](https://github.com/pacolang/paco/issues/379)).
 - An enum variant can name its fields: `Rect { w: i64, h: i64 }` is built with
   `Shape::Rect { h: 2, w }` and matched with `Shape::Rect { w, .. }`. It used to
   crash the compiler. `VariantInfo` has a `named` field, and a `quote` template

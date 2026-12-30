@@ -573,7 +573,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 38] = [
+const RUNTIME_INTRINSICS: [&str; 42] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -584,6 +584,10 @@ const RUNTIME_INTRINSICS: [&str; 38] = [
     "stdin_read_to_string",
     "stdin_read_line",
     "stderr_write",
+    "stdout_write_string",
+    "stdout_write_bytes",
+    "stdout_flush",
+    "stderr_write_string",
     "string_concat",
     "int_to_string",
     "uint_to_string",
@@ -2459,7 +2463,15 @@ fn compile_builtin_call<M: Module>(
             let written = call_returning(module, builder, &runtime_name, types::I8, &values);
             write_place(builder, destination.expect("returns a value"), written, cx);
         }
-        "rt_wait_fd" | "fs_read_to_string" | "fs_write_string" | "stdin_read_to_string" | "stdin_read_line" => {
+        "rt_wait_fd"
+        | "fs_read_to_string"
+        | "fs_write_string"
+        | "stdin_read_to_string"
+        | "stdin_read_line"
+        | "stdout_write_string"
+        | "stdout_write_bytes"
+        | "stdout_flush"
+        | "stderr_write_string" => {
             let status = call_returning(module, builder, &runtime_name, types::I32, &values);
             write_place(builder, destination.expect("returns a value"), status, cx);
         }

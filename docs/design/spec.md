@@ -1981,6 +1981,20 @@ the admission criteria and the target organization. The one marker trait the
 compiler satisfies natively for them, `Numeric`, is in the prelude with the
 other traits it resolves.
 
+`print` ends every value with a line break and does not report an error.
+`stdlib::io` writes without one and returns `Result<(), IoError>`:
+
+- `io::write(text: &string)` writes the bytes of `text` to stdout and adds
+  nothing, and `io::write_bytes(data: &[]u8)` does so for bytes that need not be
+  UTF-8. `io::write_err(text: &string)` writes to stderr, which has no buffer.
+- `write` and `print` share one buffer, so their output appears in the order of
+  the calls. `io::flush()` empties it; it is also emptied when the program waits
+  and when it ends.
+- An error can come from writing out earlier output, so it may appear at a later
+  `write` or at `flush`. What the buffer held is then lost. A closed pipe is
+  `ErrorKind::BrokenPipe`; for `print` it still ends the program on Unix, with
+  `SIGPIPE`.
+
 `Bencher` is not imported either; the `#[bench]` attribute brings it into scope
 the way a parameter would.
 

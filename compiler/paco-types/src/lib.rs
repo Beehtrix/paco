@@ -1887,6 +1887,8 @@ impl Program {
     fn register_prelude_runtime_builtins(&mut self) {
         let string_ref = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
         let string_mut = Type::Borrow { mutable: true, ty: Box::new(Type::String) };
+        let bytes = Type::Slice(Box::new(Type::Int(IntWidth::U8)));
+        let bytes_ref = Type::Borrow { mutable: false, ty: Box::new(bytes) };
         let u64_ty = Type::Int(IntWidth::U64);
         let i32_ty = Type::Int(IntWidth::I32);
         let safe_builtins = [
@@ -1896,9 +1898,13 @@ impl Program {
             ("rt_wall_ns", Vec::new(), u64_ty),
             ("rt_exit", vec![i32_ty.clone()], Type::Unit),
             ("fs_read_to_string", vec![string_ref.clone(), string_mut.clone()], i32_ty.clone()),
-            ("fs_write_string", vec![string_ref.clone(), string_ref], i32_ty.clone()),
+            ("fs_write_string", vec![string_ref.clone(), string_ref.clone()], i32_ty.clone()),
             ("stdin_read_to_string", vec![string_mut.clone()], i32_ty.clone()),
-            ("stdin_read_line", vec![string_mut], i32_ty),
+            ("stdin_read_line", vec![string_mut], i32_ty.clone()),
+            ("stdout_write_string", vec![string_ref.clone()], i32_ty.clone()),
+            ("stdout_write_bytes", vec![bytes_ref], i32_ty.clone()),
+            ("stdout_flush", Vec::new(), i32_ty.clone()),
+            ("stderr_write_string", vec![string_ref], i32_ty),
         ];
         for (name, params, return_ty) in safe_builtins {
             self.functions.insert(

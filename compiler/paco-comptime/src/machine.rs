@@ -1360,6 +1360,9 @@ impl<'p, 'b> Machine<'p, 'b> {
             }
             "print" => self.print(args)?,
             "stderr_write" => self.stderr_write(args)?,
+            "stdout_write_string" | "stderr_write_string" => self.write_text(name, args)?,
+            "stdout_write_bytes" => return Err(not_allowed("writing bytes to stdout")),
+            "stdout_flush" => Some(0i32.to_le_bytes().to_vec()),
             "fs_read_to_string" | "fs_write_string" => return Err(not_allowed("file I/O")),
             "stdin_read_to_string" | "stdin_read_line" => return Err(not_allowed("reading stdin")),
             "arg_count" | "arg_at" => return Err(not_allowed("reading the process arguments")),
@@ -1488,6 +1491,13 @@ impl<'p, 'b> Machine<'p, 'b> {
         self.stderr.push_str(&String::from_utf8_lossy(&text));
         self.stderr.push('\n');
         Ok(None)
+    }
+
+    fn write_text(&mut self, name: &str, args: &[Operand]) -> Result<Option<Vec<u8>>, Error> {
+        let text = self.string(&args[0])?;
+        let out = if name == "stdout_write_string" { &mut self.output } else { &mut self.stderr };
+        out.push_str(&String::from_utf8_lossy(&text));
+        Ok(Some(0i32.to_le_bytes().to_vec()))
     }
 
     fn paco_alloc(&mut self, name: &str, args: &[Operand]) -> Result<Option<Vec<u8>>, Error> {
