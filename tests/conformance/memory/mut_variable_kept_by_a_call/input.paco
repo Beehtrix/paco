@@ -1,0 +1,55 @@
+module main;
+
+struct Hold<T> { value: T }
+
+fn hold<T>(value: T) -> Hold<T> {
+    Hold { value: value }
+}
+
+fn store<'a>(all: &mut Vec<&'a mut i64>, one: &'a mut i64) {
+    all.push(one)
+}
+
+fn returned(r: &mut Vec<string>) {
+    let held = hold(r);
+    r.push("b");
+    print(held.value.len());
+}
+
+fn pushed(r: &mut Vec<string>) {
+    let mut all = Vec::new();
+    all.push(r);
+    r.push("b");
+    print(all.len());
+}
+
+fn pushed_twice(r: &mut Vec<string>) {
+    let mut all = Vec::new();
+    all.push(r);
+    all.push(r);
+    print(all.len());
+}
+
+fn stored(r: &mut i64) {
+    let mut all = Vec::new();
+    store(&mut all, r);
+    *r = 2;
+    print(all.len());
+}
+
+fn adapted(r: &mut Range<i64>) {
+    let head = r.take(2);
+    r.next();
+    print(head.count());
+}
+
+fn main() {
+    let mut v: Vec<string> = Vec::new();
+    returned(&mut v);
+    pushed(&mut v);
+    pushed_twice(&mut v);
+    let mut n = 1;
+    stored(&mut n);
+    let mut range = 0..9;
+    adapted(&mut range);
+}
