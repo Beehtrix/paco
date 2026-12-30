@@ -267,6 +267,24 @@ fn fix_leaves_a_generic_receivers_same_named_method_untouched() {
     );
 }
 
+/// `blas` is an `extern` binding, so without `ffi` the fixed project would not
+/// compile.
+#[test]
+fn fix_trusts_the_blas_library_it_adds() {
+    let program_dir = scratch::dir("fix_blas_program");
+    fs::write(program_dir.join("paco.mod"), "module = \"app\"\n").unwrap();
+    fs::write(program_dir.join("main.paco"), "use stdlib::blas;\n\nfn main() {}\n").unwrap();
+
+    let fix = paco().arg("fix").arg(program_dir.join("paco.mod")).output().unwrap();
+    assert!(fix.status.success(), "paco fix failed: {}", String::from_utf8_lossy(&fix.stderr));
+    assert_eq!(
+        fs::read_to_string(program_dir.join("paco.mod")).unwrap(),
+        format!(
+            "module = \"app\"\nffi = [\"github.com/pacolang/blas\"]\n\n[dependencies]\n\"github.com/pacolang/blas\" = \"{LIBRARY_TAG}\"\n"
+        )
+    );
+}
+
 #[test]
 fn fix_is_idempotent() {
     let repo = throwaway_tensor_repo("idempotent_repo");

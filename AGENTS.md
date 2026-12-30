@@ -202,6 +202,9 @@ In code, external modules are imported by their module path (URL-like), e.g.
 `use example.com/team/json`. Standard-library modules use the short `stdlib::` path.
 To add a dependency, list its URL and tag under `[dependencies]` in `paco.mod`,
 then run `paco get`.
+A dependency that contains `extern` or `unsafe` is `PACO-E1010` until the project
+lists it in `ffi = ["example.com/team/fastlib"]`, above `[dependencies]`. That grants
+it trust, so ask the user before adding an entry.
 
 **`stdlib` versus a library import.** `stdlib` (short path, no host) is the
 small, domain-neutral core: the prelude, `string`, `io`, `sync`, `collections`,
@@ -287,6 +290,8 @@ Type, pattern and module errors:
 - `PACO-E0401` — a `match` that does not cover every case.
 - `PACO-E1005` — the `module` declaration does not match the directory name;
   `paco fmt` fixes it.
+- `PACO-E1010` — a dependency that uses `extern` or `unsafe` and isn't in the `ffi`
+  list of `paco.mod`.
 
 Warnings:
 
