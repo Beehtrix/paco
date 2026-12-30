@@ -2872,11 +2872,10 @@ fn collect_domain_use_paths(dir: &std::path::Path, out: &mut Vec<(Vec<String>, S
     Ok(())
 }
 
-/// The version `paco fix` declares for any of the three moved libraries
-/// when it adds the dependency: design.md's "at the latest tag compatible
-/// with the running compiler" degrades to this fixed placeholder, since no
-/// real tag has been cut for any of them yet (tasks.md task 3.5).
-const LIBRARY_DEFAULT_VERSION: &str = "v0.1.0";
+/// The version `paco fix` declares when it adds one of the three moved
+/// libraries as a dependency: the first tag an official library gets
+/// (docs/ecosystem.md, "Versioning").
+const LIBRARY_DEFAULT_VERSION: &str = "v0.1.0-rc.1";
 
 /// `paco fix` (`extract-domain-libraries` task 4.3): rewrites every moved
 /// `use stdlib::numerics`/`stdlib::math`/`stdlib::blas` line under the package to

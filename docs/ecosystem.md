@@ -110,6 +110,14 @@ existing imports keep resolving to the tag they were pinned to
   release of all three.
 - Each official library follows its own semantic version, independent of the
   core's.
+- A version of a library starts as a release candidate. Its first tag is
+  `vX.Y.Z-rc.1`, and a fix found while testing it goes into the next one,
+  `vX.Y.Z-rc.2`. `vX.Y.Z` is created on the commit of the last candidate, when no
+  bug is known in it.
+- An official library that depends on another one at a candidate stays a candidate.
+- A published tag never moves and is never deleted.
+- `paco get` never chooses a version, so a candidate is used only by a `paco.mod`
+  that names it ([RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md)).
 - Each official library's `paco.mod` states the range of core versions it
   supports; `paco` checks a dependency's declared range against the core's own
   version before compiling.
