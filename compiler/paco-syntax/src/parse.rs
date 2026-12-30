@@ -1851,6 +1851,12 @@ impl Parser<'_, '_> {
             let span = self.previous().span;
             return Ok(Pat::Literal(Literal::Int(self.previous_int_value()), span));
         }
+        if self.matches(TokenKind::Minus) {
+            let minus = self.previous().span;
+            let digits = self.consume(TokenKind::Integer, "expected an integer after `-` in a pattern")?.span;
+            let span = Span::new(minus.file_id(), minus.start(), digits.end());
+            return Ok(Pat::Literal(Literal::Int(-self.previous_int_value()), span));
+        }
         if self.matches(TokenKind::String) {
             let token = self.previous();
             return Ok(Pat::Literal(Literal::String(decode_string(&token.lexeme)), token.span));

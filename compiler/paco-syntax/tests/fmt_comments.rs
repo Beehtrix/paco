@@ -123,3 +123,11 @@ fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
         }
     }
 }
+
+#[test]
+fn a_negative_integer_pattern_keeps_its_base_and_separators() {
+    let source = "fn f(x: i64) -> i64 {\n    match x {\n        - 0xFF => 1,\n        -1_000..=-5 => 2,\n        _ => 3,\n    }\n}\n";
+    let (module, comments) = parsed(source).expect("parses");
+    let formatted = format_module_with_comments(&module, source, &comments);
+    assert!(formatted.contains("        -0xFF => 1,\n        -1_000..=-5 => 2,\n"), "{formatted}");
+}
