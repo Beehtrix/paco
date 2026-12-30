@@ -1,0 +1,43 @@
+#[repr(u64)]
+enum Big {
+    Low = 1,
+    High = 18446744073709551615,
+}
+
+struct Mask {
+    bits: u64,
+}
+
+const TOP: u64 = 18446744073709551615;
+const BOTTOM: i64 = -9223372036854775808;
+
+fn id(x: u64) -> u64 {
+    x
+}
+
+fn top() -> u64 {
+    let top: u64 = 18446744073709551615;
+    top
+}
+
+fn bottom() -> i64 {
+    let bottom: i64 = -9223372036854775808;
+    bottom
+}
+
+fn main() {
+    print(top());
+    print(bottom());
+    print(TOP);
+    print(BOTTOM);
+    print(-9223372036854775808);
+    print(id(0xffff_ffff_ffff_ffff));
+    print(id(0o1777777777777777777777));
+    print(id(0b1000000000000000000000000000000000000000000000000000000000000000));
+    print(top() == 18446744073709551615);
+    print(top() > 9223372036854775807);
+    print(top() / 9223372036854775808);
+    print(id(9223372036854775808));
+    print(Mask { bits: 18446744073709551614 }.bits);
+    print(Big::High as u64);
+}

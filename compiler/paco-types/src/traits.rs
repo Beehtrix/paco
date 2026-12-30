@@ -958,7 +958,10 @@ impl Program {
     /// binds them; `None` when the method is not on this instance.
     fn owner_bindings(&self, type_name: &str, ty: &Type, method: &str) -> Option<HashMap<String, Type>> {
         let mut bound = HashMap::new();
-        let template = self.templates.get(&(type_name.to_string(), method.to_string()));
+        let key = (type_name.to_string(), method.to_string());
+        // A built-in method (`Rc::clone`) has no block, only the type of its receiver.
+        let receiver = || self.methods.get(&key).and_then(|signature| signature.body_params.first());
+        let template = self.templates.get(&key).or_else(receiver);
         template.is_none_or(|template| match_template(template, ty, &mut bound, self)).then_some(bound)
     }
 

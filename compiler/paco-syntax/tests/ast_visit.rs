@@ -64,7 +64,7 @@ fn visit_walks_function_items_and_nested_expressions() {
 #[test]
 fn visit_reaches_module_level_and_associated_const_initializers() {
     struct Collector {
-        ints: Vec<i64>,
+        ints: Vec<i128>,
     }
 
     impl Visit for Collector {

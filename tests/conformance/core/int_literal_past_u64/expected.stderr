@@ -1,0 +1,4 @@
+error[PACO-E0329] input.paco:3:9: integer literal `18446744073709551616` does not fit in any integer type
+error[PACO-E0329] input.paco:9:21: integer literal `99999999999999999999` does not fit in any integer type
+error[PACO-E0329] input.paco:10:20: integer literal `0x1_0000_0000_0000_0000` does not fit in any integer type
+
