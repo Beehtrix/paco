@@ -146,7 +146,7 @@ impl Drop for Runtime {
 }
 
 fn worker_loop(local: Worker<TaskRef>, shared: Arc<SchedulerShared>) {
-    let _overflow = crate::ThreadGuard::install();
+    let _overflow = crate::overflow::ThreadGuard::install();
     let mut ran_a_task = false;
     loop {
         if shared.shutdown.load(Ordering::Acquire) {

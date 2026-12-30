@@ -157,6 +157,12 @@ pub fn dyn_owner(ty: &Type) -> Option<&str> {
     }
 }
 
+/// Whether `ty` is a suspended `iter fn`, the address of the block that
+/// [`crate::generator`] lays out.
+pub fn is_generator(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
+    matches!(ty, Type::Struct(name, _) if matches!(name.as_str(), "Generator" | "LendingGenerator") && !layouts.has_struct(name))
+}
+
 /// The runtime's `(retain, release)` pair for an opaque concurrency handle.
 pub fn handle_fns(ty: &Type, layouts: &TypeLayouts<'_>) -> Option<(&'static str, &'static str)> {
     let Type::Struct(name, _) = ty else { return None };
@@ -167,7 +173,6 @@ pub fn handle_fns(ty: &Type, layouts: &TypeLayouts<'_>) -> Option<(&'static str,
         "Sender" => Some(("paco_rt_sender_retain", "paco_rt_sender_release")),
         "Receiver" => Some(("paco_rt_receiver_retain", "paco_rt_receiver_release")),
         "JoinHandle" => Some(("paco_rt_join_handle_retain", "paco_rt_join_handle_release")),
-        "Generator" => Some(("paco_rt_generator_retain", "paco_rt_generator_release")),
         "TcpListener" => Some(("paco_rt_tcp_listener_retain", "paco_rt_tcp_listener_release")),
         "TcpStream" => Some(("paco_rt_tcp_stream_retain", "paco_rt_tcp_stream_release")),
         _ => None,
@@ -240,7 +245,12 @@ impl<V> Analysis<'_, '_, V> {
             // with nothing to own — see `is_copy` in `lower.rs`, which
             // draws the same line.
             Type::Fn(_, _, extern_abi, ..) => extern_abi.is_none(),
-            _ if is_cell(ty, self.layouts) || handle_fns(ty, self.layouts).is_some() => true,
+            _ if is_cell(ty, self.layouts)
+                || is_generator(ty, self.layouts)
+                || handle_fns(ty, self.layouts).is_some() =>
+            {
+                true
+            }
             _ if CellGuard::of(ty).is_some() || boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,

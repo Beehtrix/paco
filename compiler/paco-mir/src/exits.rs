@@ -103,16 +103,7 @@ fn exits(body: &Body) -> Vec<usize> {
         if std::mem::replace(&mut reached[index], true) {
             continue;
         }
-        match &body.blocks[index].terminator {
-            Terminator::Goto(target) => pending.push(target.0 as usize),
-            Terminator::SwitchInt { targets, otherwise, .. } => {
-                pending.extend(targets.iter().map(|(_, target)| target).chain([otherwise]).map(|id| id.0 as usize));
-            }
-            Terminator::Call { resume, .. } | Terminator::CallIndirect { resume, .. } => {
-                pending.push(resume.0 as usize);
-            }
-            Terminator::Return(_) | Terminator::Unreachable => {}
-        }
+        pending.extend(body.blocks[index].terminator.successors().iter().map(|id| id.0 as usize));
     }
     (0..body.blocks.len())
         .filter(|&index| reached[index] && matches!(body.blocks[index].terminator, Terminator::Return(_)))

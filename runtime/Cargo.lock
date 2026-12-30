@@ -174,7 +174,6 @@ dependencies = [
 name = "paco-runtime-ffi"
 version = "0.1.0-beta.1"
 dependencies = [
- "corosensei",
  "gimli",
  "libc",
  "libm",

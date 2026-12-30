@@ -13,6 +13,7 @@ use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionTy
 use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
 use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate, OptimizationLevel};
 
+use paco_mir::generator::GeneratorFrame;
 use paco_mir::glue::{
     CELL_COUNT_OFFSET, CELL_LOCK, CELL_LOCK_OFFSET, CELL_POISONED_BIT, CELL_UNLOCK, CELL_VALUE_OFFSET, CELL_WRITER,
     CLOSURE_HEADER, CellUnlock, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, STATIC_ENV_COUNT,
@@ -23,6 +24,8 @@ use paco_mir::{
     Rvalue, Statement, Target, Terminator, TypeLayouts, UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
+
+use crate::generator::Suspended;
 
 /// The runtime entry points every program may call, with their parameter
 /// count and whether they return a status (`i32`), a pointer (`i64`) or
@@ -39,9 +42,6 @@ const FFI_FUNCTIONS: &[(&str, usize, FfiReturn)] = &[
     ("paco_calloc", 2, FfiReturn::Pointer),
     ("paco_rt_select", 3, FfiReturn::Pointer),
     ("paco_calloc_aligned", 4, FfiReturn::Pointer),
-    ("paco_rt_generator_new", 3, FfiReturn::Pointer),
-    ("paco_rt_generator_yield", 2, FfiReturn::Status),
-    ("paco_rt_generator_next", 3, FfiReturn::Status),
 ];
 
 #[derive(Clone, Copy)]
@@ -88,6 +88,15 @@ impl<'a> LlvmBackend<'a> {
             Generator::new(context, &module, self.layouts, locator.as_ref(), target.profile == Profile::Debug);
         generator.declare(&self.bodies, &self.imports, &self.externs);
         crate::glue::build(&mut generator, &self.bodies, &self.imports);
+        generator.frames = self
+            .bodies
+            .iter()
+            .filter(|(_, body)| body.generator_params.is_some())
+            .map(|(name, body)| {
+                let frame = GeneratorFrame::of(body, self.layouts, |ty| generator.glue.contains_key(ty));
+                (name.clone(), std::rc::Rc::new(frame))
+            })
+            .collect();
         for (name, body) in &self.bodies {
             generator.define(name, body);
         }
@@ -172,12 +181,16 @@ pub(crate) struct Generator<'ctx, 'm, 'a> {
     pub(crate) layouts: &'a TypeLayouts<'a>,
     pub(crate) glue: HashMap<Type, (FunctionValue<'ctx>, FunctionValue<'ctx>)>,
     params: HashMap<String, Vec<Type>>,
+    /// The layout of each generator, by its resume function.
+    pub(crate) frames: HashMap<String, std::rc::Rc<GeneratorFrame>>,
     strings: HashMap<String, PointerValue<'ctx>>,
     locator: Option<&'a paco_mir::SourceLocator<'a>>,
     frame_pointers: bool,
     c_strings: HashMap<String, PointerValue<'ctx>>,
     locations: Vec<(Vec<Location<'ctx>>, Location<'ctx>)>,
     here: std::cell::Cell<Location<'ctx>>,
+    /// The block and statement being compiled.
+    position: std::cell::Cell<(usize, usize)>,
     /// Where the function being defined can panic.
     table: std::cell::RefCell<paco_mir::LocationTable<PointerValue<'ctx>>>,
     /// Stands for `table` in the code until `define_table` writes it.
@@ -281,14 +294,16 @@ const RUNTIME_INTRINSICS: [&str; 65] = [
     "rt_os_error_message",
 ];
 
-struct Frame<'ctx, 'b> {
+pub(crate) struct Frame<'ctx, 'b> {
     body: &'b Body,
-    function: FunctionValue<'ctx>,
+    pub(crate) function: FunctionValue<'ctx>,
     entry: BasicBlock<'ctx>,
-    blocks: Vec<BasicBlock<'ctx>>,
+    pub(crate) blocks: Vec<BasicBlock<'ctx>>,
     locals: Vec<Storage<'ctx>>,
     flags: Vec<Option<PointerValue<'ctx>>>,
     sret: Option<PointerValue<'ctx>>,
+    /// In the resume function of a generator.
+    pub(crate) suspended: Option<Suspended<'ctx, 'b>>,
 }
 
 impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
@@ -306,12 +321,14 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             layouts,
             glue: HashMap::new(),
             params: HashMap::new(),
+            frames: HashMap::new(),
             strings: HashMap::new(),
             locator,
             frame_pointers,
             c_strings: HashMap::new(),
             locations: Vec::new(),
             here: std::cell::Cell::new((None, 0, 0)),
+            position: std::cell::Cell::new((0, 0)),
             table: Default::default(),
             table_address: std::cell::Cell::new(None),
             debug_info: None,
@@ -596,7 +613,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    fn llvm_ty(&self, ty: &Type) -> Option<BasicTypeEnum<'ctx>> {
+    pub(crate) fn llvm_ty(&self, ty: &Type) -> Option<BasicTypeEnum<'ctx>> {
         let context = self.context;
         Some(match ty {
             Type::Int(IntWidth::I8 | IntWidth::U8) | Type::Bool => context.i8_type().into(),
@@ -844,31 +861,42 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         let blocks: Vec<_> = body.blocks.iter().map(|_| self.block(function)).collect();
         let entry = self.context.prepend_basic_block(blocks[0], "entry");
         self.builder.position_at_end(entry);
+        let layout = self.frames.get(name).cloned();
+        let suspended = layout.as_deref().map(|frame| Suspended {
+            frame,
+            block: function.get_first_param().expect("the generator's block").into_pointer_value(),
+        });
         let borrowed = borrowed_locals(body);
         let mut locals = Vec::with_capacity(body.locals.len());
         for (index, local) in body.locals.iter().enumerate() {
+            let kept = suspended.and_then(|kept| self.kept(kept, kept.frame.locals[index]));
+            let slot = |size, align| kept.unwrap_or_else(|| self.entry_alloca(entry, size, align));
             locals.push(match self.llvm_ty(&local.ty) {
                 None => Storage::Unit,
                 Some(_) if self.is_real_aggregate(&local.ty) => {
                     let (size, align) = self.size_align(&local.ty);
-                    Storage::Aggregate(self.entry_alloca(entry, size, align), size)
+                    Storage::Aggregate(slot(size, align), size)
                 }
-                Some(ty) if borrowed.contains(&(index as u32)) => Storage::Stack(self.entry_alloca(entry, 8, 8), ty),
-                Some(ty) => Storage::Register(self.entry_alloca(entry, 8, 8), ty),
+                Some(ty) if borrowed.contains(&(index as u32)) => Storage::Stack(slot(8, 8), ty),
+                Some(ty) => Storage::Register(slot(8, 8), ty),
             });
         }
         let flags = body
             .locals
             .iter()
-            .map(|local| {
+            .enumerate()
+            .map(|(index, local)| {
                 self.glue.contains_key(&local.ty).then(|| {
+                    if let Some(kept) = suspended.and_then(|kept| self.kept(kept, kept.frame.flags[index])) {
+                        return kept;
+                    }
                     let flag = self.entry_alloca(entry, 1, 1);
                     self.store(flag, 0, self.i8().const_zero().into());
                     flag
                 })
             })
             .collect();
-        let mut frame = Frame { body, function, entry, blocks, locals, flags, sret: None };
+        let mut frame = Frame { body, function, entry, blocks, locals, flags, sret: None, suspended };
 
         let mut params = function.get_param_iter();
         if self.is_real_aggregate(&body.return_ty) {
@@ -879,11 +907,17 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             self.write_unowned(&frame, &Place::Local(Local(index as u32)), value);
             self.set_flag(&frame, Local(index as u32), true);
         }
-        self.builder.build_unconditional_branch(frame.blocks[0]).expect("br");
+        match suspended {
+            Some(suspended) => self.enter_generator(&frame, suspended),
+            None => {
+                self.builder.build_unconditional_branch(frame.blocks[0]).expect("br");
+            }
+        }
 
         for (index, block) in body.blocks.iter().enumerate() {
             self.builder.position_at_end(frame.blocks[index]);
             for (statement_index, statement) in block.statements.iter().enumerate() {
+                self.position.set((index, statement_index));
                 let here = self.locations[index].0[statement_index];
                 self.here.set(here);
                 self.set_debug_location(here.1, here.2);
@@ -964,7 +998,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    fn operand_ty(&self, frame: &Frame<'ctx, '_>, operand: &Operand) -> Type {
+    pub(crate) fn operand_ty(&self, frame: &Frame<'ctx, '_>, operand: &Operand) -> Type {
         match operand {
             Operand::Copy(place) | Operand::Move(place) => self.place_ty(frame, place),
             Operand::Constant(constant) => match constant {
@@ -1067,7 +1101,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         view.into()
     }
 
-    fn read_place(&self, frame: &Frame<'ctx, '_>, place: &Place) -> BasicValueEnum<'ctx> {
+    pub(crate) fn read_place(&self, frame: &Frame<'ctx, '_>, place: &Place) -> BasicValueEnum<'ctx> {
         match place {
             Place::Local(local) => match frame.locals[local.0 as usize] {
                 Storage::Register(slot, ty) | Storage::Stack(slot, ty) => self.load(ty, slot, 0),
@@ -1182,7 +1216,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     /// A moved local gives up ownership, a moved field or payload of one is
     /// taken out of it. The borrow checker rejects a move out of anything
     /// else.
-    fn owned_operand(&self, frame: &Frame<'ctx, '_>, operand: &Operand) -> BasicValueEnum<'ctx> {
+    pub(crate) fn owned_operand(&self, frame: &Frame<'ctx, '_>, operand: &Operand) -> BasicValueEnum<'ctx> {
         let ty = self.operand_ty(frame, operand);
         if let Operand::Move(place) = operand
             && self.glue.contains_key(&ty)
@@ -1250,7 +1284,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
 
     /// Drops `local` if it owns a value. A drop that panics unwinds right
     /// after unless `then_unwind` is false, for a caller that checks later.
-    fn drop_local_if_owned(&self, frame: &Frame<'ctx, '_>, local: Local, then_unwind: bool) {
+    pub(crate) fn drop_local_if_owned(&self, frame: &Frame<'ctx, '_>, local: Local, then_unwind: bool) {
         let Some(flag) = frame.flags[local.0 as usize] else { return };
         let owned = self.load(self.i8().into(), flag, 0).into_int_value();
         let drop_block = self.block(frame.function);
@@ -1436,6 +1470,12 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 self.load(self.llvm_ty(ty).expect("cannot load a unit-typed value"), address, 0)
             }
             Rvalue::RawAlloc { size, align, offset } => {
+                let kept = frame
+                    .suspended
+                    .and_then(|kept| self.kept(kept, kept.frame.buffers.get(&self.position.get()).copied()));
+                if let Some(kept) = kept {
+                    return kept.into();
+                }
                 // The start of the slot is aligned; the block starts where its
                 // byte `offset` is aligned too.
                 let start = offset.next_multiple_of(*align) - offset;
@@ -1455,6 +1495,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 .as_global_value()
                 .as_pointer_value()
                 .into(),
+            Rvalue::Generator { resume, args } => self.new_generator(frame, resume, args),
             Rvalue::StaticEnv(thunk) => self.static_env(thunk),
             Rvalue::Vtable { ty, methods } => {
                 let (size, align) = self.layouts.size_align(ty);
@@ -2018,6 +2059,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                     }
                 }
             }
+            Terminator::Yield { value, resume } => self.yield_item(frame, value, *resume),
             Terminator::Unreachable => self.trap(),
         }
     }
@@ -2588,7 +2630,7 @@ fn enum_name_of(ty: &Type) -> (String, Vec<Type>) {
     }
 }
 
-fn block_index(id: BasicBlockId) -> usize {
+pub(crate) fn block_index(id: BasicBlockId) -> usize {
     id.0 as usize
 }
 
@@ -2610,9 +2652,9 @@ fn body_strings(body: &Body) -> Vec<String> {
             }
         }
         match &block.terminator {
-            Terminator::SwitchInt { discriminant: operand, .. } | Terminator::Return(operand) => {
-                operand_strings(operand, &mut out)
-            }
+            Terminator::SwitchInt { discriminant: operand, .. }
+            | Terminator::Return(operand)
+            | Terminator::Yield { value: operand, .. } => operand_strings(operand, &mut out),
             Terminator::Call { args, destination, .. } => {
                 args.iter().for_each(|arg| operand_strings(arg, &mut out));
                 if let Some(place) = destination {
@@ -2662,7 +2704,7 @@ fn rvalue_strings(rvalue: &Rvalue, out: &mut Vec<String>) {
             operand_strings(left, out);
             operand_strings(right, out);
         }
-        Rvalue::Aggregate { fields, .. } | Rvalue::Math(_, fields) => {
+        Rvalue::Aggregate { fields, .. } | Rvalue::Math(_, fields) | Rvalue::Generator { args: fields, .. } => {
             fields.iter().for_each(|field| operand_strings(field, out))
         }
         Rvalue::Clone(place) | Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => {

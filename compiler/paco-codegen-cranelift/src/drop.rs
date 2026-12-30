@@ -9,9 +9,10 @@ use cranelift_codegen::ir::{AbiParam, AtomicRmwOp, InstBuilder, Signature, UserF
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 
+use paco_mir::generator::RESUME_OFFSET;
 use paco_mir::glue::{
     CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, CellRelease, OBJECT_VTABLE_OFFSET,
-    STATIC_ENV_COUNT, boxed, crosses_tasks, dyn_owner, glue_fields, handle_fns, is_cell, owning_types,
+    STATIC_ENV_COUNT, boxed, crosses_tasks, dyn_owner, glue_fields, handle_fns, is_cell, is_generator, owning_types,
 };
 use paco_mir::{ALLOCATOR_ALIGN, Body, TypeLayouts};
 use paco_types::Type;
@@ -298,6 +299,18 @@ impl<M: Module> Emitter<'_, '_, M> {
             return;
         }
         match ty {
+            // Resumed with no place for an item, it drops what it holds.
+            _ if is_generator(ty, self.layouts) => self.if_live(builder, addr, |glue, builder, block| {
+                let resume = builder.ins().load(types::I64, MEMORY, block, RESUME_OFFSET);
+                let mut sig = glue_signature(glue.module);
+                sig.params.push(AbiParam::new(types::I64));
+                sig.returns.push(AbiParam::new(types::I8));
+                let sig = builder.import_signature(sig);
+                let no_item = builder.ins().iconst(types::I64, 0);
+                builder.ins().call_indirect(sig, resume, &[block, no_item]);
+                glue.enter_cleanup_if_unwinding(builder);
+                glue.call(builder, glue.free, &[block]);
+            }),
             Type::Fn(..) => {
                 let env = builder.ins().load(types::I64, MEMORY, addr, 0);
                 let live = builder.create_block();
@@ -456,7 +469,7 @@ impl<M: Module> Emitter<'_, '_, M> {
             }
             // The type checker rejects every clone that would get here; a null
             // pointer owns nothing.
-            _ if dyn_owner(ty) == Some(paco_types::BOX) => {
+            _ if dyn_owner(ty) == Some(paco_types::BOX) || is_generator(ty, self.layouts) => {
                 let null = builder.ins().iconst(types::I64, 0);
                 builder.ins().store(MEMORY, null, addr, 0);
             }

@@ -1,4 +1,4 @@
-//! Reports a stack overflow in a task or a generator, which would otherwise
+//! Reports a stack overflow in a task, which would otherwise
 //! end the process with a bare signal, and ends the process.
 
 use std::cell::Cell;
@@ -13,7 +13,7 @@ thread_local! {
     static LOCALS: Cell<*const Locals> = const { Cell::new(std::ptr::null()) };
 }
 
-/// Lets the thread that created it report an overflow of the stacks it runs,
+/// Lets the thread that created it report an overflow of the tasks it runs,
 /// until dropped.
 pub struct ThreadGuard {
     _platform: platform::ThreadGuard,
@@ -34,7 +34,7 @@ impl Drop for ThreadGuard {
     }
 }
 
-/// The innermost stack this thread is running that `matches`, if any. Safe to
+/// The stack of the task this thread is running, if it `matches`. Safe to
 /// call from a signal handler.
 fn running_stack(matches: impl Fn(&StackFrame) -> bool) -> Option<StackFrame> {
     let locals = LOCALS.with(Cell::get);
@@ -45,18 +45,9 @@ fn running_stack(matches: impl Fn(&StackFrame) -> bool) -> Option<StackFrame> {
     // until the thread ends, after its guard is dropped. The code this
     // interrupted may have them mutably borrowed, so only the field is read,
     // through a raw pointer; it is a single word, written whole.
-    let mut next = unsafe { std::ptr::read_volatile(&raw const (*locals).stack) };
-    // SAFETY: a non-null `stack` is the frame of a stack this thread is
-    // running, in a `TaskEntry` the worker holds or in the open
-    // `GeneratorOpaque::resume`, and `outer` that of the stack that one was
-    // resumed from, which can't end before it does.
-    while let Some(frame) = unsafe { next.as_ref() } {
-        if matches(frame) {
-            return Some(*frame);
-        }
-        next = frame.outer;
-    }
-    None
+    let stack = unsafe { std::ptr::read_volatile(&raw const (*locals).stack) };
+    // SAFETY: a non-null `stack` is in the `TaskEntry` the worker holds.
+    unsafe { stack.as_ref() }.copied().filter(matches)
 }
 
 /// The message, built without allocating: the thread that overflowed may hold

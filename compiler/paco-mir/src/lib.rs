@@ -7,6 +7,7 @@ mod c_abi;
 pub mod comptime;
 pub mod dims;
 mod exits;
+pub mod generator;
 pub mod glue;
 pub mod impls;
 pub mod layout;
@@ -30,7 +31,6 @@ pub use layout::{ALLOCATOR_ALIGN, FieldLayout, Layout, is_slice_view, scalar_lay
 pub use lower::{
     BOX_NEW, ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, collect_symbols,
     const_symbol, is_comptime_only, is_primitive_type_name, lower_const_body, lower_function,
-    lower_function_with_substitutions, lower_instance, lower_iter_fn, lower_iter_fn_with_substitutions, mangled_name,
-    module_constants,
+    lower_function_with_substitutions, lower_instance, mangled_name, module_constants,
 };
 pub use type_layout::TypeLayouts;

@@ -1,4 +1,4 @@
-//! The stacks tasks and generators run on. Each has the size
+//! The stacks tasks run on. Each has the size
 //! `PACO_TASK_STACK` sets, followed by a guard page, and never grows or
 //! moves: compiled code holds borrows into it.
 
@@ -144,7 +144,7 @@ mod linux {
     }
 }
 
-/// Where a stack that is running lies, and the stack it was resumed from.
+/// Where a task's stack lies.
 #[derive(Clone, Copy)]
 pub struct StackFrame {
     /// The lowest address, guard page included.
@@ -152,12 +152,11 @@ pub struct StackFrame {
     #[cfg_attr(unix, expect(dead_code, reason = "Unix compares the guard page only"))]
     pub(crate) base: usize,
     pub(crate) size: usize,
-    pub(crate) outer: *const StackFrame,
 }
 
 impl StackFrame {
     pub fn new(stack: &Stack) -> Self {
-        Self { limit: stack.limit().get(), base: stack.base().get(), size: stack_size(), outer: std::ptr::null() }
+        Self { limit: stack.limit().get(), base: stack.base().get(), size: stack_size() }
     }
 }
 

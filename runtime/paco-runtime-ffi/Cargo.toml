@@ -10,7 +10,6 @@ path = "src/lib.rs"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-corosensei.workspace = true
 libm.workspace = true
 paco-runtime = { path = "../paco-runtime" }
 socket2.workspace = true

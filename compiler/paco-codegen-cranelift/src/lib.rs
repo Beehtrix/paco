@@ -2,6 +2,7 @@
 
 mod debug;
 mod drop;
+mod generator;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,6 +18,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variab
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 
 use drop::Glue;
+use generator::Suspended;
+use paco_mir::generator::GeneratorFrame;
 use paco_mir::glue::{
     CELL_COUNT_OFFSET, CELL_LOCK, CELL_LOCK_OFFSET, CELL_POISONED_BIT, CELL_UNLOCK, CELL_VALUE_OFFSET, CELL_WRITER,
     CLOSURE_HEADER, CellUnlock, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, STATIC_ENV_COUNT,
@@ -163,12 +166,6 @@ fn declare_ffi_functions<M: Module>(module: &mut M) -> HashMap<String, FuncId> {
     // (arms, count, timeout_ns) -> i64 (the arm's index, or count)
     declare(module, "paco_rt_select", 3, FfiReturn::Pointer);
     declare(module, "paco_calloc_aligned", 4, FfiReturn::Pointer);
-    // (thunk, captures, captures_len) -> *mut GeneratorOpaque
-    declare(module, "paco_rt_generator_new", 3, FfiReturn::Pointer);
-    // (elem, elem_len) -> i32 (1 when the generator is being dropped)
-    declare(module, "paco_rt_generator_yield", 2, FfiReturn::Status);
-    // (handle, elem_out, elem_len) -> i32
-    declare(module, "paco_rt_generator_next", 3, FfiReturn::Status);
     func_ids
 }
 
@@ -248,7 +245,7 @@ fn define_all<M: Module>(
         func_ids.insert(name.clone(), func_id);
     }
 
-    let params: HashMap<String, Vec<Type>> = bodies
+    let params = bodies
         .iter()
         .chain(imports)
         .map(|(name, body)| {
@@ -261,6 +258,12 @@ fn define_all<M: Module>(
         .map(|(ty, name)| (ty, func_ids[&name]))
         .collect();
     let glue = drop::build_glue(module, bodies, layouts, &user_drops)?;
+    let frames = bodies
+        .iter()
+        .filter(|(_, body)| body.generator_params.is_some())
+        .map(|(name, body)| (name.clone(), GeneratorFrame::of(body, layouts, |ty| glue.needs_drop(ty))))
+        .collect();
+    let callees = Callees { params, frames };
 
     let mut ctx = module.make_context();
     let mut fb_ctx = FunctionBuilderContext::new();
@@ -276,7 +279,8 @@ fn define_all<M: Module>(
             &func_ids,
             layouts,
             &glue,
-            &params,
+            &callees,
+            callees.frames.get(name),
             panic_data,
             Some(func_id),
         );
@@ -472,9 +476,49 @@ fn make_signature<M: Module>(module: &M, body: &Body, layouts: &TypeLayouts<'_>)
 enum LocalStorage {
     Unit,
     Register(Variable),
-    Stack(cranelift_codegen::ir::StackSlot, types::Type),
-    /// The slot, the value's size and its alignment.
-    Aggregate(cranelift_codegen::ir::StackSlot, u64, u64),
+    Stack(Memory, types::Type),
+    /// A scalar that a generator keeps while it is suspended. Nothing borrows
+    /// it, so a place that starts from it goes through its value, as for
+    /// `Register`.
+    Kept(Memory, types::Type),
+    /// The storage, and the value's size.
+    Aggregate(Memory, u64),
+}
+
+/// Where the storage of a local is.
+#[derive(Clone, Copy)]
+enum Memory {
+    /// A stack slot, and the alignment of what is in it.
+    Slot(StackSlot, u64),
+    /// At an offset in a generator's block.
+    Heap(Value, i32),
+}
+
+impl Memory {
+    fn address(self, builder: &mut FunctionBuilder) -> Value {
+        match self {
+            Memory::Slot(slot, align) => stack_slot_address(builder, slot, align),
+            Memory::Heap(block, offset) => builder.ins().iadd_imm_s(block, i64::from(offset)),
+        }
+    }
+
+    fn load(self, builder: &mut FunctionBuilder, ty: types::Type) -> Value {
+        let address = self.address(builder);
+        builder.ins().load(ty, MEMORY, address, 0)
+    }
+
+    fn store(self, builder: &mut FunctionBuilder, value: Value) {
+        let address = self.address(builder);
+        builder.ins().store(MEMORY, value, address, 0);
+    }
+}
+
+/// What a function needs to know of the others it names.
+#[derive(Default)]
+struct Callees {
+    params: HashMap<String, Vec<Type>>,
+    /// The layout of each generator, by its resume function.
+    frames: HashMap<String, GeneratorFrame>,
 }
 
 /// Bundles the read-only, per-function context every codegen helper needs,
@@ -493,7 +537,11 @@ struct Ctx<'a> {
     glue_refs: HashMap<Type, (FuncRef, FuncRef)>,
     /// Set while a local owns a value that still has to be dropped.
     flags: Vec<Option<Flag>>,
-    params: &'a HashMap<String, Vec<Type>>,
+    callees: &'a Callees,
+    /// In the resume function of a generator.
+    generator: Option<Suspended<'a>>,
+    /// The block and statement being compiled.
+    position: std::cell::Cell<(usize, usize)>,
     panics: PanicSites,
 }
 
@@ -513,7 +561,7 @@ impl Ctx<'_> {
 #[derive(Clone, Copy)]
 enum Flag {
     Variable(Variable),
-    Slot(StackSlot),
+    Memory(Memory),
 }
 
 impl Flag {
@@ -521,20 +569,14 @@ impl Flag {
         let value = builder.ins().iconst(types::I8, i64::from(owned));
         match self {
             Flag::Variable(variable) => builder.def_var(variable, value),
-            Flag::Slot(slot) => {
-                let address = builder.ins().stack_addr(types::I64, slot, 0);
-                builder.ins().store(MEMORY, value, address, 0);
-            }
+            Flag::Memory(memory) => memory.store(builder, value),
         }
     }
 
     fn get(self, builder: &mut FunctionBuilder) -> Value {
         match self {
             Flag::Variable(variable) => builder.use_var(variable),
-            Flag::Slot(slot) => {
-                let address = builder.ins().stack_addr(types::I64, slot, 0);
-                builder.ins().load(types::I8, MEMORY, address, 0)
-            }
+            Flag::Memory(memory) => memory.load(builder, types::I8),
         }
     }
 }
@@ -587,7 +629,8 @@ pub fn compile_function<M: Module>(
         func_ids,
         layouts,
         &Glue::default(),
-        &HashMap::new(),
+        &Callees::default(),
+        None,
         &mut PanicData::default(),
         None,
     );
@@ -967,7 +1010,8 @@ fn compile_function_with<M: Module>(
     func_ids: &HashMap<String, FuncId>,
     layouts: &TypeLayouts<'_>,
     glue: &Glue,
-    params: &HashMap<String, Vec<Type>>,
+    callees: &Callees,
+    frame: Option<&GeneratorFrame>,
     panic_data: &mut PanicData<'_>,
     own: Option<FuncId>,
 ) {
@@ -977,7 +1021,13 @@ fn compile_function_with<M: Module>(
 
     let clif_blocks: Vec<_> = body.blocks.iter().map(|_| builder.create_block()).collect();
 
-    let locals = local_storage(&mut builder, body, layouts);
+    let generator = frame.map(|frame| {
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        Suspended { frame, block: builder.block_params(entry)[0] }
+    });
+    let locals = local_storage(&mut builder, body, layouts, generator);
     let mut strings = HashMap::new();
     for text in body_strings(body) {
         if !strings.contains_key(text) {
@@ -985,7 +1035,7 @@ fn compile_function_with<M: Module>(
             strings.insert(text.to_string(), module.declare_data_in_func(descriptor, builder.func));
         }
     }
-    let flags = ownership_flags(&mut builder, body, glue);
+    let flags = ownership_flags(&mut builder, body, glue, generator);
     let glue_refs = glue
         .all()
         .map(|(ty, (drop_id, clone_id))| {
@@ -994,12 +1044,27 @@ fn compile_function_with<M: Module>(
             (ty.clone(), (drop_ref, clone_ref))
         })
         .collect();
-    let mut cx =
-        Ctx { locals: &locals, body, layouts, strings, sret_addr: None, glue, glue_refs, flags, params, panics };
+    let mut cx = Ctx {
+        locals: &locals,
+        body,
+        layouts,
+        strings,
+        sret_addr: None,
+        glue,
+        glue_refs,
+        flags,
+        callees,
+        generator,
+        position: Default::default(),
+        panics,
+    };
+    if let Some(generator) = generator {
+        generator::enter(&mut builder, generator, &clif_blocks, &cx);
+    }
 
     for (index, clif_block) in clif_blocks.iter().enumerate() {
         builder.switch_to_block(*clif_block);
-        if index == 0 {
+        if index == 0 && generator.is_none() {
             builder.append_block_params_for_function_params(*clif_block);
             let mut params: Vec<Value> = builder.block_params(*clif_block).to_vec();
             if is_real_aggregate(&body.return_ty, layouts) {
@@ -1017,12 +1082,9 @@ fn compile_function_with<M: Module>(
                 let Some(i) = param_locals.next() else { break };
                 match cx.locals[i] {
                     LocalStorage::Register(var) => builder.def_var(var, value),
-                    LocalStorage::Stack(slot, _) => {
-                        let addr = builder.ins().stack_addr(types::I64, slot, 0);
-                        builder.ins().store(MEMORY, value, addr, 0);
-                    }
-                    LocalStorage::Aggregate(slot, size, align) => {
-                        let addr = stack_slot_address(&mut builder, slot, align);
+                    LocalStorage::Stack(memory, _) | LocalStorage::Kept(memory, _) => memory.store(&mut builder, value),
+                    LocalStorage::Aggregate(memory, size) => {
+                        let addr = memory.address(&mut builder);
                         copy_words(&mut builder, value, addr, size);
                     }
                     LocalStorage::Unit => {}
@@ -1033,6 +1095,7 @@ fn compile_function_with<M: Module>(
         for (statement_index, statement) in body.blocks[index].statements.iter().enumerate() {
             let here = cx.panics.blocks[index].0[statement_index];
             cx.panics.here.set(here);
+            cx.position.set((index, statement_index));
             builder.set_srcloc(here.3);
             compile_statement(module, &mut builder, statement, &cx, func_ids, body.profile);
         }
@@ -1084,45 +1147,58 @@ fn compile_unwind_block(builder: &mut FunctionBuilder, cx: &Ctx) {
 }
 
 /// A flag for each of `body`'s locals whose type needs a drop.
-fn ownership_flags(builder: &mut FunctionBuilder, body: &Body, glue: &Glue) -> Vec<Option<Flag>> {
+fn ownership_flags(
+    builder: &mut FunctionBuilder,
+    body: &Body,
+    glue: &Glue,
+    generator: Option<Suspended<'_>>,
+) -> Vec<Option<Flag>> {
     let flag_count = body.locals.iter().filter(|local| glue.needs_drop(&local.ty)).count();
     body.locals
         .iter()
-        .map(|local| {
+        .enumerate()
+        .map(|(index, local)| {
             glue.needs_drop(&local.ty).then(|| {
-                if flag_count <= MAX_REGISTER_OWNERS {
+                if let Some(kept) = generator.and_then(|generator| generator.at(generator.frame.flags[index])) {
+                    Flag::Memory(kept)
+                } else if flag_count <= MAX_REGISTER_OWNERS {
                     Flag::Variable(builder.declare_var(types::I8))
                 } else {
-                    Flag::Slot(builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 1, 0)))
+                    Flag::Memory(Memory::Slot(stack_slot(builder, 1, 1), 1))
                 }
             })
         })
         .collect()
 }
 
-/// Where each of `body`'s locals lives: nowhere for a unit, a stack slot for
-/// an aggregate or a borrowed scalar, a Cranelift variable otherwise.
-fn local_storage(builder: &mut FunctionBuilder, body: &Body, layouts: &TypeLayouts<'_>) -> Vec<LocalStorage> {
+/// Where each of `body`'s locals lives: nowhere for a unit, in memory for an
+/// aggregate, a borrowed scalar or what a generator keeps, and in a Cranelift
+/// variable otherwise.
+fn local_storage(
+    builder: &mut FunctionBuilder,
+    body: &Body,
+    layouts: &TypeLayouts<'_>,
+    generator: Option<Suspended<'_>>,
+) -> Vec<LocalStorage> {
     let borrowed = borrowed_locals(body);
     body.locals
         .iter()
         .enumerate()
-        .map(|(i, local)| match clif_type(&local.ty) {
-            None => LocalStorage::Unit,
-            Some(_) if is_real_aggregate(&local.ty, layouts) => {
+        .map(|(i, local)| {
+            let Some(ty) = clif_type(&local.ty) else { return LocalStorage::Unit };
+            let kept = generator.and_then(|generator| generator.at(generator.frame.locals[i]));
+            if is_real_aggregate(&local.ty, layouts) {
                 let (size, align) = layout_size_align(&local.ty, layouts);
-                LocalStorage::Aggregate(stack_slot(builder, size.max(1), align), size, align)
+                let memory = kept.unwrap_or_else(|| Memory::Slot(stack_slot(builder, size.max(1), align), align));
+                LocalStorage::Aggregate(memory, size)
+            } else if borrowed.contains(&(i as u32)) {
+                let size = u64::from(ty.bytes());
+                LocalStorage::Stack(kept.unwrap_or_else(|| Memory::Slot(stack_slot(builder, size, size), size)), ty)
+            } else if let Some(memory) = kept {
+                LocalStorage::Kept(memory, ty)
+            } else {
+                LocalStorage::Register(builder.declare_var(ty))
             }
-            Some(ty) if borrowed.contains(&(i as u32)) => {
-                let size = ty.bytes();
-                let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    size,
-                    size.trailing_zeros() as u8,
-                ));
-                LocalStorage::Stack(slot, ty)
-            }
-            Some(ty) => LocalStorage::Register(builder.declare_var(ty)),
         })
         .collect()
 }
@@ -1299,6 +1375,10 @@ fn compile_rvalue<M: Module>(
             builder.ins().load(clif_ty, MEMORY, addr, 0)
         }
         Rvalue::RawAlloc { size, align, offset } => {
+            let kept = cx.generator.and_then(|kept| kept.at(kept.frame.buffers.get(&cx.position.get()).copied()));
+            if let Some(memory) = kept {
+                return memory.address(builder);
+            }
             // The start of the slot is aligned; the block starts where its
             // byte `offset` is aligned too.
             let start = offset.next_multiple_of(*align) - offset;
@@ -1314,6 +1394,10 @@ fn compile_rvalue<M: Module>(
         Rvalue::FuncAddr(name) => {
             let func_id = *func_ids.get(name).unwrap_or_else(|| panic!("undeclared function `{name}`"));
             function_address(module, builder, func_id)
+        }
+        Rvalue::Generator { resume, args } => {
+            let address = function_address(module, builder, func_ids[resume]);
+            generator::compile_new(module, builder, address, &cx.callees.frames[resume], args, cx)
         }
         Rvalue::StaticEnv(thunk) => compile_static_env(module, builder, thunk, func_ids),
         Rvalue::Vtable { ty, methods } => compile_vtable(module, builder, ty, methods, func_ids, cx),
@@ -1696,8 +1780,8 @@ fn place_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Val
             let addr = match cx.locals[local.0 as usize] {
                 // A struct/enum's `Variable` already holds its own address.
                 LocalStorage::Register(var) => builder.use_var(var),
-                LocalStorage::Stack(slot, _) => builder.ins().stack_addr(types::I64, slot, 0),
-                LocalStorage::Aggregate(slot, _, align) => stack_slot_address(builder, slot, align),
+                LocalStorage::Kept(memory, ty) => memory.load(builder, ty),
+                LocalStorage::Stack(memory, _) | LocalStorage::Aggregate(memory, _) => memory.address(builder),
                 // No bytes are read or written through it; it is only not null.
                 LocalStorage::Unit => builder.ins().iconst(types::I64, 1),
             };
@@ -1839,11 +1923,8 @@ fn read_place(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
     match place {
         Place::Local(local) => match cx.locals[local.0 as usize] {
             LocalStorage::Register(var) => builder.use_var(var),
-            LocalStorage::Stack(slot, clif_ty) => {
-                let addr = builder.ins().stack_addr(types::I64, slot, 0);
-                builder.ins().load(clif_ty, MEMORY, addr, 0)
-            }
-            LocalStorage::Aggregate(slot, _, align) => stack_slot_address(builder, slot, align),
+            LocalStorage::Stack(memory, clif_ty) | LocalStorage::Kept(memory, clif_ty) => memory.load(builder, clif_ty),
+            LocalStorage::Aggregate(memory, _) => memory.address(builder),
             LocalStorage::Unit => panic!("operand has no value (unit-typed local {local:?})"),
         },
         Place::Field { .. } | Place::VariantField { .. } | Place::Index { .. } | Place::Deref { .. } => {
@@ -1909,12 +1990,9 @@ fn write_place_unowned(builder: &mut FunctionBuilder, place: &Place, value: Valu
     match place {
         Place::Local(local) => match cx.locals[local.0 as usize] {
             LocalStorage::Register(var) => builder.def_var(var, value),
-            LocalStorage::Stack(slot, _) => {
-                let addr = builder.ins().stack_addr(types::I64, slot, 0);
-                builder.ins().store(MEMORY, value, addr, 0);
-            }
-            LocalStorage::Aggregate(slot, size, align) => {
-                let addr = stack_slot_address(builder, slot, align);
+            LocalStorage::Stack(memory, _) | LocalStorage::Kept(memory, _) => memory.store(builder, value),
+            LocalStorage::Aggregate(memory, size) => {
+                let addr = memory.address(builder);
                 copy_words(builder, value, addr, size);
             }
             LocalStorage::Unit => {}
@@ -2316,7 +2394,7 @@ fn compile_direct_call<M: Module>(
             arg_values.push(allocate_stack_slot(builder, size, align));
         }
     }
-    let callee_params = cx.params.get(name);
+    let callee_params = cx.callees.params.get(name);
     for (index, arg) in args.iter().enumerate() {
         let param_ty = callee_params.and_then(|params| params.get(index));
         let auto_ref =
@@ -2423,6 +2501,7 @@ fn compile_terminator<M: Module>(
                 builder.ins().return_(&[]);
             }
         },
+        Terminator::Yield { value, resume } => generator::compile_yield(builder, value, *resume, cx),
         Terminator::Unreachable => {
             builder.ins().trap(PACO_TRAP);
         }
@@ -2951,9 +3030,9 @@ fn body_strings(body: &Body) -> Vec<&str> {
             }
         }
         match &block.terminator {
-            Terminator::SwitchInt { discriminant, .. } | Terminator::Return(discriminant) => {
-                operand_strings(discriminant, &mut out)
-            }
+            Terminator::SwitchInt { discriminant: value, .. }
+            | Terminator::Return(value)
+            | Terminator::Yield { value, .. } => operand_strings(value, &mut out),
             Terminator::Call { args, destination, .. } => {
                 args.iter().for_each(|arg| operand_strings(arg, &mut out));
                 if let Some(place) = destination {
@@ -3003,7 +3082,7 @@ fn rvalue_strings<'a>(rvalue: &'a Rvalue, out: &mut Vec<&'a str>) {
             operand_strings(left, out);
             operand_strings(right, out);
         }
-        Rvalue::Aggregate { fields, .. } | Rvalue::Math(_, fields) => {
+        Rvalue::Aggregate { fields, .. } | Rvalue::Math(_, fields) | Rvalue::Generator { args: fields, .. } => {
             fields.iter().for_each(|field| operand_strings(field, out))
         }
         Rvalue::Clone(place) | Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => {

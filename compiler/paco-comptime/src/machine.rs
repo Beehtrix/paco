@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use paco_mir::generator::RESUME_PARAMS;
 use paco_mir::glue::{
     CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, CellRelease,
     OBJECT_VTABLE_OFFSET, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, children,
-    dyn_owner, element_size, glue_fields, handle_fns, is_cell, unresolved,
+    dyn_owner, element_size, glue_fields, handle_fns, is_cell, is_generator, unresolved,
 };
 use paco_mir::{
     BOX_NEW, BinOp, Body, ComptimeValue, Constant, Local, Operand, Place, Profile, Rvalue, Statement, Terminator,
@@ -120,6 +121,9 @@ pub struct Machine<'p, 'b> {
     drops: HashMap<Type, bool>,
     borrowed: HashMap<String, Rc<HashSet<u32>>>,
     frames: Vec<Frame>,
+    /// The generators that can go on, by their blocks, with the MIR block
+    /// each goes on at.
+    suspended: HashMap<u64, (Frame, usize)>,
 }
 
 fn int_value(bytes: &[u8], width: IntWidth) -> i128 {
@@ -230,6 +234,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             drops: HashMap::new(),
             borrowed: HashMap::new(),
             frames: Vec::new(),
+            suspended: HashMap::new(),
         }
     }
 
@@ -359,6 +364,7 @@ impl<'p, 'b> Machine<'p, 'b> {
         let result = match ty {
             Type::String | Type::Slice(_) | Type::Fn(..) => true,
             _ if is_cell(ty, self.layouts) || handle_fns(ty, self.layouts).is_some() => true,
+            _ if is_generator(ty, self.layouts) => true,
             _ if CellGuard::of(ty).is_some() || boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
@@ -375,43 +381,73 @@ impl<'p, 'b> Machine<'p, 'b> {
     // calls and frames
     // ---------------------------------------------------------------
 
-    fn call(&mut self, name: &str, args: Vec<Vec<u8>>) -> Result<Vec<u8>, Error> {
+    fn call(&mut self, name: &str, mut args: Vec<Vec<u8>>) -> Result<Vec<u8>, Error> {
         let body = self.body(name)?;
+        if body.generator_params.is_some() {
+            return self.resume_generator(&args);
+        }
+        args.truncate(body.param_count);
+        let frame = self.new_frame(name, body);
+        let (result, frame) = self.in_frame(frame, |machine| {
+            machine.write_params(0, args)?;
+            machine.run_frame(0)
+        })?;
+        self.free_frame(frame)?;
+        match result {
+            Flow::Return(value) => Ok(value),
+            Flow::Goto(_) | Flow::Yield(_) => unreachable!("only a resume function yields"),
+        }
+    }
+
+    fn new_frame(&mut self, name: &str, body: Rc<Body>) -> Frame {
+        let borrowed = self.borrowed.entry(name.to_string()).or_insert_with(|| Rc::new(borrowed_locals(&body))).clone();
+        let locals = body.locals.iter().map(|local| self.memory.alloc(self.size_of(&local.ty), false)).collect();
+        let flags = vec![false; body.locals.len()];
+        let span = body.span;
+        Frame { body, locals, flags, borrowed, scratch: Vec::new(), span }
+    }
+
+    /// Runs `run` with `frame` as the running one, and gives it back.
+    fn in_frame<T>(
+        &mut self,
+        frame: Frame,
+        run: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<(T, Frame), Error> {
         if self.depth >= self.limits.call_depth {
             return self.fail(format!(
                 "exceeded the comptime call-depth limit ({} nested calls) — this usually means unbounded recursion",
                 self.limits.call_depth
             ));
         }
-        let borrowed = self.borrowed.entry(name.to_string()).or_insert_with(|| Rc::new(borrowed_locals(&body))).clone();
-        let mut locals = Vec::with_capacity(body.locals.len());
-        for local in &body.locals {
-            locals.push(self.memory.alloc(self.size_of(&local.ty), false));
-        }
-        let flags = vec![false; body.locals.len()];
-        let span = body.span;
-        self.frames.push(Frame { body: body.clone(), locals, flags, borrowed, scratch: Vec::new(), span });
+        self.frames.push(frame);
         self.depth += 1;
-        let result = self.run_frame(args);
+        let result = run(self);
         self.depth -= 1;
         let frame = self.frames.pop().expect("the frame just run");
-        for address in frame.locals.into_iter().chain(frame.scratch) {
-            self.memory.free(address)?;
-        }
-        result
+        Ok((result?, frame))
     }
 
-    fn run_frame(&mut self, args: Vec<Vec<u8>>) -> Result<Vec<u8>, Error> {
+    fn free_frame(&mut self, frame: Frame) -> Result<(), Error> {
+        frame.locals.into_iter().chain(frame.scratch).try_for_each(|address| self.memory.free(address))
+    }
+
+    /// Gives the running frame `args` as its locals from `first` on.
+    fn write_params(&mut self, first: usize, args: Vec<Vec<u8>>) -> Result<(), Error> {
         let body = self.frame().body.clone();
-        for (index, value) in args.into_iter().enumerate().take(body.param_count) {
+        for (index, value) in args.into_iter().enumerate() {
+            let index = first + index;
             let address = self.frame().locals[index];
             self.memory.write(address, &value).map_err(|error| self.located(error))?;
-            let ty = body.locals[index].ty.clone();
-            if self.needs_drop(&ty) {
+            if self.needs_drop(&body.locals[index].ty) {
                 self.frame_mut().flags[index] = true;
             }
         }
-        let mut block = 0;
+        Ok(())
+    }
+
+    /// Runs the current frame from `block` until it returns or yields.
+    fn run_frame(&mut self, mut block: usize) -> Result<Flow, Error> {
+        let body = self.frame().body.clone();
         loop {
             let data = &body.blocks[block];
             for (index, statement) in data.statements.iter().enumerate() {
@@ -423,9 +459,44 @@ impl<'p, 'b> Machine<'p, 'b> {
             self.tick()?;
             match self.terminator(&data.terminator).map_err(|error| self.located(error))? {
                 Flow::Goto(next) => block = next,
-                Flow::Return(value) => return Ok(value),
+                end => return Ok(end),
             }
         }
+    }
+
+    /// A generator that owns `args`: the address of a block that holds only
+    /// the resume function. Its frame waits in `suspended`.
+    fn new_generator(&mut self, resume: &str, args: Vec<Vec<u8>>) -> Result<u64, Error> {
+        let body = self.body(resume)?;
+        let frame = self.new_frame(resume, body);
+        let ((), frame) = self.in_frame(frame, |machine| machine.write_params(RESUME_PARAMS, args))?;
+        let block = self.memory.alloc(8, false);
+        let resume = self.function_pointer(resume);
+        self.memory.write_u64(block, resume)?;
+        self.suspended.insert(block, (frame, 0));
+        Ok(block)
+    }
+
+    /// Calls a resume function: `args` are the generator's block and where
+    /// the next item goes, null to drop what the generator holds.
+    fn resume_generator(&mut self, args: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+        let [block, item] = [0, 1].map(|index| u64::from_le_bytes(args[index][..].try_into().expect("an address")));
+        let Some((frame, next)) = self.suspended.remove(&block) else { return Ok(vec![0]) };
+        if item == 0 {
+            let ((), frame) = self.in_frame(frame, Self::drop_all_owned)?;
+            self.free_frame(frame)?;
+            return Ok(vec![0]);
+        }
+        let (end, frame) = self.in_frame(frame, |machine| {
+            machine.write_params(0, args.to_vec())?;
+            machine.run_frame(next)
+        })?;
+        if let Flow::Yield(next) = end {
+            self.suspended.insert(block, (frame, next));
+            return Ok(vec![1]);
+        }
+        self.free_frame(frame)?;
+        Ok(vec![0])
     }
 
     fn scratch(&mut self, size: usize) -> u64 {
@@ -764,6 +835,13 @@ impl<'p, 'b> Machine<'p, 'b> {
                     self.memory.free(pointer)?;
                 }
             }
+            _ if is_generator(ty, self.layouts) => {
+                let block = self.memory.read_u64(address)?;
+                if block != 0 {
+                    self.resume_generator(&[block.to_le_bytes().to_vec(), vec![0; 8]])?;
+                    self.memory.free(block)?;
+                }
+            }
             _ if is_cell(ty, self.layouts) || dyn_owner(ty).is_some() => {
                 let cell = self.memory.read_u64(address)?;
                 if cell == 0 {
@@ -855,6 +933,8 @@ impl<'p, 'b> Machine<'p, 'b> {
                     self.clone_at(inner, copy)?;
                 }
             }
+            // The type checker rejects the clone; a null pointer owns nothing.
+            _ if is_generator(ty, self.layouts) => self.memory.write_u64(address, 0)?,
             _ if is_cell(ty, self.layouts) || dyn_owner(ty).is_some() => {
                 let cell = self.memory.read_u64(address)?;
                 if cell != 0 {
@@ -1063,6 +1143,10 @@ impl<'p, 'b> Machine<'p, 'b> {
             Rvalue::Ref { place, .. } => Ok(self.place_address(place)?.0.to_le_bytes().to_vec()),
             Rvalue::FuncAddr(name) => Ok(self.function_pointer(name).to_le_bytes().to_vec()),
             Rvalue::DropGlue(_) => Ok(0u64.to_le_bytes().to_vec()),
+            Rvalue::Generator { resume, args } => {
+                let args = args.iter().map(|arg| self.owned_operand(arg)).collect::<Result<_, _>>()?;
+                Ok(self.new_generator(resume, args)?.to_le_bytes().to_vec())
+            }
             Rvalue::StaticEnv(thunk) => {
                 let header = self.memory.alloc(24, true);
                 let thunk = self.function_pointer(thunk);
@@ -1390,6 +1474,12 @@ impl<'p, 'b> Machine<'p, 'b> {
                 self.drop_all_owned()?;
                 Ok(Flow::Return(value))
             }
+            Terminator::Yield { value, resume } => {
+                let value = self.owned_operand(value)?;
+                let item = self.memory.read_u64(self.local_address(Local(1)))?;
+                self.memory.write(item, &value)?;
+                Ok(Flow::Yield(resume.0 as usize))
+            }
             Terminator::Unreachable => self.fail("entered unreachable code"),
         }
     }
@@ -1459,9 +1549,6 @@ impl<'p, 'b> Machine<'p, 'b> {
             | "paco_rt_sender_close"
             | "paco_rt_receiver_close"
             | "paco_rt_select" => return Err(not_allowed("using a channel")),
-            "paco_rt_generator_new" | "paco_rt_generator_next" | "paco_rt_generator_yield" => {
-                return Err(not_allowed("running a generator (`iter fn`)"));
-            }
             "paco_calloc" | "paco_calloc_aligned" | "paco_alloc" => self.paco_alloc(name, args)?,
             "paco_free" => {
                 let pointer = self.pointer(&args[0])?;
@@ -2066,6 +2153,8 @@ impl<'p, 'b> Machine<'p, 'b> {
 
 enum Flow {
     Goto(usize),
+    /// The item is written; the block to go on at.
+    Yield(usize),
     Return(Vec<u8>),
 }
 

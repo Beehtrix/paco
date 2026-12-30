@@ -19,6 +19,9 @@ pub struct Body {
     /// An `extern "C" fn`: C code may call it, by name or through a pointer.
     pub extern_c: bool,
     pub span: Span,
+    /// For the resume function of an `iter fn`, how many parameters the
+    /// `iter fn` takes (see [`crate::generator`]).
+    pub generator_params: Option<usize>,
     /// Parallel to `blocks`; empty for hand-built bodies.
     pub spans: Vec<BlockSpans>,
 }
@@ -324,6 +327,12 @@ pub enum Rvalue {
     /// nothing and whose thunk is the named top-level function. Its reference
     /// count is `-1`.
     StaticEnv(String),
+    /// A new generator (`crate::generator`) that runs the resume function
+    /// `resume` and owns the arguments of its `iter fn`.
+    Generator {
+        resume: String,
+        args: Vec<Operand>,
+    },
     /// The address of `ty`'s generated drop glue, or a null pointer when the
     /// type has nothing to drop. Codegen has the glue; MIR only names the
     /// type.
@@ -384,9 +393,45 @@ pub struct CallTarget(pub String);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Terminator {
     Goto(BasicBlockId),
-    SwitchInt { discriminant: Operand, targets: Vec<(i128, BasicBlockId)>, otherwise: BasicBlockId },
-    Call { target: CallTarget, args: Vec<Operand>, destination: Option<Place>, resume: BasicBlockId },
-    CallIndirect { callee: Operand, args: Vec<Operand>, destination: Option<Place>, resume: BasicBlockId },
+    SwitchInt {
+        discriminant: Operand,
+        targets: Vec<(i128, BasicBlockId)>,
+        otherwise: BasicBlockId,
+    },
+    Call {
+        target: CallTarget,
+        args: Vec<Operand>,
+        destination: Option<Place>,
+        resume: BasicBlockId,
+    },
+    CallIndirect {
+        callee: Operand,
+        args: Vec<Operand>,
+        destination: Option<Place>,
+        resume: BasicBlockId,
+    },
     Return(Operand),
+    /// Hands `value` to the caller of `next` and suspends the generator, which
+    /// goes on at `resume`. Only in the resume function of an `iter fn`.
+    Yield {
+        value: Operand,
+        resume: BasicBlockId,
+    },
     Unreachable,
+}
+
+impl Terminator {
+    /// The blocks that may run next in this body.
+    pub fn successors(&self) -> Vec<BasicBlockId> {
+        match self {
+            Terminator::Goto(target) => vec![*target],
+            Terminator::SwitchInt { targets, otherwise, .. } => {
+                targets.iter().map(|(_, target)| *target).chain([*otherwise]).collect()
+            }
+            Terminator::Call { resume, .. }
+            | Terminator::CallIndirect { resume, .. }
+            | Terminator::Yield { resume, .. } => vec![*resume],
+            Terminator::Return(_) | Terminator::Unreachable => Vec::new(),
+        }
+    }
 }

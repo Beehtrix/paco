@@ -90,32 +90,18 @@ impl<'s, 'm> Session<'s, 'm> {
         substitutions: &HashMap<String, Type>,
         hidden: &[String],
     ) -> (Body, Vec<(String, Body)>) {
-        if function.is_iter {
-            paco_mir::lower_iter_fn_with_substitutions(
-                function,
-                &context.typed,
-                &context.registry,
-                &context.drops,
-                self.layouts,
-                self.profile,
-                substitutions,
-                &self.instantiations,
-                &self.source_text,
-            )
-        } else {
-            paco_mir::lower_instance(
-                function,
-                &context.typed,
-                &context.registry,
-                &context.drops,
-                self.layouts,
-                self.profile,
-                substitutions,
-                hidden,
-                &self.instantiations,
-                &self.source_text,
-            )
-        }
+        paco_mir::lower_instance(
+            function,
+            &context.typed,
+            &context.registry,
+            &context.drops,
+            self.layouts,
+            self.profile,
+            substitutions,
+            hidden,
+            &self.instantiations,
+            &self.source_text,
+        )
     }
 
     /// Every function the compiled program contains: each module's
