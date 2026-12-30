@@ -242,12 +242,7 @@ fn check_call_of(
     let frame = Rc::new(ClosureFrame {
         outer: entry.clone(),
         params: param_owners,
-        owned: captures
-            .iter()
-            .filter(|_| *is_move)
-            .filter(|(_, mode)| *mode == CaptureMode::Move)
-            .map(|(id, _)| *id)
-            .collect(),
+        owned: captures.iter().filter(|_| *is_move).map(|(id, _)| *id).collect(),
         role: program.scope_role(closure),
         exclusive,
         span,

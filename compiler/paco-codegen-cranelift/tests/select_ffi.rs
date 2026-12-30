@@ -36,6 +36,7 @@ fn jit_module() -> JITModule {
     builder.symbol("paco_rt_sender_close", paco_runtime_ffi::paco_rt_sender_close as *const u8);
     builder.symbol("paco_rt_receiver_close", paco_runtime_ffi::paco_rt_receiver_close as *const u8);
     builder.symbol("paco_rt_join", paco_runtime_ffi::paco_rt_join as *const u8);
+    builder.symbol("paco_rt_start_task", paco_runtime_ffi::paco_rt_start_task as *const u8);
     builder.symbol("paco_rt_sender_retain", paco_runtime_ffi::paco_rt_sender_retain as *const u8);
     builder.symbol("paco_rt_sender_release", paco_runtime_ffi::paco_rt_sender_release as *const u8);
     builder.symbol("paco_rt_receiver_retain", paco_runtime_ffi::paco_rt_receiver_retain as *const u8);
