@@ -263,7 +263,7 @@ pub(super) fn check_closure_result(
         if owner.id.is_some_and(|id| frame.params.contains(&id)) {
             continue;
         }
-        let outer = !origin.local_escape && frame.outer.binding_by_id(owner.id).is_some();
+        let outer = !origin.local_escape && (owner.is_referent() || frame.outer.binding_by_id(owner.id).is_some());
         let (message, note) = if !outer {
             reporter.push(escaped_origin(&origin, expr_span(value), None));
             return;
@@ -314,7 +314,9 @@ pub(super) fn check_closure_stores(frame: &ClosureFrame, state: &OwnershipState,
             if before.iter().any(|before| same_borrow(before, borrow) && before.created_at == borrow.created_at) {
                 continue;
             }
-            if borrow.local_escape || frame.outer.binding_by_id(borrow.owner.id).is_none() {
+            if borrow.local_escape
+                || !borrow.owner.is_referent() && frame.outer.binding_by_id(borrow.owner.id).is_none()
+            {
                 reporter.push(leak(&borrow.owner, &binding.name, borrow.created_at));
                 break;
             }
@@ -440,6 +442,7 @@ pub(super) fn value_call_origins(
             field_path: None,
         })
         .chain(args.iter().flat_map(|arg| borrow_origins_from_expr(arg, program, state)))
+        .chain(args.iter().filter_map(|arg| lent_referent(arg, true, program, state)))
         .collect()
 }
 

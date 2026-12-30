@@ -256,6 +256,14 @@ prints it.
   borrowed value there compiled and read freed memory. A `&mut self` method can
   no longer store a borrow of one of its fields in another (`PACO-E0602`)
   ([#387](https://github.com/pacolang/paco/issues/387)).
+- What a call returns keeps the `&mut` variable or parameter it was given
+  borrowed. After `let name = first(names)`, with `names: &mut []string`,
+  `names[0] = other` compiled and `name` read freed memory; it is now
+  `PACO-E0607` ([#355](https://github.com/pacolang/paco/issues/355)).
+- A part of what a `&mut` variable points to can be borrowed again, and the
+  variable used after that borrow ends: with `let part = &mut buf`,
+  `set(&mut part[0]); print(part[0]);` was rejected with `PACO-E0604`
+  ([#369](https://github.com/pacolang/paco/issues/369)).
 - `paco test` compiles a test with its whole module instead of one file. A
   `main_test.paco` next to a `main.paco` works, a test sees what the other files
   of its directory declare, and a test in a subdirectory can use the project's
