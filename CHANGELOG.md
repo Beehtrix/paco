@@ -136,6 +136,9 @@ prints it.
 
 ### Changed
 
+- `paco fix` declares `tensor`, `math` and `blas` at `v0.1.0-rc.1`: the first tag
+  of an official library is a release candidate
+  ([#455](https://github.com/pacolang/paco/issues/455)).
 - **Breaking:** a type satisfies a trait by the trait's full signatures, not by
   method names. Methods that another module adds, or that are less visible than a
   `pub` type, no longer count; `Copy`, `Numeric` and `Float` are computed by the
