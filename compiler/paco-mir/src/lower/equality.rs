@@ -1,5 +1,5 @@
 //! Lowering of the `Eq`, `Ord` and `Hash` the compiler supplies itself: on
-//! primitives, and `Eq` and `Hash` on tuples, element by element.
+//! primitives, and `Eq`, `Hash` and `Clone` on tuples, element by element.
 
 use super::*;
 
@@ -30,7 +30,7 @@ impl Lowerer<'_> {
         Operand::Copy(Place::Local(result))
     }
 
-    /// `hash`, `eq` and `cmp` on a type whose traits the compiler supplies,
+    /// `hash`, `eq`, `cmp` and a tuple's `clone` on a type whose traits the compiler supplies,
     /// unless a `methods` block declares the method; `None` for any other call.
     pub(super) fn lower_native_trait_method(
         &mut self,
@@ -48,6 +48,10 @@ impl Lowerer<'_> {
         match (method, args) {
             ("hash", []) => Some(self.lower_hash_of(receiver)),
             ("eq", [other]) => Some(self.lower_native_eq(false, receiver, other)),
+            ("clone", []) if matches!(ty, Type::Tuple(_)) => {
+                let (place, ty) = self.lower_read_place(receiver, false);
+                Some(self.clone_place(place, &ty))
+            }
             ("cmp", [other]) => Some(self.lower_native_cmp(receiver, other)),
             _ => None,
         }
@@ -134,6 +138,41 @@ impl Lowerer<'_> {
         self.branch_unless(equal, differ);
     }
 
+    /// A clone of the value at `place`, whose type satisfies `Clone`. A
+    /// tuple's elements are cloned in order.
+    fn clone_place(&mut self, place: Place, ty: &Type) -> Operand {
+        let erased = paco_types::erase_symbolic(ty);
+        match ty {
+            Type::Tuple(items) => {
+                let mut fields = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    fields.push(self.clone_place(tuple_field(&place, index), item));
+                }
+                let tuple = self.declare_local(None, erased.clone(), false);
+                let value = Rvalue::Aggregate { ty: erased.clone(), variant: None, fields };
+                self.push(Statement::Assign(Place::Local(tuple), value));
+                if self.is_copy(&erased) {
+                    Operand::Copy(Place::Local(tuple))
+                } else {
+                    Operand::Move(Place::Local(tuple))
+                }
+            }
+            Type::Fn(..) => {
+                let clone = self.declare_local(None, erased, false);
+                self.push(Statement::Assign(Place::Local(clone), Rvalue::Clone(place)));
+                Operand::Move(Place::Local(clone))
+            }
+            Type::Struct(name, _) if self.shared_cell_op(name, "clone").is_some() => {
+                self.emit_call(CallTarget("$cell::clone".to_string()), vec![Operand::Copy(place)], erased)
+            }
+            Type::Struct(..) | Type::Enum(..) | Type::String => {
+                let value = self.borrow_of(place, ty);
+                self.call_operator_method(ty, "clone", vec![value], erased)
+            }
+            _ => Operand::Copy(place),
+        }
+    }
+
     pub(super) fn borrow_of(&mut self, place: Place, ty: &Type) -> (Operand, Type) {
         let ty = Type::Borrow { mutable: false, ty: Box::new(paco_types::erase_symbolic(ty)) };
         let borrow = self.declare_local(None, ty.clone(), false);
@@ -141,8 +180,8 @@ impl Lowerer<'_> {
         (Operand::Copy(Place::Local(borrow)), ty)
     }
 
-    /// Calls `method` of a trait the compiler knows on the struct or enum
-    /// `ty`; `operands` are the receiver and the arguments.
+    /// Calls `method` of a trait the compiler knows on `ty`, a struct, an enum
+    /// or a `string`; `operands` are the receiver and the arguments.
     pub(super) fn call_operator_method(
         &mut self,
         ty: &Type,
@@ -150,7 +189,7 @@ impl Lowerer<'_> {
         operands: Vec<(Operand, Type)>,
         result: Type,
     ) -> Operand {
-        let Some(type_name) = type_name_of(ty) else { unreachable!("nominal types have a name") };
+        let type_name = type_name_of(ty).unwrap_or_else(|| ty.name());
         let callee = self.callee(ty, &type_name, method, None);
         let (target, slots) = self.instance(&callee, &callee.args);
         let mut call_args = self.hidden_values(callee.owner, callee.function, &slots, &callee.args, &operands);

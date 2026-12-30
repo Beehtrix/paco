@@ -1191,7 +1191,7 @@ impl Program {
             return items.iter().try_for_each(|item| self.satisfied(item, bound, scope, with_impls));
         }
         if let Type::Tuple(items) = ty
-            && matches!(id, "Eq" | "Hash")
+            && matches!(id, "Eq" | "Hash" | "Clone")
         {
             return items.iter().try_for_each(|item| {
                 self.holds(item, bound, scope, with_impls).map_err(|note| {
@@ -1501,6 +1501,7 @@ pub(crate) fn native_trait(ty: &Type, method: &str) -> Option<&'static str> {
         "hash" => "Hash",
         "eq" => "Eq",
         "cmp" => "Ord",
+        "clone" if matches!(ty, Type::Tuple(_)) => "Clone",
         _ => return None,
     };
     (native_satisfies(id, ty) || matches!(ty, Type::Tuple(_))).then_some(id)

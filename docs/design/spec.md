@@ -1041,8 +1041,8 @@ associated type of another parameter.
 `Add`, `Sub`, `Mul`, `Div`, `Rem` and `Neg` on the numeric types that have the
 operator, `Add` on `string`, `Eq` and `Ord` on the integers, `bool`, `char`, `string`
 and the floats, `Hash` on the same types except the floats, and `Display` and `Clone`
-on all of them. A tuple satisfies `Eq` when each of its elements does, and `Hash` when
-each of them does. The methods of `Eq`, `Ord` and `Hash` can be called on them directly
+on all of them. A tuple satisfies `Eq` when each of its elements does, and the same goes
+for `Hash` and `Clone`, whose `clone` clones the elements in order. The methods of `Eq`, `Ord` and `Hash` can be called on them directly
 (`a.cmp(&b)`) or through a bound; `cmp` on a primitive is -1, 0 or 1, and on floats it
 follows the IEEE total order, as `sort()` does. Calling a method through a reference looks through to the referent
 (`r.clone()` on a `&User` gives a `User`). A bound is stricter, and a reference type
