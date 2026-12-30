@@ -2751,14 +2751,7 @@ impl Program {
                 return Some(own);
             }
         }
-        if known {
-            return Some(name);
-        }
-        // The imported module knows the trait's module by a name that this
-        // one doesn't (`use b as z`), so the trait's own name must do.
-        let suffix = format!("::{}", path.last()?);
-        let mut candidates = self.traits.keys().filter(|key| key.ends_with(&suffix));
-        candidates.next().filter(|_| candidates.next().is_none()).cloned()
+        known.then_some(name)
     }
 
     /// Reports every bound in the module that `check_bounds_declared` rejects,

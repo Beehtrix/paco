@@ -2239,6 +2239,10 @@ import. Call sites stay qualified — `io::read_file(path)`, never a bare
 call site states where its callee came from, which removes an entire class of
 ambiguity when reading a fragment of code out of context.
 
+A file binds each name to one module: two imports that would bind the same name,
+such as `use a::util` and `use b::util`, are an error (`PACO-E1006`), and `as`
+gives one of them another name.
+
 ### The prelude
 
 The prelude is the only exception to qualified imports. It holds what the

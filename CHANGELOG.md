@@ -238,6 +238,12 @@ prints it.
 
 ### Fixed
 
+- A module bound to another name (`use n as q`) works everywhere its own name
+  does: a call through it crashed the compiler. Two modules with the same name in
+  different directories are different modules, where the second one used to be
+  taken for the first, and binding one name to two modules is `PACO-E1006`
+  ([#370](https://github.com/pacolang/paco/issues/370),
+  [#419](https://github.com/pacolang/paco/issues/419)).
 - A `&T` passed to another module's `&dyn Trait` parameter becomes one instead
   of crashing the program, and an argument that can't is an error: the parameter
   accepted any value. A trait's signature may name a trait declared after it

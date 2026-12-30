@@ -922,6 +922,18 @@ introduced_in = "directory-modules"
 status = "active"
 lint = false
 
+[E1006]
+message_template = "`{name}` already names another imported module"
+severity = "error"
+explanation = """
+An import binds its module to one name in the file: the last part of its path, or the name after `as`. When two imports bind the same name to different modules, `{name}::item` could mean either one, so the second import is rejected."""
+cause = "Two `use` declarations in one module end in the same name and name different files."
+fix = "Bind one of them to another name: `use two::util as other;`."
+spec_ref = "docs/design/spec.md#imports-bind-whole-modules"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0001]
 message_template = "main function was not found"
 severity = "error"

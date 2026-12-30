@@ -281,6 +281,8 @@ Type, pattern and module errors:
 - `PACO-E0401` — a `match` that does not cover every case.
 - `PACO-E1005` — the `module` declaration does not match the directory name;
   `paco fmt` fixes it.
+- `PACO-E1006` — two `use` declarations bind one name to different modules; use
+  `as`.
 
 Warnings:
 

@@ -1,0 +1,15 @@
+module user;
+
+use shapes as g;
+
+pub fn sq(n: i64) -> g::Sq {
+    g::Sq::new(n)
+}
+
+pub fn gen<T: g::Area>(x: &T) -> i64 {
+    x.area() + g::id(1)
+}
+
+pub fn dynamic(a: &dyn g::Area) -> i64 {
+    g::area(a)
+}
