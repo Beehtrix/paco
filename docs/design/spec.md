@@ -6,7 +6,8 @@
 > Normative companions: `docs/grammar/grammar.ebnf` (syntax),
 > `docs/grammar/tokens.md` (lexis), `https://github.com/pacolang/rfcs` (rationale),
 > `context.md` (index of what is settled and what is open).
-> **Open questions live in §20 and that section is never empty.**
+> Examples fenced `paco,fragment` do not compile yet; the comment above each
+> names the issue it waits on. The other examples are not checked yet (#286).
 
 ## 0. Philosophy
 
@@ -32,8 +33,7 @@ systems end to end wins**, provided it breaks neither memory safety nor the
 single-binary promise. The rule applies only to a conflict: a feature that
 serves another domain without costing AI work is judged on its own merits, and
 a missing foundation feature is a gap to close whatever domain exposes it.
-Concurrency is a first-class strength, but it is not the tie-breaker. See
-RFC 0013 and RFC 0028.
+Concurrency is a first-class strength, but it is not the tie-breaker.
 
 Two consequences of that rule:
 
@@ -43,7 +43,8 @@ Two consequences of that rule:
   built; the benefit is that no Python semantics leak into the language.
 - **Speed is not the differentiator; compile-time shape checking is.** A tensor
   shape mismatch is rejected before the program runs: const generics with a
-  `Dyn` marker for the dimensions known only at run time (RFC 0023).
+  `Dyn` marker for the dimensions known only at run time
+  ([RFC 0020, shape generics](https://github.com/pacolang/rfcs/blob/main/text/0020-shape-generics.md)).
 
 Three principles guide the design:
 
@@ -56,36 +57,7 @@ Three principles guide the design:
 
 ---
 
-## 1. Settled foundational decisions
-
-| Topic | Decision |
-|-------|----------|
-| Memory | Ownership + move semantics, **aggressive lifetime inference** (rarely annotated). `Rc`/`Arc` as an ergonomic escape hatch. |
-| Focus | **General purpose.** Services, CLIs, games, critical flows, compilers and AI systems share one foundation. **AI systems end to end is the tie-breaker** when two designs conflict. |
-| Python | **No interoperation.** The interop boundary is the C ABI; the framework layer is rewritten in Paco. |
-| Numeric types | `f16` and `bf16` are full arithmetic types; `f8e4m3`/`f8e5m2` are storage-only. No implicit conversion between float types, in either direction. |
-| Modules | A directory is a module; every file declares `module <name>`. Imports bind whole modules — no selective or wildcard import. |
-| Visibility | Private by default; `pub` exports. `pub` on a type exports the type only — fields and methods need their own `pub`. |
-| Constants | `const` with a mandatory type annotation, evaluated at compile time. **No mutable global state** — no `static mut`, no module-level `var`. |
-| FFI | `extern "C"` blocks, `unsafe { }` expression blocks, raw pointers `*const T`/`*mut T`, `#[repr(C)]` layout. |
-| Metaprogramming | **Traits + comptime** (no dynamic runtime metatables). |
-| Syntax | Clean and light, Rust-style `;` statement terminators, error handling via `Result`/`?`. |
-| Explicit lifetimes | `'a`, only when inference fails. |
-| Concurrency | Unified lightweight tasks: `spawn` + channels, automatic suspension (no `async`/`await`). A synchronous `iter` generator as a secondary tool. |
-| Backend | Cranelift (dev, fast) + LLVM (release, optimized binary). |
-| Strings | UTF-8 guaranteed. |
-| Methods | Defined inside the `struct`/`enum`; `methods T {}` to extend a type from elsewhere. No inheritance. |
-| Packages | Decentralized, URL + version-control tag (no central registry); manifest `paco.mod`. |
-| Collection construction | `Vec::new()`, `Map::new()`, etc. — associated functions only, no shorthand literal syntax. |
-| Error conversion | `?` calls `From::from(e)` automatically; `From<T>` lives in the prelude; implicit satisfaction. |
-| Struct mutability | Controlled by the binding (`let mut`); the whole struct is mutable or immutable — no per-field modifiers. |
-| Syntax macros | `comptime` is the sole metaprogramming mechanism; no syntax macros (deferred post-Phase 6). |
-| String slicing | No `s[n..m]` on strings. Use `s.get(0..n) -> Option<&string>` for safe slicing; `s.as_bytes()[0..n]` for raw bytes. |
-| Data analysis | Libraries built on `comptime` + traits, outside `stdlib` once extracted (RFC 0030). No language-core types. `DataFrame<Schema>`, `Matrix<T>` are library types. |
-| Slices | `[]T` is an **owned**, fixed-length buffer; `&[]T` / `&mut []T` is the view. `Vec<T>` is the growable one. |
-| Indexing | `a[i]`, `a[i, j]`, `a[i, j, k]` — desugars to the `Index` trait. Not valid on strings. |
-| Receivers | `&self`, `&mut self`, `self` — the borrow sigil goes before `self`, as in Rust. |
-| Attributes | `#[test]`, `#[derive(...)]`, `#[repr(C)]`. `@` means pattern binding only. |
+Settled decisions and open questions are indexed in [`context.md`](../../context.md); section 1 is retired.
 
 ---
 
@@ -128,6 +100,8 @@ Decisions:
   `f(8)` are both valid; a named argument must match the parameter's declared
   name. Naming is a readability choice, not part of the signature — there are no
   keyword-only parameters and no defaults.
+- **A bare field name in a struct literal is shorthand**: `Linear { w, b }` means
+  `Linear { w: w, b: b }`, and the two forms mix (`Linear { w, b: 3 }`).
 - **One canonical formatter** (`paco fmt`).
 
 ### Evaluation order
@@ -254,7 +228,8 @@ the language needs no separate slice-view type.
 | `&[]T` / `&mut []T` | no | no |
 
 `&[]T` is represented as a fat pointer — data pointer plus length — so indexing
-through a borrow costs one indirection, not two. See RFC 0020.
+through a borrow costs one indirection, not two. See
+[RFC 0009, arrays and slices](https://github.com/pacolang/rfcs/blob/main/text/0009-arrays-and-slices.md).
 
 ### Borrowing
 
@@ -411,9 +386,10 @@ follows the same `Type::new(...)` pattern. Heap allocation is always a visible
 function call.
 
 `new` is an *associated function* (no receiver) defined inside the type's block,
-consistent with the method-placement convention in RFC 0002.
+consistent with the method-placement convention in
+[RFC 0003, methods](https://github.com/pacolang/rfcs/blob/main/text/0003-methods.md).
 
-> See RFC 0006 for the full rationale.
+> See [RFC 0011, collections](https://github.com/pacolang/rfcs/blob/main/text/0011-collections.md), for the full rationale.
 
 ### Iterating with `for`
 
@@ -491,7 +467,7 @@ inside `update` leaves the lock held. The lock spins rather than suspending
 the task. Every task that then locks the value waits forever, and the
 closure should not block on a channel, a timer or I/O.
 
-> See RFC 0008 for the full rationale.
+> See [RFC 0002, mutability](https://github.com/pacolang/rfcs/blob/main/text/0002-mutability.md), for the full rationale.
 
 ---
 
@@ -604,7 +580,7 @@ match io::read_file("config.toml") {
 }
 ```
 
-> See RFC 0007 for the full rationale.
+> See [RFC 0005, error handling](https://github.com/pacolang/rfcs/blob/main/text/0005-error-handling.md), for the full rationale.
 
 ---
 
@@ -612,7 +588,8 @@ match io::read_file("config.toml") {
 
 Enums carry data (sum types), and `match` is exhaustive.
 
-```paco
+<!-- compiles after #299 -->
+```paco,fragment
 const PI: f64 = 3.141592653589793;
 
 enum Shape {
@@ -743,7 +720,8 @@ Interfaces are **implicitly satisfied** but **statically checked**. For dynamic
 polymorphism use `dyn Trait` (visible cost: vtable); for static use generics
 (monomorphized).
 
-> There is no inheritance, and dispatch is static by default. See RFC 0002.
+> There is no inheritance, and dispatch is static by default. See
+> [RFC 0004, traits](https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md).
 
 ---
 
@@ -826,7 +804,7 @@ compile time, so it costs nothing at run time.
 bounded number of steps — and computes exactly what the same code computes at
 run time: the same integer overflow rules as a debug build (an overflow is a
 compile error), the same float results and the same printed text. It runs the
-same way under `paco run`, `paco build` and `paco build --release` (RFC 0027).
+same way under `paco run`, `paco build` and `paco build --release`.
 
 ### Building `Code`: reflection and `quote`
 
@@ -853,7 +831,8 @@ two are what a `Vec<Code>` of arms or fields holds. `Code::ident(name)` is the
 expression naming `name`, to bind or read a name the generator makes up, and
 `Code::join(pieces, sep)` joins expressions. A spliced `Code` is a value, never
 source text that is parsed again: there is no way to turn an arbitrary string
-into code (RFC 0009).
+into code
+([RFC 0016, compile-time execution](https://github.com/pacolang/rfcs/blob/main/text/0016-comptime.md)).
 
 ```paco
 comptime fn derive_dup(t: type) -> Code {
@@ -884,7 +863,7 @@ This decision is explicitly provisional and will be revisited after Phase 6
 (traits and dispatch), once there is practical evidence of what `comptime` cannot
 cover in Paco's target use cases.
 
-> See RFC 0009 for the full rationale.
+> See [RFC 0016, compile-time execution](https://github.com/pacolang/rfcs/blob/main/text/0016-comptime.md), for the full rationale.
 
 ---
 
@@ -1059,7 +1038,9 @@ concurrent work the runtime schedules.
   running the binary, so it behaves exactly like the program you ship; an
   unchanged program is not rebuilt, because binaries are kept in a build
   cache keyed by the content of every input (`PACO_CACHE`, cleared by
-  `paco clean --cache`). See RFC 0027.
+  `paco clean --cache`). Every conformance program runs through both backends
+  in debug and release, and all outputs must match, including release wrapping
+  overflow.
 - **Zero-cost abstractions**: iterators, `Option`, closures without allocation
   when possible.
 - **Explicit data layout** when needed (`#[repr]`), important for games and data.
@@ -1084,7 +1065,8 @@ concurrent work the runtime schedules.
   `wrapping_*`, `saturating_*`, `checked_*` and `overflowing_*` for `add`, `sub`,
   `mul`, `div` and `rem` (`x.wrapping_add(y)`, `x.checked_mul(y) -> Option<T>`,
   `x.overflowing_sub(y) -> (T, bool)`), which behave the same in every build mode,
-  so intent can be written down. See RFC 0021.
+  so intent can be written down. See
+  [RFC 0006, integer overflow](https://github.com/pacolang/rfcs/blob/main/text/0006-integer-overflow.md).
 - **Division and `as` are defined for every operand**, identically on both
   backends and at compile time: see "Division and remainder" and "Numeric
   conversions" below.
@@ -1092,7 +1074,8 @@ concurrent work the runtime schedules.
   It is the mechanism behind column-typed data frames and fixed-shape matrices;
   the core provides only the mechanisms (traits, `comptime`, `#[repr]`, const
   generics), and the concrete numeric types live in libraries outside `stdlib`
-  (`github.com/pacolang/tensor`, `github.com/pacolang/math`). See RFC 0011.
+  (`github.com/pacolang/tensor`, `github.com/pacolang/math`). See
+  [RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md).
   A type that carries its dimensions in its type (see "Shapes" below) makes
   `a + b` on two different static shapes, or a `matmul` whose inner dimensions
   disagree, a compile-time error.
@@ -1135,7 +1118,8 @@ scalar value.
 
 ### Shapes: `const`, `dim` and `Dyn`
 
-A generic parameter can be a value instead of a type (RFC 0023, RFC 0029). A
+A generic parameter can be a value instead of a type
+([RFC 0020, shape generics](https://github.com/pacolang/rfcs/blob/main/text/0020-shape-generics.md)). A
 dimension is one of three kinds:
 
 | Kind | Written | Known | Checked |
@@ -1292,7 +1276,8 @@ differentiated). When `Tangent` is the type itself, the gradient of each field
 is routed to the same field; otherwise a function that reads the fields needs
 its own derivative (`PACO-E0815`).
 
-Gradients are computed by the compiler itself (RFC 0026): after type and borrow
+Gradients are computed by the compiler itself
+([RFC 0021, automatic differentiation](https://github.com/pacolang/rfcs/blob/main/text/0021-automatic-differentiation.md)): after type and borrow
 checking, the MIR of the differentiated function and everything it calls is
 transformed into an augmented primal and a pullback, which run identically
 under `paco run`, `paco build` and `paco build --release`. Control flow and
@@ -1365,7 +1350,8 @@ trait Index<Idx> {
 ```
 
 `type Output;` is an **associated type**: declared by the trait, supplied by the
-type that satisfies it. Indexing is not valid on strings (§10, RFC 0010).
+type that satisfies it. Indexing is not valid on strings (§10,
+[RFC 0010, strings](https://github.com/pacolang/rfcs/blob/main/text/0010-strings.md)).
 
 ### Numeric literals
 
@@ -1389,7 +1375,8 @@ literal never had another type — so a *typed* value still needs `as`, below.
 ### Reduced-precision floating point
 
 AI workloads do not run on `f32` and `f64` alone, so Paco makes the formats they
-do run on primitive types (RFC 0014):
+do run on primitive types
+([RFC 0007, floating-point types](https://github.com/pacolang/rfcs/blob/main/text/0007-floating-point-types.md)):
 
 | Type | Layout | Arithmetic |
 |------|--------|-----------|
@@ -1450,13 +1437,19 @@ at compile time (`comptime`) and at run time, on every backend:
 Strings are **always valid UTF-8**, not raw bytes. This eliminates a whole class
 of encoding bugs, at the cost of slicing needing to be char/byte aware.
 
-```paco
+```paco,body
+use stdlib::string;
+
 let s = "café";           // always valid UTF-8
 s.len();                  // 5 (bytes) — explicitly counts bytes
-s.chars().count();        // 4 (Unicode characters)
 
-for c in s.chars() { ... }       // iterate by character
-for b in s.bytes() { ... }       // iterate by byte
+for c in s.chars() { print(c) }       // iterate by character
+for b in s.bytes() { print(b) }       // iterate by byte
+```
+
+<!-- compiles after #163 -->
+```paco,fragment
+s.chars().count();        // 4 (Unicode characters)
 ```
 
 Decisions:
@@ -1467,16 +1460,20 @@ Decisions:
   `s.as_bytes()[0..n]` for raw byte access. No implicit panic — boundary failures
   are values, not crashes:
 
-```paco
+<!-- compiles after #311 -->
+```paco,fragment
 // Safe slicing — returns Option, never panics
 match s.get(0..3) {
     Some(sub) => print(sub),    // "caf"
     None      => handle_error(),
 }
+```
 
+<!-- a range of a slice is PACO-E0331 today; no issue yet -->
+```paco,fragment
 // Raw byte access — no UTF-8 concern, explicit intent
 let raw: []u8 = s.as_bytes();
-let slice = raw[0..3];   // []u8, always valid
+let slice = &raw[0..3];   // &[]u8, always valid
 ```
 
 - `==` on strings compares by **value** (contents), not by pointer.
@@ -1496,7 +1493,8 @@ let slice = raw[0..3];   // []u8, always valid
 - Separate types keep the cost visible: you always know whether you're dealing
   with bytes, code points, or graphemes (the latter via a library).
 
-> See RFC 0010 for the full rationale on string slicing.
+> See [RFC 0010, strings](https://github.com/pacolang/rfcs/blob/main/text/0010-strings.md), for the full rationale on
+> string slicing.
 
 ---
 
@@ -1630,7 +1628,8 @@ sibling file `geo.paco`.
 Paco deliberately does **not** use Go's capitalisation rule. Go can afford it
 because it writes `CamelCase` everywhere; Paco writes `snake_case` functions, so
 exporting `read_config` would force `Read_config` and put the visibility rule in
-direct conflict with the canonical formatter. See RFC 0015.
+direct conflict with the canonical formatter. See
+[RFC 0012, modules and visibility](https://github.com/pacolang/rfcs/blob/main/text/0012-modules-and-visibility.md).
 
 ### Imports bind whole modules
 
@@ -1669,7 +1668,7 @@ I/O (`stdlib::io`), TCP sockets (`stdlib::net`), maths (`stdlib::math`) and grad
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
 `stdlib` today, but are marked for extraction to official libraries outside `stdlib`
-(`github.com/pacolang/tensor`, `github.com/pacolang/math`) — RFC 0030 keeps them
+(`github.com/pacolang/tensor`, `github.com/pacolang/math`) — [RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md), keeps them
 unprivileged, and a prelude entry is a privilege; see `docs/ecosystem.md` for
 the admission criteria and the target organization. The one marker trait the
 compiler satisfies natively for them, `Numeric`, is in the prelude with the
@@ -1705,7 +1704,8 @@ accepts `i == len()`, which appends).
 A prelude name may be shadowed by a module-level declaration, and the local
 definition wins without a warning. The exception is the operator traits:
 shadowing `Add` does not change what `+` means, because the operator binds to the
-prelude trait rather than to whatever `Add` currently names. See RFC 0022.
+prelude trait rather than to whatever `Add` currently names. See
+[RFC 0013, the prelude](https://github.com/pacolang/rfcs/blob/main/text/0013-prelude.md).
 `Ok`, `Err`, `Some` and `None` are reserved wherever a bare name is looked up
 as a value or a type: an item, enum variant, type parameter or local binding
 cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
@@ -1723,7 +1723,7 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
 - `paco test` — built-in test runner; `paco test --bench` runs the benchmarks.
 - `paco build` — single binary.
 - `paco run [file] [-- args]` — build (cached) and run; same binary as
-  `paco build` (RFC 0027). The cache is `PACO_CACHE`, else
+  `paco build`. The cache is `PACO_CACHE`, else
   `$XDG_CACHE_HOME/paco`, else `~/.cache/paco`.
 - `paco clean [file]` — remove build outputs; `paco clean --cache` empties the
   build cache.
@@ -1734,7 +1734,7 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   pinned to a version-control tag (semantic versioning). There is no central
   registry. The manifest is `paco.mod` with a lock file; external modules are
   imported by their URL-like module path (`use example.com/team/json`). See
-  RFC 0005.
+  [RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md).
 
 ---
 
@@ -1783,32 +1783,44 @@ pub const MAX_BATCH: i64 = 32;
 pub enum Error {
     ShapeMismatch,
     Closed,
+
+    fn from(e: SendError) -> Self { Error::Closed }
+
+    pub fn describe(&self) -> string {
+        match self {
+            Error::ShapeMismatch => "shape mismatch",
+            Error::Closed        => "channel closed",
+        }
+    }
 }
 
 trait Model {
-    fn infer(&self, input: &[]f32) -> Result<[]f32, Error>;
+    fn infer(&self, input: &Vec<f32>) -> Result<Vec<f32>, Error>;
 }
 
 pub struct Linear {
-    w: []f32,          // private — representation is not part of the contract
-    b: []f32,
+    w: Vec<f32>,          // private — representation is not part of the contract
+    b: Vec<f32>,
 
-    pub fn new(w: []f32, b: []f32) -> Linear {
+    pub fn new(w: Vec<f32>, b: Vec<f32>) -> Linear {
         Linear { w, b }        // field shorthand: `w` is `w: w`
     }
 
     // No "implements Model" clause: having the method is enough.
-    pub fn infer(&self, input: &[]f32) -> Result<[]f32, Error> {
+    pub fn infer(&self, input: &Vec<f32>) -> Result<Vec<f32>, Error> {
         if input.len() != self.w.len() {
             return Err(Error::ShapeMismatch);
         }
-        // ...
-        Ok(Vec::new().into_slice())
+        let mut output = Vec::new();
+        for i in 0..input.len() {
+            output.push(self.w[i] * input[i] + self.b[i])
+        }
+        Ok(output)
     }
 }
 
 pub enum Request {
-    Predict(input: []f32),
+    Predict(Vec<f32>),
     Shutdown,
 
     pub fn describe(&self) -> string {
@@ -1819,7 +1831,7 @@ pub enum Request {
     }
 }
 
-fn produce(tx: Sender<Request>, samples: [][]f32) -> Result<i64, Error> {
+fn produce(tx: Sender<Request>, samples: Vec<Vec<f32>>) -> Result<i64, Error> {
     let mut sent = 0;
     for s in samples {
         tx.send(Request::Predict(s))?;
@@ -1845,20 +1857,32 @@ pub fn serve(model: &dyn Model, rx: Receiver<Request>) -> Result<i64, Error> {
     Ok(served)
 }
 
+fn pair(a: f32, b: f32) -> Vec<f32> {
+    let mut v = Vec::new();
+    v.push(a);
+    v.push(b);
+    v
+}
+
 fn main() {
     let (tx, rx) = channel<Request>(capacity: MAX_BATCH);
-    let producer = spawn produce(tx, load_samples());
-    let model = Linear::new(load_weights(), load_bias());
+    let mut samples = Vec::new();
+    samples.push(pair(1.0, 2.0));
+    samples.push(pair(3.0, 4.0));
+    let producer = spawn produce(tx, samples);
+    let model = Linear::new(pair(0.5, 0.25), pair(0.0, 1.0));
 
     match serve(&model, rx) {
         Ok(n)  => print("served " + n.to_string()),
-        Err(e) => print("failed: " + e.to_string()),
+        Err(e) => print("failed: " + e.describe()),
     }
 
-    // A panic in the producer kills that task only; we recover it here.
+    // A panic in the producer kills that task only; we recover it here. The
+    // outer `Result` is the task's, the inner one is what `produce` returned.
     match producer.join() {
-        Ok(sent)   => print("produced " + sent.to_string()),
-        Err(panic) => print("producer died: " + panic.message()),
+        Ok(Ok(sent)) => print("produced " + sent.to_string()),
+        Ok(Err(e))   => print("producer failed: " + e.describe()),
+        Err(panic)   => print("producer died: " + panic.message()),
     }
 }
 ```
@@ -1925,7 +1949,8 @@ detector; Paco does not need one because the construct does not exist.
 
 > Immutable `static` — a value with a stable address, for large tables that
 > should not be duplicated at each use site — is a real but narrower need, and is
-> deliberately left open (§20). See RFC 0016.
+> deliberately left open (`context.md`). See
+> [RFC 0008, constants](https://github.com/pacolang/rfcs/blob/main/text/0008-constants.md).
 
 ---
 
@@ -1934,7 +1959,8 @@ detector; Paco does not need one because the construct does not exist.
 Paco does not interoperate with Python. Its boundary with the outside world is
 the **C ABI**, and everything above that boundary is written in Paco. This is
 what makes accelerators reachable: cuBLAS, cuDNN, NCCL, the CUDA driver API,
-ROCm, Metal and every BLAS implementation are C libraries.
+ROCm, Metal and every BLAS implementation are C libraries. Generating GPU code
+(PTX, SPIR-V) from Paco is a later direction, not a present capability.
 
 ### Declaring foreign functions
 
@@ -2063,7 +2089,7 @@ that points at it, and a pointer to Paco-owned memory handed to C must not
 be freed by C.
 
 > With FFI, Paco can segfault: the safety claim is "safe outside `unsafe`".
-> See RFC 0017.
+> See [RFC 0018, foreign functions and `unsafe`](https://github.com/pacolang/rfcs/blob/main/text/0018-ffi-and-unsafe.md).
 
 A foreign call blocks its OS thread, and the M:N scheduler (§8) cannot suspend
 opaque native code. Run it on the blocking pool:
@@ -2077,106 +2103,9 @@ let result = spawn_blocking(|| {
 `spawn_blocking` returns the same handle `spawn` does, with the same panic
 isolation. Calling an `extern` function directly from a task fires
 `PACO-L0003` — a warning, not an error, because the compiler
-cannot know which foreign functions block. See RFC 0018.
+cannot know which foreign functions block. See
+[RFC 0019, blocking calls](https://github.com/pacolang/rfcs/blob/main/text/0019-blocking-calls.md).
 
 ---
 
-## 19. Settled decisions
-
-See `https://github.com/pacolang/rfcs` for the full RFCs. Summary:
-
-- Syntax: clean and light, with error handling via `Result`/`?`.
-- Methods: inside the `struct`/`enum`. Receivers: `&self` (common, reads),
-  `&mut self` (mutates), `self` (rare, consumes). No hidden default; the compiler
-  suggests `&self` when it fits (§6, RFC 0002).
-- Lifetimes: `'a`, only when inference fails (§16, RFC 0001).
-- Backend: Cranelift for dev (`paco build`), LLVM for release
-  (`paco build --release`) (§9, RFC 0003).
-- Strings: UTF-8 guaranteed, value equality (§10).
-- Concurrency: unified lightweight tasks (`spawn` + channels, no async/await),
-  with synchronous `iter` as a secondary tool; per-task panic isolation
-  (§8, RFC 0004).
-- Computation: explicit numeric types, operators on arrays, overflow checked in
-  debug (§9).
-- Packages: decentralized, URL + version-control tag, no central registry
-  (§13, RFC 0005).
-- Collection construction: `Vec::new()`, `Map::new()`, etc. — associated
-  functions inside the type block, no literal shorthand (§3, RFC 0006).
-- Error conversion: `?` calls `From::from(e)` automatically; `From<T>` trait in
-  the prelude; implicit satisfaction (§4, RFC 0007).
-- Struct mutability: binding-level only (`let mut`); no per-field modifiers
-  (§3, RFC 0008).
-- Syntax macros: `comptime` is the sole metaprogramming mechanism; no syntax
-  macros at this stage (§7, RFC 0009).
-- String slicing: `s.get(0..n) -> Option<&string>` for safe slicing;
-  `s.as_bytes()[0..n]` for raw bytes; no `s[n..m]` on strings (§10, RFC 0010).
-- Data analysis: libraries built on `comptime` + traits, outside `stdlib` once
-  extracted; no language-core types; `DataFrame<Schema>` and `Matrix<T>` are
-  library types (§9, RFC 0011, RFC 0030).
-- Positioning and golden rule: general purpose; building AI systems end to end
-  breaks ties between conflicting designs; no Python interoperation; the
-  interop boundary is the C ABI (§0, RFC 0013, RFC 0028).
-- Reduced-precision floats: `f16`/`bf16` arithmetic, `f8e4m3`/`f8e5m2` storage
-  only; no implicit float conversion in either direction (§9, RFC 0014).
-- Modules: a directory is a module; `module <name>` opens every file; imports
-  bind whole modules, always qualified (§13, RFC 0015).
-- Visibility: private by default, `pub` exports; `pub` on a type exports the type
-  only (§13, RFC 0015).
-- Constants: `const` with mandatory annotation, compile-time evaluated; no
-  mutable global state (§17, RFC 0016).
-- FFI: `extern "C"` blocks, `unsafe { }` expression blocks, raw pointers,
-  `#[repr(C)]` (§18, RFC 0017).
-- Blocking foreign calls: a separate blocking pool, Tokio-style `spawn_blocking`;
-  `PACO-L0003` is a warning, not an error (§8, RFC 0018).
-- GPU: reached through the C ABI now; native PTX/SPIR-V codegen is a declared
-  later direction, not a present capability (§18, RFC 0019).
-- Rust alignment: `&self`/`&mut self` receivers, `#[attr]` attributes, `@` for
-  pattern binding only (§6, RFC 0020).
-- Slices: `[]T` owns; `&[]T`/`&mut []T` is the view (§3, RFC 0020).
-- Indexing: `a[i, j]` desugars to `Index<(i64, i64)>`; traits may declare
-  associated types (§9, RFC 0020).
-- Integer overflow: checked in debug, **wrapping** in release; explicit
-  `wrapping_*`/`saturating_*`/`checked_*`/`overflowing_*` forms (§9, RFC 0021).
-- Const generics: static dimensions plus a `Dyn` marker; `Dyn` never unifies at
-  compile time; weak structural equality on constant expressions (§9, RFC 0023).
-- Autodiff: native reverse mode over MIR, identical under `paco run` and both
-  backends; custom derivatives through `#[derivative(of = f)]` (§9, RFC 0026,
-  superseding RFC 0024).
-- Prelude: enumerated in §13 — desugaring targets, operator traits, collections,
-  ownership escape hatches, concurrency types, `print`/`panic` (§13, RFC 0022).
-- Backend parity: every conformance program runs through both backends in debug
-  and release, and all outputs must match each other and the reviewed expected
-  output, including release wrapping overflow (RFC 0003, RFC 0021).
-- Execution: `paco run` compiles with Cranelift and runs the binary, reusing a
-  content-addressed build cache; `comptime` runs on a MIR interpreter whose
-  arithmetic and formatting match compiled code; compiled panics report the
-  Paco source location (RFC 0027).
-
----
-
-## 20. Open questions
-
-This section is never empty. Settled decisions live in §19 and in
-`https://github.com/pacolang/rfcs`; what follows is undecided.
-
-### 1. Immutable `static`
-
-RFC 0016 rules out mutable global state permanently. Whether a large constant
-table needs a stable address, rather than substitution at every use site,
-is still open — and FFI raised its priority, since passing `*const T` from a
-`const` points at a temporary.
-
-Deferred to Phase 12, when the first real table exists.
-
-### 2. Does any of this actually help a model write Paco?
-
-No measurement exists, and the project's premise is that much of the Paco written
-will be generated.
-
-Until a benchmark runs — models that never saw Paco in training, scored by
-compiling and running, against Python and Rust baselines on the same problems —
-**every ergonomic argument in this document is an assertion.** That includes the
-ones used to justify `pub` over capitalisation, qualified call sites over
-selective imports, and following Rust on receivers and attributes.
-
-A Phase 11 deliverable.
+Settled decisions and open questions are indexed in [`context.md`](../../context.md); sections 19 and 20 are retired.
