@@ -529,6 +529,8 @@ ControlFlowExpr = IfExpr
                 | UnsafeExpr ;
 
 (* if cond { }   if cond { } else { }   if let pat = expr { } *)
+(* In the header of an IfExpr, MatchExpr, WhileExpr or ForExpr, a StructLiteral
+   appears only inside `(`, `[` or `{`; elsewhere its `{` opens the body. *)
 IfExpr = "if" [ "let" Pattern "=" ] Expr BlockExpr
          [ "else" ( BlockExpr | IfExpr ) ] ;
 

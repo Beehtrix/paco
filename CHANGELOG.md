@@ -267,6 +267,10 @@ prints it.
 
 ### Fixed
 
+- A struct literal inside parentheses, brackets or braces parses in the header of
+  `if`, `while`, `for` and `match`, as in `if f(S { n: 1 }) == 1 {` and
+  `match (S { n: 1 }) {`, and anywhere in a `match` guard
+  ([#484](https://github.com/pacolang/paco/issues/484)).
 - A file in a subdirectory of a project, such as `src/main.paco`, can import the
   dependencies that `paco.mod` declares. `paco check`, `run` and `build` only
   looked for `paco.mod` next to the file

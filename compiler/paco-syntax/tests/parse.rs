@@ -1648,3 +1648,43 @@ fn parser_rejects_pub_in_a_qualified_block() {
 
     assert!(reporter.diagnostics().iter().any(|diagnostic| diagnostic.code() == "PACO-E0110"));
 }
+
+#[test]
+fn a_struct_literal_in_a_header_parses_inside_any_brackets() {
+    let headers = [
+        "if f(S { n: 1 }) == 1 {}",
+        "if v.has(1, S { n: 1 }) {}",
+        "if T::f(S { n: 1 }) {}",
+        "if v[S { n: 1 }.n] {}",
+        "if (S { n: 1 }) == s {}",
+        "if { S { n: 1 } } == s {}",
+        "if v.any(|x| x == S { n: 1 }) {}",
+        "while f(E::V { n: 1 }) {}",
+        "while let Some(x) = f(S { n: 1 }) {}",
+        "for x in f(S { n: 1 }) {}",
+        "match (S { n: 1 }) { s => {} }",
+        "match (S { n: 1 }, 2) { s => {} }",
+        "match match s { _ => S { n: 1 } } { s => {} }",
+        "match s { a if a == S { n: 1 } => {}, _ => {} }",
+        "if select { x = S { n: 1 }.rx.recv() => S { n: 1 }, default => S { n: 2 } } == s {}",
+    ];
+    for header in headers {
+        let source = format!("fn main() {{ {header} }}");
+        let mut reporter = Reporter::new();
+        let tokens = lex(&source, paco_span::FileId::ROOT, &mut reporter);
+        let parsed = parse_module(&tokens, &mut reporter);
+        assert!(parsed.is_ok() && !reporter.has_errors(), "`{header}`: {:?}", reporter.diagnostics());
+    }
+}
+
+#[test]
+fn a_brace_after_a_name_in_a_header_opens_the_body() {
+    for source in ["fn main() { if (a) == b { c } }", "fn main() { match f(S { n: 1 }) + s { s => {} } }"] {
+        let mut reporter = Reporter::new();
+        let tokens = lex(source, paco_span::FileId::ROOT, &mut reporter);
+        assert!(parse_module(&tokens, &mut reporter).is_ok() && !reporter.has_errors(), "{source}");
+    }
+    let mut reporter = Reporter::new();
+    let tokens = lex("fn main() { if s == S { n: 1 } { } }", paco_span::FileId::ROOT, &mut reporter);
+    assert!(parse_module(&tokens, &mut reporter).is_err() || reporter.has_errors());
+}
