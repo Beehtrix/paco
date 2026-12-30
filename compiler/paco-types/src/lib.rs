@@ -268,6 +268,7 @@ pub struct TypedModule<'a> {
     see_through: HashMap<*const Expr, SeeThrough>,
     dyn_methods: HashMap<String, Vec<String>>,
     referent_matches: HashSet<*const Expr>,
+    value_calls: HashSet<*const Expr>,
     borrowed_matches: HashMap<*const Expr, bool>,
     seen_through: HashMap<*const Expr, usize>,
     captures: HashMap<*const Expr, Captures>,
@@ -417,6 +418,11 @@ impl<'a> TypedModule<'a> {
     /// so the match reads the referent and moves nothing.
     pub fn referent_matches(&self) -> &HashSet<*const Expr> {
         &self.referent_matches
+    }
+
+    /// The calls `value(..)` that call the value's `call` method.
+    pub fn value_calls(&self) -> &HashSet<*const Expr> {
+        &self.value_calls
     }
 
     /// Which types may cross into another task, by the names this module uses.
@@ -589,6 +595,7 @@ pub fn infer_module_with_imports<'a>(
             dyn_methods: program.traits.iter().map(|(name, info)| (name.clone(), info.method_order.clone())).collect(),
             self_types: program.self_types.into_inner(),
             referent_matches: program.referent_matches.into_inner(),
+            value_calls: program.value_calls.into_inner(),
             borrowed_matches: program.borrowed_matches.into_inner(),
             seen_through: program.seen_through.into_inner(),
             captures: program.captures.into_inner(),
@@ -1037,6 +1044,8 @@ struct Program {
     /// Scrutinees of `match`es on a borrow whose arms look inside it: they
     /// match the referent, as `match *e` would.
     referent_matches: RefCell<HashSet<*const Expr>>,
+    /// Calls `value(..)` of a value that is not a function: `value.call(..)`.
+    value_calls: RefCell<HashSet<*const Expr>>,
     borrowed_matches: RefCell<HashMap<*const Expr, bool>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
     seen_through: RefCell<HashMap<*const Expr, usize>>,
@@ -6857,6 +6866,32 @@ fn infer_spawn_blocking(
     }
 }
 
+/// `value(args)` where `value` is not a function: `value.call(args)`.
+fn infer_value_call(
+    call: &Expr,
+    callee: &Expr,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    program.value_calls.borrow_mut().insert(call as *const Expr);
+    infer_method_call(call, callee, ast::CALL_METHOD, args, span, program, context, reporter)
+}
+
+/// The error of calling a method that `receiver_ty` doesn't have, which for
+/// `value(..)` is that the value cannot be called.
+fn method_not_found(call: &Expr, receiver_ty: &Type, message: String, span: Span) -> Diagnostic {
+    let Expr::Call { callee, .. } = call else { return Diagnostic::error("PACO-E0314", span, message) };
+    let ty = receiver_ty.name();
+    let message = match callee.as_ref() {
+        Expr::Ident(name, _) => format!("`{name}` has type {ty} and cannot be called"),
+        _ => format!("a value of type {ty} cannot be called"),
+    };
+    Diagnostic::error("PACO-E0302", span, message)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_call(
     call: &Expr,
@@ -6876,14 +6911,7 @@ fn infer_call(
                 infer_closure_call(&binding, args, span, program, context, reporter)
             }
             Type::Error | Type::Unknown => Type::Error,
-            other => {
-                reporter.push(Diagnostic::error(
-                    "PACO-E0302",
-                    span,
-                    format!("a value of type {} cannot be called", other.name()),
-                ));
-                Type::Error
-            }
+            _ => infer_value_call(call, callee, args, span, program, context, reporter),
         };
     };
     if let Some(binding) = lookup(program, &context.scopes, callee) {
@@ -6893,12 +6921,7 @@ fn infer_call(
             return infer_closure_call(&binding, args, span, program, context, reporter);
         }
         if !matches!(binding.ty, Type::Unknown | Type::Error) {
-            reporter.push(Diagnostic::error(
-                "PACO-E0302",
-                span,
-                format!("`{name}` has type {} and cannot be called", binding.ty.name()),
-            ));
-            return Type::Error;
+            return infer_value_call(call, callee, args, span, program, context, reporter);
         }
     } else if name == "spawn_blocking" {
         return infer_spawn_blocking(args, span, program, context, reporter);
@@ -7230,10 +7253,10 @@ fn infer_method_call(
                 reporter,
             );
         }
-        if let Some(ty) = infer_primitive_method(receiver_ty, method, args, span, program, context, reporter) {
+        if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        reporter.push(Diagnostic::error("PACO-E0314", span, format!("method `{method}` not found")));
+        reporter.push(method_not_found(call, &receiver_ty, format!("method `{method}` not found"), span));
         return Type::Error;
     };
     let mut arg_types = || scratch_types(args, program, context);
@@ -7259,10 +7282,11 @@ fn infer_method_call(
         if let Some(ty) = named::infer_intrinsic(call, &receiver_ty, method, args, span, program, context, reporter) {
             return ty;
         }
-        if let Some(ty) = infer_primitive_method(receiver_ty, method, args, span, program, context, reporter) {
+        if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        reporter.push(Diagnostic::error("PACO-E0314", span, format!("method `{method}` not found for `{type_name}`")));
+        let message = format!("method `{method}` not found for `{type_name}`");
+        reporter.push(method_not_found(call, &receiver_ty, message, span));
         return Type::Error;
     };
     if let Some(trait_call) = trait_call {

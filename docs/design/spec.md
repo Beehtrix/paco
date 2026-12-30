@@ -534,8 +534,10 @@ Representation:
     closure's is one heap block whose count is updated atomically. A `fn` item's is
     a static with a count of -1. Dropping or cloning a value whose count is -1 does
     nothing.
-18. A struct with `call(&self)` is called with `f(...)` through `&`. It is not a
-    function type and does not coerce to one.
+18. `value(args)` calls the value's `call` method when the value is not a
+    function: `value.call(args)`, whose parameters and receiver are the method's
+    own. The value is not a function type and does not coerce to one. The bound
+    `F: Call` asks for a `call(&self)` with no other parameters.
 19. An `extern "C" fn` value is a bare code address, and a closure is never one
     (`PACO-E0358`).
 

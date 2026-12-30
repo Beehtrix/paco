@@ -16,8 +16,9 @@ use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::UnaryOp as AstUnOp;
 use paco_syntax::ast::{
-    BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam, GenericParamKind,
-    Item, Literal, MatchArm, Module, Pat, SelectArm, Stmt, StructDecl, Ty, Visit, generic_names, walk_expr,
+    BinaryOp, Block, CALL_METHOD, ClosureParam, ConstDecl, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam,
+    GenericParamKind, Item, Literal, MatchArm, Module, Pat, SelectArm, Stmt, StructDecl, Ty, Visit, generic_names,
+    walk_expr,
 };
 use paco_syntax::parse::expr_span;
 use paco_types::{ConstPath, FloatWidth, IntWidth, Type, TypedModule};
@@ -1949,6 +1950,10 @@ impl<'a> Lowerer<'a> {
     /// into the task, which owns what `m` borrows.
     fn lower_spawn(&mut self, operand: &Expr) -> Operand {
         match operand {
+            Expr::Call { callee, args, .. } if self.calls_value(operand) => {
+                let evaluated: Vec<&Expr> = std::iter::once(callee.as_ref()).chain(args).collect();
+                self.lower_spawn_via(operand, None, &evaluated, "paco_rt_spawn")
+            }
             Expr::Call { callee, args, .. } if self.lowers_arguments_as_operands(callee) => {
                 let args: Vec<&Expr> = args.iter().collect();
                 self.lower_spawn_via(operand, Some(callee), &args, "paco_rt_spawn")
@@ -2187,8 +2192,16 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether `call` is a `value(..)` that calls the value's `call` method.
+    fn calls_value(&self, call: &Expr) -> bool {
+        self.typed.value_calls().contains(&std::ptr::from_ref(call))
+    }
+
     fn lower_call(&mut self, expr: &Expr) -> Operand {
         let Expr::Call { callee, args, .. } = expr else { unreachable!() };
+        if self.calls_value(expr) {
+            return self.lower_method_call(callee, CALL_METHOD, args, expr);
+        }
         let Expr::Ident(name, _) = callee.as_ref() else {
             let place = self.lower_place(callee);
             let (place, ty) = self.function_place(place, self.type_of(callee));

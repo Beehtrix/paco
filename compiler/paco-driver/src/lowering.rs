@@ -5,7 +5,9 @@ use std::rc::Rc;
 use paco_diag::{Diagnostic, Reporter};
 use paco_mir::{Body, ComptimeKey, ComptimeSite, ComptimeValue, InstantiationRegistry, Profile};
 use paco_span::{SourceMap, Span};
-use paco_syntax::ast::{BinaryOp, Expr, FOR_ITER_METHOD, FnDecl, Item, MethodsBlock, Module, Visit, base_method_name};
+use paco_syntax::ast::{
+    BinaryOp, CALL_METHOD, Expr, FOR_ITER_METHOD, FnDecl, Item, MethodsBlock, Module, Visit, base_method_name,
+};
 
 use paco_types::Type;
 
@@ -834,6 +836,10 @@ pub(crate) fn comptime_slice(module: &Module, roots: &HashSet<String>) -> Module
                 }
                 Expr::AssociatedCall { function, .. } => {
                     self.0.insert(function.clone());
+                }
+                // The value called may be one with a `call` method.
+                Expr::Call { .. } => {
+                    self.0.insert(CALL_METHOD.to_string());
                 }
                 Expr::Try { .. } => {
                     self.0.insert("from".to_string());

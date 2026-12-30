@@ -10,6 +10,8 @@ prints it.
 
 ### Added
 
+- `value(args)` calls the `call` method of a value that is not a function, with
+  any parameters ([#477](https://github.com/pacolang/paco/issues/477)).
 - Integers have `wrapping_neg`, `saturating_neg`, `checked_neg` and
   `overflowing_neg`, and the `wrapping_*`, `checked_*` and `overflowing_*` forms
   of `shl` and `shr` ([#476](https://github.com/pacolang/paco/issues/476)).

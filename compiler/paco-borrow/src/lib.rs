@@ -132,6 +132,7 @@ fn run_checks(
     if let Some(typed) = typed {
         program.expr_types = Rc::new(typed.expr_types().clone());
         program.referent_matches = Rc::new(typed.referent_matches().clone());
+        program.value_calls = Rc::new(typed.value_calls().clone());
         program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
         program.seen_through = Rc::new(typed.seen_through().clone());
         let mut calls = TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new() };
@@ -191,7 +192,9 @@ impl Visit for TraitCalls<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
         if let Some(call) = self.typed.trait_call(expr) {
             let key: Option<*const ()> = match expr {
-                Expr::MethodCall { receiver, .. } => Some(std::ptr::from_ref(receiver.as_ref()).cast()),
+                Expr::MethodCall { receiver, .. } | Expr::Call { callee: receiver, .. } => {
+                    Some(std::ptr::from_ref(receiver.as_ref()).cast())
+                }
                 Expr::Binary { left, .. } => Some(std::ptr::from_ref(left.as_ref()).cast()),
                 Expr::AssociatedCall { ty, args, .. } if call.receiver_is_argument => {
                     self.trait_paths.insert(ty);
@@ -255,6 +258,7 @@ struct Program {
     traits: HashMap<String, HashMap<String, FunctionSignature>>,
     expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
     referent_matches: Rc<HashSet<*const Expr>>,
+    value_calls: Rc<HashSet<*const Expr>>,
     borrowed_matches: Rc<HashMap<*const Expr, bool>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
     seen_through: Rc<HashMap<*const Expr, usize>>,
@@ -271,6 +275,11 @@ struct Program {
 }
 
 impl Program {
+    /// Whether `call` is a `value(..)` that calls the value's `call` method.
+    fn calls_value(&self, call: &Expr) -> bool {
+        self.value_calls.contains(&(call as *const Expr))
+    }
+
     fn from_module_with_imports(module: &Module, imports: &[(String, &Module)]) -> Self {
         let mut program = Self { locals: Rc::new(paco_resolve::resolve_locals([module])), ..Self::default() };
         program.own_box = module.items.iter().any(|item| match item {
@@ -1286,6 +1295,9 @@ fn escape_expr_ty(expr: &Expr, scope: &EscapeScope, program: &Program) -> Option
             ty: Box::new(escape_expr_ty(expr, scope, program)?),
             span: *span,
         }),
+        Expr::Call { callee, .. } if program.calls_value(expr) => {
+            local_method_signature(callee, ast::CALL_METHOD, scope, program)?.return_ty.clone()
+        }
         Expr::Call { callee, .. } => {
             let Expr::Ident(function_name, _) = callee.as_ref() else {
                 return None;
@@ -1331,6 +1343,9 @@ fn local_borrow_owner_from_expr(expr: &Expr, scope: &EscapeScope, program: &Prog
             }
         }),
         Expr::Ident(..) => scope.origins.get(&program.locals.expr(expr)?).cloned(),
+        Expr::Call { callee, args, .. } if program.calls_value(expr) => {
+            local_borrow_owner_from_method_call(callee, ast::CALL_METHOD, args, scope, program)
+        }
         Expr::Call { callee, args, .. } => {
             let Expr::Ident(function_name, _) = callee.as_ref() else {
                 return None;
@@ -1963,6 +1978,9 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         Expr::Loop { body, span } => check_loop_body(*span, body, None, program, state, reporter),
         Expr::While { condition, body, span } => check_while(condition, body, *span, program, state, reporter),
         Expr::Match { scrutinee, arms, .. } => check_match(scrutinee, arms, program, state, reporter),
+        Expr::Call { callee, args, .. } if program.calls_value(expr) => {
+            check_method_call(callee, ast::CALL_METHOD, args, program, state, reporter)
+        }
         Expr::Call { callee, args, .. } => {
             check_channel_crossing(expr, program, reporter);
             check_call(callee, args, program, state, reporter);
@@ -2233,7 +2251,12 @@ fn check_assign(
 
 fn check_spawn(expr: &Expr, span: Span, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
     check_result_crossing(expr, span, program, reporter);
-    if let Expr::Call { callee, args, .. } = expr {
+    let method_call = match expr {
+        Expr::MethodCall { receiver, method, args, .. } => Some((receiver, method.as_str(), args)),
+        Expr::Call { callee, args, .. } if program.calls_value(expr) => Some((callee, ast::CALL_METHOD, args)),
+        _ => None,
+    };
+    if let (Expr::Call { callee, args, .. }, None) = (expr, method_call) {
         // `spawn f(a1, ..., an)` evaluates like an ordinary call: an
         // argument moves only if calling `f` ordinarily would move
         // it, so a local an argument merely reads (`m` borrowed by
@@ -2273,7 +2296,7 @@ fn check_spawn(expr: &Expr, span: Span, program: &Program, state: &mut Ownership
         }
         return;
     }
-    if let Expr::MethodCall { receiver, method, args, .. } = expr {
+    if let Some((receiver, method, args)) = method_call {
         // `spawn recv.m(args)` evaluates `recv` and `args` here, like an
         // ordinary method call, so the `a` of an `a.clone()` argument stays
         // with the spawner. The receiver's value then moves into the task
@@ -3702,6 +3725,9 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
                     .collect()
             })
             .unwrap_or_default(),
+        Expr::Call { callee, args, .. } if program.calls_value(expr) => {
+            method_call_borrow_origins(expr, callee, ast::CALL_METHOD, args, program, state)
+        }
         Expr::Call { callee, args, .. } => call_borrow_origins(expr, callee, args, program, state),
         Expr::MethodCall { receiver, method, args, .. } => {
             method_call_borrow_origins(expr, receiver, method, args, program, state)
@@ -4558,6 +4584,9 @@ fn expr_is_copy(expr: &Expr, program: &Program, state: &OwnershipState) -> bool 
     match expr {
         Expr::Literal(literal, _) => !matches!(literal, Literal::String(_)),
         Expr::Ident(..) => state.get(expr).is_some_and(|binding| binding.copy),
+        Expr::Call { .. } if program.calls_value(expr) => {
+            expr_ty(expr, program, state).as_ref().is_some_and(|ty| ty_is_copy(ty, &state.copy_names))
+        }
         Expr::Call { callee, .. } => {
             let Expr::Ident(name, _) = callee.as_ref() else {
                 return false;
@@ -4675,6 +4704,9 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
             ty: Box::new(expr_ty(expr, program, state)?),
             span: *span,
         }),
+        Expr::Call { callee, args, .. } if program.calls_value(expr) => {
+            method_call_ty(callee, ast::CALL_METHOD, args, program, state)
+        }
         Expr::Call { callee, args, .. } => {
             let Expr::Ident(name, _) = callee.as_ref() else {
                 return typed();
