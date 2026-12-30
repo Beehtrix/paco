@@ -1533,7 +1533,7 @@ fn paco_fmt_preserves_a_numeric_literals_base_and_separators() {
 fn hex_octal_and_binary_literals_parse_to_their_decimal_value() {
     let module = parse_source("fn f() { let a = 0xFF; let b = 0o17; let c = 0b1010; let d = 0x1_F; }");
     let Item::Fn(function) = &module.items[0] else { panic!("expected function item") };
-    let values: Vec<i64> = function
+    let values: Vec<i128> = function
         .body
         .stmts
         .iter()

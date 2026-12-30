@@ -1,0 +1,22 @@
+struct Grid<const N: i64> {
+    v: i64,
+}
+
+const LIMIT: i64 = 9223372036854775808;
+
+fn pick(x: i64) -> string {
+    match x {
+        9223372036854775808 => "one",
+        0..=0xffff_ffff_ffff_ffff => "range",
+        _ => "other",
+    }
+}
+
+fn main() {
+    let unannotated = 9223372036854775808;
+    let negative = -9223372036854775809;
+    let below: i64 = -9223372036854775809;
+    let narrow: u32 = 18446744073709551615;
+    print(18446744073709551615);
+    let grid: Grid<9223372036854775808> = Grid { v: 1 };
+}

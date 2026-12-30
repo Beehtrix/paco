@@ -3426,7 +3426,10 @@ impl Program {
             ));
         };
         match expr {
-            Expr::Literal(Literal::Int(value), _) => Some(Dim::Const(ConstExpr::lit(*value))),
+            Expr::Literal(Literal::Int(value), span) => {
+                check_int_literal_range(*value, IntWidth::I64, *span, reporter);
+                Some(Dim::Const(ConstExpr::lit(IntWidth::I64.wrap(*value))))
+            }
             Expr::Ident(name, span) => match generics.get(name) {
                 Some(Type::Generic(param)) => Some(Dim::Const(ConstExpr::param(param))),
                 Some(Type::Dim(dim)) => Some(dim.clone()),
@@ -4468,18 +4471,17 @@ fn infer_block(block: &Block, program: &Program, context: &mut FunctionContext<'
 /// the width it gets is an error.
 fn infer_int_literal(
     expr: &Expr,
-    value: i64,
+    value: i128,
     span: Span,
     context: &FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    match named::peek_hint(expr, context) {
-        Some(Type::Int(width)) => {
-            check_int_literal_range(value, width, span, reporter);
-            Type::Int(width)
-        }
-        _ => Type::Int(IntWidth::I64),
-    }
+    let width = match named::peek_hint(expr, context) {
+        Some(Type::Int(width)) => width,
+        _ => IntWidth::I64,
+    };
+    check_int_literal_range(value, width, span, reporter);
+    Type::Int(width)
 }
 
 /// A float literal is `f64` unless the context expects another float width.
@@ -4513,9 +4515,8 @@ fn forward_if_hints(expr: &Expr, then_branch: &Block, else_branch: Option<&Expr>
     }
 }
 
-fn check_int_literal_range(value: i64, width: IntWidth, span: Span, reporter: &mut Reporter) {
+fn check_int_literal_range(value: i128, width: IntWidth, span: Span, reporter: &mut Reporter) {
     let (min, max) = width.range();
-    let value = i128::from(value);
     if value < min || value > max {
         reporter.push(Diagnostic::error(
             "PACO-E0329",
@@ -5333,6 +5334,8 @@ fn bind_pattern_types(
             let actual = literal_type(literal);
             if !compatible(&actual, subject) {
                 reporter.push(mismatch_diagnostic(*span, "pattern ", subject, &actual));
+            } else if let (Literal::Int(value), Type::Int(width)) = (literal, subject) {
+                check_int_literal_range(*value, *width, *span, reporter);
             }
         }
         Pat::Range { start, end, span, .. } => {
@@ -7951,16 +7954,20 @@ fn infer_unary(
     reporter: &mut Reporter,
 ) -> Type {
     if matches!(op, UnaryOp::Neg) {
-        match named::peek_hint(call, context) {
-            // `-128` is the one `i8` literal whose magnitude does not fit.
-            Some(Type::Int(width)) if width.is_signed() => {
-                if let Expr::Literal(Literal::Int(value), _) = expr {
-                    check_int_literal_range(value.wrapping_neg(), width, span, reporter);
-                    program.types.borrow_mut().insert(expr as *const Expr, Type::Int(width));
-                    return Type::Int(width);
-                }
-                named::set_hint(expr, Type::Int(width), context);
-            }
+        let hint = named::peek_hint(call, context);
+        // `-128` is the one `i8` literal whose magnitude does not fit, so the
+        // sign and the digits are checked as one value.
+        if let Expr::Literal(Literal::Int(value), _) = expr {
+            let width = match hint {
+                Some(Type::Int(width)) if width.is_signed() => width,
+                _ => IntWidth::I64,
+            };
+            check_int_literal_range(-*value, width, span, reporter);
+            program.types.borrow_mut().insert(expr as *const Expr, Type::Int(width));
+            return Type::Int(width);
+        }
+        match hint {
+            Some(hint @ Type::Int(width)) if width.is_signed() => named::set_hint(expr, hint, context),
             Some(hint @ Type::Float(_)) => named::set_hint(expr, hint, context),
             _ => {}
         }

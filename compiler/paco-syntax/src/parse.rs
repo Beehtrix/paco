@@ -1,5 +1,7 @@
 //! Recursive-descent parser for the initial executable Paco subset.
 
+use std::num::{IntErrorKind, ParseIntError};
+
 use paco_diag::{Diagnostic, Reporter, Suggestion};
 use paco_span::Span;
 
@@ -233,8 +235,7 @@ impl Parser<'_, '_> {
 
     fn literal_token(&mut self) -> ParseResult<Literal> {
         if self.matches(TokenKind::Integer) {
-            let value = parse_int_literal(&self.previous().lexeme);
-            return Ok(Literal::Int(value));
+            return Ok(Literal::Int(self.previous_int_value()));
         }
         if self.matches(TokenKind::Float) {
             let value = self.previous().lexeme.replace('_', "").parse().unwrap_or(0.0);
@@ -1326,9 +1327,8 @@ impl Parser<'_, '_> {
             return self.closure();
         }
         if self.matches(TokenKind::Integer) {
-            let token = self.previous();
-            let value = parse_int_literal(&token.lexeme);
-            return Ok(Expr::Literal(Literal::Int(value), token.span));
+            let span = self.previous().span;
+            return Ok(Expr::Literal(Literal::Int(self.previous_int_value()), span));
         }
         if self.matches(TokenKind::Float) {
             let token = self.previous();
@@ -1853,9 +1853,8 @@ impl Parser<'_, '_> {
             return Ok(Pat::Wildcard(self.previous().span));
         }
         if self.matches(TokenKind::Integer) {
-            let token = self.previous();
-            let value = parse_int_literal(&token.lexeme);
-            return Ok(Pat::Literal(Literal::Int(value), token.span));
+            let span = self.previous().span;
+            return Ok(Pat::Literal(Literal::Int(self.previous_int_value()), span));
         }
         if self.matches(TokenKind::String) {
             let token = self.previous();
@@ -2295,6 +2294,23 @@ impl Parser<'_, '_> {
         );
     }
 
+    /// The value of the integer token just consumed. One past `u64::MAX` is
+    /// reported here, where its digits are still at hand.
+    fn previous_int_value(&mut self) -> i128 {
+        let token = self.previous();
+        let error = match parse_int_literal(&token.lexeme) {
+            Ok(value) => return value,
+            Err(error) => error,
+        };
+        // Any other failure is a malformed literal, which the lexer reported.
+        if *error.kind() == IntErrorKind::PosOverflow {
+            let message = format!("integer literal `{}` does not fit in any integer type", token.lexeme);
+            let diagnostic = Diagnostic::error("PACO-E0329", token.span, message);
+            self.reporter.push(diagnostic);
+        }
+        0
+    }
+
     fn error_here(&mut self, code: &str, message: impl Into<String>) {
         self.reporter.push(Diagnostic::error(code, self.peek().span, message));
     }
@@ -2670,19 +2686,16 @@ fn decode_char(source: &str) -> char {
 
 /// A lexed integer literal's value: strips `_` separators, then a
 /// `0x`/`0o`/`0b` prefix selects that base; otherwise the digits are
-/// decimal. A value the lexer accepted but that doesn't fit `i64`
-/// (larger than `i64::MAX`, e.g. a `u64` literal past that point)
-/// defaults to `0`, the same fallback the plain-decimal case already had
-/// before hex/octal/binary forms existed.
-pub(crate) fn parse_int_literal(lexeme: &str) -> i64 {
+/// decimal. Overflows past `u64::MAX`, the largest value of any integer type.
+pub(crate) fn parse_int_literal(lexeme: &str) -> Result<i128, ParseIntError> {
     let digits = lexeme.replace('_', "");
-    match digits.as_bytes() {
-        [b'0', b'x' | b'X', rest @ ..] => i64::from_str_radix(std::str::from_utf8(rest).unwrap_or(""), 16),
-        [b'0', b'o' | b'O', rest @ ..] => i64::from_str_radix(std::str::from_utf8(rest).unwrap_or(""), 8),
-        [b'0', b'b' | b'B', rest @ ..] => i64::from_str_radix(std::str::from_utf8(rest).unwrap_or(""), 2),
-        _ => digits.parse(),
-    }
-    .unwrap_or(0)
+    let (digits, radix) = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (&digits[2..], 16),
+        [b'0', b'o' | b'O', ..] => (&digits[2..], 8),
+        [b'0', b'b' | b'B', ..] => (&digits[2..], 2),
+        _ => (digits.as_str(), 10),
+    };
+    u64::from_str_radix(digits, radix).map(i128::from)
 }
 
 fn decode_string(source: &str) -> String {
