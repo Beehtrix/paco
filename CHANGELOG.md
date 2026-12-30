@@ -267,6 +267,10 @@ prints it.
 
 ### Fixed
 
+- A generic function can call a trait's method on a type that the program imports
+  from another module: cloning a `Vec` or an `Option` of one, or passing it to a
+  `T: Clone` function, crashed the compiler
+  ([#516](https://github.com/pacolang/paco/issues/516)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

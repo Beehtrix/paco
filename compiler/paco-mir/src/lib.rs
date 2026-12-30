@@ -27,8 +27,8 @@ pub use exits::share_exits;
 pub use impls::ImplTable;
 pub use layout::{FieldLayout, Layout, Repr, is_slice_view, scalar_layout, struct_layout};
 pub use lower::{
-    BOX_NEW, ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, collect_symbols,
-    is_comptime_only, is_primitive_type_name, lower_function, lower_function_with_substitutions, lower_instance,
-    lower_iter_fn, lower_iter_fn_with_substitutions, mangled_name,
+    BOX_NEW, ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, is_comptime_only,
+    is_primitive_type_name, lower_function, lower_function_with_substitutions, lower_instance, lower_iter_fn,
+    lower_iter_fn_with_substitutions, mangled_name, program_symbols,
 };
 pub use type_layout::TypeLayouts;

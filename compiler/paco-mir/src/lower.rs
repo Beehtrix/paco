@@ -99,9 +99,8 @@ pub struct TypeRegistry<'a> {
     /// `Type::method` of each method an imported module adds to a type it does
     /// not declare, mapped to the symbol in the module that holds the block.
     added_methods: HashMap<String, String>,
-    /// Symbols of the entry module, for a generic body lowered in another
-    /// module: its own `Type::method` is not local there, and the bare type
-    /// name it sees names the entry module's type.
+    /// Symbols of the program (see `program_symbols`), for a generic body
+    /// lowered in a module that doesn't declare the type it is given.
     global_symbols: HashMap<String, String>,
     /// The generic parameters of the `methods<T> []T` block.
     slice_generics: &'a [GenericParam],
@@ -722,7 +721,7 @@ pub fn mangled_name(method_name: &str, type_args: &[Type]) -> String {
 /// for a method and `name` for a free function. Used as a fallback when a
 /// generic body declared in another module (the prelude, or an imported
 /// helper) is instantiated with one of this module's types.
-pub fn collect_symbols(module: &Module, prefix: &str) -> HashMap<String, String> {
+fn collect_symbols(module: &Module, prefix: &str) -> HashMap<String, String> {
     let qualifies = |name: &str| if prefix.is_empty() { name.to_string() } else { format!("{prefix}::{name}") };
     let mut symbols = HashMap::new();
     let mut record = |name: String| {
@@ -753,6 +752,25 @@ pub fn collect_symbols(module: &Module, prefix: &str) -> HashMap<String, String>
                 }
             }
             _ => {}
+        }
+    }
+    symbols
+}
+
+/// The symbols that a generic body reaches by a type's bare name, whichever
+/// module declares the type: no two types of a program share a name. `entry` is
+/// the entry module and `others` the rest, each with its symbols' prefix.
+pub fn program_symbols<'m>(
+    entry: (&Module, &str),
+    others: impl IntoIterator<Item = (&'m Module, &'m str)>,
+) -> HashMap<String, String> {
+    let mut symbols = collect_symbols(entry.0, entry.1);
+    for (module, prefix) in others {
+        for (name, symbol) in collect_symbols(module, prefix) {
+            // A function's name is its module's alone.
+            if name.contains("::") {
+                symbols.entry(name).or_insert(symbol);
+            }
         }
     }
     symbols
