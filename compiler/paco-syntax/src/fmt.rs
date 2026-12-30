@@ -1484,20 +1484,36 @@ impl<'a> Formatter<'a> {
         self.indent();
         for arm in arms {
             self.write_indent();
+            if let Some(binding) = &arm.binding {
+                self.format_pat(binding);
+                self.write(" = ");
+            }
             self.format_expr(&arm.operation);
-            self.write(" => ");
-            self.format_block(&arm.body);
-            self.newline();
+            self.format_select_body(&arm.body);
         }
         if let Some(def) = default {
             self.write_indent();
-            self.write("default => ");
-            self.format_block(def);
-            self.newline();
+            self.write("default");
+            self.format_select_body(def);
         }
         self.dedent();
         self.write_indent();
         self.write("}");
+    }
+
+    /// The parser keeps an arm's body as the tail of a block of its own.
+    fn format_select_body(&mut self, body: &Block) {
+        self.write(" => ");
+        match body.tail.as_deref() {
+            Some(tail) if body.stmts.is_empty() => {
+                self.format_expr(tail);
+                if !matches!(tail, Expr::Block(_)) {
+                    self.write(",");
+                }
+            }
+            _ => self.format_block(body),
+        }
+        self.newline();
     }
 
     fn format_quote(&mut self, body: &QuoteBody) {

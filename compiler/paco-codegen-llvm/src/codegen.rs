@@ -36,7 +36,7 @@ const FFI_FUNCTIONS: &[(&str, usize, FfiReturn)] = &[
     ("paco_rt_spawn", 4, FfiReturn::Pointer),
     ("paco_rt_spawn_blocking", 4, FfiReturn::Pointer),
     ("paco_calloc", 2, FfiReturn::Pointer),
-    ("paco_rt_receiver_is_ready", 1, FfiReturn::Status),
+    ("paco_rt_select", 3, FfiReturn::Pointer),
     ("paco_rt_generator_new", 3, FfiReturn::Pointer),
     ("paco_rt_generator_yield", 2, FfiReturn::Status),
     ("paco_rt_generator_next", 3, FfiReturn::Status),

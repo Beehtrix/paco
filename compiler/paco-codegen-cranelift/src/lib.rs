@@ -156,8 +156,8 @@ fn declare_ffi_functions<M: Module>(module: &mut M) -> HashMap<String, FuncId> {
     declare(module, "paco_rt_spawn", 4, FfiReturn::Pointer);
     declare(module, "paco_rt_spawn_blocking", 4, FfiReturn::Pointer);
     declare(module, "paco_calloc", 2, FfiReturn::Pointer);
-    // (receiver) -> i32 (bool: 0/1)
-    declare(module, "paco_rt_receiver_is_ready", 1, FfiReturn::Status);
+    // (arms, count, timeout_ns) -> i64 (the arm's index, or count)
+    declare(module, "paco_rt_select", 3, FfiReturn::Pointer);
     // (thunk, captures, captures_len) -> *mut GeneratorOpaque
     declare(module, "paco_rt_generator_new", 3, FfiReturn::Pointer);
     // (elem, elem_len) -> i32 (1 when the generator is being dropped)

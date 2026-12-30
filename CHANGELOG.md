@@ -133,6 +133,10 @@ prints it.
   `for x in &self.a { self.b.push(*x); }` compiles. Borrow errors name the field,
   `self.b`, instead of the variable
   ([#387](https://github.com/pacolang/paco/issues/387)).
+- `select` waits. Without a `default` arm it suspends the task until a channel is
+  ready, or until a `timeout(duration)` arm's time has passed; both crashed the
+  compiler. `r = tx.send(value) => ..` is an arm too, and `value` moves only if it
+  runs ([#298](https://github.com/pacolang/paco/issues/298)).
 
 ### Changed
 
@@ -264,9 +268,16 @@ prints it.
   with a `drop` method is `PACO-E0503`; moving through a borrow or an element
   is `PACO-E0504`
   ([#283](https://github.com/pacolang/paco/issues/283)).
+- A `select` arm binds the `Result` of its operation: `v = rx.recv() => ..` gives a
+  `Result<T, RecvError>` where it gave the bare value, since a closed channel makes
+  the arm ready too. When several arms are ready, one is picked at random instead
+  of the first, and arms of different types are `PACO-E0304`
+  ([#298](https://github.com/pacolang/paco/issues/298)).
 
 ### Fixed
 
+- A `channel<()>`, and a borrow of any `()`, no longer crash the compiler
+  ([#512](https://github.com/pacolang/paco/issues/512)).
 - `let x = None;` takes its type from a later use, an assignment included, as
   `Vec::new()` does, and is `PACO-E0360` when nothing decides it. It crashed the
   compiler, and `let mut x = None; x = Some(1);` was rejected

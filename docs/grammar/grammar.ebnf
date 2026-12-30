@@ -552,14 +552,15 @@ LoopExpr = "loop" BlockExpr ;
 
 (* select {
        v = rx1.recv() => handle(v),
-       timeout(Duration::seconds(1)) => log("timeout"),
+       r = tx2.send(item) => log(r),
+       timeout(time::Duration::seconds(1)) => log("timeout"),
    } *)
 SelectExpr = "select" "{" { SelectArm } "}" ;
 
-(* Binding form: identifier = channel_expr => handler
-   Plain form:   timeout_expr => handler             *)
+(* The Expr before "=>" is `rx.recv()`, `tx.send(value)` or, with nothing
+   bound, `timeout(duration)`; spec section 8, "select". *)
 (* Same `,` rule as MatchArm. *)
-SelectArm = [ Identifier "=" ] Expr "=>" Expr [ "," ]
+SelectArm = [ ( Identifier | "_" ) "=" ] Expr "=>" Expr [ "," ]
           | "default" "=>" Expr [ "," ] ;
 
 (* Only valid inside `iter fn` blocks — see RFC 0017, tasks and channels / spec §8 *)

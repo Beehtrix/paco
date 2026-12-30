@@ -343,7 +343,7 @@ fn main() {
     let (tx, rx) = channel<i64>(capacity: 1);
     tx.send(7);
     select {
-        v = rx.recv() => print(v),
+        v = rx.recv() => print(v.unwrap_or(0)),
         default => print(0),
     }
 }
@@ -362,7 +362,7 @@ fn run_select_runs_default_when_nothing_is_ready() {
 fn main() {
     let (tx, rx) = channel<i64>(capacity: 1);
     select {
-        v = rx.recv() => print(v),
+        v = rx.recv() => print(v.unwrap_or(0)),
         default => print(99),
     }
 }

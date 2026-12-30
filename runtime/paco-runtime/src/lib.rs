@@ -8,6 +8,7 @@ mod join;
 mod locals;
 pub mod raw_channel;
 mod scheduler;
+pub mod select;
 mod sigpipe;
 pub mod sort;
 mod stdout;

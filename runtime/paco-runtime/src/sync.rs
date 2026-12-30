@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::thread::Thread;
+use std::time::Duration;
 
 use crate::scheduler::SchedulerShared;
 use crate::task::{self, Waker};
@@ -30,6 +31,29 @@ impl Notify {
         match self {
             Notify::Task(_) => task::suspend_current(),
             Notify::Thread(_) => std::thread::park(),
+        }
+    }
+
+    /// Whether both wake the same wait.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Notify::Task(left), Notify::Task(right)) => left.same(right),
+            (Notify::Thread(left), Notify::Thread(right)) => left.id() == right.id(),
+            _ => false,
+        }
+    }
+
+    /// Ends a wait whose every registration has been taken back. A wakeup that
+    /// `park` did not consume is taken here, or it would end the caller's
+    /// next, unrelated wait.
+    pub(crate) fn finish(&self, parked: bool) {
+        match self {
+            Notify::Task(waker) => {
+                if !parked && waker.fired() {
+                    task::suspend_current();
+                }
+            }
+            Notify::Thread(_) => std::thread::park_timeout(Duration::ZERO),
         }
     }
 }

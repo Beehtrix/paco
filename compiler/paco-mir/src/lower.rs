@@ -17,7 +17,7 @@ use paco_span::Span;
 use paco_syntax::ast::UnaryOp as AstUnOp;
 use paco_syntax::ast::{
     BinaryOp, Block, ClosureParam, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam, GenericParamKind, Item,
-    Literal, MatchArm, Module, Pat, SelectArm, Stmt, StructDecl, Ty, Visit, generic_names, walk_expr,
+    Literal, MatchArm, Module, Pat, SelectArm, SelectOperation, Stmt, StructDecl, Ty, Visit, generic_names, walk_expr,
 };
 use paco_syntax::parse::expr_span;
 use paco_types::{FloatWidth, IntWidth, Type, TypedModule};
@@ -809,6 +809,25 @@ fn mangle_type(ty: &Type) -> String {
         }
         _ => "unknown".to_string(),
     }
+}
+
+fn word(value: i64) -> Operand {
+    Operand::Constant(Constant::Int(value, IntWidth::I64))
+}
+
+/// What one arm of a `select` waits for, evaluated.
+enum SelectWait {
+    Channel(SelectChannel),
+    /// The limit in nanoseconds.
+    Timeout(Operand),
+}
+
+struct SelectChannel {
+    handle: Local,
+    /// Where a received value goes, or the value offered.
+    value: Local,
+    address: Local,
+    sends: bool,
 }
 
 struct LoopTargets {
@@ -2937,102 +2956,62 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Lowers `select { arms.. default }` to a chain of readiness checks,
-    /// one per arm: `is_ready()`, and only if ready, `recv()`, else the next
-    /// arm; `default` when none is ready.
+    /// Lowers a `select` to one `paco_rt_select` call, which waits for an arm
+    /// and moves its value, and a switch to the body of the arm it returns.
+    /// What the arms wait for is evaluated once, in order, before the call;
+    /// the temporaries that takes live until the `select` ends.
     fn lower_select(&mut self, arms: &[SelectArm], default: Option<&Block>, ty: Type) -> Operand {
-        let Some(default) = default else {
-            panic!("`select` without a `default` arm is not lowered yet (codegen requires a default arm)");
-        };
-
         let result = (!matches!(ty, Type::Unit)).then(|| self.declare_local(None, ty.clone(), false));
         let join_id = self.reserve_block();
 
-        let extracted = Self::select_recv_operations(arms);
-
-        // Every arm's receiver is evaluated once, before any polling. The
-        // `select` only reads the handle it holds.
-        let receivers: Vec<Operand> = extracted
-            .iter()
-            .map(|(_, receiver_expr)| match self.lower_handle_receiver(receiver_expr) {
-                Operand::Move(place) => Operand::Copy(place),
-                operand => operand,
-            })
-            .collect();
-
-        let check_ids: Vec<BasicBlockId> = arms.iter().map(|_| self.reserve_block()).collect();
-        let arm_ids: Vec<BasicBlockId> = arms.iter().map(|_| self.reserve_block()).collect();
-        let default_id = self.reserve_block();
-
-        self.finish_current(Terminator::Goto(check_ids[0]));
-
-        for index in 0..arms.len() {
-            self.switch_to(check_ids[index]);
-            let ready_local = self.declare_local(None, Type::Int(IntWidth::I32), false);
-            let resume = self.reserve_block();
-            self.finish_current(Terminator::Call {
-                target: CallTarget("paco_rt_receiver_is_ready".to_string()),
-                args: vec![receivers[index].clone()],
-                destination: Some(Place::Local(ready_local)),
-                resume,
-            });
-            self.switch_to(resume);
-            let next = check_ids.get(index + 1).copied().unwrap_or(default_id);
-            self.finish_current(Terminator::SwitchInt {
-                discriminant: Operand::Copy(Place::Local(ready_local)),
-                targets: vec![(0, next)],
-                otherwise: arm_ids[index],
-            });
+        self.push_scope();
+        let first_temp = self.locals.len();
+        let mut channels = Vec::new();
+        let mut timeout = None;
+        for arm in arms {
+            match self.lower_select_operation(arm) {
+                SelectWait::Channel(channel) => channels.push((arm, channel)),
+                SelectWait::Timeout(limit) => timeout = Some((&arm.body, limit)),
+            }
         }
+        let temporaries = first_temp..self.locals.len();
+        self.scope_locals
+            .last_mut()
+            .expect("the select's scope is open")
+            .extend(temporaries.map(|index| Local(index as u32)));
 
-        for (index, (arm, (binding, receiver_expr))) in arms.iter().zip(&extracted).enumerate() {
+        let limit = match (default, &timeout) {
+            (Some(_), _) => word(0),
+            (None, Some((_, limit))) => limit.clone(),
+            (None, None) => word(-1),
+        };
+        let (words, chosen) = self.call_select(channels.iter().map(|(_, channel)| channel), limit);
+        let arm_ids: Vec<BasicBlockId> = channels.iter().map(|_| self.reserve_block()).collect();
+        let none_id = self.reserve_block();
+        self.finish_current(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::Local(chosen)),
+            targets: arm_ids.iter().enumerate().map(|(index, &id)| (index as i128, id)).collect(),
+            otherwise: none_id,
+        });
+
+        for (index, (arm, channel)) in channels.into_iter().enumerate() {
             self.switch_to(arm_ids[index]);
             self.push_scope();
-
-            let elem_ty = match strip_borrow(&self.type_of(receiver_expr)) {
-                Type::Struct(name, args) if name == "Receiver" => {
-                    args.first().cloned().expect("Receiver<T> always has one type argument")
-                }
-                other => panic!("select arm receiver is not a channel Receiver: {other:?}"),
-            };
-            let binding_name = binding.and_then(|target| match target {
-                Expr::Ident(name, _) => Some(name.clone()),
-                _ => None,
-            });
-            let value_local = self.declare_local(binding_name, elem_ty.clone(), false);
-            let value_ptr = self.declare_local(None, Type::Int(IntWidth::I64), false);
-            self.push(Statement::Assign(
-                Place::Local(value_ptr),
-                Rvalue::Ref { mutable: true, place: Place::Local(value_local) },
-            ));
-            let recv_resume = self.reserve_block();
-            self.finish_current(Terminator::Call {
-                target: CallTarget("paco_rt_recv".to_string()),
-                args: vec![receivers[index].clone(), Operand::Copy(Place::Local(value_ptr))],
-                destination: None,
-                resume: recv_resume,
-            });
-            self.switch_to(recv_resume);
-            if let Some(id) = binding.and_then(|target| self.typed.locals().expr(target)) {
-                self.bind(id, value_local);
-            }
-
-            let arm_value = self.lower_block(&arm.body);
-            if let Some(result) = result {
-                self.push(Statement::Assign(Place::Local(result), Rvalue::Use(arm_value)));
-            }
-            self.end_arm_scope();
-            self.finish_current(Terminator::Goto(join_id));
+            let status = Place::Field { base: Box::new(Place::Local(words)), field: (index * 3).to_string() };
+            self.bind_select_result(arm, channel, Operand::Copy(status));
+            self.lower_select_body(&arm.body, result, join_id);
         }
-
-        self.switch_to(default_id);
-        let default_value = self.lower_block(default);
-        if let Some(result) = result {
-            self.push(Statement::Assign(Place::Local(result), Rvalue::Use(default_value)));
+        self.switch_to(none_id);
+        match default.or(timeout.map(|(body, _)| body)) {
+            Some(body) => {
+                self.push_scope();
+                self.lower_select_body(body, result, join_id);
+            }
+            None => self.finish_current(Terminator::Unreachable),
         }
-        self.finish_current(Terminator::Goto(join_id));
 
         self.switch_to(join_id);
+        self.end_arm_scope();
         match result {
             Some(local) if self.is_copy(&ty) => Operand::Copy(Place::Local(local)),
             Some(local) => Operand::Move(Place::Local(local)),
@@ -3040,28 +3019,133 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Each `select` arm's `.recv()`: the identifier it binds, if any, and
-    /// the receiver it reads.
-    fn select_recv_operations(arms: &[SelectArm]) -> Vec<(Option<&Expr>, &Expr)> {
-        arms.iter()
-            .map(|arm| match &arm.operation {
-                Expr::Assign { target, value, .. } => {
-                    let Expr::Ident(..) = target.as_ref() else {
-                        panic!("select binding target must be an identifier");
-                    };
-                    let Expr::MethodCall { receiver, method, .. } = value.as_ref() else {
-                        panic!("select arm operation must be a `.recv()` call");
-                    };
-                    assert_eq!(method, "recv", "select does not support `.{method}()` arms yet");
-                    (Some(target.as_ref()), receiver.as_ref())
-                }
-                Expr::MethodCall { receiver, method, .. } => {
-                    assert_eq!(method, "recv", "select does not support `.{method}()` arms yet");
-                    (None, receiver.as_ref())
-                }
-                _ => panic!("select arm operation must be a `.recv()` call"),
+    /// Lowers the body of the arm whose scope is open, and closes it.
+    fn lower_select_body(&mut self, body: &Block, result: Option<Local>, join_id: BasicBlockId) {
+        let value = self.lower_block(body);
+        if let Some(result) = result {
+            self.push(Statement::Assign(Place::Local(result), Rvalue::Use(value)));
+        }
+        self.end_arm_scope();
+        self.finish_current(Terminator::Goto(join_id));
+    }
+
+    fn lower_select_operation(&mut self, arm: &SelectArm) -> SelectWait {
+        let (channel, value, sends) = match arm.waits_for() {
+            Some(SelectOperation::Timeout { limit }) => {
+                let ty = self.type_of(limit);
+                let limit = self.lower_operand(limit);
+                let duration = self.declare_local(None, ty, false);
+                self.push(Statement::Assign(Place::Local(duration), Rvalue::Use(limit)));
+                let nanos = Place::Field { base: Box::new(Place::Local(duration)), field: "nanos".to_string() };
+                return SelectWait::Timeout(Operand::Copy(nanos));
+            }
+            Some(SelectOperation::Recv { receiver }) => {
+                let channel = self.lower_handle_receiver(receiver);
+                let Type::Enum(_, args) = self.type_of(&arm.operation) else {
+                    panic!("`recv` type-checks to a `Result`");
+                };
+                (channel, self.declare_local(None, args[0].clone(), false), false)
+            }
+            Some(SelectOperation::Send { sender, value }) => {
+                let channel = self.lower_handle_receiver(sender);
+                (channel, self.lower_select_value(value), true)
+            }
+            None => panic!("the type checker accepts no other select arm"),
+        };
+        // The `select` reads the handle, a word, without taking it.
+        let (Operand::Copy(channel) | Operand::Move(channel)) = channel else {
+            unreachable!("a channel's handle is never a constant");
+        };
+        let slot = self.address_of(channel, false);
+        let handle = self.declare_local(None, Type::Int(IntWidth::I64), false);
+        self.push(Statement::Assign(
+            Place::Local(handle),
+            Rvalue::Load { address: Operand::Copy(Place::Local(slot)), ty: Type::Int(IntWidth::I64) },
+        ));
+        let address = self.address_of(Place::Local(value), !sends);
+        SelectWait::Channel(SelectChannel { handle, value, address, sends })
+    }
+
+    fn address_of(&mut self, place: Place, mutable: bool) -> Local {
+        let address = self.declare_local(None, Type::Int(IntWidth::I64), false);
+        self.push(Statement::Assign(Place::Local(address), Rvalue::Ref { mutable, place }));
+        address
+    }
+
+    /// The local that holds what a `send` arm offers. A variable is offered in
+    /// place, since it moves only if its arm runs; `offers_variable` in
+    /// `paco-borrow` draws the same line.
+    fn lower_select_value(&mut self, value: &Expr) -> Local {
+        let ty = self.type_of(value);
+        if matches!(value, Expr::Ident(..))
+            && self.typed.coercion(value).is_none()
+            && !self.opens_box(value)
+            && !self.is_copy(&ty)
+            && let Some(Captured { place: Place::Local(local), .. }) = self.try_resolve(value)
+        {
+            return local;
+        }
+        let rvalue = self.lower_rvalue(value);
+        let local = self.declare_local(None, ty, false);
+        self.push(Statement::Assign(Place::Local(local), rvalue));
+        local
+    }
+
+    /// Calls `paco_rt_select` with three words for each arm: its kind, which
+    /// the arm that runs has replaced by its status, its channel and its
+    /// value's address. Returns the words and the index of the arm.
+    fn call_select<'c>(
+        &mut self,
+        channels: impl ExactSizeIterator<Item = &'c SelectChannel>,
+        limit: Operand,
+    ) -> (Local, Local) {
+        let count = channels.len();
+        let i64_ty = Type::Int(IntWidth::I64);
+        let words_ty = Type::Tuple(vec![i64_ty.clone(); count * 3]);
+        let words = self.declare_local(None, if count == 0 { i64_ty.clone() } else { words_ty.clone() }, true);
+        let fields: Vec<Operand> = channels
+            .flat_map(|channel| {
+                let kind = word(i64::from(channel.sends));
+                [kind, Operand::Copy(Place::Local(channel.handle)), Operand::Copy(Place::Local(channel.address))]
             })
-            .collect()
+            .collect();
+        let filled =
+            if count == 0 { Rvalue::Use(word(0)) } else { Rvalue::Aggregate { ty: words_ty, variant: None, fields } };
+        self.push(Statement::Assign(Place::Local(words), filled));
+        let address = self.address_of(Place::Local(words), true);
+
+        let chosen = self.declare_local(None, i64_ty, false);
+        let resume = self.reserve_block();
+        self.finish_current(Terminator::Call {
+            target: CallTarget("paco_rt_select".to_string()),
+            args: vec![Operand::Copy(Place::Local(address)), word(count as i64), limit],
+            destination: Some(Place::Local(chosen)),
+            resume,
+        });
+        self.switch_to(resume);
+        (words, chosen)
+    }
+
+    /// Builds the `Result` of the arm that ran and binds it for its body.
+    fn bind_select_result(&mut self, arm: &SelectArm, channel: SelectChannel, status: Operand) {
+        let ty = self.type_of(&arm.operation);
+        let (done, error) = if channel.sends {
+            // The runtime has the value: queued, or dropped if the channel is closed.
+            self.push(Statement::Forget(Place::Local(channel.value)));
+            (Operand::Constant(Constant::Unit), "SendError")
+        } else {
+            (Operand::Move(Place::Local(channel.value)), "RecvError")
+        };
+        let error = self.lower_empty_error_struct(error);
+        let Operand::Move(place) = self.lower_ffi_result(status, ty.clone(), done, error) else {
+            unreachable!("a `Result` is built in a local of its own");
+        };
+        if let Place::Local(local) = place {
+            self.scope_locals.last_mut().expect("the arm's scope is open").push(local);
+        }
+        if let Some(binding) = &arm.binding {
+            self.bind_pattern_at(binding, place, ty, false, None);
+        }
     }
 
     /// Tests each arm in order, falling through to the next on a failed

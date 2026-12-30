@@ -101,6 +101,10 @@ impl Runtime {
         self.io.sleep_until(deadline, &self.shared)
     }
 
+    pub(crate) fn io(&self) -> &crate::io::IoDriver {
+        &self.io
+    }
+
     pub(crate) fn shared(&self) -> &Arc<SchedulerShared> {
         &self.shared
     }

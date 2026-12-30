@@ -10,8 +10,8 @@ use paco_resolve::{LocalId, Locals};
 use paco_diag::{Diagnostic, Reporter};
 use paco_span::Span;
 use paco_syntax::ast::{
-    self, Block, ClosureParam, Expr, FnDecl, Item, LetStmt, Literal, MatchArm, Module, Pat, QuoteBody, SelectArm, Stmt,
-    Ty, UnaryOp, Visit, walk_expr,
+    self, Block, ClosureParam, Expr, FnDecl, Item, LetStmt, Literal, MatchArm, Module, Pat, QuoteBody, SelectArm,
+    SelectOperation, Stmt, Ty, UnaryOp, Visit, walk_expr,
 };
 
 mod closures;
@@ -133,6 +133,7 @@ fn run_checks(
         program.expr_types = Rc::new(typed.expr_types().clone());
         program.referent_matches = Rc::new(typed.referent_matches().clone());
         program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
+        program.coerced = Rc::new(typed.coerced().collect());
         program.seen_through = Rc::new(typed.seen_through().clone());
         let mut calls = TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new() };
         calls.visit_module(module);
@@ -252,6 +253,8 @@ struct Program {
     expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
     referent_matches: Rc<HashSet<*const Expr>>,
     borrowed_matches: Rc<HashMap<*const Expr, bool>>,
+    /// Expressions converted to a trait object where they are used.
+    coerced: Rc<HashSet<*const Expr>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
     seen_through: Rc<HashMap<*const Expr, usize>>,
     /// How each closure captures the outer locals it names.
@@ -2131,7 +2134,9 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
             check_reborrow_conflict(expr, *mutable, *span, state, reporter);
             check_expr(expr, program, state, reporter);
         }
-        Expr::Select { arms, default, .. } => check_select(arms, default.as_ref(), program, state, reporter),
+        Expr::Select { arms, default, .. } => {
+            check_select(arms, default.as_ref(), check_expr, program, state, reporter)
+        }
         Expr::Yield(expr, _) => consume_expr(expr, program, state, reporter),
         Expr::Try { expr: inner_expr, .. } => {
             consume_expr(inner_expr, program, state, reporter);
@@ -2404,20 +2409,112 @@ fn check_spawn(expr: &Expr, span: Span, program: &Program, state: &mut Ownership
     }
 }
 
+/// Checks a `select`: what the arms wait for runs in order, then one arm's
+/// body does (spec §8). `check_tail` is `consume_expr` when the value moves.
 fn check_select(
     arms: &[SelectArm],
     default: Option<&Block>,
+    check_tail: fn(&Expr, &Program, &mut OwnershipState, &mut Reporter),
     program: &Program,
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
+    let held_before = state.temporary_borrows.len();
     for arm in arms {
-        check_expr(&arm.operation, program, state, reporter);
-        check_block(&arm.body, program, state, reporter);
+        check_select_operation(arm, program, state, reporter);
+    }
+    state.temporary_borrows.truncate(held_before);
+
+    let before = state.clone();
+    let mut branches = Vec::new();
+    for arm in arms {
+        let mut arm_state = before.clone();
+        check_select_arm(arm, check_tail, program, &mut arm_state, reporter);
+        branches.push(arm_state);
     }
     if let Some(default) = default {
-        check_block(default, program, state, reporter);
+        let mut default_state = before.clone();
+        check_block_with(default, check_tail, program, &mut default_state, reporter);
+        branches.push(default_state);
     }
+    merge_many_branch_states(&before, &branches, state);
+}
+
+/// Checks what one arm evaluates before the `select` waits. The channel, and a
+/// variable offered to it, stay borrowed until every arm is ready: the runtime
+/// reads them when it picks one.
+fn check_select_operation(arm: &SelectArm, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
+    let channel = match arm.waits_for() {
+        Some(SelectOperation::Send { sender, value }) if offers_variable(value, program, state) => {
+            tasks::check_sent_value(value, program, state, reporter);
+            check_expr(sender, program, state, reporter);
+            check_expr(value, program, state, reporter);
+            hold_until_chosen(value, state, reporter);
+            sender
+        }
+        Some(SelectOperation::Send { sender: channel, .. } | SelectOperation::Recv { receiver: channel }) => {
+            check_expr(&arm.operation, program, state, reporter);
+            channel
+        }
+        Some(SelectOperation::Timeout { limit }) => return check_expr(limit, program, state, reporter),
+        None => return check_expr(&arm.operation, program, state, reporter),
+    };
+    hold_until_chosen(channel, state, reporter);
+}
+
+fn hold_until_chosen(place: &Expr, state: &mut OwnershipState, reporter: &mut Reporter) {
+    if let Some(borrow) = held_place(place, state) {
+        check_borrow_conflict(expr_span(place), &borrow, state, reporter);
+        state.temporary_borrows.push(borrow);
+    }
+}
+
+/// Whether a `select`'s `send` arm offers the variable `value` itself, which
+/// moves only if the arm runs. Any other value is computed, and so moved into
+/// the `select`, before it waits. `lower_select_value` in `paco-mir` draws the
+/// same line.
+fn offers_variable(value: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    let own_scopes = &state.scopes[function_depth(state)..];
+    matches!(value, Expr::Ident(..))
+        && !program.coerced.contains(&std::ptr::from_ref(value))
+        && !program.opens_owned_box(value)
+        && state.id(value).is_some_and(|id| {
+            own_scopes.iter().rev().find_map(|scope| scope.get(&id)).is_some_and(|binding| !binding.copy)
+        })
+}
+
+/// Checks the arm that runs: the value it offered moves, and its `Result` is
+/// bound for its body.
+fn check_select_arm(
+    arm: &SelectArm,
+    check_tail: fn(&Expr, &Program, &mut OwnershipState, &mut Reporter),
+    program: &Program,
+    state: &mut OwnershipState,
+    reporter: &mut Reporter,
+) {
+    if let Some(SelectOperation::Send { value, .. }) = arm.waits_for()
+        && offers_variable(value, program, state)
+        && state.get(value).is_some_and(|binding| binding.moved_at.is_none())
+    {
+        consume_expr(value, program, state, reporter);
+    }
+    state.push_scope(arm.body.span);
+    let mut uses = HashMap::new();
+    collect_block_uses(&arm.body, &program.locals, &mut uses);
+    state.last_uses.push(uses.clone());
+    if let Some(binding) = &arm.binding {
+        let ty = expr_ty(&arm.operation, program, state);
+        let copy = expr_is_copy(&arm.operation, program, state);
+        let borrows = borrow_bindings(Some(&arm.operation), binding, &uses, program, state);
+        define_pattern_for_origin(binding, copy, ty, borrows, program, state);
+        keep_until_drop(binding, Some(&arm.operation), after_span(arm.body.span), program, state);
+    }
+    check_block_with(&arm.body, check_tail, program, state, reporter);
+    if state.reachable {
+        check_scope_end_escapes(arm.body.span, state, reporter);
+    }
+    state.last_uses.pop();
+    state.pop_scope();
 }
 
 /// The owned, droppable (non-`Copy`, not-moved) locals of `scope`, in
@@ -3368,6 +3465,9 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             merge_branch_states(&before, &then_state, &else_state, state);
         }
         Expr::Match { scrutinee, arms, .. } => consume_match(scrutinee, arms, program, state, reporter),
+        Expr::Select { arms, default, .. } => {
+            check_select(arms, default.as_ref(), consume_expr, program, state, reporter)
+        }
         _ => check_expr(expr, program, state, reporter),
     }
 }
@@ -4681,14 +4781,10 @@ fn collect_select_uses(
 ) {
     for arm in arms {
         collect_expr_uses(&arm.operation, locals, uses);
-        for statement in &arm.body.stmts {
-            collect_statement_uses(statement, locals, uses);
-        }
+        collect_block_uses(&arm.body, locals, uses);
     }
     if let Some(default) = default {
-        for statement in &default.stmts {
-            collect_statement_uses(statement, locals, uses);
-        }
+        collect_block_uses(default, locals, uses);
     }
 }
 

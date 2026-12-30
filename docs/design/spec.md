@@ -1627,11 +1627,11 @@ for value in rx {        // iterates until the channel closes
     print(value)
 }
 
-// `select` over multiple channels. `Duration` lives in stdlib::time, so a file
-// using a timeout arm imports it: `use stdlib::time`.
+// `select` waits on several channels and runs one arm. `Duration` lives in
+// stdlib::time, so a file using a timeout arm imports it: `use stdlib::time`.
 select {
-    v = rx1.recv() => handle(v),
-    v = rx2.recv() => handle(v),
+    v = rx1.recv() => handle(v),      // v: Result<T, RecvError>
+    r = tx2.send(item) => log(r),     // r: Result<(), SendError>
     timeout(time::Duration::seconds(1)) => print("took too long"),
 }
 
@@ -1662,10 +1662,34 @@ channel, with the element type's own drop glue. A task parked in `send` when
 the receiving side goes away wakes with `Err(SendError)`, and its value is
 dropped.
 
+#### `select`
 
-> [!NOTE]
-> **Compiler select mechanics:** While `rx.recv()` looks like a standard function call, the compiler recognizes it specially inside `select` arms. Instead of executing it immediately (which would block execution before `select` multiplexes), the compiler desugars `select` into calls to the runtime scheduling API (`paco_rt_select` registration), passing the channel references.
-> Non-blocking behavior is achieved via the `default` branch, which runs immediately if no registered channel has pending data.
+1. An arm waits for `rx.recv()`, `tx.send(value)` or `timeout(duration)`, or is
+   `default`. `name = ` before a `recv` or a `send` binds the `Result` that the
+   call gives. Any other operation is `PACO-E0327`.
+2. `select` is an expression. Its value is that of the arm that ran, and the
+   arms' types must agree (`PACO-E0304`).
+3. A `recv` arm is ready when the channel holds a value, or is closed and empty:
+   it then gives `Err(RecvError)`. A `send` arm is ready when the channel has
+   room, or is closed: it then gives `Err(SendError)` and the value is dropped.
+4. When several arms are ready, one of them runs, picked at random with equal
+   probability, so that a busy channel does not starve the others.
+5. With `default`, the `select` never waits: `default` runs if no other arm is
+   ready. Without it, the task is suspended until an arm is ready or the
+   duration of the `timeout` arm has passed since the `select` started. An arm
+   that is ready when the `select` notices the time wins over `timeout`, so a
+   zero duration tries the channels once.
+6. A `select` has at least one arm, at most one `timeout` arm, and not both
+   `timeout` and `default` (`PACO-E0327`).
+7. The channels and values of all arms are evaluated once, from top to bottom,
+   before the `select` waits. Their temporaries are dropped when it ends. The
+   channels stay borrowed until an arm is chosen.
+8. A variable offered by a `send` arm moves only if that arm runs. In the other
+   arms it is still there, and after the `select` it is usable only if every
+   path kept it (`PACO-E0501`), as after an `if`. The same `select` may sit in a
+   loop and offer it again. It is borrowed until an arm is chosen: another arm
+   may offer it too, but not move it (`PACO-E0606`). Any other expression is
+   computed before the wait, and its value is dropped if the arm does not run.
 
 ### Lightweight synchronous generators (`iter`) — secondary tool
 

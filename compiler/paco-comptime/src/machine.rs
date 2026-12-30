@@ -1451,7 +1451,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             | "paco_rt_recv"
             | "paco_rt_sender_close"
             | "paco_rt_receiver_close"
-            | "paco_rt_receiver_is_ready" => return Err(not_allowed("using a channel")),
+            | "paco_rt_select" => return Err(not_allowed("using a channel")),
             "paco_rt_generator_new" | "paco_rt_generator_next" | "paco_rt_generator_yield" => {
                 return Err(not_allowed("running a generator (`iter fn`)"));
             }
