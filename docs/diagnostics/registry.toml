@@ -926,6 +926,25 @@ introduced_in = "directory-modules"
 status = "active"
 lint = false
 
+[E1010]
+message_template = "`{dependency}` uses `extern` or `unsafe`, and this project does not allow it"
+severity = "error"
+explanation = """
+`extern` and `unsafe` let a module run native code, outside what the compiler \
+can check. A project states which dependencies it trusts with that in the `ffi` \
+field of its `paco.mod`. The compiler reports a dependency that has either word in \
+a module the program imports and is not in the list, at the first one it finds. \
+Only the project's own `paco.mod` counts, not the one of a dependency. An entry \
+is a statement of trust, not a sandbox: the dependency has every privilege of the \
+program."""
+cause = "The program imports a module that contains `extern` or `unsafe`, from a dependency that `ffi` in `paco.mod` does not list."
+fix = "Read the code the diagnostic points to. If you trust the dependency to run native code, add its `[dependencies]` key to `ffi`, above the `[dependencies]` table: `ffi = [\"example.com/team/fastlib\"]`."
+spec_ref = "docs/design/spec.md#dependencies-that-run-native-code"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0018-ffi-and-unsafe.md"
+introduced_in = "#367"
+status = "active"
+lint = false
+
 [E0001]
 message_template = "main function was not found"
 severity = "error"

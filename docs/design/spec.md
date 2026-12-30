@@ -2514,7 +2514,8 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
 - **Decentralized dependencies**: a dependency is the URL of its source repository
   pinned to a version-control tag (semantic versioning). There is no central
   registry. The manifest is `paco.mod` with a lock file; external modules are
-  imported by their URL-like module path (`use example.com/team/json`). See
+  imported by their URL-like module path (`use example.com/team/json`). A
+  dependency that uses `extern` or `unsafe` must be listed in `ffi` (§18). See
   [RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md).
 
 ---
@@ -2909,6 +2910,36 @@ be freed by C.
 
 > With FFI, Paco can segfault: the safety claim is "safe outside `unsafe`".
 > See [RFC 0018, foreign functions and `unsafe`](https://github.com/pacolang/rfcs/blob/main/text/0018-ffi-and-unsafe.md).
+
+### Dependencies that run native code
+
+A project lists the dependencies allowed to contain `extern` or `unsafe` in the
+`ffi` field of its `paco.mod`:
+
+```toml
+module = "app"
+ffi = ["example.com/team/fastlib"]
+
+[dependencies]
+"example.com/team/fastlib" = "v1.2.0"
+```
+
+- `ffi` is optional. Each entry equals a key of `[dependencies]`; any other entry
+  makes the manifest malformed.
+- A program that imports, directly or through another module, a module with an
+  `extern` or `unsafe` token from a dependency that is not listed is an error
+  (`PACO-E1010`). A token in a `quote` template counts. The words in a comment or a
+  string don't.
+- Only the `ffi` of the project being built counts. The one of a dependency grants
+  nothing.
+- A `path` dependency follows the same rule. The project's own modules and `stdlib`
+  are not restricted.
+
+An entry is a statement of trust, not a sandbox: a listed dependency has every
+privilege of the program, and one that is not listed can still read files and open
+sockets through `stdlib`.
+
+### Blocking calls
 
 A foreign call blocks its OS thread, and the M:N scheduler (§8) cannot suspend
 opaque native code. Run it on the blocking pool:

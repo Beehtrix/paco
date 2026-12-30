@@ -136,6 +136,10 @@ prints it.
 
 ### Changed
 
+- A dependency that uses `extern` or `unsafe` is the error `PACO-E1010` until the
+  project lists it in the new `ffi` field of `paco.mod`. `paco fix` adds the entry
+  with the `blas` dependency
+  ([#367](https://github.com/pacolang/paco/issues/367)).
 - `paco test` keeps the binary of each test file in the build cache, so a file
   whose sources didn't change isn't compiled again. Its tests always run. A file
   with many tests also compiles faster: 200 tests went from 18.9 to 3.6 seconds
