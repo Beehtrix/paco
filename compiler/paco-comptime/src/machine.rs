@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use paco_mir::glue::{
     CELL_COUNT_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
-    children, element_size, glue_fields, handle_fns, is_cell, unresolved,
+    STATIC_ENV_COUNT, children, element_size, glue_fields, handle_fns, is_cell, unresolved,
 };
 use paco_mir::{
     BinOp, Body, ComptimeValue, Constant, Local, Operand, Place, Profile, Rvalue, Statement, Terminator, TypeLayouts,
@@ -698,6 +698,9 @@ impl<'p, 'b> Machine<'p, 'b> {
                 }
                 let header = env - CLOSURE_HEADER as u64;
                 let count = self.memory.read_u64(header)?;
+                if count == STATIC_ENV_COUNT as u64 {
+                    return Ok(());
+                }
                 self.memory.write_u64(header, count.wrapping_sub(1))?;
                 if count == 1 {
                     let drop_fn = self.memory.read_u64(env + CLOSURE_DROP_FN as u64)?;
@@ -768,7 +771,9 @@ impl<'p, 'b> Machine<'p, 'b> {
                 if env != 0 {
                     let header = env - CLOSURE_HEADER as u64;
                     let count = self.memory.read_u64(header)?;
-                    self.memory.write_u64(header, count + 1)?;
+                    if count != STATIC_ENV_COUNT as u64 {
+                        self.memory.write_u64(header, count + 1)?;
+                    }
                 }
             }
             Type::String | Type::Slice(_) => {
@@ -886,6 +891,10 @@ impl<'p, 'b> Machine<'p, 'b> {
                 Ok(())
             }
             Statement::Drop(Place::Local(local)) => self.drop_local(*local),
+            Statement::Drop(place @ Place::Deref { .. }) => {
+                let (address, ty) = self.place_address(place)?;
+                self.drop_at(&ty, address)
+            }
             Statement::Forget(Place::Local(local)) => {
                 self.frame_mut().flags[local.0 as usize] = false;
                 Ok(())
@@ -966,6 +975,13 @@ impl<'p, 'b> Machine<'p, 'b> {
             Rvalue::Ref { place, .. } => Ok(self.place_address(place)?.0.to_le_bytes().to_vec()),
             Rvalue::FuncAddr(name) => Ok(self.function_pointer(name).to_le_bytes().to_vec()),
             Rvalue::DropGlue(_) => Ok(0u64.to_le_bytes().to_vec()),
+            Rvalue::StaticEnv(thunk) => {
+                let header = self.memory.alloc(24, true);
+                let thunk = self.function_pointer(thunk);
+                self.memory.write_u64(header, STATIC_ENV_COUNT as u64)?;
+                self.memory.write_u64(header + CLOSURE_HEADER as u64, thunk)?;
+                Ok((header + CLOSURE_HEADER as u64).to_le_bytes().to_vec())
+            }
             Rvalue::Vtable(functions) => {
                 // Read-only and never freed, like the table compiled code gets.
                 let table = self.memory.alloc(8 * functions.len(), true);

@@ -1,0 +1,20 @@
+use stdlib::string;
+
+struct User {
+    name: string,
+}
+
+fn shorter(a: &User, b: &User, key: fn(&User) -> &string) -> bool {
+    let left = key(a);
+    let right = key(b);
+    left.len() < right.len()
+}
+
+fn main() {
+    let ann = User { name: "ann" };
+    let bob = User { name: "bobby" };
+    print(shorter(&ann, &bob, |u| &u.name));
+    let n = 7;
+    let f = || &n;
+    print(*f());
+}

@@ -20,8 +20,8 @@ fn map_into<T: Copy>(xs: &[]T, out: &mut []T, f: fn(T) -> T) {
     }
 }
 
-fn compose(f: fn(f64) -> f64, g: fn(f64) -> f64) -> fn(f64) -> f64 {
-    |x| g(f(x))
+fn compose(f: move fn(f64) -> f64, g: move fn(f64) -> f64) -> move fn(f64) -> f64 {
+    move |x| g(f(x))
 }
 
 fn main() {
@@ -38,7 +38,7 @@ fn main() {
     let mut total = 0.0;
     let mut itotal: i64 = 0;
     for round in 0..4 {
-        let pipeline = compose(|x| x * scale, |x| x + offset);
+        let pipeline = compose(move |x| x * scale, move |x| x + offset);
         map_into(&xs, &mut ys, pipeline);
         total = total + fold_f(&ys, 0.0, |a, b| a + b);
         itotal = itotal + fold_i(&is, 0, |a, b| if a > b { a - b } else { a + b });

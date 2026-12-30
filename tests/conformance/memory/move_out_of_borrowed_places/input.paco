@@ -30,8 +30,8 @@ fn nested(pair: &Pair) -> Option<string> {
     if pair.right.len() > 0 { Some(pair.right[0]) } else { None }
 }
 
-fn make(name: string) -> fn() -> string {
-    || name
+fn make(name: string) -> move fn() -> string {
+    move || name
 }
 
 fn main() {

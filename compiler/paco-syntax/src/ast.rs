@@ -483,6 +483,8 @@ pub enum Expr {
         span: Span,
     },
     Closure {
+        /// `move |..| ..`: captures by value instead of by borrow.
+        is_move: bool,
         params: Vec<ClosureParam>,
         body: Box<Expr>,
         span: Span,
@@ -699,6 +701,8 @@ pub enum Ty {
         extern_abi: Option<String>,
         /// `unsafe extern "C" fn(..)`, as a foreign function coerces to.
         is_unsafe: bool,
+        /// `move fn(..)`: the type of a closure that owns its captures.
+        is_move: bool,
         span: Span,
     },
     Infer(Span),

@@ -1,0 +1,21 @@
+use stdlib::string;
+
+fn make() -> move fn() -> i64 {
+    let s = "a" + "b";
+    move || s.len()
+}
+
+fn main() {
+    print(make()());
+    let mut later: Vec<move fn()> = Vec::new();
+    for i in 0..3 {
+        later.push(move || print(i));
+    }
+    for f in later { f() }
+    let mut v: Vec<i64> = Vec::new();
+    v.push(4);
+    match spawn_blocking(move || v.len()).join() {
+        Ok(n) => print(n),
+        Err(_) => print("panic"),
+    }
+}

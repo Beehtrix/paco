@@ -1,0 +1,8 @@
+fn call(f: &fn()) {
+    f()
+}
+
+fn main() {
+    let hello = || print("hello");
+    call(&hello);
+}

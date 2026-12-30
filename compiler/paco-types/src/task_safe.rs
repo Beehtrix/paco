@@ -35,6 +35,7 @@ pub struct UnsafePath {
 struct Decl {
     unsafe_member: Option<UnsafePath>,
     holds_borrow: bool,
+    holds_fn: bool,
     /// The declarations its fields name, by index.
     fields: Vec<usize>,
 }
@@ -143,7 +144,10 @@ impl<'a> Builder<'a> {
             }
             Ty::RawPointer { .. } if !pointers_vouched => found(UnsafeKind::RawPointer),
             Ty::Dyn { .. } => found(UnsafeKind::Dyn),
-            Ty::Fn { extern_abi: None, .. } => found(UnsafeKind::Function),
+            Ty::Fn { extern_abi: None, is_move: false, .. } => {
+                found(UnsafeKind::Function);
+                decl.holds_fn = true;
+            }
             _ => {}
         }
     }
@@ -262,7 +266,7 @@ impl TaskTypes {
             Type::Tuple(items) => items.iter().try_for_each(|item| self.is_task_safe(item, params)),
             Type::Dyn(_) => unsafe_here(UnsafeKind::Dyn),
             Type::RawPointer { .. } => unsafe_here(UnsafeKind::RawPointer),
-            Type::Fn(_, _, None, _) => unsafe_here(UnsafeKind::Function),
+            Type::Fn(_, _, None, _, false) => unsafe_here(UnsafeKind::Function),
             _ => Ok(()),
         }
     }
@@ -285,6 +289,22 @@ impl TaskTypes {
             Type::Slice(ty) => self.holds_borrow(ty, params),
             Type::Tuple(items) => items.iter().any(|item| self.holds_borrow(item, params)),
             _ => false,
+        }
+    }
+
+    /// Whether a value of `ty` may hold a borrow, counting the ones a closure
+    /// without `move` holds.
+    pub fn holds_borrow_or_fn(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Fn(..) => ty.is_exclusive_fn(),
+            Type::Struct(name, args) | Type::Enum(name, args) => {
+                self.names.get(name).is_some_and(|index| {
+                    self.reachable(*index).any(|decl| self.decls[decl].holds_borrow || self.decls[decl].holds_fn)
+                }) || args.iter().any(|arg| self.holds_borrow_or_fn(arg))
+            }
+            Type::Slice(ty) => self.holds_borrow_or_fn(ty),
+            Type::Tuple(items) => items.iter().any(|item| self.holds_borrow_or_fn(item)),
+            _ => matches!(ty, Type::Borrow { .. }),
         }
     }
 

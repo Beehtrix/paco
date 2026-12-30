@@ -1,0 +1,2 @@
+error[PACO-E0301] input.paco:4:31: type mismatch: expected `move fn() -> i64`, found `fn() -> i64`
+  note: write `move` on the closure, so that it owns what it captures
