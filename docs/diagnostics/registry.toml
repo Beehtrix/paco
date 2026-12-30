@@ -941,6 +941,21 @@ introduced_in = "numeric-literal-forms-and-bitwise-ops"
 status = "active"
 lint = false
 
+[E0105]
+message_template = "unknown escape `\\{character}`"
+severity = "error"
+explanation = """
+In a string or `char` literal, a `\\` starts an escape: `\\n` (newline), `\\t` (tab), `\\r` (carriage \
+return), `\\0` (NUL), `\\\\` (a backslash), `\\"` in a string, `\\'` in a `char`, and `\\u{...}` with the one \
+to six hexadecimal digits of a Unicode scalar value. Any other escape is an error, and so is a \
+`\\u{...}` that names no character: a surrogate (`D800` to `DFFF`) or a value above `10FFFF`."""
+cause = "A string or `char` literal has a `\\` that isn't followed by one of the escapes above."
+fix = "Write `\\\\` for a backslash, or `\\u{...}` for a character that has no escape of its own."
+spec_ref = "docs/grammar/tokens.md"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0110]
 message_template = "expected item declaration"
 severity = "error"

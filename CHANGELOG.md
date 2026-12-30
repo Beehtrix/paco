@@ -52,9 +52,14 @@ prints it.
 - `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
   resource behind it may be used from any task (`PACO-E0380` elsewhere)
   ([#312](https://github.com/pacolang/paco/issues/312)).
+- `\0` (NUL) and `\u{...}` (one to six hexadecimal digits) are escapes in string
+  and `char` literals ([#376](https://github.com/pacolang/paco/issues/376)).
 
 ### Changed
 
+- An unknown escape in a string or `char` literal, such as `"\q"` or `"\'"`, is
+  `PACO-E0105`. It used to lose its backslash and compile
+  ([#376](https://github.com/pacolang/paco/issues/376)).
 - A closure borrows what it captures instead of copying it, so it can change a
   captured variable and never allocates. `move |x| ..` captures by value and has
   the new type `move fn(..) -> ..`, which can be returned, stored past its block,
