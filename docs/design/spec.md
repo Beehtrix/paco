@@ -291,6 +291,36 @@ fn append(b: &mut StringBuf, c: char) { b.push(c) } // mutable borrow
 Aliasing rule: **either many shared `&` borrows, or a single `&mut`.** This is
 what guarantees safety without a GC.
 
+The rule is about **places**: a variable, and the fields that lead from it to
+the part that is borrowed. Two places conflict when one is the other or contains
+it, so different fields of one value can be used together:
+
+```paco
+struct Lexer {
+    input: Vec<i64>,
+    tokens: Vec<i64>,
+
+    fn run(&mut self) {
+        for c in &self.input {       // borrows `self.input`
+            self.tokens.push(*c);    // borrows `self.tokens`: accepted
+        }
+    }
+}
+```
+
+- A borrow of `a.b` conflicts with using `a`, `a.b` or `a.b.c`, and not with
+  using `a.x`. Using is borrowing, reading or assigning (`PACO-E0604`,
+  `PACO-E0605`, `PACO-E0607`).
+- `v[i]`, and anything reached through it, is the place `v`: two elements of one
+  collection conflict.
+- A method call borrows its receiver. `self.tokens.push(x)` borrows
+  `self.tokens`; `self.add(x)` borrows all of `self`, whatever `add` does.
+- What a call returns borrows the whole place the call was given.
+- A closure captures whole variables, and moving a field out of a variable moves
+  the variable (`PACO-E0606`).
+- A borrow that one iteration of a loop leaves in a variable from outside the
+  loop is still live when the next iteration starts.
+
 A function used as a value has one of two types, `fn(A) -> R` and
 `move fn(A) -> R`: see "Closures" below.
 
@@ -336,6 +366,10 @@ it borrows from:
   outside the loop whose body declares `t`;
 - storing it through a reference parameter (`fn fill(v: &mut Vec<&i64>)`),
   which always outlives the function's own locals;
+- storing a borrow of part of what a reference parameter points to in that same
+  value (`self.last = &self.items[0]` with `&mut self`): the caller would go on
+  changing `items` without knowing it is borrowed. An element of a field that is
+  itself a `&[]T` belongs to someone else, and can be stored;
 - handing it to another task — as a `spawn` argument, a local a `spawn { }`
   block captures, or the value of `Sender::send` — since
   the task may outlive the frame it borrows from (`PACO-E0505`;

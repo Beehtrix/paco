@@ -98,6 +98,10 @@ prints it.
   ([#272](https://github.com/pacolang/paco/issues/272)).
 - `\0` (NUL) and `\u{...}` (one to six hexadecimal digits) are escapes in string
   and `char` literals ([#376](https://github.com/pacolang/paco/issues/376)).
+- Different fields of one value can be used at the same time:
+  `for x in &self.a { self.b.push(*x); }` compiles. Borrow errors name the field,
+  `self.b`, instead of the variable
+  ([#387](https://github.com/pacolang/paco/issues/387)).
 
 ### Changed
 
@@ -115,6 +119,9 @@ prints it.
 - An unknown escape in a string or `char` literal, such as `"\q"` or `"\'"`, is
   `PACO-E0105`. It used to lose its backslash and compile
   ([#376](https://github.com/pacolang/paco/issues/376)).
+- Reading a field that a live `&mut` borrows, or that a method's `&mut` result
+  may point to, is `PACO-E0604`
+  ([#387](https://github.com/pacolang/paco/issues/387)).
 - A module can call the methods another module adds to a type only when it
   imports that module, directly or through another import. It used to be enough
   for any module of the program to import it
@@ -213,6 +220,11 @@ prints it.
   declares the type, and the `drop` of a generic type runs at all: neither ran
   before, and nothing said so
   ([#396](https://github.com/pacolang/paco/issues/396)).
+- A borrow that a loop leaves in an outer variable is live in the next
+  iteration, and one assigned inside a block stays live after it. Changing the
+  borrowed value there compiled and read freed memory. A `&mut self` method can
+  no longer store a borrow of one of its fields in another (`PACO-E0602`)
+  ([#387](https://github.com/pacolang/paco/issues/387)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran

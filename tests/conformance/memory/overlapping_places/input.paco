@@ -1,0 +1,88 @@
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+struct Shape {
+    items: Vec<i64>,
+    other: Vec<i64>,
+    at: Point,
+
+    fn grow(&mut self) {
+        self.items.push(1);
+    }
+
+    fn pick(&mut self) -> &mut i64 {
+        &mut self.items[0]
+    }
+}
+
+fn append_len(to: &mut Vec<i64>, from: &Vec<i64>) {
+    to.push(from.len());
+}
+
+fn same_field(s: &mut Shape) {
+    let item = &s.items[0];
+    s.items.push(2);
+    print(*item);
+}
+
+fn same_field_in_one_call(s: &mut Shape) {
+    append_len(&mut s.items, &s.items);
+}
+
+fn field_then_all(s: &mut Shape) {
+    for item in &s.other {
+        s.grow();
+        print(*item);
+    }
+}
+
+fn part_then_field(s: &mut Shape) {
+    let x = &mut s.at.x;
+    let at = &s.at;
+    *x = 1;
+    print(at.x);
+}
+
+fn field_then_part(s: &mut Shape) {
+    let at = &s.at;
+    let x = &mut s.at.x;
+    *x = 1;
+    print(at.x);
+}
+
+fn assign_around_a_borrow(s: &mut Shape) {
+    let x = &s.at.x;
+    s.at = Point { x: 2, y: 2 };
+    print(*x);
+}
+
+fn read_what_is_exclusive(s: &mut Shape) {
+    let x = &mut s.at.x;
+    let before = s.at.x;
+    *x = before + 1;
+}
+
+fn two_elements(s: &mut Shape) {
+    let a = &mut s.items[0];
+    let b = &mut s.items[1];
+    *a = 1;
+    *b = 2;
+}
+
+fn result_may_be_any_part(s: &mut Shape) {
+    let picked = s.pick();
+    s.other.push(1);
+    *picked = 2;
+}
+
+fn closure_captures_all() {
+    let mut s = Shape { items: Vec::new(), other: Vec::new(), at: Point { x: 1, y: 2 } };
+    let at = &s.at;
+    let mut push = || { s.items.push(1); };
+    push();
+    print(at.x);
+}
+
+fn main() {}

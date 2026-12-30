@@ -1,0 +1,71 @@
+struct Pair {
+    left: Vec<i64>,
+    right: Vec<i64>,
+}
+
+fn grow(v: &mut Vec<i64>) -> i64 {
+    v.push(1);
+    v.len()
+}
+
+fn two_fields(p: &mut Pair) {
+    let mut last = &p.left[0];
+    for i in 0..9 {
+        p.right.push(i);
+        print(*last);
+        last = &p.right[0];
+    }
+}
+
+fn two_locals(a: Vec<i64>, b: Vec<i64>) {
+    let mut b = b;
+    let mut last = &a[0];
+    for i in 0..9 {
+        b.push(i);
+        print(*last);
+        last = &b[0];
+    }
+}
+
+fn in_the_condition(p: &mut Pair) {
+    let mut last = &p.left[0];
+    while grow(&mut p.right) < 9 {
+        print(*last);
+        last = &p.right[0];
+    }
+}
+
+fn through_continue(p: &mut Pair) {
+    let mut last = &p.left[0];
+    for i in 0..9 {
+        p.right.push(i);
+        print(*last);
+        if i > 2 {
+            last = &p.right[0];
+            continue;
+        }
+    }
+}
+
+// `last` takes what `next` borrowed one iteration earlier.
+fn after_two_iterations(p: &mut Pair) {
+    let mut last = &p.left[0];
+    let mut next = &p.left[0];
+    for i in 0..9 {
+        p.right.push(i);
+        print(*last);
+        last = next;
+        next = &p.right[0];
+    }
+}
+
+fn after_the_block(p: &mut Pair) {
+    let mut last = &p.left[0];
+    if p.left.len() > 0 {
+        last = &p.right[0];
+    }
+    p.right.push(1);
+    print(*last);
+}
+
+fn main() {}
