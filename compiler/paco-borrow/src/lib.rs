@@ -3890,27 +3890,35 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
                 None => Vec::new(),
             }
         }
-        Expr::Match { scrutinee, arms, .. } => {
-            let scrutinee_origins = match_origins(scrutinee, program, state);
-            let (scrutinee_ty, _) = match_subject(scrutinee, program, state);
-            arms.iter()
-                .flat_map(|arm| {
-                    let mut arm_state = state.clone();
-                    arm_state.push_scope(expr_span(&arm.body));
-                    bind_pattern(&arm.pattern, false, scrutinee_ty.clone(), program, &mut arm_state);
-                    bind_pattern_origins(&arm.pattern, &scrutinee_origins, program, &mut arm_state);
-                    let mut origins = borrow_origins_from_expr(&arm.body, program, &arm_state);
-                    let bound = arm_state.scopes.last().expect("this arm's scope was pushed above");
-                    for origin in &mut origins {
-                        origin.local_escape |=
-                            !origin.owner.is_referent() && origin.owner.id.is_some_and(|id| bound.contains_key(&id));
-                    }
-                    origins
-                })
-                .collect()
-        }
+        Expr::Match { scrutinee, arms, .. } => arm_origins(scrutinee, arms, program, state),
         _ => Vec::new(),
     }
+}
+
+/// What the value of a `match` borrows, by way of any arm.
+fn arm_origins(
+    scrutinee: &Expr,
+    arms: &[ast::MatchArm],
+    program: &Program,
+    state: &OwnershipState,
+) -> Vec<BorrowOrigin> {
+    let scrutinee_origins = match_origins(scrutinee, program, state);
+    let (scrutinee_ty, _) = match_subject(scrutinee, program, state);
+    arms.iter()
+        .flat_map(|arm| {
+            let mut arm_state = state.clone();
+            arm_state.push_scope(expr_span(&arm.body));
+            bind_pattern(&arm.pattern, false, scrutinee_ty.clone(), program, &mut arm_state);
+            bind_pattern_origins(&arm.pattern, &scrutinee_origins, program, &mut arm_state);
+            let mut origins = borrow_origins_from_expr(&arm.body, program, &arm_state);
+            let bound = arm_state.scopes.last().expect("this arm's scope was pushed above");
+            for origin in &mut origins {
+                origin.local_escape |=
+                    !origin.owner.is_referent() && origin.owner.id.is_some_and(|id| bound.contains_key(&id));
+            }
+            origins
+        })
+        .collect()
 }
 
 /// What `inner?` takes out holds what the `Result` or `Option` did.
