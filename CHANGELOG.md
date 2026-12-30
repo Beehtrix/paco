@@ -267,8 +267,6 @@ prints it.
 
 ### Fixed
 
-- `paco fix` no longer prints a `DEBUG` line for each `add`, `sub` or `mul` method
-  call it finds ([#458](https://github.com/pacolang/paco/issues/458)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be
