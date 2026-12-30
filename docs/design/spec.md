@@ -2171,6 +2171,10 @@ files are not part of the module a build loads. A file built on its own, with no
 `paco.mod` beside it, is a module by itself, and its `use geo;` loads the
 sibling file `geo.paco`.
 
+A file belongs to the project of the closest `paco.mod`, in its directory or
+above it. Its imports use the dependencies that `paco.mod` declares, and a `path`
+dependency starts from the directory of that `paco.mod`.
+
 ### Visibility: private by default, `pub` exports
 
 - No marker means **private to the module**.
