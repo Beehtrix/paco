@@ -278,6 +278,7 @@ pub struct TypedModule<'a> {
     impls: Vec<ImplBlock<'a>>,
     own_methods: Vec<(Type, String)>,
     assoc_types: Vec<AssocEntry>,
+    type_projections: Vec<(String, Vec<Projection>)>,
     projections: HashMap<*const FnDecl, Vec<Projection>>,
     dyn_traits: HashMap<String, TraitId>,
     task_types: TaskTypes,
@@ -360,6 +361,12 @@ impl<'a> TypedModule<'a> {
     /// The associated types this module's types, and its traits, fix.
     pub fn assoc_types(&self) -> &[AssocEntry] {
         &self.assoc_types
+    }
+
+    /// The associated types of its type parameters that each of this module's
+    /// structs and enums can name in a field.
+    pub fn type_projections(&self) -> &[(String, Vec<Projection>)] {
+        &self.type_projections
     }
 
     /// The associated types of `function`'s type parameters its body can
@@ -535,6 +542,7 @@ pub fn infer_module_with_imports<'a>(
         Err(TypeError)
     } else {
         let assoc_types = program.assoc_entries();
+        let type_projections = program.own_type_projections();
         let impls = program.own_impls(module);
         let own_methods = program.own_methods();
         let own_types = std::mem::take(&mut program.own_types);
@@ -558,6 +566,7 @@ pub fn infer_module_with_imports<'a>(
             impls,
             own_methods,
             assoc_types,
+            type_projections,
             projections: program.fn_projections.take(),
             dyn_traits: program.traits.iter().map(|(name, info)| (name.clone(), info.id.clone())).collect(),
             own_types,

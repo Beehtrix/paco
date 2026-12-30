@@ -464,10 +464,10 @@ impl<'a> TypeRegistry<'a> {
         }
     }
 
-    /// A field's type for the type arguments in `bound`.
-    fn instantiated(&self, template: &Type, bound: HashMap<String, Type>) -> Type {
+    /// The type of a field of `owner` for the type arguments in `bound`.
+    fn instantiated(&self, owner: &str, template: &Type, bound: HashMap<String, Type>) -> Type {
         match &self.impls {
-            Some(impls) => impls.resolved(template, bound),
+            Some(impls) => impls.field_type(owner, template, bound),
             None => paco_types::substitute_generics(template, &bound),
         }
     }
@@ -488,7 +488,7 @@ impl<'a> TypeRegistry<'a> {
         }
         let substitutions: HashMap<String, Type> =
             generic_names(&decl.generics).into_iter().zip(type_args.iter().cloned()).collect();
-        self.instantiated(&template, substitutions)
+        self.instantiated(enum_name, &template, substitutions)
     }
 
     fn struct_field_ty(&self, struct_name: &str, type_args: &[Type], field_name: &str) -> Type {
@@ -504,7 +504,7 @@ impl<'a> TypeRegistry<'a> {
         }
         let substitutions: HashMap<String, Type> =
             generic_names(&decl.generics).into_iter().zip(type_args.iter().cloned()).collect();
-        self.instantiated(&template, substitutions)
+        self.instantiated(struct_name, &template, substitutions)
     }
 
     fn struct_field_order(&self, struct_name: &str) -> Option<Vec<&str>> {
