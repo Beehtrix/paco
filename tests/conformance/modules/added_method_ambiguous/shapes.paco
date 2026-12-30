@@ -1,0 +1,5 @@
+module shapes;
+
+pub struct Sq {
+    pub n: i64,
+}
