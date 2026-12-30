@@ -48,6 +48,7 @@ const PRELUDE_VALUES: &[&str] = &[
     // spurious "name not found" the moment any generated (or hand-
     // written) code called them.
     "string_concat",
+    "string_join",
     "int_to_string",
     "uint_to_string",
     "bool_to_string",

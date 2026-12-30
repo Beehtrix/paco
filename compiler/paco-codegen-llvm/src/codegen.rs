@@ -206,7 +206,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 42] = [
+const RUNTIME_INTRINSICS: [&str; 43] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -222,6 +222,7 @@ const RUNTIME_INTRINSICS: [&str; 42] = [
     "stdout_flush",
     "stderr_write_string",
     "string_concat",
+    "string_join",
     "int_to_string",
     "uint_to_string",
     "bool_to_string",

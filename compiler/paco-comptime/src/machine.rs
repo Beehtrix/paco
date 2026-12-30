@@ -1396,6 +1396,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                 let (left, right) = (self.string(&args[0])?, self.string(&args[1])?);
                 Some(self.new_string(&[left, right].concat())?)
             }
+            "string_join" => Some(self.string_join(args)?),
             "string_next_char_boundary" => {
                 let text = self.string(&args[0])?;
                 let pos = self.int_operand(&args[1], &Type::Int(IntWidth::I64))? as i64;
@@ -1574,6 +1575,20 @@ impl<'p, 'b> Machine<'p, 'b> {
         paco_runtime::sort::sort_bytes(&mut bytes, kind);
         self.memory.write(data, &bytes)?;
         Ok(None)
+    }
+
+    fn string_join(&mut self, args: &[Operand]) -> Result<Vec<u8>, Error> {
+        let parts = self.operand_descriptor(&args[0])?;
+        let sep = self.string(&args[1])?;
+        let data = u64::from_le_bytes(parts[..8].try_into().expect("a pointer"));
+        let len = u64::from_le_bytes(parts[8..16].try_into().expect("a length"));
+        let size = self.size_of(&Type::String);
+        let mut pieces = Vec::new();
+        for i in 0..len {
+            let piece = self.memory.read(data + i * size as u64, size)?;
+            pieces.push(self.descriptor_bytes(&piece)?);
+        }
+        self.new_string(&pieces.join(&sep[..]))
     }
 
     fn string_hash(&mut self, args: &[Operand]) -> Result<Option<Vec<u8>>, Error> {

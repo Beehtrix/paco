@@ -2022,6 +2022,17 @@ element is dropped exactly once. `remove` and `insert` shift the later elements
 and panic with the index and the length when `i` is out of range (`insert`
 accepts `i == len()`, which appends).
 
+These methods build a new collection or string, or change the one they are
+called on:
+
+| Method | Borrows or consumes | Allocates |
+|---|---|---|
+| `Map<K, V>::clone(&self)` (`K: Clone`, `V: Clone`), `Set<T>::clone(&self)` (`T: Clone`) | borrows the original | a new table with a clone of each key, value or element; the copy iterates in the same order as the original |
+| `Vec<T>::extend(&mut self, other: Vec<T>)` | consumes `other` and moves each of its elements to the end, in order | only when the vector's own buffer has to grow |
+| `Vec<T>::reverse(&mut self)` | changes the vector in place | nothing |
+| `Vec<T>::swap(&mut self, i: i64, j: i64)` | changes the vector in place; panics like `v[i]` when an index is out of bounds, and does nothing when both are the same | nothing |
+| `Vec<string>::join(&self, sep: &string) -> string` | borrows both | once, for the result; an empty vector gives `""` |
+
 A prelude name may be shadowed by a module-level declaration, and the local
 definition wins without a warning. The exception is the operator traits:
 shadowing `Add` does not change what `+` means, because the operator binds to the

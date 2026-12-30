@@ -1,0 +1,54 @@
+#[derive(Clone)]
+struct Index {
+    entries: Map<string, Vec<i64>>,
+    names: Set<string>,
+}
+
+fn build() -> Index {
+    let mut index = Index { entries: Map::new(), names: Set::new() };
+    for i in 0..20 {
+        let mut values: Vec<i64> = Vec::new();
+        values.push(i);
+        index.entries.insert("k" + i.to_string(), values);
+        index.names.insert("n" + i.to_string());
+    }
+    let _ = index.entries.remove(&"k3");
+    let _ = index.names.remove(&"n4");
+    index
+}
+
+fn main() {
+    let original = build();
+    let mut copy = original.clone();
+
+    let mut same_order = true;
+    let mut keys = copy.entries.keys();
+    for key in original.entries.keys() {
+        same_order = same_order && *key == *keys.next().unwrap();
+    }
+    let mut names = copy.names.iter();
+    for name in &original.names {
+        same_order = same_order && *name == *names.next().unwrap();
+    }
+    print(same_order);
+
+    copy.entries.get_mut(&"k1").unwrap().push(100);
+    copy.entries.insert("k3", Vec::new());
+    let _ = copy.entries.remove(&"k5");
+    let _ = copy.names.remove(&"n1");
+    print(original.entries.len());
+    print(original.entries.get(&"k1").unwrap().len());
+    print(original.entries.contains_key(&"k3"));
+    print(original.entries.contains_key(&"k5"));
+    print(original.names.contains(&"n1"));
+    print(copy.entries.len());
+    print(copy.entries.get(&"k1").unwrap().len());
+    print(copy.entries.contains_key(&"k5"));
+    print(copy.names.len());
+
+    let empty: Map<string, string> = Map::new();
+    let mut filled = empty.clone();
+    filled.insert("a", "b");
+    print(empty.len());
+    print(filled.len());
+}
