@@ -1,0 +1,9 @@
+module d;
+
+pub struct Leaf {
+    pub n: i64,
+
+    pub fn twice(&self) -> i64 {
+        self.n * 2
+    }
+}
