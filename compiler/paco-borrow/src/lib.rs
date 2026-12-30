@@ -2003,8 +2003,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
             check_method_call(left, method, std::slice::from_ref(right.as_ref()), program, state, reporter);
         }
         Expr::Binary { left, right, .. } => check_operands(left, right, program, state, reporter),
-        Expr::Unary { expr, .. } => check_expr(expr, program, state, reporter),
-        Expr::Cast { expr, .. } => check_expr(expr, program, state, reporter),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => check_expr(expr, program, state, reporter),
         Expr::Assign { target, value, op, span } => {
             check_assign(target, value, op.is_some(), *span, program, state, reporter)
         }

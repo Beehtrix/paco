@@ -2271,12 +2271,7 @@ impl<'a> Lowerer<'a> {
             return self.lower_slice_sort_native(xs, len);
         }
         if name == "panic" && self.registry.function(name).is_none() {
-            let message = match args.first() {
-                Some(arg) => self.panic_message(arg),
-                None => Operand::Constant(Constant::Str("explicit panic".to_string())),
-            };
-            self.lower_panic(message);
-            return Operand::Constant(Constant::Unit);
+            return self.lower_explicit_panic(args.first());
         }
         if name == "print"
             && let [arg] = args.as_slice()
@@ -2331,6 +2326,15 @@ impl<'a> Lowerer<'a> {
             Some(place) => Operand::Move(place),
             None => Operand::Constant(Constant::Unit),
         }
+    }
+
+    fn lower_explicit_panic(&mut self, message: Option<&Expr>) -> Operand {
+        let message = match message {
+            Some(message) => self.panic_message(message),
+            None => Operand::Constant(Constant::Str("explicit panic".to_string())),
+        };
+        self.lower_panic(message);
+        Operand::Constant(Constant::Unit)
     }
 
     /// `grad(f, inputs)` becomes a call to `GRAD_PREFIX` + `f`'s instance
