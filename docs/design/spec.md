@@ -2511,6 +2511,10 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   `$XDG_CACHE_HOME/paco`, else `~/.cache/paco`.
 - `paco clean [file]` — remove build outputs; `paco clean --cache` empties the
   build cache.
+- `paco guide [topic]` — how to write Paco, for people and coding agents: an overview,
+  or one topic. The text (`docs/guide/`) is part of the compiler, so it always
+  describes the version that prints it. `paco new` writes an `AGENTS.md` that points
+  to it, and never replaces one.
 - `--json` — every command except `paco run` prints JSON Lines for tools: a
   header, one object per diagnostic, test or other result, and a final `result`.
   The schema is versioned; `docs/compiler/architecture.md` §17.3 describes it.

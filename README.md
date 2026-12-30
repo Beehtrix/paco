@@ -38,7 +38,7 @@
 
 Services, CLIs, games, critical flows, compilers and AI systems share one foundation. When two designs conflict, the one a reader can check locally wins, then the simpler one to use, then the faster one.
 
-`AGENTS.md` is the language quick-reference; `docs/design/spec.md` is the full specification (the "what"); `docs/implementation/requirements.md` is the roadmap (the "how to build").
+`docs/guide/` says how to write Paco, and `paco guide` prints it; `docs/design/spec.md` is the full specification (the "what"); `docs/implementation/requirements.md` is the roadmap (the "how to build").
 
 ## Principles
 
@@ -118,6 +118,7 @@ paco/
 ├── AGENTS.md            # context for AI agents
 ├── README.md
 ├── docs/
+│   ├── guide/           # how to write Paco, printed by `paco guide`
 │   ├── design/          # the language specification
 │   ├── implementation/  # requirements + roadmap
 │   └── grammar/         # tokens and EBNF grammar

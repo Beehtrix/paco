@@ -8,6 +8,7 @@ use std::{
 
 pub mod cache;
 pub mod git;
+mod guide;
 mod json;
 mod lowering;
 pub mod manifest;
@@ -114,6 +115,11 @@ pub enum Commands {
     /// Prints what a diagnostic code means, its cause and its fix.
     Explain {
         code: String,
+    },
+    /// Prints the guide to writing Paco: an overview, or one of its topics.
+    Guide {
+        /// A topic the overview lists, such as `ownership`.
+        topic: Option<String>,
     },
     /// Prints the type of every `let` that has dimensions, and where each
     /// dimension name was bound.
@@ -392,6 +398,9 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
         Commands::Check { file } => check_file(file),
         Commands::Explain { code } => {
             explain_in(REGISTRY, &code).map(|stdout| DriverOutput { stdout, stderr: String::new() })
+        }
+        Commands::Guide { topic } => {
+            guide::guide(topic.as_deref()).map(|stdout| DriverOutput { stdout, stderr: String::new() })
         }
         Commands::Shapes { file } => shapes_file(file),
         Commands::Test { path, filter, backend, bench } => {
@@ -1198,13 +1207,19 @@ fn parse_source(
         return Err(reporter.emit_to_string(sources));
     }
     let heads = qualified_heads(&tokens, &module);
+    add_bencher(&mut module, sources, reporter)?;
+    let native_code =
+        tokens.iter().find(|token| matches!(token.kind, TokenKind::Extern | TokenKind::Unsafe)).map(|token| token.span);
+    Ok(ParsedFile { module, qualified_heads: heads, native_code })
+}
+
+/// Adds `Bencher` to a module that has a `#[bench]` function.
+fn add_bencher(module: &mut Module, sources: &mut SourceMap, reporter: &mut Reporter) -> Result<(), String> {
     if module.items.iter().any(|item| matches!(item, Item::Fn(function) if has_attribute(function, "bench"))) {
         let bencher = parse_source(std::path::Path::new(BENCHER_FILE), BENCHER_SOURCE.to_string(), sources, reporter)?;
         module.items.extend(bencher.module.items);
     }
-    let native_code =
-        tokens.iter().find(|token| matches!(token.kind, TokenKind::Extern | TokenKind::Unsafe)).map(|token| token.span);
-    Ok(ParsedFile { module, qualified_heads: heads, native_code })
+    Ok(())
 }
 
 /// What every recursive step of `use`-discovery needs but never mutates:
@@ -2312,7 +2327,7 @@ fn check_program_at(file: PathBuf, use_resolution_dir: Option<PathBuf>) -> Resul
         return Err(emit(&reporter, &sources));
     }
 
-    let module = parse_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
+    let mut module = parse_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
     for span in paco_syntax::doc_comments::misplaced_doc_comments(&module, source, &comments) {
         reporter.push(Diagnostic::error(
             "PACO-E0116",
@@ -2324,6 +2339,7 @@ fn check_program_at(file: PathBuf, use_resolution_dir: Option<PathBuf>) -> Resul
         return Err(emit(&reporter, &sources));
     }
     let heads = qualified_heads(&tokens, &module);
+    add_bencher(&mut module, &mut sources, &mut reporter)?;
     let (module, heads) = merge_project_siblings(&file, module, heads, &mut sources, &mut reporter)?;
 
     check_parsed_module(module, heads, &file, sources, reporter, use_resolution_dir)
@@ -2816,7 +2832,8 @@ fn push_dependency(module: &str, version: Option<&str>, action: &str) {
 }
 
 /// `paco new`: `<name>/` with the `paco.mod` `paco mod init <name>` writes
-/// and a `main.paco` declaring `module <name>` (AGENTS.md's file layout).
+/// a `main.paco` declaring `module <name>` (AGENTS.md's file layout), and an
+/// `AGENTS.md` that sends a coding agent to `paco guide`.
 fn run_new(name: &str) -> Result<DriverOutput, String> {
     if !is_identifier(name) {
         return Err(format!(
@@ -2835,6 +2852,9 @@ fn run_new(name: &str) -> Result<DriverOutput, String> {
     let main_path = dir.join("main.paco");
     fs::write(&main_path, format!("module {name};\n\nfn main() {{\n    print(\"Hello, world!\")\n}}\n"))
         .map_err(|error| format!("failed to write `{}`: {error}", main_path.display()))?;
+    let agents_path = dir.join("AGENTS.md");
+    fs::write(&agents_path, guide::PROJECT_AGENTS)
+        .map_err(|error| format!("failed to write `{}`: {error}", agents_path.display()))?;
     Ok(DriverOutput {
         stdout: format!("created `{name}`; run it with `cd {name}` and `paco run`\n"),
         stderr: String::new(),

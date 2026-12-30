@@ -133,6 +133,10 @@ prints it.
   `for x in &self.a { self.b.push(*x); }` compiles. Borrow errors name the field,
   `self.b`, instead of the variable
   ([#387](https://github.com/pacolang/paco/issues/387)).
+- `paco guide` prints how to write Paco, and `paco guide <topic>` one of its twelve
+  topics. The text is part of the compiler, so it describes the version you have
+  and needs no network. `paco new` also writes an `AGENTS.md` that sends a coding
+  agent to it ([#434](https://github.com/pacolang/paco/issues/434)).
 
 ### Changed
 
@@ -275,6 +279,8 @@ prints it.
 
 ### Fixed
 
+- `paco check` on a file with a `#[bench]` function no longer says that `Bencher` is
+  not supported ([#434](https://github.com/pacolang/paco/issues/434)).
 - `paco fix` no longer prints a debug line for every call to a method named `add`,
   `sub` or `mul` ([#365](https://github.com/pacolang/paco/issues/365)).
 - A file in a subdirectory of a project, such as `src/main.paco`, can import the

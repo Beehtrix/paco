@@ -1030,6 +1030,7 @@ program's.
 | `test --bench` | `test`: `name`, `status`, `ns_per_iter`, `iterations` | `passed`, `failed` |
 | `fmt` | `format`: `file`, `changed`, and `formatted` without `--write` | |
 | `explain` | `explain`: `code`, `message_template`, `severity`, `explanation`, `cause`, `fix`, `spec_ref`, `status` | |
+| `guide` | `guide`: `topic`, `text`, and for the overview `topics`, each with `name` and `summary` | |
 | `shapes` | `shape`: `file`, `line`, `name`, `ty`, `names` | |
 | `get`, `mod tidy` | `dependency`: `module`, `version`, `action` | |
 | `fix` | `fixed`: `file` | |

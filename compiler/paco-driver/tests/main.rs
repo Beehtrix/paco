@@ -32,6 +32,7 @@ mod fmt_command;
 mod for_allocations;
 mod generic_aggregate_codegen_differential;
 mod generic_enum_variant_layout_inference;
+mod guide;
 mod http_server_example;
 mod iterator_protocol;
 mod iterator_protocol_compiled;
