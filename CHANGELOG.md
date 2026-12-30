@@ -178,6 +178,11 @@ prints it.
 
 ### Fixed
 
+- A borrow passes the expected type on to its operand, and a bare `None` takes
+  the type its context expects: `f(&None)`, `f(&(None, true))` and
+  `v.contains(&Vec::new())` no longer crash the compiler, and `&2` is a `&u8`
+  where one is expected
+  ([#375](https://github.com/pacolang/paco/issues/375)).
 - `self` in a tuple is the borrow the method declares, so `match (self, other)`
   binds borrows on both sides instead of the values inside `self`
   ([#378](https://github.com/pacolang/paco/issues/378)).

@@ -609,6 +609,8 @@ pub(crate) fn set_hint(expr: &Expr, ty: Type, context: &mut FunctionContext<'_>)
             | Expr::If { .. }
             | Expr::Match { .. }
             | Expr::Tuple(..)
+            | Expr::Borrow { .. }
+            | Expr::Ident(..)
             | Expr::StructLiteral { .. }
     );
     // `Box::new(value)` makes a `Box<T>`, which then coerces to `Box<dyn Trait>`.

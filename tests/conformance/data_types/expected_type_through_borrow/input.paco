@@ -1,0 +1,110 @@
+enum E<T> {
+    A(T),
+    B,
+
+    fn eq(&self, other: &E<T>) -> bool {
+        match other {
+            E::A(_) => false,
+            E::B => true,
+        }
+    }
+}
+
+enum Color {
+    Red,
+    Blue,
+}
+
+struct Named {
+    name: Option<string>,
+}
+
+const LIMIT: i64 = 4;
+
+fn or_zero(x: &Option<i64>) -> i64 {
+    match x {
+        Some(n) => *n,
+        None => 0,
+    }
+}
+
+fn pair(x: &(Option<i64>, bool)) -> bool {
+    match x {
+        (None, flag) => *flag,
+        _ => false,
+    }
+}
+
+fn deep(x: &(Option<i64>, (Vec<i64>, Option<string>))) -> i64 {
+    match x {
+        (None, (v, None)) => v.len(),
+        _ => -1,
+    }
+}
+
+fn two(x: (Option<i64>, Option<string>)) -> bool {
+    match x {
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn has_name(x: &Named) -> bool {
+    match &x.name {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn get_or<T>(x: Option<T>, other: T) -> T {
+    match x {
+        Some(v) => v,
+        None => other,
+    }
+}
+
+fn keep<T>(x: &Option<T>, other: T) -> T { other }
+
+fn byte(x: &u8) -> u8 { *x }
+
+fn number(x: &i64) -> i64 { *x }
+
+fn is_blue(x: &Color) -> bool {
+    match x {
+        Color::Red => false,
+        Color::Blue => true,
+    }
+}
+
+fn main() {
+    print(or_zero(&Option::None));
+    print(or_zero(&None));
+    print(or_zero(&Some(4)));
+    print(or_zero(&{ None }));
+    print(pair(&(Option::None, true)));
+    print(pair(&(None, true)));
+    print(deep(&(None, (Vec::new(), None))));
+    print(two((None, None)));
+    print(has_name(&Named { name: None }));
+
+    // The other arguments decide `T`, on whichever side they are.
+    print(get_or(None, "x"));
+    print(keep(&Option::None, "y"));
+    print(keep(&None, 7));
+
+    // Methods.
+    print(E::A(1).eq(&E::B));
+    let mut lists: Vec<Vec<i64>> = Vec::new();
+    print(lists.contains(&Vec::new()));
+    lists.push(Vec::new());
+    print(lists.contains(&Vec::new()));
+    print(lists.eq(&Vec::new()));
+
+    // Annotated bindings, literals, constants and unit variants.
+    let nothing: Option<i64> = None;
+    let borrowed: &Option<i64> = &nothing;
+    print(or_zero(borrowed));
+    print(byte(&2));
+    print(number(&LIMIT));
+    print(is_blue(&Blue));
+}

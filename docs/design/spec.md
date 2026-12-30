@@ -1840,7 +1840,9 @@ methods Grid: Index<(i64, i64)> {
 A numeric literal has no type of its own. It takes the type its context
 expects: a `let` annotation, a parameter, the other operand of a binary
 operator, a field, an assignment's target, a return type, an element of a typed
-collection or, in a pattern, the matched value. With no context it is `i64` (integer) or `f64` (float).
+collection or, in a pattern, the matched value. A borrow passes the context on:
+the `2` of `&2` is a `u8` where a `&u8` is expected. With no context it is `i64`
+(integer) or `f64` (float).
 
 ```paco
 fn scale(x: f32) -> f32 { x * 2.0 }   // 2.0 is an f32
