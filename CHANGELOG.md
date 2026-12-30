@@ -10,6 +10,9 @@ prints it.
 
 ### Added
 
+- Integers have `wrapping_neg`, `saturating_neg`, `checked_neg` and
+  `overflowing_neg`, and the `wrapping_*`, `checked_*` and `overflowing_*` forms
+  of `shl` and `shr` ([#476](https://github.com/pacolang/paco/issues/476)).
 - Structs, enums and tuples can be `Map` keys and `Set` elements.
   `#[derive(Hash)]` hashes a type's fields, a tuple satisfies `Eq` and `Hash` when
   its elements do, `hash` can be called on every type that satisfies `Hash`,

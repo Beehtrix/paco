@@ -4541,10 +4541,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Type::Int(width) = receiver_ty
             && let Some((family, operation)) = paco_types::int_overflow_method(method)
-            && let [arg] = args
         {
             let result_ty = self.type_of(call_expr);
-            return self.lower_overflow_method(receiver, family, operation, arg, width, result_ty);
+            return self.lower_overflow_method(receiver, family, operation, args.first(), width, result_ty);
         }
         if method == "len" && slice_elem_ty(&receiver_ty).is_some() {
             let place = self.lower_place(receiver);

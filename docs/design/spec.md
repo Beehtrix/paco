@@ -1714,9 +1714,11 @@ concurrent work the runtime schedules.
   Threefry, what JAX and PyTorch use for reproducible randomness — are built on
   it and collapse under saturating arithmetic. Every integer type also carries
   `wrapping_*`, `saturating_*`, `checked_*` and `overflowing_*` for `add`, `sub`,
-  `mul`, `div` and `rem` (`x.wrapping_add(y)`, `x.checked_mul(y) -> Option<T>`,
-  `x.overflowing_sub(y) -> (T, bool)`), which behave the same in every build mode,
-  so intent can be written down. See
+  `mul`, `div`, `rem` and `neg` (`x.wrapping_add(y)`, `x.checked_mul(y) -> Option<T>`,
+  `x.overflowing_sub(y) -> (T, bool)`, `x.wrapping_neg()`), which behave the same
+  in every build mode, so intent can be written down. `shl` and `shr` have all but
+  `saturating_*`: they take an amount of any integer type, which overflows when it
+  is negative or not less than the width, and then only its low bits count. See
   [RFC 0006, integer overflow](https://github.com/pacolang/rfcs/blob/main/text/0006-integer-overflow.md).
 - **Division and `as` are defined for every operand**, identically on both
   backends and at compile time: see "Division and remainder" and "Numeric

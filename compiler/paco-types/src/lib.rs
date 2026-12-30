@@ -7596,18 +7596,9 @@ fn infer_primitive_method(
         });
     }
     if let Type::Int(_) = receiver_ty
-        && let Some((family, _)) = int_overflow_method(method)
+        && let Some((family, operation)) = int_overflow_method(method)
     {
-        check_args(
-            args,
-            std::slice::from_ref(&receiver_ty),
-            span,
-            program,
-            context,
-            reporter,
-            &mut HashMap::new(),
-            None,
-        );
+        check_overflow_args(operation, &receiver_ty, args, span, program, context, reporter);
         return Some(match family {
             "checked" => Type::Enum("Option".to_string(), vec![receiver_ty]),
             "overflowing" => Type::Tuple(vec![receiver_ty, Type::Bool]),
@@ -7629,6 +7620,30 @@ fn infer_primitive_method(
         return Some(receiver_ty);
     }
     None
+}
+
+/// The arguments of an integer's explicit overflow method: none for `neg`, an
+/// amount of any integer type for a shift, as `<<` takes, and otherwise a
+/// value of the receiver's type.
+fn check_overflow_args(
+    operation: &str,
+    receiver_ty: &Type,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    let params = if operation == "neg" { &[][..] } else { std::slice::from_ref(receiver_ty) };
+    if let (true, [amount]) = (is_shift(operation), args) {
+        let ty = infer_expr(amount, program, context, reporter);
+        if !matches!(ty, Type::Int(_) | Type::Error | Type::Unknown) {
+            let message = format!("a shift amount must be an integer, found {}", ty.name());
+            reporter.push(Diagnostic::error("PACO-E0302", expr_span(amount), message));
+        }
+        return;
+    }
+    check_args(args, params, span, program, context, reporter, &mut HashMap::new(), None);
 }
 
 /// `offset`/`add` (element-scaled pointer arithmetic), `is_null`, `read`
@@ -9382,9 +9397,20 @@ pub const SLICE_TYPE_NAME: &str = "[]";
 /// family (`wrapping`, `saturating`, `checked`, `overflowing`) and operation.
 pub fn int_overflow_method(method: &str) -> Option<(&str, &str)> {
     let (family, operation) = method.split_once('_')?;
-    (matches!(family, "wrapping" | "saturating" | "checked" | "overflowing")
-        && matches!(operation, "add" | "sub" | "mul" | "div" | "rem"))
-    .then_some((family, operation))
+    let known = match family {
+        "wrapping" | "checked" | "overflowing" => {
+            is_shift(operation) || matches!(operation, "add" | "sub" | "mul" | "div" | "rem" | "neg")
+        }
+        // What overflows in a shift is the amount, so there is no bound to
+        // clamp the result to.
+        "saturating" => matches!(operation, "add" | "sub" | "mul" | "div" | "rem" | "neg"),
+        _ => false,
+    };
+    known.then_some((family, operation))
+}
+
+fn is_shift(operation: &str) -> bool {
+    matches!(operation, "shl" | "shr")
 }
 
 /// Operand count after the receiver of each float math method.
