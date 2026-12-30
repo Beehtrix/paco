@@ -372,6 +372,11 @@ prints it.
   `for` and `match`, and is checked for moves and borrows like a function body. A
   `let` in one used to be a name error or crash the compiler
   ([#474](https://github.com/pacolang/paco/issues/474)).
+- A method that takes `&self` and other borrows can return a borrow: it follows
+  `self` unless a lifetime says otherwise, and `&'a self` can be written. The body
+  is now held to its signature, where it could return a borrow of another
+  parameter and the caller would free it too soon (`PACO-E0603`)
+  ([#442](https://github.com/pacolang/paco/issues/442)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

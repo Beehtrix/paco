@@ -2813,6 +2813,9 @@ ambiguous; the compiler reports it and suggests the annotation:
 // No annotation:
 fn first(s: &string) -> &string { ... }
 
+// A method's result follows `self`:
+fn row(&self, at: &i64) -> &Row { &self.rows[*at] }
+
 // Ambiguous: which input does the return follow? Then you annotate.
 fn longest<'a>(x: &'a string, y: &'a string) -> &'a string {
     if x.len() > y.len() { x } else { y }
@@ -2820,6 +2823,13 @@ fn longest<'a>(x: &'a string, y: &'a string) -> &'a string {
 ```
 
 - A struct that holds a borrow rarely needs a lifetime parameter (§3).
+- A borrow returned by a method that takes `&self` or `&mut self` follows `self`
+  unless a lifetime says otherwise, whatever other borrows it takes. A receiver
+  can carry a lifetime too: `&'a self`, `&'a mut self`.
+- The signature is what a caller goes by, so the body is held to it: returning a
+  borrow of a parameter that the signature leaves out is `PACO-E0603`. So is a
+  method of `methods T: Trait` whose result borrows a parameter that the trait's
+  declaration leaves out.
 - `'static` is deduced, not written.
 - The diagnostic contains the exact annotation to paste.
 
