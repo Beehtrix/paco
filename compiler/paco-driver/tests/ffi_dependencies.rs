@@ -27,15 +27,16 @@ const TRUSTED: &str = "ffi = [\"example.com/team/fastlib\"]\n";
 /// dependency and `fields` in its `paco.mod`.
 fn project(name: &str, source: &str, fields: &str) -> scratch::Scratch {
     let dir = scratch::dir(name);
-    fs::create_dir_all(dir.join("fastlib/src")).unwrap();
-    fs::write(dir.join("fastlib/src/fastlib.paco"), source).unwrap();
-    fs::write(dir.join("main.paco"), MAIN).unwrap();
+    fs::create_dir_all(dir.join("fastlib/src")).expect("the project should be writable");
+    fs::write(dir.join("fastlib/src/fastlib.paco"), source).expect("the project should be writable");
+    fs::write(dir.join("main.paco"), MAIN).expect("the project should be writable");
     write_manifest(&dir, fields);
     dir
 }
 
 fn write_manifest(dir: &std::path::Path, fields: &str) {
-    fs::write(dir.join("paco.mod"), format!("module = \"app\"\n{fields}{DEPENDENCY}")).unwrap();
+    fs::write(dir.join("paco.mod"), format!("module = \"app\"\n{fields}{DEPENDENCY}"))
+        .expect("the project should be writable");
 }
 
 /// The exit status and stderr of `paco <command>` on the project's `main.paco`.
