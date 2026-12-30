@@ -18,6 +18,7 @@ pub mod safetensors;
 #[cfg(test)]
 mod scratch;
 mod type_names;
+mod unstable;
 
 pub use json::{RUN_HAS_NO_JSON, run_json, usage_error};
 
@@ -882,6 +883,8 @@ struct DiscoveredFile {
     qualifier: String,
     /// Whether the module is part of the standard library.
     is_std: bool,
+    /// The key in `[dependencies]` of the dependency it belongs to.
+    dependency: Option<String>,
     module: Module,
     qualified_heads: Vec<(String, Span)>,
 }
@@ -1326,7 +1329,26 @@ fn discover_used_files(
             .with_note(format!("add \"{dependency}\" to `ffi` in paco.mod if you trust it to run native code")),
         );
     }
+    check_unstable(entry_module, &discovered, project, sources, reporter);
     Ok((discovered, uses))
+}
+
+/// The standard library ships with the compiler, so it may use any feature.
+fn check_unstable(
+    entry: &Module,
+    discovered: &[DiscoveredFile],
+    project: Option<&Result<ProjectManifest, String>>,
+    sources: &mut SourceMap,
+    reporter: &mut Reporter,
+) {
+    let project = project.and_then(|project| project.as_ref().ok());
+    if let Some(project) = project {
+        unstable::check_names(project, sources, reporter);
+    }
+    unstable::check_uses(entry, None, project, reporter);
+    for file in discovered.iter().filter(|file| !file.is_std) {
+        unstable::check_uses(&file.module, file.dependency.as_deref(), project, reporter);
+    }
 }
 
 /// Discovers what each `use` in `module` names, and returns their paths.
@@ -1381,6 +1403,7 @@ fn discover_one(
             use_path: use_path.join("::"),
             qualifier: "core".to_string(),
             is_std: true,
+            dependency: None,
             module,
             qualified_heads: Vec::new(),
         });
@@ -1443,6 +1466,7 @@ fn discover_one(
         use_path: use_path.join("::"),
         qualifier,
         is_std,
+        dependency,
         module,
         qualified_heads,
     });
@@ -4029,7 +4053,13 @@ mod domain_resolution_tests {
         cache_root: PathBuf,
     ) -> Result<ProjectManifest, String> {
         Ok(ProjectManifest {
-            manifest: manifest::Manifest { module: "m".to_string(), dependencies, paco: None, ffi: Vec::new() },
+            manifest: manifest::Manifest {
+                module: "m".to_string(),
+                dependencies,
+                paco: None,
+                ffi: Vec::new(),
+                unstable: Vec::new(),
+            },
             lock: manifest::Lockfile { packages },
             cache_root: cache_root.clone(),
             project_dir: cache_root,

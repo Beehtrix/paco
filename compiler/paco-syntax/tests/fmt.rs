@@ -392,3 +392,13 @@ fn a_receiver_keeps_its_lifetime() {
     let source = "struct Table {\n    rows: Vec<i64>,\n\n    fn row<'a>(&'a self, at: &i64) -> &'a i64 {\n        &self.rows[*at]\n    }\n\n    fn slot<'a>(&'a mut self, at: &i64) -> &'a mut i64 {\n        &mut self.rows[*at]\n    }\n}\n";
     assert_eq!(format_module(&parse_source(source), Some(source)), source);
 }
+
+#[test]
+fn a_constant_keeps_its_attributes() {
+    let source = "#[deprecated(replace = \"LIMIT\")]\npub const MAX: i64 = 9;\n";
+    let mut sources = SourceMap::new();
+    let file = sources.add_file("a.paco", source);
+    let mut reporter = Reporter::new();
+    let module = parse_module(&lex(source, file, &mut reporter), &mut reporter).unwrap();
+    assert_eq!(format_module(&module, Some(source)), source);
+}

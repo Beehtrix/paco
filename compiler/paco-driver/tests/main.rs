@@ -67,6 +67,7 @@ mod test_attribute_placement;
 mod test_file_exclusion;
 mod toolchain;
 mod unsafe_ffi_codegen;
+mod unstable_features;
 
 /// Whether this paco has the LLVM backend (`paco build --release`); built
 /// without the `llvm` feature, tests skip their LLVM legs.

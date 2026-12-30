@@ -965,6 +965,30 @@ introduced_in = "#367"
 status = "active"
 lint = false
 
+[E1008]
+message_template = "`{feature}` is an unstable feature, and this project does not turn it on"
+severity = "error"
+explanation = """
+An unstable feature may change in any release, so a program that uses one can stop compiling when the compiler is updated. A project accepts that by naming the feature in the `unstable` field of its `paco.mod`. A dependency that uses one needs the entry in the project that builds the program too; the message then names the dependency."""
+cause = "The program, or a dependency of it, uses an unstable feature that `unstable` in `paco.mod` does not list. A file outside a project has no such list."
+fix = "Add the feature to `unstable`, above the `[dependencies]` table: `unstable = [\"name\"]`. Or do without the feature."
+spec_ref = "docs/design/spec.md#what-a-release-may-change"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md"
+introduced_in = "1.0.0"
+status = "active"
+
+[E1009]
+message_template = "this version of Paco has no unstable feature `{feature}`"
+severity = "error"
+explanation = """
+`unstable` in `paco.mod` lists unstable features by name. A feature leaves the list of known names when it becomes stable or is removed."""
+cause = "`unstable` has a name that this compiler doesn't know."
+fix = "Remove the name, or correct it. A feature that became stable needs no entry."
+spec_ref = "docs/design/spec.md#what-a-release-may-change"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md"
+introduced_in = "1.0.0"
+status = "active"
+
 [E0001]
 message_template = "main function was not found"
 severity = "error"
@@ -1689,6 +1713,18 @@ introduced_in = "1.0.0"
 status = "active"
 lint = false
 
+[E0385]
+message_template = "`#[deprecated]` needs a text or the name that replaces the item"
+severity = "error"
+explanation = """
+The warning at each use of a deprecated item shows what its attribute says, so an attribute that says nothing helps nobody. It goes on what the lint can follow: a function, a method, a constant, a type or a trait."""
+cause = "A `#[deprecated]` has no argument or one it doesn't take, or is on a field, a variant or a block."
+fix = "Write `#[deprecated(\"why\")]`, `#[deprecated(replace = \"new_name\")]` or both, on one of those items."
+spec_ref = "docs/design/spec.md#what-a-release-may-change"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md"
+introduced_in = "1.0.0"
+status = "active"
+
 [E0401]
 message_template = "non-exhaustive match: missing `{witness}`"
 severity = "error"
@@ -1893,6 +1929,19 @@ adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0019-blocking-calls.m
 introduced_in = "1.0.0"
 status = "active"
 lint = "blocking_call_on_worker"
+
+[L0005]
+message_template = "`{name}` is deprecated: {advice}"
+severity = "warning"
+explanation = """
+The item is marked `#[deprecated]`: a later version removes it. The message carries what its author says to do, and when the attribute names a replacement, the diagnostic has a fix that writes that name."""
+cause = "The code uses an item that its module marks `#[deprecated]`."
+fix = "Do what the message says. To keep the item for now, put `#[allow(deprecated)]` on the function that uses it."
+spec_ref = "docs/design/spec.md#what-a-release-may-change"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md"
+introduced_in = "1.0.0"
+status = "active"
+lint = "deprecated"
 
 [L0006]
 message_template = "C reaches `{type}` through this pointer, and `{type}` is not `#[repr(C)]`"

@@ -11,6 +11,7 @@ mod boxes;
 mod c_values;
 mod captures;
 mod cells;
+mod deprecated;
 mod dims;
 mod floats;
 mod layout_queries;
@@ -578,7 +579,7 @@ pub fn infer_module_with_imports<'a>(
     reporter: &mut Reporter,
 ) -> Result<TypedModule<'a>, TypeError> {
     let mut program = run_checks_with_imports(module, imports, reporter);
-    lints::check(module, &program, reporter);
+    lints::check(module, imports, &program, reporter);
 
     if reporter.has_errors() {
         Err(TypeError)

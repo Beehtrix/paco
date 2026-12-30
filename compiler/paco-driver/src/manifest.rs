@@ -57,6 +57,8 @@ pub struct Manifest {
     /// The optional `ffi` field: the dependencies allowed to contain `extern`
     /// or `unsafe`. Each one is a key of `dependencies`.
     pub ffi: Vec<String>,
+    /// The optional `unstable` field: the unstable features the project uses.
+    pub unstable: Vec<String>,
 }
 
 impl Manifest {
@@ -91,7 +93,8 @@ impl Manifest {
             None => None,
         };
         let ffi = parse_ffi(table.get("ffi"), &dependencies)?;
-        Ok(Manifest { module, dependencies, paco, ffi })
+        let unstable = parse_names(table.get("unstable"), "unstable")?;
+        Ok(Manifest { module, dependencies, paco, ffi, unstable })
     }
 
     pub fn read(path: &Path) -> Result<Manifest, String> {
@@ -102,17 +105,19 @@ impl Manifest {
 }
 
 fn parse_ffi(value: Option<&toml::Value>, dependencies: &[(String, DependencySource)]) -> Result<Vec<String>, String> {
-    let Some(value) = value else { return Ok(Vec::new()) };
-    let malformed = || "paco.mod's `ffi` field must be an array of strings".to_string();
-    let mut ffi = Vec::new();
-    for entry in value.as_array().ok_or_else(malformed)? {
-        let entry = entry.as_str().ok_or_else(malformed)?;
-        if !dependencies.iter().any(|(path, _)| path == entry) {
-            return Err(format!("paco.mod's `ffi` field names `{entry}`, which is not in `[dependencies]`"));
-        }
-        ffi.push(entry.to_string());
+    let ffi = parse_names(value, "ffi")?;
+    match ffi.iter().find(|entry| !dependencies.iter().any(|(path, _)| path == *entry)) {
+        Some(entry) => Err(format!("paco.mod's `ffi` field names `{entry}`, which is not in `[dependencies]`")),
+        None => Ok(ffi),
     }
-    Ok(ffi)
+}
+
+/// The optional `field`, an array of strings.
+fn parse_names(value: Option<&toml::Value>, field: &str) -> Result<Vec<String>, String> {
+    let Some(value) = value else { return Ok(Vec::new()) };
+    let malformed = || format!("paco.mod's `{field}` field must be an array of strings");
+    let entries = value.as_array().ok_or_else(malformed)?;
+    entries.iter().map(|entry| entry.as_str().map(str::to_string).ok_or_else(malformed)).collect()
 }
 
 fn parse_dependency_source(dependency_path: &str, value: &toml::Value) -> Result<DependencySource, String> {

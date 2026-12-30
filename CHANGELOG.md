@@ -10,6 +10,12 @@ prints it.
 
 ### Added
 
+- `#[deprecated("why")]` and `#[deprecated(replace = "new_name")]` on a function, a
+  method, a constant, a type or a trait make each use of it the lint `deprecated`
+  (`PACO-L0005`), with the new name as a fix. `unstable = ["name"]` in `paco.mod`
+  turns on an unstable feature; using one without it is `PACO-E1008`, and an unknown
+  name is `PACO-E1009`. No feature is unstable yet
+  ([#292](https://github.com/pacolang/paco/issues/292)).
 - The release archives carry the license
   ([#483](https://github.com/pacolang/paco/issues/483)).
 - A `#[repr(C)]` struct or union passes to and returns from C by value, in `extern`
@@ -348,6 +354,8 @@ prints it.
 
 ### Fixed
 
+- `paco fmt` keeps the attributes of a constant, which it used to delete
+  ([#292](https://github.com/pacolang/paco/issues/292)).
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).
