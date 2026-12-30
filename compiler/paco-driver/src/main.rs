@@ -1,5 +1,5 @@
 use clap::Parser;
-use paco_driver::{Cli, Commands, exec_program, run, set_format};
+use paco_driver::{Cli, Commands, RUN_HAS_NO_JSON, exec_program, run, run_json, usage_error};
 
 fn main() {
     // A panic here is a compiler bug, never the user's program (that runs as its own process).
@@ -13,11 +13,26 @@ fn main() {
         );
     }));
 
-    let cli = Cli::parse();
-    if let Commands::Run { file, args, format } = &cli.command {
-        set_format(format.unwrap_or_default());
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr() && asks_for_json() {
+            print!("{}", usage_error(error.render().to_string().trim_start_matches("error: ")));
+            std::process::exit(2);
+        }
+        error.exit()
+    });
+    if let Commands::Run { file, args } = &cli.command {
+        if cli.json {
+            eprintln!("{RUN_HAS_NO_JSON}");
+            std::process::exit(2);
+        }
         let file = file.clone().unwrap_or_else(|| "main.paco".into());
         std::process::exit(exec_program(&file, args));
+    }
+    if cli.json {
+        let (output, status) = run_json(cli);
+        print!("{}", output.stdout);
+        eprint!("{}", output.stderr);
+        std::process::exit(status);
     }
 
     match run(cli) {
@@ -30,4 +45,12 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+/// Whether arguments that don't parse asked for `--json`. `paco run` never
+/// prints it: its stdout is the program's.
+fn asks_for_json() -> bool {
+    let args: Vec<_> = std::env::args().skip(1).take_while(|arg| arg != "--").collect();
+    args.iter().any(|arg| arg == "--json")
+        && args.iter().find(|arg| !arg.starts_with('-')).is_none_or(|arg| arg != "run")
 }

@@ -50,6 +50,7 @@ impl Span {
     }
 }
 
+/// A 1-based position; the column counts bytes, like every other offset.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LineColumn {
     pub line: usize,
@@ -142,7 +143,7 @@ fn line_column(source: &str, offset: usize) -> LineColumn {
             line += 1;
             column = 1;
         } else {
-            column += 1;
+            column += ch.len_utf8();
         }
     }
 
