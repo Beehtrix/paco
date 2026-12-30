@@ -5894,7 +5894,7 @@ fn find_zero_field_variant_enum(name: &str, program: &Program) -> Option<Type> {
     candidates.sort_by_key(|(enum_name, _)| enum_name.contains("::"));
     candidates.first().map(|(enum_name, info)| {
         let args = info.generics.iter().cloned().map(Type::Generic).collect();
-        fresh_enum_params(Type::Enum((*enum_name).clone(), args))
+        fresh_params(Type::Enum((*enum_name).clone(), args))
     })
 }
 
@@ -6969,7 +6969,7 @@ fn infer_bare_variant_construction(
     let Some((enum_name, generics, variant)) = candidates.into_iter().next() else {
         return Type::Unknown;
     };
-    let target_ty = fresh_enum_params(Type::Enum(enum_name, generics.into_iter().map(Type::Generic).collect()));
+    let target_ty = fresh_params(Type::Enum(enum_name, generics.into_iter().map(Type::Generic).collect()));
     let mut substitutions = HashMap::new();
     if let Some(hint) = named::peek_hint(call, context)
         && !type_has_foreign_generic(&hint, &context.generics)
@@ -8201,7 +8201,7 @@ fn infer_associated_call(
     if let Some(enum_info) = program.enums.get(&type_name)
         && let Some(variant) = enum_info.variants.iter().find(|variant| variant.name == function)
     {
-        let target_ty = if matches!(ty, Ty::Path(..)) { fresh_enum_params(target_ty) } else { target_ty };
+        let target_ty = if matches!(ty, Ty::Path(..)) { fresh_params(target_ty) } else { target_ty };
         return infer_variant_call(call, variant, &target_ty, args, span, program, context, reporter);
     }
 
@@ -8392,6 +8392,7 @@ fn infer_struct_literal(
         (enum_ty, variant.name.clone(), fields)
     } else {
         let struct_ty = program.ty_from_ast_omitted(ty, &context.generics, true, reporter);
+        let struct_ty = if matches!(ty, Ty::Path(..)) { fresh_params(struct_ty) } else { struct_ty };
         let Type::Struct(name, _) = &struct_ty else {
             reporter.push(Diagnostic::error("PACO-E0311", span, "struct literal target must be a struct type"));
             return Type::Error;
@@ -8499,7 +8500,7 @@ fn variant_literal_target<'a>(
         report_wrong_variant_form(variant, span, reporter);
         return Some(Err(()));
     }
-    Some(Ok((fresh_enum_params(enum_ty), variant)))
+    Some(Ok((fresh_params(enum_ty), variant)))
 }
 
 fn infer_field(
@@ -9691,19 +9692,24 @@ fn infer_type_value_arg(
     resolved
 }
 
-/// Renames an enum's own still-unbound parameters so binding them to
-/// argument types cannot capture a same-named parameter of the caller.
-fn fresh_enum_params(ty: Type) -> Type {
+/// Renames a struct's or an enum's own still-unbound parameters so binding them
+/// to argument types cannot capture a same-named parameter of the caller.
+fn fresh_params(ty: Type) -> Type {
+    let fresh = |name: &str, args: Vec<Type>| {
+        let rename = |arg| match arg {
+            Type::Generic(param) => Type::Generic(format!("{param}#{name}")),
+            other => other,
+        };
+        args.into_iter().map(rename).collect()
+    };
     match ty {
         Type::Enum(name, args) => {
-            let args = args
-                .into_iter()
-                .map(|arg| match arg {
-                    Type::Generic(param) => Type::Generic(format!("{param}#{name}")),
-                    other => other,
-                })
-                .collect();
+            let args = fresh(&name, args);
             Type::Enum(name, args)
+        }
+        Type::Struct(name, args) => {
+            let args = fresh(&name, args);
+            Type::Struct(name, args)
         }
         other => other,
     }
@@ -10304,7 +10310,15 @@ pub fn substitute_generics(ty: &Type, substitutions: &HashMap<String, Type>) -> 
             *is_unsafe,
             *is_move,
         ),
-        Type::Dim(dim) => dims::substitute_dim(dim, substitutions),
+        Type::Dim(dim) => match SUBSTITUTING.with(|stack| stack.borrow().last().cloned()) {
+            // The same for a dimension (`N` ↦ `N + 1`).
+            Some(name) if substitutions.contains_key(&name) => {
+                let mut others = substitutions.clone();
+                others.remove(&name);
+                dims::substitute_dim(dim, &others)
+            }
+            _ => dims::substitute_dim(dim, substitutions),
+        },
         Type::Pack(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {

@@ -267,6 +267,10 @@ prints it.
 
 ### Fixed
 
+- A literal or a call of a type whose parameter has the same name as one of the
+  function around it no longer mixes the two up: with `Row<const N: i64>`, a
+  function returning `Row<N + 1>` was told it returned `Row<N + 2>`
+  ([#475](https://github.com/pacolang/paco/issues/475)).
 - A constant inside a `struct`, `enum` or `methods` block can be read, as
   `Type::NAME` or `Self::NAME` ([#473](https://github.com/pacolang/paco/issues/473)).
 - A `pub const` can be read from another module, as `module::NAME` or
