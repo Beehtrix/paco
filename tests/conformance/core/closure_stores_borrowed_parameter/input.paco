@@ -1,0 +1,10 @@
+fn apply_ref(xs: &Vec<i64>, f: fn(&i64)) {
+    for x in xs { f(x) }
+}
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1);
+    let mut keep: Option<&i64> = None;
+    apply_ref(&v, |x: &i64| { keep = Some(x) });
+}

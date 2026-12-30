@@ -55,6 +55,14 @@ prints it.
 
 ### Changed
 
+- A closure borrows what it captures instead of copying it, so it can change a
+  captured variable and never allocates. `move |x| ..` captures by value and has
+  the new type `move fn(..) -> ..`, which can be returned, stored past its block,
+  cloned and handed to a task; `fn(..) -> ..` cannot (`PACO-E0602`,
+  `PACO-E0505`). A closure that is returned or passed to `spawn_blocking` needs
+  `move`, a function value is moved when it is passed or assigned, and calling a
+  `fn` value through `&` is `PACO-E0608`. `move` is a keyword. `PACO-E0381` is
+  retired ([#273](https://github.com/pacolang/paco/issues/273)).
 - `MIN / -1` yields `MIN` in release builds, like every other overflow; it still
   panics in debug. Integer to float rounds once, so `i64 as f32` is the nearest
   `f32`. Only a `u8` converts to `char` with `as`; another number is
@@ -125,17 +133,23 @@ prints it.
 
 ### Fixed
 
-- A pattern that can fail in a `let` or a closure's parameter, such as
-  `let Some(x) = e;`, is `PACO-E0403`. It used to compile and end the program with
-  an illegal instruction when the value didn't match. A `match` on a tuple or a
-  struct is checked for missing and unreachable arms like any other
-  ([#357](https://github.com/pacolang/paco/issues/357)).
+- A borrow that a method stores in a struct which already holds one is tracked,
+  so the struct can no longer be used after the borrowed value is gone
+  ([#273](https://github.com/pacolang/paco/issues/273)).
+- A function value in a variant of an enum can be bound by a pattern and called
+  instead of crashing the compiler
+  ([#273](https://github.com/pacolang/paco/issues/273)).
 - Casting a float to an 8- or 16-bit integer, `%` between floats, and a `const`
   whose value divides by zero or overflows no longer crash the compiler
   ([#301](https://github.com/pacolang/paco/issues/301)).
 - A borrow used inside a loop stays live for the whole loop: changing a `Vec`
   after reading it through a borrow the next iteration reads again compiled
   ([#271](https://github.com/pacolang/paco/issues/271)).
+- A pattern that can fail in a `let` or a closure's parameter, such as
+  `let Some(x) = e;`, is `PACO-E0403`. It used to compile and end the program with
+  an illegal instruction when the value didn't match. A `match` on a tuple or a
+  struct is checked for missing and unreachable arms like any other
+  ([#357](https://github.com/pacolang/paco/issues/357)).
 - A method that returns a borrow inside another value (`Option<&T>`, a struct
   with a borrowed field) keeps its receiver borrowed, like one that returns
   `&T`. Changing or dropping the receiver while the result was in use compiled

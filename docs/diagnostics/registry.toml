@@ -1444,12 +1444,13 @@ lint = false
 message_template = "cannot assign to `{name}` inside a closure: the closure holds a copy"
 severity = "error"
 explanation = """
-A closure captures the variables it uses by value. An assignment in its body changes the closure's own copy, so the caller would never see it."""
-cause = "The closure body writes to a variable captured from the enclosing function."
-fix = "Share it through a `Cell` (or a `Mutex` across tasks), or return the value from the closure."
+Retired: a closure borrows what it captures, so an assignment in its body changes the caller's variable. \
+In a `move` closure, which owns its captures, the assignment reports PACO-E0307."""
+cause = "Earlier toolchains copied every captured variable into the closure."
+fix = "Nothing to fix: a closure may assign to a captured `mut` variable."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "first-beta"
-status = "active"
+status = "retired"
 lint = false
 
 [E0382]
@@ -1552,9 +1553,9 @@ lint = false
 message_template = "`{name}` cannot cross into another task: {reason}"
 severity = "error"
 explanation = """
-A spawned task may run on another worker thread, concurrently with the code that spawned it and after that code's stack frame is gone. Values shared across that boundary must be safe to use from two tasks at once: owned, not borrowed, and free of `Rc`, `Cell`, `RefCell`, function values, `dyn Trait` borrows, generators and bare raw pointers. A type parameter is judged by the type each call gives it."""
+A spawned task may run on another worker thread, concurrently with the code that spawned it and after that code's stack frame is gone. Values shared across that boundary must be safe to use from two tasks at once: owned, not borrowed, and free of `Rc`, `Cell`, `RefCell`, `fn` values (a closure without `move`), `dyn Trait` borrows, generators and bare raw pointers. A type parameter is judged by the type each call gives it."""
 cause = "A `spawn` argument, a captured value, a channel element or a task result holds a borrow or a part that only works inside one task."
-fix = "Use `Arc` for shared ownership and `Arc<Mutex<T>>` when both tasks write. Write a closure in the `spawn` itself. Wrap a raw pointer in a struct marked `#[task_safe]`."
+fix = "Use `Arc` for shared ownership and `Arc<Mutex<T>>` when both tasks write. Write `move` on a closure, and `move fn(..)` as its type. Wrap a raw pointer in a struct marked `#[task_safe]`."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "1.0.0"
 status = "active"
@@ -1576,9 +1577,9 @@ lint = false
 message_template = "borrow of local `{name}` is stored in `{holder}`, which outlives it"
 severity = "error"
 explanation = """
-Storing a borrow in a value that lives longer than the borrowed owner leaves the holder pointing at dropped storage."""
+Storing a borrow in a value that lives longer than the borrowed owner leaves the holder pointing at dropped storage. A closure written without `move` borrows what it captures and lives in the block that wrote it, so it cannot leave that block, and a `move` closure cannot capture a borrow."""
 cause = "A borrow of a local is stored in a binding, field or collection that is still used after the owner's scope ends, including on a later loop iteration."
-fix = "Store an owned value, shorten the holder's lifetime, or keep the owner alive for as long as the holder is used."
+fix = "Store an owned value, shorten the holder's lifetime, keep the owner alive for as long as the holder is used, or write `move` on the closure."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "1.0.0"
 status = "active"
@@ -1644,13 +1645,25 @@ introduced_in = "1.0.0"
 status = "active"
 lint = false
 
+[E0608]
+message_template = "cannot call `{name}` through a shared borrow: a `fn` value may change what it captured"
+severity = "error"
+explanation = """
+A closure written without `move` may change the variables it captured, so calling one needs exclusive access to it, as calling a `&mut self` method does. Through `&`, another borrow of the same closure could be running it."""
+cause = "A value of type `fn(..)` is called through `&`."
+fix = "Take the function by value or through `&mut`, or declare its type `move fn(..)`, which any borrow can call."
+spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [L0003]
 message_template = "direct call to extern function `{name}` inside a spawned task may stall the worker pool; wrap it in `spawn_blocking`"
 severity = "warning"
 explanation = """
 A foreign call occupies its OS thread until it returns. A task runs on the shared worker pool, so a blocking call there can starve every other task. The compiler cannot know which foreign functions block, so this is a warning."""
 cause = "An `extern` function was called directly inside a spawned task instead of inside `spawn_blocking`."
-fix = "Move the call into `spawn_blocking(|| ...)`, or mark the foreign function `#[nonblocking]` when it never blocks."
+fix = "Move the call into `spawn_blocking(move || ...)`, or mark the foreign function `#[nonblocking]` when it never blocks."
 spec_ref = "docs/design/spec.md#8-concurrency-tasks-generators-and-channels"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0019-blocking-calls.md"
 introduced_in = "1.0.0"

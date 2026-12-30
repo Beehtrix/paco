@@ -226,7 +226,7 @@ impl Reprs {
     /// Whether `ty` may cross the C boundary by value.
     pub(crate) fn passes_to_c(&self, ty: &Type) -> bool {
         match ty {
-            Type::Int(_) | Type::Bool | Type::RawPointer { .. } | Type::Fn(_, _, Some(_), _) => true,
+            Type::Int(_) | Type::Bool | Type::RawPointer { .. } | Type::Fn(_, _, Some(_), ..) => true,
             // The narrower formats have no register class the backends agree
             // on with a C compiler.
             Type::Float(width) => width.bytes() >= 4,

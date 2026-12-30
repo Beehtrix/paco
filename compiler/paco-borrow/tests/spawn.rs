@@ -50,7 +50,7 @@ fn spawning_a_closure_still_moves_its_owned_captures() {
     let source = r#"
     fn main() {
         let s = "x";
-        spawn (|| print(s))();
+        spawn (move || print(s))();
         print(s);
     }
     "#;
@@ -64,7 +64,7 @@ fn spawning_a_local_closure_by_name_still_moves_its_captures() {
     let source = r#"
     fn main() {
         let s = "x";
-        let shout = || print(s);
+        let shout = move || print(s);
         spawn shout();
         print(s);
     }
@@ -124,7 +124,7 @@ fn spawning_a_closure_that_captures_a_borrow_is_rejected() {
     fn main() {
         let x = 41;
         let r = &x;
-        let h = spawn (|| work(r))();
+        let h = spawn (move || work(r))();
     }
     "#;
     assert_shared_without_sync(source, "`r` cannot cross into another task: it is a bare reference");
@@ -137,7 +137,7 @@ fn spawn_blocking_capturing_a_tuple_that_holds_a_borrow_is_rejected() {
     fn main() {
         let x = 41;
         let p = (&x, 1);
-        let h = spawn_blocking(|| work(p));
+        let h = spawn_blocking(move || work(p));
     }
     "#;
     assert_shared_without_sync(source, "`p` cannot cross into another task: it holds a bare reference");
@@ -166,7 +166,7 @@ fn spawning_with_owned_and_shared_ownership_values_is_accepted() {
         let a = Arc::new(Mutex::new(0));
         let h1 = spawn sum(p);
         let h2 = spawn read(a.clone());
-        let h3 = spawn_blocking(|| read(a));
+        let h3 = spawn_blocking(move || read(a.clone()));
     }
     "#;
     assert_eq!(check_source(source), None);

@@ -1,0 +1,6 @@
+fn main() {
+    let mut total = 0;
+    let add = |x: i64| total += x;
+    print(total);
+    add(1);
+}
