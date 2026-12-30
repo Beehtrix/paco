@@ -59,6 +59,10 @@ prints it.
 
 ### Changed
 
+- A module can call the methods another module adds to a type only when it
+  imports that module, directly or through another import. It used to be enough
+  for any module of the program to import it
+  ([#366](https://github.com/pacolang/paco/issues/366)).
 - A closure borrows what it captures instead of copying it, so it can change a
   captured variable and never allocates. `move |x| ..` captures by value and has
   the new type `move fn(..) -> ..`, which can be returned, stored past its block,
@@ -140,6 +144,10 @@ prints it.
 - `self` in a tuple is the borrow the method declares, so `match (self, other)`
   binds borrows on both sides instead of the values inside `self`
   ([#378](https://github.com/pacolang/paco/issues/378)).
+- A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
+  value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
+  compiled to an arm that never ran
+  ([#372](https://github.com/pacolang/paco/issues/372)).
 - Integer patterns work on every integer type, not only `i64`, and may be
   negative, alone or as a range bound (`-10..=-1`)
   ([#358](https://github.com/pacolang/paco/issues/358)).
@@ -147,6 +155,10 @@ prints it.
   becomes `0`: `u64` literals work up to `18446744073709551615`, and a literal
   that does not fit its type is `PACO-E0329` with no annotation and in patterns
   too ([#349](https://github.com/pacolang/paco/issues/349)).
+- `paco check` checks a module against the modules it imports, directly or
+  through another import, instead of against the whole program, so its time no
+  longer grows with the square of the number of modules
+  ([#366](https://github.com/pacolang/paco/issues/366)).
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).

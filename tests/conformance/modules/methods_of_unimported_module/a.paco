@@ -1,0 +1,8 @@
+module a;
+
+use t;
+
+// `next` is in `x`, which this module does not import.
+pub fn call(num: &t::Num) -> i64 {
+    num.next()
+}
