@@ -12,6 +12,7 @@ mod guide;
 mod json;
 mod lowering;
 pub mod manifest;
+mod module_names;
 pub mod pkg_cache;
 pub mod safetensors;
 #[cfg(test)]
@@ -827,6 +828,12 @@ fn extern_signatures(module: &Module, qualifier: &str, layouts: &paco_mir::TypeL
 }
 
 struct DiscoveredFile {
+    /// The file or directory the module was read from.
+    path: PathBuf,
+    /// The path of the module each `use` in it names, in order.
+    uses: Vec<PathBuf>,
+    /// The module as the first `use` of it names it: `stdlib::io`.
+    use_path: String,
     qualifier: String,
     /// Whether the module is part of the standard library.
     is_std: bool,
@@ -1257,18 +1264,13 @@ fn discover_used_files(
     project: Option<&Result<ProjectManifest, String>>,
     sources: &mut SourceMap,
     reporter: &mut Reporter,
-) -> Result<Vec<DiscoveredFile>, String> {
+) -> Result<(Vec<DiscoveredFile>, Vec<PathBuf>), String> {
     let mut discovered: Vec<DiscoveredFile> = Vec::new();
     let mut resolved: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut on_stack: Vec<PathBuf> = Vec::new();
     let ctx = DiscoveryContext { entry_dir, project, untrusted: Default::default() };
 
-    for item in &entry_module.items {
-        if let Item::Use(decl) = item {
-            discover_one(decl, &ctx, &mut discovered, &mut resolved, &mut on_stack, sources, reporter)?;
-        }
-    }
-
+    let uses = discover_uses(entry_module, &ctx, &mut discovered, &mut resolved, &mut on_stack, sources, reporter)?;
     for (dependency, span) in ctx.untrusted.into_inner() {
         reporter.push(
             Diagnostic::error(
@@ -1279,7 +1281,34 @@ fn discover_used_files(
             .with_note(format!("add \"{dependency}\" to `ffi` in paco.mod if you trust it to run native code")),
         );
     }
-    Ok(discovered)
+    Ok((discovered, uses))
+}
+
+/// Discovers what each `use` in `module` names, and returns their paths.
+fn discover_uses(
+    module: &Module,
+    ctx: &DiscoveryContext<'_>,
+    discovered: &mut Vec<DiscoveredFile>,
+    resolved: &mut std::collections::HashSet<PathBuf>,
+    on_stack: &mut Vec<PathBuf>,
+    sources: &mut SourceMap,
+    reporter: &mut Reporter,
+) -> Result<Vec<PathBuf>, String> {
+    let mut uses = Vec::new();
+    let mut bound: HashMap<&str, PathBuf> = HashMap::new();
+    for item in &module.items {
+        let Item::Use(decl) = item else { continue };
+        let path = discover_one(decl, ctx, discovered, resolved, on_stack, sources, reporter)?;
+        let name = module_names::bound_name(decl);
+        if bound.insert(name, path.clone()).is_some_and(|other| other != path) {
+            reporter.push(
+                Diagnostic::error("PACO-E1006", decl.span, format!("`{name}` already names another imported module"))
+                    .with_note(format!("give one of them another name: `use {} as ..`", decl.path.join("::"))),
+            );
+        }
+        uses.push(path);
+    }
+    Ok(uses)
 }
 
 fn discover_one(
@@ -1290,24 +1319,27 @@ fn discover_one(
     on_stack: &mut Vec<PathBuf>,
     sources: &mut SourceMap,
     reporter: &mut Reporter,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let use_path = &decl.path;
     if use_path.len() == 2 && use_path[0] == "stdlib" && use_path[1] == "core" {
         let core_dir = stdlib_root().join("core");
         if resolved.contains(&core_dir) {
-            return Ok(());
+            return Ok(core_dir);
         }
         let module = load_prelude_from(&stdlib_root(), sources)?.ok_or_else(|| {
             format!("cannot find module `stdlib::core`: expected a directory at `{}`", core_dir.display())
         })?;
-        resolved.insert(core_dir);
+        resolved.insert(core_dir.clone());
         discovered.push(DiscoveredFile {
+            path: core_dir.clone(),
+            uses: Vec::new(),
+            use_path: use_path.join("::"),
             qualifier: "core".to_string(),
             is_std: true,
             module,
             qualified_heads: Vec::new(),
         });
-        return Ok(());
+        return Ok(core_dir);
     }
 
     let module_dir = match decl.kind {
@@ -1326,7 +1358,7 @@ fn discover_one(
         }
     };
     if resolved.contains(&file_path) {
-        return Ok(());
+        return Ok(file_path);
     }
     if on_stack.contains(&file_path) {
         return Err(format!("circular `use` involving `{}`", file_path.display()));
@@ -1351,18 +1383,22 @@ fn discover_one(
             (file.module, file.qualified_heads)
         }
     };
-    for item in &module.items {
-        if let Item::Use(decl) = item {
-            discover_one(decl, ctx, discovered, resolved, on_stack, sources, reporter)?;
-        }
-    }
+    let uses = discover_uses(&module, ctx, discovered, resolved, on_stack, sources, reporter)?;
     on_stack.pop();
 
-    resolved.insert(file_path);
+    resolved.insert(file_path.clone());
     let qualifier = use_path.last().expect("use path is never empty").clone();
     let is_std = decl.kind == UsePathKind::Plain && use_path[0] == "stdlib";
-    discovered.push(DiscoveredFile { qualifier, is_std, module, qualified_heads });
-    Ok(())
+    discovered.push(DiscoveredFile {
+        path: file_path.clone(),
+        uses,
+        use_path: use_path.join("::"),
+        qualifier,
+        is_std,
+        module,
+        qualified_heads,
+    });
+    Ok(file_path)
 }
 
 /// A project's `paco.mod`/`paco.lock`/package cache, loaded once per
@@ -1545,12 +1581,19 @@ fn resolve_domain_use_path(
     Ok((use_path_to_file(&effective_path(remainder), &cache_dir.join("src")), dependency_path.clone()))
 }
 
+/// Gives every module, then every type, of the program a name no other has,
+/// and returns each new name with the written one.
+fn unique_names(entry: &mut Module, uses: &[PathBuf], discovered: &mut [DiscoveredFile]) -> Vec<(String, String)> {
+    let mut written = module_names::resolve_imports(entry, uses, discovered);
+    written.extend(type_names::make_unique(entry, discovered));
+    written
+}
+
 fn direct_imports<'a>(module: &Module, discovered: &'a [DiscoveredFile]) -> Vec<(String, &'a Module)> {
     let mut imports = Vec::new();
     for item in &module.items {
         let Item::Use(decl) = item else { continue };
-        let bound_name =
-            decl.alias.clone().unwrap_or_else(|| decl.path.last().expect("use path is never empty").clone());
+        let bound_name = module_names::bound_name(decl).clone();
         let target_qualifier = decl.path.last().expect("use path is never empty");
         if let Some(found) = discovered.iter().find(|file| &file.qualifier == target_qualifier) {
             imports.push((bound_name, &found.module));
@@ -1876,7 +1919,8 @@ fn compile_parsed_module(
     let mut inputs = cache::project_inputs(&project_root(&entry_dir).unwrap_or_else(|| entry_dir.clone()));
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
-    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let (mut discovered, uses) =
+        discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -1892,7 +1936,7 @@ fn compile_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
-    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
+    reporter.write_names(unique_names(&mut module, &uses, &mut discovered));
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
         imports.push((String::new(), prelude_module));
@@ -2367,7 +2411,8 @@ fn check_parsed_module(
         use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
-    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let (mut discovered, uses) =
+        discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -2385,7 +2430,7 @@ fn check_parsed_module(
     let prelude = load_prelude(&mut sources)?;
     let (mut module, prelude) =
         if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
-    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
+    reporter.write_names(unique_names(&mut module, &uses, &mut discovered));
     let mut prelude_tasks = paco_borrow::TaskSummary::default();
     if !discovered.iter().any(|discovered_file| discovered_file.qualifier == "core")
         && let Some(prelude_module) = &prelude
@@ -3211,7 +3256,7 @@ fn fix_paco_file(
 
     let prelude = load_prelude(&mut sources).ok().flatten();
     if let Some(loaded_project) = project
-        && let Ok(discovered) =
+        && let Ok((discovered, _)) =
             discover_used_files(entry_dir, &module, Some(loaded_project), &mut sources, &mut Reporter::new())
     {
         let mut imports = visible_imports(&module, &discovered);

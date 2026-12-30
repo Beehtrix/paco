@@ -38,7 +38,8 @@ A single file outside a project is a module by itself, and `use geo;` in it load
 
 An import binds the module, and each use of it is qualified. You can't import one name
 or all of them. A file imports what it uses, even when another file of its module
-already does. Two modules can't import each other.
+already does. Two modules can't import each other. Two imports that end in
+the same name need an `as` (`PACO-E1006`).
 
 ## Visibility
 
