@@ -1468,7 +1468,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                     BinOp::Sub => builder.build_float_sub(left, right, "").expect("fsub").into(),
                     BinOp::Mul => builder.build_float_mul(left, right, "").expect("fmul").into(),
                     BinOp::Div => builder.build_float_div(left, right, "").expect("fdiv").into(),
-                    BinOp::Rem => panic!("float remainder codegen is not implemented yet"),
+                    BinOp::Rem => builder.build_float_rem(left, right, "").expect("frem").into(),
                     BinOp::Eq => compare(FloatPredicate::OEQ),
                     BinOp::Ne => compare(FloatPredicate::UNE),
                     BinOp::Lt => compare(FloatPredicate::OLT),
@@ -1605,7 +1605,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    /// Panics on a zero divisor and on signed `MIN / -1`; `MIN % -1` is 0.
+    /// Panics on a zero divisor. Signed `MIN / -1` panics in debug and is
+    /// `MIN` in release; `MIN % -1` is 0.
     fn divide(
         &self,
         frame: &Frame<'ctx, '_>,
@@ -1631,8 +1632,14 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         let is_min = builder.build_int_compare(IntPredicate::EQ, left, min, "").expect("icmp");
         let overflow = builder.build_and(minus_one, is_min, "").expect("and");
         if op == BinOp::Div {
-            self.panic_if(frame.function, overflow, "attempt to divide with overflow");
-            return builder.build_int_signed_div(left, right, "").expect("sdiv").into();
+            if frame.body.profile == Profile::Debug {
+                self.panic_if(frame.function, overflow, "attempt to divide with overflow");
+                return builder.build_int_signed_div(left, right, "").expect("sdiv").into();
+            }
+            // `MIN / 1` is the wrapped result, and is not undefined.
+            let divisor =
+                builder.build_select(overflow, ty.const_int(1, false), right, "").expect("select").into_int_value();
+            return builder.build_int_signed_div(left, divisor, "").expect("sdiv").into();
         }
         let safe_right =
             builder.build_select(minus_one, ty.const_int(1, false), right, "").expect("select").into_int_value();
@@ -1726,15 +1733,28 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             return self.call(intrinsic, &[wide]).expect("int");
         }
         if let Type::Float(to) = target {
-            let f64_ty = self.context.f64_type();
             let int = value.into_int_value();
-            let wide = if signed(source) {
-                builder.build_signed_int_to_float(int, f64_ty, "")
-            } else {
-                builder.build_unsigned_int_to_float(int, f64_ty, "")
+            // One rounding, straight to the target: through `f64` there are two.
+            if !matches!(to, FloatWidth::F64 | FloatWidth::F32) {
+                let i32_ty = self.context.i32_type();
+                let wide =
+                    builder.build_int_cast_sign_flag(int, self.i64(), signed(source), "").expect("int cast").into();
+                let sign = i32_ty.const_int(u64::from(signed(source)), false).into();
+                let code = i32_ty.const_int(small_float_code(*to), false).into();
+                let bits = self
+                    .call_runtime("paco_float_from_int", &[wide, sign, code], Some(i32_ty.into()))
+                    .expect("bits")
+                    .into_int_value();
+                return builder.build_int_truncate(bits, target_llvm.into_int_type(), "").expect("trunc").into();
             }
-            .expect("int to float");
-            return self.f64_to_float(wide.into(), *to);
+            let float_ty = target_llvm.into_float_type();
+            return if signed(source) {
+                builder.build_signed_int_to_float(int, float_ty, "")
+            } else {
+                builder.build_unsigned_int_to_float(int, float_ty, "")
+            }
+            .expect("int to float")
+            .into();
         }
         let is_ptr_like = |ty: &Type| matches!(ty, Type::RawPointer { .. } | Type::Borrow { .. } | Type::Fn(..));
         if is_ptr_like(source) && is_ptr_like(target) {
