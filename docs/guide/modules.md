@@ -124,6 +124,8 @@ To rename or retire a `pub` item without breaking who uses it, keep it and mark 
 ```paco
 #[deprecated(replace = "area")]
 pub fn surface(w: i64, h: i64) -> i64 { area(w, h) }
+
+pub fn area(w: i64, h: i64) -> i64 { w * h }
 ```
 
 Each use is then the warning `PACO-L0005`, which names the replacement.
