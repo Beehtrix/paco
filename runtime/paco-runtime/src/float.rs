@@ -98,9 +98,35 @@ pub fn float_from_f64(value: f64, code: i32) -> u32 {
     bits
 }
 
+/// Rounds an integer of at most 64 bits to the nearest small float of
+/// `code`, returning its bits. Bits an `f64` cannot hold are folded into its
+/// last one, so the only rounding is the one to the small format.
+pub fn float_from_int(value: i128, code: i32) -> u32 {
+    let magnitude = value.unsigned_abs();
+    let excess = (u128::BITS - magnitude.leading_zeros()).saturating_sub(f64::MANTISSA_DIGITS);
+    let kept = magnitude >> excess;
+    let lost = u128::from(kept << excess != magnitude);
+    let wide = (kept | lost) as f64 * 2f64.powi(excess as i32);
+    float_from_f64(if value < 0 { -wide } else { wide }, code)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::format_float;
+    use super::{float_from_int, float_to_f64, format_float};
+
+    #[test]
+    fn integers_round_once_to_a_small_float() {
+        let bf16 = |value: i128| float_to_f64(float_from_int(value, 1), 1);
+        // Just above the midpoint of two `bf16` values: an `f64` drops the 1.
+        let midpoint = (1i128 << 62) + (1 << 54);
+        assert_eq!(bf16(midpoint), 2f64.powi(62));
+        assert_eq!(bf16(midpoint + 1), 2f64.powi(62) + 2f64.powi(55));
+        assert_eq!(bf16(-midpoint - 1), -2f64.powi(62) - 2f64.powi(55));
+        assert_eq!(bf16(i128::from(u64::MAX)), 2f64.powi(64));
+        assert_eq!(bf16(i128::from(i64::MIN)), -2f64.powi(63));
+        assert_eq!(bf16(0), 0.0);
+        assert_eq!(float_from_int(65520, 0), 0x7c00);
+    }
 
     fn f64(value: f64) -> String {
         format_float(value, |x| x)

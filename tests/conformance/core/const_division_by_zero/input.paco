@@ -1,0 +1,6 @@
+const BROKEN: i64 = 1 / 0;
+
+fn main() {
+    print("before");
+    print(BROKEN);
+}

@@ -1,0 +1,8 @@
+fn main() {
+    let n: i64 = 55296;
+    let x: u32 = 65;
+    let f = 65.0;
+    print(n as char);
+    print(x as char);
+    print(f as char);
+}
