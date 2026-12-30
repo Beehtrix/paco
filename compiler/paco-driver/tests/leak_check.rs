@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use paco_test_harness::{GoldenStatus, TestKind, discover_golden_tests};
+use paco_test_harness::{GoldenStatus, GoldenTest, TestKind, discover_golden_tests};
 
 fn address_sanitizer_available(scratch: &Path) -> bool {
     if std::env::var("PACO_SKIP_LEAK_CHECK").is_ok_and(|value| !value.is_empty()) {
@@ -37,69 +37,72 @@ fn compiled_conformance_programs_free_everything_exactly_once() {
     }
 
     let conformance = manifest_dir.join("../../tests/conformance");
+    let mut tests = discover_golden_tests(&conformance, 2).unwrap();
+    if let Ok(only) = std::env::var("PACO_CONFORMANCE_FILTER") {
+        tests.retain(|test| test.path.display().to_string().contains(&only));
+    }
+    tests.retain(|test| {
+        test.build
+            && test.kind == TestKind::Run
+            && test.signal.is_none()
+            // `paco build`, run here as a process for its own `PACO_SANITIZE`, takes no extra objects.
+            && test.c_sources.is_empty()
+            && !matches!(test.status, GoldenStatus::Skipped { .. })
+            && test.platform_skip().is_none()
+    });
+    let checked: usize = crate::conformance::for_each_case(&tests, check_case).into_iter().sum();
+    assert!(checked > 0, "no compiled conformance program was found");
+}
+
+/// Builds and runs one case with each backend, and gives how many ran.
+fn check_case(test: &GoldenTest) -> usize {
+    let legs: &[(&str, &[&str])] =
+        if crate::llvm_backend() { &[("cranelift", &[]), ("llvm", &["--release"])] } else { &[("cranelift", &[])] };
     let mut failures = Vec::new();
     let mut checked = 0;
-    let only = std::env::var("PACO_CONFORMANCE_FILTER").ok();
-    for test in discover_golden_tests(&conformance, 2).unwrap() {
-        if only.as_deref().is_some_and(|only| !test.path.display().to_string().contains(only)) {
-            continue;
-        }
-        if !test.build
-            || test.kind != TestKind::Run
-            || test.signal.is_some()
-            // `paco build`, run here as a process for its own `PACO_SANITIZE`, takes no extra objects.
-            || !test.c_sources.is_empty()
-            || matches!(test.status, GoldenStatus::Skipped { .. })
-            || test.platform_skip().is_some()
-        {
-            continue;
-        }
-        let legs: &[(&str, &[&str])] =
-            if crate::llvm_backend() { &[("cranelift", &[]), ("llvm", &["--release"])] } else { &[("cranelift", &[])] };
-        for &(leg, flags) in legs {
-            let work = crate::conformance::work_dir(&test.path, &format!("leak-{leg}"));
-            let input = work.join("input.paco");
-            let build = Command::new(env!("CARGO_BIN_EXE_paco"))
-                .arg("build")
-                .args(flags)
-                .arg(&input)
-                .env("PACO_SANITIZE", "address")
-                .output()
-                .unwrap();
-            if !build.status.success() {
-                let stderr = String::from_utf8_lossy(&build.stderr);
-                if !crate::llvm_backend() && stderr.contains(crate::conformance::LLVM_MISSING) {
-                    eprintln!("skipping {} ({leg}): needs the LLVM backend", test.path.display());
-                    continue;
-                }
-                if stderr.contains(crate::conformance::LIBRARY_MISSING) {
-                    eprintln!("skipping {} ({leg}): a linked library is missing on this host", test.path.display());
-                    continue;
-                }
-                failures.push(format!("{} ({leg}): build failed: {stderr}", test.path.display()));
+    for &(leg, flags) in legs {
+        let work = crate::conformance::work_dir(&test.path, &format!("leak-{leg}"));
+        let input = work.join("input.paco");
+        let build = Command::new(env!("CARGO_BIN_EXE_paco"))
+            .arg("build")
+            .args(flags)
+            .arg(&input)
+            .env("PACO_SANITIZE", "address")
+            .output()
+            .expect("paco should start");
+        if !build.status.success() {
+            let stderr = String::from_utf8_lossy(&build.stderr);
+            if !crate::llvm_backend() && stderr.contains(crate::conformance::LLVM_MISSING) {
+                eprintln!("skipping {} ({leg}): needs the LLVM backend", test.path.display());
                 continue;
             }
-            let expected = test.expected_run(!flags.is_empty());
-            let detect_leaks =
-                if expected.exit != 0 || !cfg!(target_os = "linux") { "detect_leaks=0" } else { "detect_leaks=1" };
-            let run = paco_driver::output_with_stdin(
-                Command::new(input.with_extension(std::env::consts::EXE_EXTENSION))
-                    .current_dir(&work)
-                    .env("ASAN_OPTIONS", detect_leaks),
-                &crate::conformance::stdin_of(&test.path),
-            )
-            .unwrap();
-            let stderr = String::from_utf8_lossy(&run.stderr);
-            if run.status.code() != Some(expected.exit) || stderr.contains("Sanitizer") {
-                failures.push(format!("{} ({leg}): {}\n{stderr}", test.path.display(), run.status));
-            } else if paco_test_harness::strip_dir(&String::from_utf8_lossy(&run.stdout), &work) != expected.stdout {
-                failures.push(format!("{} ({leg}): stdout differs", test.path.display()));
+            if stderr.contains(crate::conformance::LIBRARY_MISSING) {
+                eprintln!("skipping {} ({leg}): a linked library is missing on this host", test.path.display());
+                continue;
             }
-            checked += 1;
+            failures.push(format!("({leg}): build failed: {stderr}"));
+            continue;
         }
+        let expected = test.expected_run(!flags.is_empty());
+        let detect_leaks =
+            if expected.exit != 0 || !cfg!(target_os = "linux") { "detect_leaks=0" } else { "detect_leaks=1" };
+        let run = paco_driver::output_with_stdin(
+            Command::new(input.with_extension(std::env::consts::EXE_EXTENSION))
+                .current_dir(&work)
+                .env("ASAN_OPTIONS", detect_leaks),
+            &crate::conformance::stdin_of(&test.path),
+        )
+        .expect("the program should start");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        if run.status.code() != Some(expected.exit) || stderr.contains("Sanitizer") {
+            failures.push(format!("({leg}): {}\n{stderr}", run.status));
+        } else if paco_test_harness::strip_dir(&String::from_utf8_lossy(&run.stdout), &work) != expected.stdout {
+            failures.push(format!("({leg}): stdout differs"));
+        }
+        checked += 1;
     }
-    assert!(checked > 0, "no compiled conformance program was found");
-    assert!(failures.is_empty(), "{} of {checked} programs failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    checked
 }
 
 /// LeakSanitizer runs only on Linux; macOS's AddressSanitizer has no leak
