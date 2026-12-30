@@ -3421,6 +3421,9 @@ fn lent_by_receiver(
     let mutable = ty_may_hold_mutable_borrow(return_ty, program);
     let owners = match (place_root(receiver), receiver_ty) {
         (None, Some(Ty::Borrow { .. })) => Vec::new(),
+        // `for x in &xs` is `(&xs).iter()`: a borrow even where the type of
+        // `xs` is not known here.
+        (None, _) if matches!(receiver, Expr::Borrow { expr, .. } if place_root(expr).is_some()) => Vec::new(),
         (None, _) => vec![(Owner::temporary(), mutable)],
         (Some(root), _) if matches!(expr_ty(root, program, state), Some(Ty::Borrow { .. })) => {
             borrow_owners(receiver, mutable, state)
