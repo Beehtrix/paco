@@ -49,8 +49,8 @@ fn main() {
   parameters, or with no required method, needs `methods T: Trait { ... }`.
 - The owned text type is `string` and its builder is `StringBuf`. A literal is
   a `string`, and a parameter that only reads text is `&string`. There is no `str`.
-- A slice is `[]T` (owned) and its view is `&[]T`. There is no `[a, b, c]` literal and no
-  `[T; N]`: push into a `Vec`.
+- `[a, b, c]` is an array `[T; N]`, stored inline, never a `Vec`. A slice is `[]T` (owned)
+  and its view is `&[]T`; `&array` is accepted where a `&[]T` is expected.
 - `use` binds a whole module and calls stay qualified: `io::read_file(&path)`.
   No selective or wildcard import.
 - Lengths and indices are `i64`. There is no `usize`.
@@ -83,6 +83,10 @@ paco test                     the #[test] functions of every _test.paco file
 
 Then `paco run` to run the program, and `paco build --release` for the binary
 you ship. `paco check` takes a file, and in a project reads its whole module.
+
+The warnings are lints with a name, such as `unhandled_result`. With
+`--deny-warnings` these commands fail on one. When the code is right as it is, put
+`#[allow(unhandled_result)]` on the function.
 
 `paco new <name>` creates a project, a directory with a `paco.mod`.
 

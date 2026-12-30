@@ -15,7 +15,8 @@ Everything else is in a module that the file imports.
 
 ## Collections
 
-There is no literal for a `Vec` or a `Map`. Build one with `new`, or `collect` it.
+There is no literal for a `Vec` or a `Map`. Build one with `new`, or `collect` it:
+`[1, 2, 3].into_iter().collect<Vec<i64>>()`.
 
 ```paco
 module main;
@@ -100,7 +101,7 @@ fn main() {
 | `path` | `join(&a, &b)` `parent` `file_name` `stem` `extension` `is_absolute` |
 | `env` | `args()` `var(&name)` `current_dir()` `exit(code)` `os()` `arch()` |
 | `process` | `Command::new(program)`, then `arg(a)` `env(name, value)` `dir(path)` `stdin(text)`, and `status()` or `output()` |
-| `net` | `listen(port)` and `connect(&host, port)`, both TCP |
+| `net` | `listen(port)`, `listen_on(&address, port)`, `connect(&host, port)` and `connect_timeout`, all TCP; `stream.set_deadline(limit)`, `close()` on a listener or a stream, `stream.start_tls(&host)` |
 | `time` | `Duration::seconds(n)` and `millis(n)`, `sleep(d)`, `Instant::now()`, `SystemTime::now()` |
 | `mem` | `replace(&mut place, value)`, which returns the old value |
 | `test` | assertions, see `testing` |

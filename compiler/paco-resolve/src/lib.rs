@@ -23,6 +23,7 @@ const PRELUDE_VALUES: &[&str] = &[
     "channel",
     "spawn_blocking",
     "slice_of_zeros",
+    "array_of_zeros",
     "hash_of",
     "size_of",
     "align_of",
@@ -86,11 +87,15 @@ const PRELUDE_VALUES: &[&str] = &[
     "rt_exit",
     "rt_tcp_listen",
     "rt_tcp_port",
+    "rt_tcp_stop_listening",
     "rt_tcp_connect",
     "rt_tcp_accept",
     "rt_tcp_read",
     "rt_tcp_read_string",
     "rt_tcp_write",
+    "rt_tcp_set_deadline",
+    "rt_tcp_close",
+    "rt_tls_start",
     "rt_fs_read",
     "rt_fs_write",
     "rt_fs_list",
@@ -468,7 +473,9 @@ impl Resolver<'_, '_> {
                 self.expr(receiver);
                 args.iter().for_each(|arg| self.expr(arg));
             }
-            Expr::AssociatedCall { args, .. } | Expr::Tuple(args, _) => args.iter().for_each(|arg| self.expr(arg)),
+            Expr::AssociatedCall { args, .. } | Expr::Tuple(args, _) | Expr::Array(args, _) => {
+                args.iter().for_each(|arg| self.expr(arg));
+            }
             Expr::Binary { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
@@ -513,6 +520,7 @@ impl Resolver<'_, '_> {
             | Expr::Comptime { expr, .. }
             | Expr::Splice(expr, _)
             | Expr::Borrow { expr, .. }
+            | Expr::ArrayRepeat { value: expr, .. }
             | Expr::Try { expr, .. }
             | Expr::Cast { expr, .. }
             | Expr::Yield(expr, _) => self.expr(expr),

@@ -56,10 +56,15 @@ fn main() {
 | Floats | `f64` `f32` `f16` `bf16`; `f8e4m3` and `f8e5m2` only store |
 | Others | `bool` `char` `string` `()` |
 | Tuples | `(i64, string)`, read with `let (a, b) = t`. There is no `t.0` |
+| Arrays | `[T; N]` holds `N` elements inline: `[1, 2, 3]`, `[0.0; 16]`, `[[f32; 4]; 4]` |
 | Slices | `[]T` owns a fixed number of elements, `slice_of_zeros<i64>(3)`; `&[]T` and `&mut []T` view them |
 | Functions | `fn(A) -> R` and `move fn(A) -> R`, see `closures` |
 
-- There is no array type and no `[1, 2, 3]`. A list is a `Vec`, see `stdlib`.
+- An array's length is part of its type: a literal, a `const` of the module, a const
+  parameter (`fn first<const N: i64>(a: &[i64; N])`), or arithmetic over them. `[value; N]`
+  needs a `Copy` value. A constant index outside the array doesn't compile.
+- A function that only reads or changes elements takes `&[]T` or `&mut []T`: `sum(&a)`
+  works for an array too. A list that grows is a `Vec`, see `stdlib`.
 - There is no `int`, `uint`, `byte` or `usize`. Lengths, indices and counts are `i64`.
 - A literal takes the type its context expects, and is `i64` or `f64` without one. A
   literal that doesn't fit is an error.

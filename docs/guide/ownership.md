@@ -14,7 +14,7 @@ fn main() {
 ```
 
 - `Copy` types are copied instead: the numbers, `bool`, `char`, `&T`, and tuples,
-  `Option` and `Result` of them. A struct or enum of `Copy` parts becomes one
+  arrays, `Option` and `Result` of them. A struct or enum of `Copy` parts becomes one
   with `#[derive(Copy)]`.
 - `string`, `Vec`, `Map`, `[]T`, `Box`, `&mut T` and every other struct or enum move.
 - The compiler never inserts a clone. Write `.clone()`, or borrow.
