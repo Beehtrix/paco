@@ -129,6 +129,20 @@ pub struct GenericParam {
     pub kind: GenericParamKind,
     pub bounds: Vec<Ty>,
     pub span: span::Span,
+
+    pub fn is_const(&self) -> bool {
+        match &self.kind {
+            GenericParamKind::Const(_) | GenericParamKind::ConstPack(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_dim(&self) -> bool {
+        match &self.kind {
+            GenericParamKind::Dim => true,
+            _ => false,
+        }
+    }
 }
 
 pub enum GenericParamKind {

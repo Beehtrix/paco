@@ -1,6 +1,7 @@
 module dump;
 
 use pacoc/lex;
+use pacoc/resolve;
 
 /// One token per line: `<kind> <start>..<end> <text>`.
 pub fn dump_tokens(tokens: &Vec<lex::Token>) -> string {
@@ -54,4 +55,34 @@ fn push_quoted(out: &mut StringBuf, text: &string, delimiter: char) {
 fn hexadecimal_digit(value: i64) -> char {
     let code = if value < 10 { '0' as i64 + value } else { 'a' as i64 + value - 10 };
     code as u8 as char
+}
+
+/// One occurrence of a local per line, in source order:
+/// `<start>..<end> <name> #<id>`.
+pub fn dump_locals(locals: &resolve::Locals) -> string {
+    let mut lines: Vec<&resolve::Occurrence> = Vec::new();
+    for occurrence in locals.all() {
+        lines.push(occurrence);
+    }
+    lines.sort_by(|a, b| compare_occurrences(*a, *b));
+    let mut out = StringBuf::new();
+    for occurrence in lines {
+        push_range(&mut out, occurrence.span.start(), occurrence.span.end());
+        out.push(' ');
+        out.push_str(occurrence.name.clone());
+        out.push_str(" #");
+        out.push_str(occurrence.id.index.to_string());
+        out.push('\n');
+    }
+    out.to_string()
+}
+
+fn compare_occurrences(a: &resolve::Occurrence, b: &resolve::Occurrence) -> i64 {
+    if a.span.start() != b.span.start() {
+        return a.span.start() - b.span.start();
+    }
+    if a.span.end() != b.span.end() {
+        return a.span.end() - b.span.end();
+    }
+    a.name.cmp(&b.name)
 }
