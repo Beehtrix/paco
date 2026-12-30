@@ -6,6 +6,7 @@ pub mod body;
 mod c_abi;
 pub mod comptime;
 pub mod dims;
+mod exits;
 pub mod glue;
 pub mod impls;
 pub mod layout;
@@ -19,6 +20,7 @@ pub use body::{
 };
 pub use c_abi::lower_c_abi;
 pub use comptime::{ComptimeKey, ComptimeValue, splice_sites};
+pub use exits::share_exits;
 pub use impls::ImplTable;
 pub use layout::{FieldLayout, Layout, Repr, is_shared_view, scalar_layout, struct_layout};
 pub use lower::{

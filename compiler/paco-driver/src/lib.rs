@@ -1840,6 +1840,7 @@ fn compile_parsed_module(
         externs.extend(paco_mir::autodiff::runtime_externs());
     }
     paco_mir::lower_c_abi(&mut bodies, &mut externs, &layouts);
+    paco_mir::share_exits(&mut bodies, &layouts);
 
     let target = paco_mir::Target { triple: Some(triple.clone()), profile };
     let object_paths = write_object_files(backend, externs, &layouts, &sources, &bodies, &target, output)?;

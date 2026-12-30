@@ -583,6 +583,11 @@ A reviewer reading MIR can answer: *where does this destructor run?* and
 *what does this dispatch cost?* — directly from the IR, without consulting the
 source.
 
+Lowering gives every exit its own `Return` and its own `drop`s. Right before
+code generation, `paco_mir::share_exits` merges the exits of a function that has
+many values to drop: they jump to one `Return` through the `drop`s they have in
+common, in the same order.
+
 ### 13.3 Layout decisions
 
 - **Sized only.** All MIR locals have statically known sizes. Unsized values

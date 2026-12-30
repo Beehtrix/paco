@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, AtomicRmwOp, FuncRef, GlobalValue, InstBuilder, MemFlagsData, Signature, SourceLoc, StackSlotData,
-    StackSlotKind, TrapCode, UserFuncName, Value, types,
+    AbiParam, AtomicRmwOp, FuncRef, GlobalValue, InstBuilder, MemFlagsData, Signature, SourceLoc, StackSlot,
+    StackSlotData, StackSlotKind, TrapCode, UserFuncName, Value, types,
 };
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
@@ -18,8 +18,8 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 
 use drop::Glue;
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
-    STATIC_ENV_COUNT, VTABLE_HEADER, boxed,
+    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET,
+    SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed,
 };
 
 use paco_mir::{
@@ -486,7 +486,7 @@ struct Ctx<'a> {
     glue: &'a Glue,
     glue_refs: HashMap<Type, (FuncRef, FuncRef)>,
     /// Set while a local owns a value that still has to be dropped.
-    flags: Vec<Option<Variable>>,
+    flags: Vec<Option<Flag>>,
     params: &'a HashMap<String, Vec<Type>>,
     panics: PanicSites,
 }
@@ -498,8 +498,37 @@ impl Ctx<'_> {
 
     fn set_flag(&self, builder: &mut FunctionBuilder, local: paco_mir::Local, owned: bool) {
         if let Some(flag) = self.flags[local.0 as usize] {
-            let value = builder.ins().iconst(types::I8, i64::from(owned));
-            builder.def_var(flag, value);
+            flag.set(builder, owned);
+        }
+    }
+}
+
+/// Whether a local owns a value that still has to be dropped.
+#[derive(Clone, Copy)]
+enum Flag {
+    Variable(Variable),
+    Slot(StackSlot),
+}
+
+impl Flag {
+    fn set(self, builder: &mut FunctionBuilder, owned: bool) {
+        let value = builder.ins().iconst(types::I8, i64::from(owned));
+        match self {
+            Flag::Variable(variable) => builder.def_var(variable, value),
+            Flag::Slot(slot) => {
+                let address = builder.ins().stack_addr(types::I64, slot, 0);
+                builder.ins().store(MemFlagsData::trusted(), value, address, 0);
+            }
+        }
+    }
+
+    fn get(self, builder: &mut FunctionBuilder) -> Value {
+        match self {
+            Flag::Variable(variable) => builder.use_var(variable),
+            Flag::Slot(slot) => {
+                let address = builder.ins().stack_addr(types::I64, slot, 0);
+                builder.ins().load(types::I8, MemFlagsData::trusted(), address, 0)
+            }
         }
     }
 }
@@ -911,8 +940,7 @@ fn compile_function_with<M: Module>(
             .unwrap_or_else(|error| panic!("failed to define a string constant: {error}"));
         strings.insert(text.to_string(), module.declare_data_in_func(data_id, builder.func));
     }
-    let flags: Vec<Option<Variable>> =
-        body.locals.iter().map(|local| glue.needs_drop(&local.ty).then(|| builder.declare_var(types::I8))).collect();
+    let flags = ownership_flags(&mut builder, body, glue);
     let glue_refs = glue
         .all()
         .map(|(ty, (drop_id, clone_id))| {
@@ -933,8 +961,7 @@ fn compile_function_with<M: Module>(
                 cx.sret_addr = Some(params.remove(0));
             }
             for flag in cx.flags.iter().flatten() {
-                let zero = builder.ins().iconst(types::I8, 0);
-                builder.def_var(*flag, zero);
+                flag.set(&mut builder, false);
             }
             let mut param_locals = body.locals[..body.param_count]
                 .iter()
@@ -1008,6 +1035,23 @@ fn compile_unwind_block(builder: &mut FunctionBuilder, cx: &Ctx) {
             builder.ins().return_(&[placeholder])
         }
     };
+}
+
+/// A flag for each of `body`'s locals whose type needs a drop.
+fn ownership_flags(builder: &mut FunctionBuilder, body: &Body, glue: &Glue) -> Vec<Option<Flag>> {
+    let flag_count = body.locals.iter().filter(|local| glue.needs_drop(&local.ty)).count();
+    body.locals
+        .iter()
+        .map(|local| {
+            glue.needs_drop(&local.ty).then(|| {
+                if flag_count <= MAX_REGISTER_OWNERS {
+                    Flag::Variable(builder.declare_var(types::I8))
+                } else {
+                    Flag::Slot(builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 1, 0)))
+                }
+            })
+        })
+        .collect()
 }
 
 /// Where each of `body`'s locals lives: nowhere for a unit, a stack slot for
@@ -1529,7 +1573,7 @@ fn take_at(builder: &mut FunctionBuilder, addr: Value, ty: &Type, cx: &Ctx) -> O
 /// unless `then_unwind` is false, for a caller that checks later itself.
 fn drop_local_if_owned(builder: &mut FunctionBuilder, local: paco_mir::Local, cx: &Ctx, then_unwind: bool) {
     let Some(flag) = cx.flags[local.0 as usize] else { return };
-    let owned = builder.use_var(flag);
+    let owned = flag.get(builder);
     let drop_block = builder.create_block();
     let done = builder.create_block();
     builder.ins().brif(owned, drop_block, &[], done, &[]);

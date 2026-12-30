@@ -73,6 +73,17 @@ pub fn element_size(elem: &Type, layouts: &TypeLayouts<'_>) -> u64 {
     }
 }
 
+/// How many locals that may need a drop a function can have before a backend
+/// keeps their ownership in memory instead of registers.
+///
+/// Every call that can unwind jumps to the block that runs the drops a frame
+/// owes, and there each register takes one more input per call. A function
+/// where each call yields another value to drop, like a run of
+/// `let x = f()?;`, then costs the square of its length to compile. On such
+/// runs, `--release` builds faster and smaller from memory above some 30
+/// owners, and from registers below that.
+pub const MAX_REGISTER_OWNERS: usize = 32;
+
 /// Maps each type with a user `fn drop(&mut self)` to that function's symbol.
 /// The keys are canonical (`TypeLayouts::canonical`): a type is `Item` in the
 /// body of its `drop` and `a::Item` where another module holds one.

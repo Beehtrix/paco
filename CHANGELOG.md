@@ -244,6 +244,11 @@ prints it.
   through another import, instead of against the whole program, so its time no
   longer grows with the square of the number of modules
   ([#366](https://github.com/pacolang/paco/issues/366)).
+- A function with many `?` or `return` no longer takes quadratic time and code
+  to compile: its exits share the drops they have in common. 80 lines of
+  `let x = f()?;` build in 0.13 s instead of 4.2 s, and in 0.76 s instead of
+  29 s with `--release`
+  ([#401](https://github.com/pacolang/paco/issues/401)).
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).
