@@ -366,6 +366,10 @@ prints it.
 
 ### Fixed
 
+- A block whose value is a borrow that one of its statements stored, as in
+  `{ let mut w = Vec::new(); w.push(&v); w[0] }`, lost it, so a program could read a
+  value that was changed or freed under the borrow
+  ([#580](https://github.com/pacolang/paco/issues/580)).
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).
