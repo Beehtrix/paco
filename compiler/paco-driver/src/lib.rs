@@ -2832,6 +2832,9 @@ fn run_mod_tidy(path: Option<PathBuf>) -> Result<DriverOutput, String> {
 
     let mut used_paths = Vec::new();
     collect_domain_use_paths(project_dir, &mut used_paths)?;
+    // The project's own modules, which `project_module_dir` loads.
+    let own = manifest::key_segments(&manifest.module);
+    used_paths.retain(|path| !path.starts_with(&own));
 
     let mut stdout = String::new();
     for (dependency_path, _source) in &manifest.dependencies {

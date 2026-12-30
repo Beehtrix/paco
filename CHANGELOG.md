@@ -257,6 +257,8 @@ prints it.
 - `for x in &xs` and `for x in &mut xs` work on a slice whose type is not
   written, as in `let xs = text.split(&",")`. They were `PACO-E0601`
   ([#424](https://github.com/pacolang/paco/issues/424)).
+- `paco mod tidy` no longer reports the project's own modules as undeclared
+  dependencies ([#447](https://github.com/pacolang/paco/issues/447)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran
