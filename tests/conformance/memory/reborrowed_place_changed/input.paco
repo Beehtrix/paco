@@ -1,0 +1,66 @@
+module main;
+
+struct Lists {
+    names: []string,
+    more: []string,
+
+    fn all(&mut self) -> &mut []string {
+        &mut self.names
+    }
+}
+
+fn first(xs: &mut []string) -> &string {
+    &xs[0]
+}
+
+fn maybe(xs: &mut []string) -> Option<&string> {
+    Option::Some(&xs[0])
+}
+
+fn both(xs: &mut []string, x: &string) {
+    xs[0] = "c";
+    print(*x);
+}
+
+fn through_parameter(names: &mut []string) {
+    let name = first(names);
+    names[0] = "c" + "d";
+    print(*name);
+}
+
+fn held_in_option(names: &mut []string) {
+    let name = maybe(names);
+    names[0] = "c" + "d";
+    if let Option::Some(name) = name {
+        print(*name);
+    }
+}
+
+fn main() {
+    let mut names = slice_of_zeros<string>(2);
+    let name = &names[0];
+    names[0] = "a" + "b";
+    print(*name);
+
+    let part = &mut names;
+    let head = &mut part[0..1];
+    let name = &head[0];
+    part[0] = "c" + "d";
+    print(*name);
+    let name = first(part);
+    names[0] = "e" + "f";
+    print(*name);
+
+    let part = &mut names;
+    both(part, first(part));
+    let head = &mut part[0..1];
+    let moved = part;
+    moved[0] = "g" + "h";
+    print(head[0]);
+
+    let mut lists = Lists { names: slice_of_zeros<string>(1), more: slice_of_zeros<string>(1) };
+    let held = &mut lists;
+    let all = held.all();
+    held.names = slice_of_zeros<string>(1);
+    print(all[0]);
+}

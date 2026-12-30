@@ -910,12 +910,16 @@ struct Owner {
     id: Option<LocalId>,
     name: String,
     path: Vec<String>,
+    /// The local holding the `&mut` that the borrow went through. It is `id`
+    /// itself for the part of that local's referent that is borrowed, which
+    /// stays borrowed only while the local is used and may outlive it.
+    via: Option<LocalId>,
 }
 
 impl Owner {
     /// All of a local.
     fn local(id: Option<LocalId>, name: String) -> Self {
-        Self { id, name, path: Vec::new() }
+        Self { id, name, path: Vec::new(), via: None }
     }
 
     fn temporary() -> Self {
@@ -927,6 +931,19 @@ impl Owner {
         self.id == other.id
             && self.name == other.name
             && self.path.iter().zip(&other.path).all(|(left, right)| left == right)
+            && !self.is_told_apart_by_via(other)
+    }
+
+    /// Whether both were reached through the same `&mut`. What each borrows of
+    /// it is recorded apart and is more exact than the whole value behind it.
+    fn is_told_apart_by_via(&self, other: &Self) -> bool {
+        self.via.is_some() && self.via == other.via && self.id != self.via
+    }
+
+    /// Whether this is what a `&mut` local points to, not the local: a borrow
+    /// of it may outlive the local.
+    fn is_referent(&self) -> bool {
+        self.id.is_some() && self.id == self.via
     }
 
     /// The place as it is written, `self.items`.
@@ -952,6 +969,20 @@ struct BorrowBinding {
     last_use: Span,
     local_escape: bool,
     field_path: Option<Vec<String>>,
+}
+
+/// The borrow stays live through the expression that made it.
+impl From<BorrowOrigin> for BorrowBinding {
+    fn from(origin: BorrowOrigin) -> Self {
+        Self {
+            owner: origin.owner,
+            mutable: origin.mutable,
+            created_at: origin.created_at,
+            last_use: forever_span(),
+            local_escape: origin.local_escape,
+            field_path: origin.field_path,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1482,7 +1513,8 @@ fn binding_is_reference(binding: &BindingState) -> bool {
 fn origin_is_local(origin: &BorrowOrigin, state: &OwnershipState) -> bool {
     origin.local_escape
         || origin.owner.is_temporary()
-        || state.binding_by_id(origin.owner.id).is_some_and(|binding| !binding_is_reference(binding))
+        || !origin.owner.is_referent()
+            && state.binding_by_id(origin.owner.id).is_some_and(|binding| !binding_is_reference(binding))
 }
 
 fn check_scope_end_escapes(scope_span: Span, state: &OwnershipState, reporter: &mut Reporter) {
@@ -1501,8 +1533,10 @@ fn check_scope_end_escapes(scope_span: Span, state: &OwnershipState, reporter: &
         holders.sort_by(|left, right| left.name.cmp(&right.name));
         for binding in holders {
             let holder = &binding.name;
-            let Some(borrow) =
-                binding.borrows.iter().find(|borrow| borrow.owner.id.is_some_and(|id| dying.contains(&id)))
+            let Some(borrow) = binding
+                .borrows
+                .iter()
+                .find(|borrow| !borrow.owner.is_referent() && borrow.owner.id.is_some_and(|id| dying.contains(&id)))
             else {
                 continue;
             };
@@ -2151,7 +2185,11 @@ fn check_assign(
             check_assignment_while_borrowed(target, *span, state, reporter);
             if let Some(binding) = state.get_mut(target) {
                 binding.moved_at = None;
+                // What it borrowed through its old value, it now holds.
+                let id = Some(binding.id);
                 binding.borrows = assigned_borrows.unwrap_or_default();
+                let reference = matches!(binding.ty, Some(Ty::Borrow { .. }));
+                binding.borrows.retain(|borrow| borrow.owner.id != id || !(reference || borrow.owner.is_referent()));
             }
         }
         Expr::Field { .. } => {
@@ -2555,7 +2593,7 @@ fn check_method_call(
         .unwrap_or_default();
     let reborrows_through_binding = root_place_name(receiver)
         .and_then(|root| state.get(root))
-        .is_some_and(|binding| !binding.borrows.is_empty() && !holds_by_value(binding));
+        .is_some_and(|binding| !binding.borrows.is_empty() && !holds_by_value(binding) && !lends_exclusively(binding));
     for receiver_borrow in receiver_borrows.iter().filter(|_| !reborrows_through_binding) {
         check_borrow_conflict(expr_span(receiver), receiver_borrow, state, reporter);
     }
@@ -2664,10 +2702,17 @@ fn check_argument_temporary_borrow_conflicts_with(
     reporter: &mut Reporter,
 ) -> Vec<BorrowBinding> {
     let mut temporaries = initial;
+    // What a `&mut` argument lends conflicts with another argument that keeps a
+    // borrow of it, not with one that only reads it to compute a value.
+    let mut lent = Vec::new();
     for arg in args {
-        for borrow in temporary_borrows_for_expr(arg, program, state) {
+        let referent = lent_referent(arg, true, program, state).map(BorrowBinding::from);
+        let kept = temporary_borrows_for_expr(arg, program, state);
+        for (borrow, is_kept) in kept.into_iter().map(|borrow| (borrow, true)).chain(referent.map(|lent| (lent, false)))
+        {
             if let Some(existing) = temporaries
                 .iter()
+                .chain(&lent)
                 .find(|existing| existing.owner.overlaps(&borrow.owner) && (existing.mutable || borrow.mutable))
             {
                 reporter.push(with_borrow_labels(
@@ -2683,7 +2728,7 @@ fn check_argument_temporary_borrow_conflicts_with(
                 ));
                 return temporaries;
             }
-            temporaries.push(borrow);
+            if is_kept { temporaries.push(borrow) } else { lent.push(borrow) }
         }
     }
     temporaries
@@ -2733,17 +2778,7 @@ fn push_temporary_borrows_except(
 }
 
 fn temporary_borrows_for_expr(expr: &Expr, program: &Program, state: &OwnershipState) -> Vec<BorrowBinding> {
-    borrow_origins_from_expr(expr, program, state)
-        .into_iter()
-        .map(|origin| BorrowBinding {
-            owner: origin.owner,
-            mutable: origin.mutable,
-            created_at: origin.created_at,
-            last_use: forever_span(),
-            local_escape: origin.local_escape,
-            field_path: origin.field_path,
-        })
-        .collect()
+    borrow_origins_from_expr(expr, program, state).into_iter().map(BorrowBinding::from).collect()
 }
 
 fn same_borrow(left: &BorrowBinding, right: &BorrowBinding) -> bool {
@@ -3341,7 +3376,9 @@ fn check_read_while_mutably_borrowed(expr: &Expr, state: &OwnershipState, report
 /// to be free too: a closure may hold a borrow of the binding itself.
 fn check_reborrow_conflict(place: &Expr, mutable: bool, span: Span, state: &OwnershipState, reporter: &mut Reporter) {
     let Some(root) = place_root(place) else { return };
-    let reborrows = state.get(root).is_some_and(|binding| !binding.borrows.is_empty() && !holds_by_value(binding));
+    let reborrows = state
+        .get(root)
+        .is_some_and(|binding| !binding.borrows.is_empty() && !holds_by_value(binding) && !lends_exclusively(binding));
     if reborrows && let Some(mut borrow) = held_place(root, state) {
         borrow.mutable = mutable;
         check_borrow_conflict(span, &borrow, state, reporter);
@@ -3708,7 +3745,8 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
                     let mut origins = borrow_origins_from_expr(&arm.body, program, &arm_state);
                     let bound = arm_state.scopes.last().expect("this arm's scope was pushed above");
                     for origin in &mut origins {
-                        origin.local_escape |= origin.owner.id.is_some_and(|id| bound.contains_key(&id));
+                        origin.local_escape |=
+                            !origin.owner.is_referent() && origin.owner.id.is_some_and(|id| bound.contains_key(&id));
                     }
                     origins
                 })
@@ -3829,6 +3867,7 @@ fn held_borrow_origins(
             continue;
         }
         origins.extend(borrow_origins_from_expr(arg, program, state));
+        origins.extend(lent_referent(arg, true, program, state));
     }
     origins
 }
@@ -3914,6 +3953,7 @@ fn borrow_origins_from_block(block: &Block, program: &Program, state: &Ownership
         block.tail.as_deref().map(|tail| borrow_origins_from_expr(tail, program, &local_state)).unwrap_or_default();
     for origin in &mut origins {
         if !origin.owner.is_temporary()
+            && !origin.owner.is_referent()
             && state.binding_by_id(origin.owner.id).is_none()
             && local_state.binding_by_id(origin.owner.id).is_some()
         {
@@ -3979,6 +4019,7 @@ fn borrow_origins_from_params(
                 .map(|arg| {
                     borrow_origins_from_expr(arg, program, state)
                         .into_iter()
+                        .chain(lent_referent(arg, returned_mutable, program, state))
                         .map(|origin| BorrowOrigin {
                             owner: origin.owner,
                             mutable: returned_mutable,
@@ -4118,23 +4159,73 @@ fn borrow_owners(expr: &Expr, mutable: bool, state: &OwnershipState) -> Vec<(Own
         return Vec::new();
     };
     let own = state.place(expr).map(|owner| (owner, mutable));
-    match state.get(root) {
-        Some(binding) if !binding.borrows.is_empty() => {
-            let held = binding.borrows.iter().map(|borrow| (borrow.owner.clone(), mutable && borrow.mutable));
-            if holds_by_value(binding) { own.into_iter().chain(held).collect() } else { held.collect() }
+    let Some(binding) = state.get(root).filter(|binding| !binding.borrows.is_empty()) else {
+        return own.into_iter().collect();
+    };
+    let via = lends_exclusively(binding).then_some(binding.id);
+    let held = binding.borrows.iter().map(|borrow| {
+        let mut owner = borrow.owner.clone();
+        // What `binding` itself went through stays as it is.
+        if via.is_some() && !owner.is_referent() {
+            owner.via = via;
         }
-        _ => own.into_iter().collect(),
+        (owner, mutable && borrow.mutable)
+    });
+    if holds_by_value(binding) {
+        own.into_iter().chain(held).collect()
+    } else if via.is_some() {
+        own.map(|(owner, mutable)| (Owner { via, ..owner }, mutable)).into_iter().chain(held).collect()
+    } else {
+        held.collect()
     }
 }
 
+/// Whether `binding` is a `&mut` to something borrowed here: a borrow through
+/// it keeps it from being used, as a borrow of a local does.
+fn lends_exclusively(binding: &BindingState) -> bool {
+    !holds_by_value(binding) && binding.borrows.iter().any(|borrow| borrow.mutable)
+}
+
 /// The owners a borrow of `expr` may conflict over: `borrow_owners`, without
-/// what a value holds, whose own borrows are what keeps those owners busy.
+/// what a value or a `&mut` holds, whose own borrows are what keeps those
+/// owners busy.
 fn conflicting_owners(expr: &Expr, mutable: bool, state: &OwnershipState) -> Vec<(Owner, bool)> {
     let mut owners = borrow_owners(expr, mutable, state);
-    if place_root(expr).and_then(|root| state.get(root)).is_some_and(holds_by_value) {
+    if place_root(expr)
+        .and_then(|root| state.get(root))
+        .is_some_and(|binding| holds_by_value(binding) || lends_exclusively(binding))
+    {
         owners.truncate(1);
     }
     owners
+}
+
+/// The locals whose `&mut` a borrow of `owner` went through, the last first.
+/// Their own borrows are what the new one was made from.
+fn reached_through(owner: &Owner, state: &OwnershipState) -> Vec<LocalId> {
+    let mut through: Vec<LocalId> = owner.via.into_iter().collect();
+    let mut index = 0;
+    while let Some(id) = through.get(index).copied() {
+        index += 1;
+        for borrow in state.binding_by_id(Some(id)).map_or(&[][..], |binding| &binding.borrows) {
+            if let Some(via) = borrow.owner.via.filter(|via| !through.contains(via)) {
+                through.push(via);
+            }
+        }
+    }
+    through
+}
+
+/// What a call borrows of the referent when it is passed `arg`, a place that
+/// is a `&mut`: the place can't be used while the call's result is.
+fn lent_referent(arg: &Expr, mutable: bool, program: &Program, state: &OwnershipState) -> Option<BorrowOrigin> {
+    place_root(arg).and_then(|root| state.get(root))?;
+    if !is_unique_borrow(arg, program, state) {
+        return None;
+    }
+    let mut owner = state.place(arg)?;
+    owner.via = owner.id;
+    Some(BorrowOrigin { owner, mutable, created_at: expr_span(arg), local_escape: false, field_path: None })
 }
 
 /// Whether the borrows of `binding` are held in it, or in what it points to,
@@ -4144,9 +4235,13 @@ fn holds_by_value(binding: &BindingState) -> bool {
 }
 
 fn check_borrow_conflict(span: Span, new_borrow: &BorrowBinding, state: &OwnershipState, reporter: &mut Reporter) {
-    if let Some((holder, existing)) =
-        active_borrows_of(&new_borrow.owner, state).find(|(_, existing)| new_borrow.mutable || existing.mutable)
-    {
+    let through = reached_through(&new_borrow.owner, state);
+    let holders = state.scopes.iter().flat_map(|scope| scope.values());
+    let lenders: Vec<&BorrowBinding> =
+        holders.filter(|holder| through.contains(&holder.id)).flat_map(|holder| &holder.borrows).collect();
+    if let Some((holder, existing)) = active_borrows_of(&new_borrow.owner, state).find(|(_, existing)| {
+        (new_borrow.mutable || existing.mutable) && !lenders.iter().any(|lender| std::ptr::eq(*lender, *existing))
+    }) {
         // The iterator a `for` keeps has no name in the source.
         let holder = if holder.starts_with('$') { "the `for` loop".to_string() } else { format!("`{holder}`") };
         reporter.push(with_borrow_labels(
