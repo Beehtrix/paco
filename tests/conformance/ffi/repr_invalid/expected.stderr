@@ -1,0 +1,12 @@
+error[PACO-E0375] input.paco:6:17: field `name` of the `#[repr(C)]` struct `Fields` has type `string`, which C cannot read
+  note: a field may be an integer, a float, `bool`, a raw pointer, an `extern "C" fn` pointer, another `#[repr(C)]` struct, or an enum with a `#[repr]`
+error[PACO-E0375] input.paco:6:31: field `inner` of the `#[repr(C)]` struct `Fields` has type `Plain`, which C cannot read
+  note: a field may be an integer, a float, `bool`, a raw pointer, an `extern "C" fn` pointer, another `#[repr(C)]` struct, or an enum with a `#[repr]`
+error[PACO-E0375] input.paco:8:1: `#[repr(u8)]` applies to an enum; a struct takes `#[repr(C)]`
+error[PACO-E0375] input.paco:11:8: unknown representation `packed`; use `C`, or an integer type on an enum
+error[PACO-E0375] input.paco:18:5: `Owner` has a `#[repr]` and cannot have a `drop` method
+  note: put `Owner` in a field of a struct without `#[repr]` and give that struct the `drop` method
+error[PACO-E0375] input.paco:22:24: variants `A` and `B` have the same value `1`
+error[PACO-E0375] input.paco:24:15: variant `A` has a value, but `NoRepr` has no `#[repr]`
+  note: only an enum with `#[repr(C)]` or an integer `#[repr]` has values a program can see
+error[PACO-E0318] input.paco:27:21: the value of variant `A` is not a constant integer

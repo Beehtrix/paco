@@ -9,7 +9,7 @@ use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target as LlvmTarget, TargetMachine, TargetTriple,
 };
-use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType};
+use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, IntType};
 use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
 use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate, OptimizationLevel};
 
@@ -493,11 +493,11 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         self.builder.position_at_end(passed);
     }
 
-    pub(crate) fn i8(&self) -> inkwell::types::IntType<'ctx> {
+    pub(crate) fn i8(&self) -> IntType<'ctx> {
         self.context.i8_type()
     }
 
-    pub(crate) fn i64(&self) -> inkwell::types::IntType<'ctx> {
+    pub(crate) fn i64(&self) -> IntType<'ctx> {
         self.context.i64_type()
     }
 
@@ -507,6 +507,15 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
 
     pub(crate) fn int(&self, value: i64) -> IntValue<'ctx> {
         self.i64().const_int(value as u64, true)
+    }
+
+    fn int_type(&self, width: IntWidth) -> IntType<'ctx> {
+        match width.bytes() {
+            1 => self.i8(),
+            2 => self.context.i16_type(),
+            4 => self.context.i32_type(),
+            _ => self.i64(),
+        }
     }
 
     fn llvm_ty(&self, ty: &Type) -> Option<BasicTypeEnum<'ctx>> {
@@ -1276,8 +1285,14 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 self.load(self.i64().into(), descriptor, i64::from(SLICE_LEN_OFFSET))
             }
             Rvalue::Discriminant(place) => {
-                let (address, _) = self.place_address(frame, place);
-                self.load(self.i64().into(), address, 0)
+                let (address, ty) = self.place_address(frame, place);
+                let width = self.layouts.enum_tag_width(strip_borrow(&ty));
+                let tag = self.load(self.int_type(width).into(), address, 0).into_int_value();
+                if width.is_signed() {
+                    self.builder.build_int_s_extend(tag, self.i64(), "").expect("sext").into()
+                } else {
+                    self.builder.build_int_z_extend(tag, self.i64(), "").expect("zext").into()
+                }
             }
             Rvalue::Load { address, ty } => {
                 let address = self.as_ptr(self.operand(frame, address));
@@ -1345,7 +1360,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let layout = self.layouts.enum_layout(name, args);
                 let address = self.entry_alloca(frame.entry, layout.size, layout.align);
                 let tag = self.layouts.enum_variant_index(name, args, variant);
-                self.store(address, 0, self.int(tag as i64).into());
+                let tag_ty = self.int_type(self.layouts.enum_tag_width(ty));
+                self.store(address, 0, tag_ty.const_int(tag, true).into());
                 for (index, field) in fields.iter().enumerate() {
                     let (_, offset) = self.layouts.enum_variant_field(name, args, variant, index);
                     let field_ty = self.operand_ty(frame, field);

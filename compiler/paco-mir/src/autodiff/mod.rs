@@ -177,7 +177,7 @@ fn map_rvalue(rvalue: &mut Rvalue, map: &dyn Fn(Local) -> Local) {
     }
 }
 
-fn map_statement(statement: &mut Statement, map: &dyn Fn(Local) -> Local) {
+pub(crate) fn map_statement(statement: &mut Statement, map: &dyn Fn(Local) -> Local) {
     match statement {
         Statement::Assign(place, rvalue) => {
             map_place(place, map);
@@ -194,7 +194,7 @@ fn map_statement(statement: &mut Statement, map: &dyn Fn(Local) -> Local) {
     }
 }
 
-fn map_terminator(terminator: &mut Terminator, map: &dyn Fn(Local) -> Local) {
+pub(crate) fn map_terminator(terminator: &mut Terminator, map: &dyn Fn(Local) -> Local) {
     match terminator {
         Terminator::SwitchInt { discriminant, .. } | Terminator::Return(discriminant) => map_operand(discriminant, map),
         Terminator::Call { args, destination, .. } => {

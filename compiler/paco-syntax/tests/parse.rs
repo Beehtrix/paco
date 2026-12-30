@@ -341,6 +341,17 @@ fn parser_parses_enum_with_tuple_and_unit_variants() {
 }
 
 #[test]
+fn parser_parses_enum_variant_values() {
+    let module = parse_source("#[repr(C)] enum Color { Red = 4, Green, Blue = -1 }");
+
+    let Item::Enum(color) = &module.items[0] else {
+        panic!("expected enum item");
+    };
+    let valued: Vec<bool> = color.variants.iter().map(|variant| variant.discriminant.is_some()).collect();
+    assert_eq!(valued, [true, false, true]);
+}
+
+#[test]
 fn parser_parses_struct_literal_and_field_access() {
     let module = parse_source("fn main() { let p = Point { x: 1, y: 2 }; p.x }");
     let Item::Fn(function) = &module.items[0] else {

@@ -1,0 +1,22 @@
+module main;
+
+#[repr(C)]
+struct P { a: u8, b: u64, c: u8 }
+
+#[repr(C)]
+enum Color { Red, Green = 4, Blue }
+
+extern "C" {
+    fn read_b(p: *const P) -> u64;
+    fn read_c(p: *const P) -> u8;
+    fn next(c: Color) -> i32;
+}
+
+fn main() {
+    let p = P { a: 1, b: 7, c: 9 };
+    unsafe {
+        print(read_b(&p as *const P));
+        print(read_c(&p as *const P));
+        print(next(Color::Green));
+    }
+}

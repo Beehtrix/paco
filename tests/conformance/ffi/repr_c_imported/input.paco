@@ -1,0 +1,13 @@
+module main;
+
+use events;
+
+fn main() {
+    let e = events::mouse(7);
+    print(events::at(&e));
+    match events::kind(&e) {
+        events::Kind::Key => print("key"),
+        events::Kind::Mouse => print("mouse"),
+    }
+    print(events::Kind::Key as u8);
+}

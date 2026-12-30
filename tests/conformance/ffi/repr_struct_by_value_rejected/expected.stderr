@@ -1,0 +1,9 @@
+error[PACO-E0371] input.paco:9:16: `P` cannot be passed to C by value; pass `*const P` or `*mut P`
+error[PACO-E0371] input.paco:9:22: `P` cannot be passed to C by value; pass `*const P` or `*mut P`
+error[PACO-E0371] input.paco:10:16: `Shape` cannot be passed to C by value; pass `*const Shape` or `*mut Shape`
+  note: an enum without payloads passes by value once it has `#[repr(C)]` or an integer `#[repr]`
+error[PACO-E0371] input.paco:10:29: `string` cannot be passed to C by value; pass `*const string` or `*mut string`
+error[PACO-E0371] input.paco:10:43: `(i32, i32)` cannot be passed to C by value; pass `*const (i32, i32)` or `*mut (i32, i32)`
+error[PACO-E0371] input.paco:11:16: `f16` cannot be passed to C by value; pass `*const f16` or `*mut f16`
+error[PACO-E0371] input.paco:12:30: `P` cannot be passed to C by value; pass `*const P` or `*mut P`
+error[PACO-E0371] input.paco:15:31: `P` cannot be passed to C by value; pass `*const P` or `*mut P`

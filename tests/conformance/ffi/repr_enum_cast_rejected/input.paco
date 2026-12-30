@@ -1,0 +1,12 @@
+module main;
+
+#[repr(u8)]
+enum Small { A }
+
+enum Plain { A }
+
+fn main() {
+    print(Small::A as u8);
+    print(Small::A as i32);
+    print(Plain::A as i32);
+}
