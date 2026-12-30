@@ -77,10 +77,11 @@ fn feed(mut stdin: ChildStdin, text: &[u8]) -> io::Result<()> {
     }
 }
 
-/// Keeps a write to a closed pipe on this thread an error. Paco programs
-/// leave `SIGPIPE` at its default, which would end the process.
-#[cfg(unix)]
-fn block_sigpipe() {
+/// Keeps a write by this thread to `stdin`, once the child has closed it, an
+/// error. Paco programs leave `SIGPIPE` at its default, which would end the
+/// process.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn ignore_sigpipe(_stdin: &ChildStdin) {
     // SAFETY: `set` is initialized by `sigemptyset` before it is read, and
     // the calls change nothing but this thread's signal mask.
     unsafe {
@@ -91,8 +92,18 @@ fn block_sigpipe() {
     }
 }
 
+/// As above. macOS sends the signal to the process, not to the thread that
+/// wrote, so another thread would take it: the pipe itself must not raise it.
+#[cfg(target_vendor = "apple")]
+fn ignore_sigpipe(stdin: &ChildStdin) {
+    /// From `<sys/fcntl.h>`; the `libc` crate has no constant for it.
+    const F_SETNOSIGPIPE: libc::c_int = 73;
+    // SAFETY: `stdin` is an open descriptor, and the call changes only its flags.
+    unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(stdin), F_SETNOSIGPIPE, 1) };
+}
+
 #[cfg(not(unix))]
-fn block_sigpipe() {}
+fn ignore_sigpipe(_stdin: &ChildStdin) {}
 
 /// Runs `command` to its end, feeding `stdin` from a second thread so that a
 /// child that writes before it has read everything doesn't wait forever.
@@ -108,7 +119,7 @@ fn run(mut command: Command, stdin: Option<Vec<u8>>, capture: bool) -> io::Resul
     std::thread::scope(|scope| {
         let feeder = input.map(|(pipe, text)| {
             scope.spawn(move || {
-                block_sigpipe();
+                ignore_sigpipe(&pipe);
                 feed(pipe, &text)
             })
         });
