@@ -1,9 +1,12 @@
 use paco_driver::{BackendChoice, Cli, Commands, LinkChoice, run};
 use paco_link::toolchain::{CCompiler, Toolchain};
 use paco_test_harness::{GoldenStatus, GoldenTest, StderrMode, TestKind, discover_golden_tests, process};
+use std::any::Any;
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How a paco without the `llvm` feature rejects code only LLVM compiles.
 pub const LLVM_MISSING: &str = "the LLVM backend (`paco build --release`) is not built in";
@@ -55,47 +58,76 @@ fn conformance_tests() {
     run_cases(tests);
 }
 
-/// Runs every case, or fails when the selection leaves only skipped cases.
+/// Runs every case, and fails when one does or when the selection leaves only
+/// skipped cases.
 fn run_cases(tests: Vec<GoldenTest>) {
-    let mut ran = 0;
-    let mut skipped = 0;
-    for test in tests {
-        if let GoldenStatus::Skipped { feature_min } = test.status {
-            println!("Skipping test: {} (requires feature level {})", test.path.display(), feature_min);
-            skipped += 1;
-            continue;
-        }
-        if let Some(reason) = test.platform_skip() {
-            println!("skipped: {}: {reason}", test.path.display());
-            skipped += 1;
-            continue;
-        }
-        if !test.c_sources.is_empty() {
-            match c_source_support(&test.c_sources, Toolchain::locate().c_compiler(), ci()) {
-                CSourceSupport::Available => {}
-                CSourceSupport::Skip(reason) => {
-                    println!("skipped: {}: {reason}", test.path.display());
-                    skipped += 1;
-                    continue;
-                }
-                CSourceSupport::Fail(reason) => panic!("{}: {reason}", test.path.display()),
-            }
-        }
+    let ran = for_each_case(&tests, run_case);
+    assert!(tests.is_empty() || ran.contains(&true), "every conformance case was skipped");
+}
 
-        println!("Running test: {}", test.path.display());
-        match test.kind {
-            TestKind::Run => {
-                if !check_run(&test) {
-                    skipped += 1;
-                    continue;
-                }
-            }
-            TestKind::Fail => check_fail(&test),
-            TestKind::Check => check_check(&test),
+/// What `check` gives for each case, a few cases at a time. A case that fails
+/// doesn't stop the others: the panic at the end has the message of each.
+pub fn for_each_case<T: Send>(tests: &[GoldenTest], check: impl Fn(&GoldenTest) -> T + Sync) -> Vec<T> {
+    // A case builds its legs on threads of its own, so half the processors
+    // are enough to keep all of them busy.
+    let workers = std::thread::available_parallelism().map_or(1, |count| count.get().div_ceil(2));
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some(test) = tests.get(next.fetch_add(1, Ordering::Relaxed)) {
+            done.push(
+                catch_unwind(AssertUnwindSafe(|| check(test)))
+                    .map_err(|payload| format!("{}: {}", test.path.display(), panic_message(payload.as_ref()))),
+            );
         }
-        ran += 1;
+        done
+    };
+    let outcomes: Vec<Result<T, String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        handles.into_iter().flat_map(|handle| handle.join().expect("a worker catches its cases' panics")).collect()
+    });
+    let total = outcomes.len();
+    let (passed, failed): (Vec<_>, Vec<_>) = outcomes.into_iter().partition(Result::is_ok);
+    let mut failed: Vec<String> = failed.into_iter().filter_map(Result::err).collect();
+    failed.sort();
+    assert!(failed.is_empty(), "{} of {total} cases failed:\n{}", failed.len(), failed.join("\n"));
+    passed.into_iter().filter_map(Result::ok).collect()
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    let text = payload.downcast_ref::<&str>().map(ToString::to_string);
+    text.or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_default()
+}
+
+/// Whether the case ran: one that this host can't run is skipped.
+fn run_case(test: &GoldenTest) -> bool {
+    let place = test.path.display();
+    if let GoldenStatus::Skipped { feature_min } = test.status {
+        println!("Skipping test: {place} (requires feature level {feature_min})");
+        return false;
     }
-    assert!(ran > 0 || skipped == 0, "every conformance case was skipped");
+    if let Some(reason) = test.platform_skip() {
+        println!("skipped: {place}: {reason}");
+        return false;
+    }
+    if !test.c_sources.is_empty() {
+        match c_source_support(&test.c_sources, Toolchain::locate().c_compiler(), ci()) {
+            CSourceSupport::Available => {}
+            CSourceSupport::Skip(reason) => {
+                println!("skipped: {place}: {reason}");
+                return false;
+            }
+            CSourceSupport::Fail(reason) => panic!("{reason}"),
+        }
+    }
+
+    println!("Running test: {place}");
+    match test.kind {
+        TestKind::Run => return check_run(test),
+        TestKind::Fail => check_fail(test),
+        TestKind::Check => check_check(test),
+    }
+    true
 }
 
 fn ci() -> bool {
@@ -531,19 +563,11 @@ mod harness_self_tests {
         discover_golden_tests(dir.path(), 2).unwrap()
     }
 
-    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-        payload
-            .downcast_ref::<&str>()
-            .map(|text| text.to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_default()
-    }
-
     /// Runs one case and returns the panic its failure produced, if any.
     fn run_failing(tests: Vec<GoldenTest>) -> String {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_cases(tests))) {
+        match catch_unwind(AssertUnwindSafe(|| run_cases(tests))) {
             Ok(()) => panic!("the case was expected to fail"),
-            Err(payload) => panic_message(payload),
+            Err(payload) => panic_message(payload.as_ref()),
         }
     }
 
@@ -558,6 +582,22 @@ mod harness_self_tests {
             "the deadline took {:?} to end the case",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn a_failing_case_does_not_hide_the_ones_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, output) in [("a", "2\n"), ("b", "1\n"), ("c", "3\n")] {
+            let case = dir.path().join(name);
+            fs::create_dir(&case).unwrap();
+            fs::write(case.join("flags.toml"), "kind = \"run\"\n").unwrap();
+            fs::write(case.join("input.paco"), "fn main() { print(1) }\n").unwrap();
+            fs::write(case.join("expected.stdout"), output).unwrap();
+        }
+        let message = run_failing(discovered(&dir));
+        assert!(message.contains("2 of 3 cases failed"), "{message}");
+        let named = |name: &str| message.contains(&format!("{}: ", dir.path().join(name).display()));
+        assert!(named("a") && !named("b") && named("c"), "{message}");
     }
 
     #[test]
@@ -605,11 +645,11 @@ mod harness_self_tests {
         fs::write(dir.path().join("helper.c"), "int f(void) { int unused; return 0; }\n").unwrap();
         let tests = discovered(&dir);
         let work = work_dir(&tests[0].path, "c-warning");
-        let message = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let message = match catch_unwind(AssertUnwindSafe(|| {
             compile_c_sources(&tests[0], &work);
         })) {
             Ok(_) => panic!("an unused variable must fail under -Werror"),
-            Err(payload) => panic_message(payload),
+            Err(payload) => panic_message(payload.as_ref()),
         };
         assert!(message.contains("failed to compile"), "{message}");
     }
