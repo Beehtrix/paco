@@ -1,0 +1,9 @@
+module main;
+
+fn main() {
+    let mut buf = slice_of_zeros<i64>(4);
+    let owned = buf[0..2];
+    let part = &mut buf[0..2];
+    let narrow: Range<i32> = 0..2;
+    let view = &buf[narrow];
+}
