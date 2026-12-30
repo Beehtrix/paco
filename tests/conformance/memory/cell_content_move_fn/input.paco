@@ -1,0 +1,14 @@
+module main;
+
+fn main() {
+    let callbacks: Mutex<Vec<move fn()>> = Mutex::new(Vec::new());
+    let name = "a" + "b";
+    let mut first: Vec<move fn()> = Vec::new();
+    first.push(move || print(name.clone()));
+    callbacks.set(first);
+    callbacks.read(|list| {
+        for callback in list {
+            callback();
+        }
+    });
+}

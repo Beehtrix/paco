@@ -1,0 +1,9 @@
+module main;
+
+struct Named { cell: Cell<string> }
+
+fn wrap<T>(value: T) -> Cell<T> { Cell::new(value) }
+
+fn main() {
+    let c = Cell::new("a" + "b");
+}

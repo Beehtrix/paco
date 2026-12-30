@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::marker::PhantomData;
 
 mod captures;
+mod cells;
 mod dims;
 mod floats;
 mod named;
@@ -12,6 +13,7 @@ mod repr;
 mod task_safe;
 
 pub use captures::{CaptureMode, Captures};
+pub use cells::{cell_holds_borrow, is_mutable_cell, see_through};
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::parse::expr_span;
@@ -257,6 +259,7 @@ pub struct TypedModule<'a> {
     dyn_methods: HashMap<String, Vec<String>>,
     referent_matches: HashSet<*const Expr>,
     borrowed_matches: HashMap<*const Expr, bool>,
+    seen_through: HashMap<*const Expr, usize>,
     captures: HashMap<*const Expr, Captures>,
     locals: paco_resolve::Locals,
     atoms: HashMap<String, AtomInfo>,
@@ -323,6 +326,12 @@ impl<'a> TypedModule<'a> {
     /// How each closure captures the outer locals its body names.
     pub fn captures(&self) -> &HashMap<*const Expr, Captures> {
         &self.captures
+    }
+
+    /// Each method receiver and field base that is used through the `Rc`s and
+    /// `Arc`s around it, with how many there are (see [`see_through`]).
+    pub fn seen_through(&self) -> &HashMap<*const Expr, usize> {
+        &self.seen_through
     }
 
     pub fn borrowed_matches(&self) -> &HashMap<*const Expr, bool> {
@@ -478,6 +487,7 @@ pub fn infer_module_with_imports<'a>(
             self_types: program.self_types.into_inner(),
             referent_matches: program.referent_matches.into_inner(),
             borrowed_matches: program.borrowed_matches.into_inner(),
+            seen_through: program.seen_through.into_inner(),
             captures: program.captures.into_inner(),
             locals: program.locals,
             task_types: program.task_types,
@@ -835,6 +845,8 @@ struct Program {
     /// match the referent, as `match *e` would.
     referent_matches: RefCell<HashSet<*const Expr>>,
     borrowed_matches: RefCell<HashMap<*const Expr, bool>>,
+    /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
+    seen_through: RefCell<HashMap<*const Expr, usize>>,
     captures: RefCell<HashMap<*const Expr, Captures>>,
     /// Receivers whose method borrows the place itself, and whether by `&mut`.
     receivers: RefCell<HashMap<*const Expr, bool>>,
@@ -923,10 +935,14 @@ pub fn is_copy(ty: &Type, copy_types: &HashSet<String>) -> bool {
 /// by having all of its methods.
 fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&FunctionContext<'_>>) -> bool {
     if trait_name == "Copy" {
+        // Without a context the type parameter's bounds aren't known here.
         let bounded = |name: &str| {
-            context
-                .and_then(|context| context.bounds.get(name))
-                .is_some_and(|traits| traits.iter().any(|t| ast::COPY_BOUNDS.contains(&t.as_str())))
+            context.is_none_or(|context| {
+                context
+                    .bounds
+                    .get(name)
+                    .is_some_and(|traits| traits.iter().any(|t| ast::COPY_BOUNDS.contains(&t.as_str())))
+            })
         };
         return is_copy_type(ty, &program.copy_types, &bounded);
     }
@@ -1048,7 +1064,11 @@ fn check_bounds(
 ) {
     for (param, traits) in bounds {
         let Some(ty) = substitutions.get(param) else { continue };
-        if matches!(ty, Type::Generic(name) if name == param) || (context.is_none() && matches!(ty, Type::Generic(_))) {
+        // A parameter nothing has bound yet stands for itself, unless the
+        // function being checked has one of the same name.
+        let open =
+            |name: &str| context.is_none_or(|context| name == param.as_str() && !context.generics.contains_key(name));
+        if matches!(ty, Type::Generic(name) if open(name)) {
             continue;
         }
         if let Some(trait_name) = traits.iter().find(|trait_name| !satisfies(ty, trait_name, program, context)) {
@@ -1388,14 +1408,7 @@ impl Program {
         self.register_prelude_tcp();
         self.register_prelude_handle_methods();
         self.register_prelude_task_panic_methods();
-        self.register_shared_cell("Rc", "get", None, true);
-        self.register_shared_cell("Arc", "get", None, true);
-        self.register_shared_cell("Cell", "get", Some("set"), false);
-        self.register_shared_cell("RefCell", "get", Some("set"), false);
-        self.register_shared_cell("Mutex", "lock", Some("set"), false);
-        self.register_shared_cell("RwLock", "read", Some("write"), false);
-        self.register_cell_update("Mutex");
-        self.register_cell_update("RwLock");
+        self.register_shared_cells();
         // `phase-9-comptime` Decision 7: concatenates a dynamically-built
         // list of expression-shaped `Code` fragments, joined by `sep` as
         // raw code between each pair, into one `Code`.
@@ -2140,112 +2153,6 @@ impl Program {
                 params: Vec::new(),
                 body_params: vec![Type::Struct("TaskPanic".to_string(), Vec::new())],
                 return_ty: Type::String,
-                receiver: Some(Receiver { mutable: false }),
-                requires_unsafe: false,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
-    }
-
-    fn register_shared_cell(
-        &mut self,
-        name: &str,
-        read_method: &str,
-        write_method: Option<&str>,
-        has_clone_and_count: bool,
-    ) {
-        let self_ty = Type::Struct(name.to_string(), vec![Type::Generic("T".to_string())]);
-        self.associated.insert(
-            (name.to_string(), "new".to_string()),
-            FunctionSig {
-                generics: vec!["T".to_string()],
-                params: vec![Type::Generic("T".to_string())],
-                body_params: vec![Type::Generic("T".to_string())],
-                return_ty: self_ty.clone(),
-                receiver: None,
-                requires_unsafe: false,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
-        self.methods.insert(
-            (name.to_string(), read_method.to_string()),
-            FunctionSig {
-                generics: Vec::new(),
-                params: Vec::new(),
-                body_params: vec![self_ty.clone()],
-                return_ty: Type::Generic("T".to_string()),
-                receiver: Some(Receiver { mutable: false }),
-                requires_unsafe: false,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
-        if let Some(write_method) = write_method {
-            self.methods.insert(
-                (name.to_string(), write_method.to_string()),
-                FunctionSig {
-                    generics: Vec::new(),
-                    params: vec![Type::Generic("T".to_string())],
-                    body_params: vec![self_ty.clone(), Type::Generic("T".to_string())],
-                    return_ty: Type::Unit,
-                    receiver: Some(Receiver { mutable: false }),
-                    requires_unsafe: false,
-                    requires_comptime: false,
-                    extern_abi: None,
-                },
-            );
-        }
-        if has_clone_and_count {
-            self.methods.insert(
-                (name.to_string(), "clone".to_string()),
-                FunctionSig {
-                    generics: Vec::new(),
-                    params: Vec::new(),
-                    body_params: vec![self_ty.clone()],
-                    return_ty: self_ty.clone(),
-                    receiver: Some(Receiver { mutable: false }),
-                    requires_unsafe: false,
-                    requires_comptime: false,
-                    extern_abi: None,
-                },
-            );
-            self.methods.insert(
-                (name.to_string(), "strong_count".to_string()),
-                FunctionSig {
-                    generics: Vec::new(),
-                    params: Vec::new(),
-                    body_params: vec![self_ty],
-                    return_ty: Type::Int(IntWidth::I64),
-                    receiver: Some(Receiver { mutable: false }),
-                    requires_unsafe: false,
-                    requires_comptime: false,
-                    extern_abi: None,
-                },
-            );
-        }
-    }
-
-    /// `update(&self, f: fn(&mut T))`: runs `f` on the value with the lock
-    /// held, so a read-modify-write is one critical section.
-    fn register_cell_update(&mut self, name: &str) {
-        let value = Type::Generic("T".to_string());
-        let self_ty = Type::Struct(name.to_string(), vec![value.clone()]);
-        let f = Type::Fn(
-            vec![Type::Borrow { mutable: true, ty: Box::new(value) }],
-            Box::new(Type::Unit),
-            None,
-            false,
-            false,
-        );
-        self.methods.insert(
-            (name.to_string(), "update".to_string()),
-            FunctionSig {
-                generics: Vec::new(),
-                params: vec![f.clone()],
-                body_params: vec![self_ty, f],
-                return_ty: Type::Unit,
                 receiver: Some(Receiver { mutable: false }),
                 requires_unsafe: false,
                 requires_comptime: false,
@@ -3310,6 +3217,9 @@ impl Program {
                 _ => self.type_arg_from_ast(arg, generics, allow_omitted, reporter),
             });
         }
+        if let Some(diagnostic) = self.cell_content_error(key, &out, span) {
+            reporter.push(diagnostic);
+        }
         if let (Some(bounds), Some(info)) = (self.struct_bounds.get(key), self.structs.get(key)) {
             let substitutions: HashMap<String, Type> = info.generics.iter().cloned().zip(out.iter().cloned()).collect();
             check_bounds(bounds, &substitutions, key, span, self, None, reporter);
@@ -4311,7 +4221,7 @@ fn check_function_body(
         );
     }
     report_unresolved_closure_params(&context, reporter);
-    let solved = solve_open_lets(&context, second_pass, program, reporter);
+    let solved = solve_open_lets(&mut context, second_pass, program, reporter);
     (context.closure_params, solved)
 }
 
@@ -4384,8 +4294,11 @@ fn unbound_generics(ty: &Type, known: &HashMap<String, Type>, program: &Program,
 /// Each open `let`'s type with its variables replaced by the first type a
 /// use bound them to. One still open — or only opened on the second pass,
 /// too late for its solution to reach the value — needs an annotation.
+///
+/// A closure's parameters may have one of those types too: the second pass
+/// starts from what this one inferred for them.
 fn solve_open_lets(
-    context: &FunctionContext<'_>,
+    context: &mut FunctionContext<'_>,
     second_pass: bool,
     program: &Program,
     reporter: &mut Reporter,
@@ -4424,6 +4337,9 @@ fn solve_open_lets(
                 substitute_generics(&ty, &blanks.collect()).name()
             ),
         ));
+    }
+    for param in context.closure_params.values_mut().flatten() {
+        *param = substitute_generics(param, &bound);
     }
     solved
 }
@@ -4991,13 +4907,15 @@ fn infer_borrow(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
+    // First the type: it says whether the place is inside an `Rc` or `Arc`.
+    let ty = infer_expr(expr, program, context, reporter);
     if mutable && !is_mutable_place(expr, program, context) {
         let name = place_name(expr).unwrap_or("place");
         let message = format!("cannot take a mutable borrow of immutable `{name}`");
         let diagnostic = Diagnostic::error("PACO-E0307", span, message);
         reporter.push(frozen_capture_note(diagnostic, expr, program, context));
     }
-    Type::Borrow { mutable, ty: Box::new(infer_expr(expr, program, context, reporter)) }
+    Type::Borrow { mutable, ty: Box::new(ty) }
 }
 
 fn infer_try(
@@ -6420,12 +6338,15 @@ fn check_lending_callbacks(
 ) {
     for (param, arg) in signature.params.iter().zip(args) {
         let Type::Fn(lent, ret, None, ..) = param else { continue };
-        let Type::Generic(result) = ret.as_ref() else { continue };
-        if !signature.generics.contains(result) || !lent.iter().any(|ty| matches!(ty, Type::Borrow { .. })) {
+        if !lent.iter().any(|ty| matches!(ty, Type::Borrow { .. })) {
             continue;
         }
+        let may_borrow = signature.generics.iter().any(|name| {
+            type_names_generic(ret, name)
+                && substitutions.get(name).is_some_and(|ty| program.task_types.holds_borrow_or_fn(ty))
+        });
         let result = substitute_generics(ret, substitutions);
-        if program.task_types.holds_borrow_or_fn(&result) {
+        if may_borrow {
             reporter.push(
                 Diagnostic::error(
                     "PACO-E0602",
@@ -6435,7 +6356,9 @@ fn check_lending_callbacks(
                         result.name()
                     ),
                 )
-                .with_note(format!("`{callee}` lends the argument only for the call; return an owned value")),
+                .with_note(format!(
+                    "`{callee}` lends the argument only for the call; return an owned value, such as a `clone()`"
+                )),
             );
         }
     }
@@ -6490,10 +6413,7 @@ fn infer_method_call(
     } else {
         method
     };
-    let (receiver_ty, receiver_borrow) = match receiver_ty {
-        Type::Borrow { mutable, ty } => (*ty, Some(mutable)),
-        other => (other, None),
-    };
+    let (receiver_ty, receiver_borrow) = cells::method_receiver(receiver, receiver_ty, method, program);
     if matches!(receiver_ty, Type::Slice(_)) && method == "len" && args.is_empty() {
         return Type::Int(IntWidth::I64);
     }
@@ -7132,10 +7052,8 @@ fn infer_field(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    let base_ty = match infer_expr(base, program, context, reporter) {
-        Type::Borrow { ty, .. } => *ty,
-        ty => ty,
-    };
+    let base_ty = infer_expr(base, program, context, reporter);
+    let base_ty = cells::field_base(base, base_ty, program);
     let Some(fields) = instantiated_struct_fields(&base_ty, program, reporter) else {
         reporter.push(Diagnostic::error("PACO-E0311", span, format!("unknown field `{field}`")));
         return Type::Error;
@@ -7497,20 +7415,21 @@ fn infer_assign(
             binding.map(|binding| binding.ty).unwrap_or(Type::Unknown)
         }
         Expr::Field { base, field, .. } => {
+            let field_ty = infer_field(base, field, span, program, context, reporter);
             if !is_assignable_field_base(base, program, context) {
                 let message = "cannot assign through immutable binding or shared borrow";
                 let diagnostic = Diagnostic::error("PACO-E0307", span, message);
                 reporter.push(frozen_capture_note(diagnostic, target, program, context));
             }
-            infer_field(base, field, span, program, context, reporter)
+            field_ty
         }
         Expr::Index { base, index, .. } => {
+            let index_ty = infer_index_mut(base, index, span, program, context, reporter);
             if !is_assignable_field_base(base, program, context) {
                 let message = "cannot assign through immutable binding or shared borrow";
                 let diagnostic = Diagnostic::error("PACO-E0307", span, message);
                 reporter.push(frozen_capture_note(diagnostic, target, program, context));
             }
-            let index_ty = infer_index_mut(base, index, span, program, context, reporter);
             // `infer_index_mut` is called directly here rather than through
             // `infer_expr` (an assignment target isn't an ordinary
             // sub-expression), so it misses `infer_expr`'s own caching of
@@ -8547,6 +8466,17 @@ fn resolve_against_expected(expected: &Type, actual: Type, context: &FunctionCon
     if type_has_foreign_generic(&resolved, &context.generics) { expected.clone() } else { resolved }
 }
 
+fn type_names_generic(ty: &Type, name: &str) -> bool {
+    match ty {
+        Type::Generic(other) => other == name,
+        Type::Struct(_, args) | Type::Enum(_, args) | Type::Tuple(args) => {
+            args.iter().any(|arg| type_names_generic(arg, name))
+        }
+        Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => type_names_generic(ty, name),
+        _ => false,
+    }
+}
+
 fn type_has_foreign_generic(ty: &Type, known: &HashMap<String, Type>) -> bool {
     match ty {
         Type::Generic(name) => !known.contains_key(name) && !is_atom(name) && !is_existential(name),
@@ -8888,6 +8818,9 @@ fn is_mutable_place(expr: &Expr, program: &Program, context: &FunctionContext<'_
 }
 
 fn is_assignable_field_base(expr: &Expr, program: &Program, context: &FunctionContext<'_>) -> bool {
+    if program.seen_through.borrow().contains_key(&std::ptr::from_ref(expr)) {
+        return false;
+    }
     match expr {
         Expr::Ident(..) => lookup(program, &context.scopes, expr).is_some_and(|binding| {
             matches!(binding.ty, Type::Borrow { mutable: true, .. })

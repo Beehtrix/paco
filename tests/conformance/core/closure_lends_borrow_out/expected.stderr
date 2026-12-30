@@ -1,2 +1,2 @@
 error[PACO-E0602] input.paco:11:18: the callback of `lend` returns `&i64`, which would outlive what it borrows
-  note: `lend` lends the argument only for the call; return an owned value
+  note: `lend` lends the argument only for the call; return an owned value, such as a `clone()`

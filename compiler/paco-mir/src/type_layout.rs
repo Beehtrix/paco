@@ -643,7 +643,7 @@ pub(crate) fn is_builtin_handle(name: &str) -> bool {
             | "Generator"
             | "TcpListener"
             | "TcpStream"
-    )
+    ) || crate::glue::CellGuard::named(name).is_some()
 }
 
 fn builtin_ty(name: &str) -> Option<Type> {

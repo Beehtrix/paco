@@ -14,6 +14,8 @@ enum Need {
     TaskSafe(String),
     /// Holds no borrow.
     Owned(String),
+    /// Holds no borrow and no `fn` value, because a cell holds it.
+    CellContent(String),
     /// Its method of this name is called, so what that method needs applies.
     Method(String, String),
 }
@@ -131,6 +133,20 @@ fn require_owned(ty: &Type, span: Span, program: &Program) {
     let mut tasks = program.tasks.borrow_mut();
     tasks.types.holds_borrow(ty, &mut params);
     tasks.require(&program.item.borrow(), Need::Owned, params, span);
+}
+
+/// Checks what a new `cell` holds: `set` and `update` change it through a
+/// `&self`, so a borrow put into it would be a store nothing here sees.
+pub(super) fn check_cell_content(cell: &str, value: &Expr, program: &Program, reporter: &mut Reporter) {
+    let Some(ty) = program.expr_types.get(&std::ptr::from_ref(value)) else { return };
+    if program.tasks.borrow().types.holds_borrow_or_fn(ty) {
+        reporter.push(paco_types::cell_holds_borrow(cell, ty, expr_span(value)));
+        return;
+    }
+    let mut params = HashSet::new();
+    let mut tasks = program.tasks.borrow_mut();
+    tasks.types.holds_borrow(ty, &mut params);
+    tasks.require(&program.item.borrow(), Need::CellContent, params, expr_span(value));
 }
 
 /// A value the spawner computes and hands to a task: a borrow in the value
@@ -397,7 +413,8 @@ impl Solver<'_> {
         let Some((home, item)) = self.resolve(module, callee) else { return };
         let Some(needs) = self.needs[home].get(&item).cloned() else { return };
         for (need, origin) in needs {
-            let (Need::TaskSafe(param) | Need::Owned(param) | Need::Method(param, _)) = &need;
+            let (Need::TaskSafe(param) | Need::Owned(param) | Need::CellContent(param) | Need::Method(param, _)) =
+                &need;
             let Some((_, ty)) = substitutions.iter().find(|(name, _)| name == param) else { continue };
             let types = &self.modules[module].tasks.types;
             let mut params = HashSet::new();
@@ -417,16 +434,31 @@ impl Solver<'_> {
                     );
                     Diagnostic::error("PACO-E0505", call.span, message)
                 }),
+                Need::CellContent(_) => {
+                    (types.holds_borrow(ty, &mut params) || types.holds_borrow_or_fn(ty)).then(|| {
+                        let message = format!(
+                            "`{}` is stored in a cell: a borrow put into it could outlive its owner",
+                            ty.name()
+                        );
+                        Diagnostic::error("PACO-E0602", call.span, message)
+                    })
+                }
+            };
+            let label = match &need {
+                Need::CellContent(_) => format!("`{}` goes into a cell here", origin.1),
+                _ => format!("`{}` crosses into a task here", origin.1),
             };
             if let Some(diagnostic) = violation {
                 let key = (call.span.file_id().index(), call.span.start(), diagnostic.primary().message.clone());
-                self.found
-                    .entry(key)
-                    .or_insert(diagnostic.with_secondary(origin.0, format!("`{}` crosses into a task here", origin.1)));
+                self.found.entry(key).or_insert(diagnostic.with_secondary(origin.0, label));
                 continue;
             }
             for param in params {
-                let need = if matches!(need, Need::Owned(_)) { Need::Owned(param) } else { Need::TaskSafe(param) };
+                let need = match need {
+                    Need::Owned(_) => Need::Owned(param),
+                    Need::CellContent(_) => Need::CellContent(param),
+                    _ => Need::TaskSafe(param),
+                };
                 self.add(module, &call.caller, need, origin.clone());
             }
         }

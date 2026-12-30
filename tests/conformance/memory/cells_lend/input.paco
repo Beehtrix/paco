@@ -1,0 +1,16 @@
+module main;
+
+struct User { name: string, visits: i64 }
+
+fn main() {
+    let names: Arc<Vec<string>> = Arc::new(Vec::new());
+    print(names.len() + 2);
+    let u = Mutex::new(User { name: "a" + "b", visits: 2 });
+    let name = u.read(|v| v.name.clone());
+    print(name);
+    let n = u.update(|v| {
+        v.visits += 1;
+        v.visits
+    });
+    print(n);
+}

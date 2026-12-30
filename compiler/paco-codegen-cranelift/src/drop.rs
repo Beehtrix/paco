@@ -10,8 +10,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use paco_mir::glue::{
-    CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, STATIC_ENV_COUNT, glue_fields, handle_fns, is_cell,
-    owning_types,
+    CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, STATIC_ENV_COUNT, glue_fields,
+    handle_fns, is_cell, owning_types,
 };
 use paco_mir::{Body, TypeLayouts};
 use paco_types::Type;
@@ -255,6 +255,19 @@ impl<M: Module> Emitter<'_, '_, M> {
         if let Some(&(_, release)) = self.handles.get(ty) {
             let handle = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
             self.call(builder, release, &[handle]);
+            return;
+        }
+        if let Some(guard) = CellGuard::of(ty) {
+            let cell = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+            let left = match guard {
+                CellGuard::Reader => {
+                    let readers = builder.ins().load(types::I64, MemFlagsData::trusted(), cell, CELL_LOCK_OFFSET);
+                    builder.ins().iadd_imm_s(readers, -1)
+                }
+                CellGuard::Writer => builder.ins().iconst(types::I64, 0),
+                CellGuard::Lock => return crate::unlock_cell(builder, cell),
+            };
+            builder.ins().store(MemFlagsData::trusted(), left, cell, CELL_LOCK_OFFSET);
             return;
         }
         match ty {

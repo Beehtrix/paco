@@ -3,7 +3,7 @@ struct Button { label: string, on: move fn(i64) -> i64 }
 enum Act { Go(move fn() -> string), Stop }
 fn counter() -> move fn() -> i64 {
     let m = Mutex::new(0);
-    move || { m.update(|v| { *v += 1; }); m.lock() }
+    move || { m.update(|v| { *v += 1; }); m.read(|v| *v) }
 }
 fn run(f: fn() -> i64) -> i64 { f() + f() }
 fn nest(k: i64) -> move fn(i64) -> move fn(i64) -> i64 { move |a| move |b| a * b + k }

@@ -488,6 +488,40 @@ program makes for ownership's sake is written in its source.
 Dropping the last `Rc`/`Arc` (or `Cell`, `RefCell`, `Mutex`, `RwLock`) handle
 drops the shared value.
 
+An `Rc` or `Arc` lends the value it shares, and a cell lends the value it holds
+to a closure. None of them copies it.
+
+| Type | Methods besides `new` |
+|---|---|
+| `Rc<T>`, `Arc<T>` | `get(&self) -> &T`, `clone(&self)`, `strong_count(&self) -> i64` |
+| `Cell<T>`, where `T: Copy` | `get(&self) -> T`, `set(&self, value: T)`, `replace(&self, value: T) -> T` |
+| `RefCell<T>`, `Mutex<T>`, `RwLock<T>` | `read<R>(&self, f: fn(&T) -> R) -> R`, `update<R>(&self, f: fn(&mut T) -> R) -> R`, `set(&self, value: T)`, `replace(&self, value: T) -> T` |
+
+1. `Cell<T>` needs `T: Copy` for the type itself, not only for `get`
+   (`PACO-E0340`).
+2. A method call and a field access see through an `Rc` or `Arc` as they do
+   through `&T`: `names.len()` for `names: Arc<Vec<string>>`, `user.name` for
+   `user: Rc<User>`. The handle's own methods win over the value's: on an
+   `Arc<Map<K, V>>`, `m.get()` is `Arc::get`, so a lookup is `m.get().get(&k)`.
+   The value is read-only: assigning to a field, calling a `&mut self` method or
+   taking `&mut` through the handle is `PACO-E0307`, and moving a value out of it
+   is `PACO-E0504`.
+3. Nothing borrowed from the value leaves `read` or `update`: not in the result,
+   not in a variable outside the closure, not inside another closure
+   (`PACO-E0602`). Return a copy: `m.read(|v| v.name.clone())`.
+4. A `RefCell` counts its readers. `read` inside `read` is allowed. `update`,
+   `set` or `replace` while the value is being read, and any use while it is
+   being updated, panics with `` `RefCell` is already borrowed ``. The count is
+   restored when the closure returns and when it panics.
+5. `set` and `replace` hold the access only while they swap the value. `set`
+   drops the old value after giving the access back, so a `drop` may use the
+   same cell; `replace` returns it.
+6. The `T` of a `Cell`, `RefCell`, `Mutex` or `RwLock` holds no borrow and no
+   `fn(..)` (`PACO-E0602`), because a later `set` could put a shorter-lived one
+   there. A `move fn(..)` owns what it captured and is allowed. A generic
+   function that puts a `T` in a cell is checked at each call, by the type the
+   call gives it.
+
 ### What may cross into a task
 
 A value that is only safe inside one task cannot be handed to another
@@ -675,27 +709,25 @@ makes the cost visible rather than hiding it in a field declaration. Since `Rc`
 and `Arc` enforce immutability of shared contents, developers wrap the target
 data inside standard library interior mutability containers:
 - `Cell<T>`: For simple, copyable types (no runtime check).
-- `RefCell<T>`: For general types under single-threaded `Rc` (monitored via compile-time/runtime borrow checking).
+- `RefCell<T>`: For general types under single-threaded `Rc` (the borrow rule is checked at runtime).
 - `Mutex<T>` / `RwLock<T>`: For multi-threaded `Arc` access, ensuring synchronization.
 
-`Mutex::lock` (`RwLock::read`) returns a copy of the value, and `Mutex::set`
-(`RwLock::write`) replaces it. Each takes the lock on its own, so a `lock`
-followed by a `set` is two critical sections, and concurrent tasks lose each
-other's changes. A read-modify-write goes through `update`, which runs a
-closure on `&mut T` with the lock held:
+`read` runs a closure on `&T`, and `set` replaces the value. Each takes the
+lock on its own, so a `read` followed by a `set` is two critical sections, and
+concurrent tasks lose each other's changes. A read-modify-write goes through
+`update`, which runs a closure on `&mut T` with the lock held:
 
 ```paco
-counter.get().update(|v| *v += 1);          // counter: Arc<Mutex<i64>>
-list.get().update(|items| items.push(x));   // list: Arc<Mutex<Vec<i64>>>
+counter.update(|v| *v += 1);          // counter: Arc<Mutex<i64>>
+list.update(|items| items.push(x));   // list: Arc<Mutex<Vec<i64>>>
 ```
 
-`update` takes a closure rather than returning a guard. The closure's body
-is the critical section, so no `&mut T` can outlive the lock, and that needs
-no guard type or borrow rule. A guard's drop would not release the lock on a
-panic either, because a panic unwinds nothing (§8). So a task that panics
-inside `update` leaves the lock held. The lock spins rather than suspending
-the task. Every task that then locks the value waits forever, and the
-closure should not block on a channel, a timer or I/O.
+`read` and `update` take a closure rather than returning a guard. The closure's
+body is the critical section, so no `&T` or `&mut T` can outlive the lock. A
+panic inside the closure releases the lock while it unwinds, and leaves the
+value as the closure had it. The lock spins rather than suspending the task, so
+the closure should not block on a channel, a timer or I/O, and using the same
+`Mutex` or `RwLock` inside its own closure waits forever.
 
 > See [RFC 0002, mutability](https://github.com/pacolang/rfcs/blob/main/text/0002-mutability.md), for the full rationale.
 

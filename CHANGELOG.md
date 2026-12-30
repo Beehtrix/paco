@@ -63,6 +63,16 @@ prints it.
   `move`, a function value is moved when it is passed or assigned, and calling a
   `fn` value through `&` is `PACO-E0608`. `move` is a keyword. `PACO-E0381` is
   retired ([#273](https://github.com/pacolang/paco/issues/273)).
+- `Rc`, `Arc` and the cells lend their value instead of copying it. `Rc::get` and
+  `Arc::get` return `&T`, and methods and fields see through the handle:
+  `names.len()`, `user.name`. `RefCell`, `Mutex` and `RwLock` have
+  `read(|v| ..)`, `update(|v| ..)`, `set` and `replace`; their `get`, `lock` and
+  `write` are gone, so `m.lock()` becomes `m.read(|v| *v)` or
+  `m.read(|v| v.clone())`. `Cell<T>` needs `T: Copy` (`PACO-E0340`), no cell holds
+  a borrow or a `fn(..)` (`PACO-E0602`), and a `RefCell` used in conflict with
+  itself panics with `` `RefCell` is already borrowed ``. A panic inside
+  `read` or `update` gives the access back
+  ([#307](https://github.com/pacolang/paco/issues/307)).
 - `MIN / -1` yields `MIN` in release builds, like every other overflow; it still
   panics in debug. Integer to float rounds once, so `i64 as f32` is the nearest
   `f32`. Only a `u8` converts to `char` with `as`; another number is

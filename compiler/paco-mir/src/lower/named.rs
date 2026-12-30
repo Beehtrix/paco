@@ -43,6 +43,9 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn symbolic_type_of(&self, expr: &Expr) -> Type {
+        if let Some(ty) = self.seen_through.get(&std::ptr::from_ref(expr)) {
+            return ty.clone();
+        }
         let ty = self.typed.type_of(expr).unwrap_or_else(|| panic!("expression has no recorded type: {expr:?}"));
         self.symbolic(ty)
     }
