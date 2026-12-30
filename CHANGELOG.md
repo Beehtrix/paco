@@ -250,6 +250,9 @@ prints it.
 - `self` in a tuple is the borrow the method declares, so `match (self, other)`
   binds borrows on both sides instead of the values inside `self`
   ([#378](https://github.com/pacolang/paco/issues/378)).
+- `env::args` gives an argument with letters outside ASCII as UTF-8 on Windows. It
+  used to come in the system's code page, which is not a valid `string`
+  ([#383](https://github.com/pacolang/paco/issues/383)).
 - A field of an imported struct or enum keeps its type's module, so
   `geo::make().inner.ok()` works when `geo` declares both types. It crashed the
   compiler, and passing the field where `&geo::Inner` is expected was
