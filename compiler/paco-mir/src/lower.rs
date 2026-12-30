@@ -4775,6 +4775,9 @@ impl<'a> Lowerer<'a> {
             self.push(Statement::Assign(Place::Local(len), Rvalue::SliceLen(place)));
             return Operand::Copy(Place::Local(len));
         }
+        if matches!(method, "as_ptr" | "as_mut_ptr") && slice_elem_ty(&receiver_ty).is_some() {
+            return self.lower_slice_ptr_method(receiver, method, call_expr, result_ty);
+        }
         if let Type::RawPointer { ty: pointee, .. } = strip_borrow(&receiver_ty) {
             let pointee = pointee.as_ref().clone();
             return self.lower_pointer_method(receiver, &pointee, method, args, call_expr);
@@ -4814,6 +4817,23 @@ impl<'a> Lowerer<'a> {
         }
         let callee = self.callee(&self.symbolic_type_of(receiver), &type_name, method, trait_call);
         self.lower_callee(callee, receiver, args, call_expr, borrow_args, result_ty)
+    }
+
+    /// Lowers `slice.as_ptr()` / `slice.as_mut_ptr()` as a call to the
+    /// `slice_as_ptr` / `slice_as_mut_ptr` intrinsic already handled by
+    /// comptime, Cranelift, LLVM and autodiff.
+    fn lower_slice_ptr_method(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        call_expr: &Expr,
+        result_ty: Option<Type>,
+    ) -> Operand {
+        self.single_borrow(receiver);
+        let place = self.lower_place(receiver);
+        let target = if method == "as_mut_ptr" { "slice_as_mut_ptr" } else { "slice_as_ptr" };
+        let ty = result_ty.unwrap_or_else(|| self.type_of(call_expr));
+        self.emit_call(CallTarget(target.to_string()), vec![Operand::Copy(place)], ty)
     }
 
     /// Inlined so a failed check reports the caller's location.
