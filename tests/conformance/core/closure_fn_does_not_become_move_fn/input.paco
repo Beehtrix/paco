@@ -1,0 +1,8 @@
+fn call(f: move fn()) {
+    f()
+}
+
+fn main() {
+    let n = 1;
+    call(|| print(n));
+}

@@ -86,7 +86,7 @@ doesn't compile or that contradicts the design.
   using `Cell`, `RefCell`, `Mutex`, or `RwLock` for interior mutability.
   Deterministic cleanup (RAII) at scope exit.
 - **Blocking calls**: a foreign call occupies its OS thread. Wrap it in
-  `spawn_blocking(|| ...)`, which runs it off the worker pool and returns the
+  `spawn_blocking(move || ...)`, which runs it off the worker pool and returns the
   same handle `spawn` does
   ([RFC 0019, blocking calls](https://github.com/pacolang/rfcs/blob/main/text/0019-blocking-calls.md)).
 - **Concurrency**: lightweight M:N tasks via `spawn f(args)`. No `async`/`await` —
@@ -197,7 +197,7 @@ happens to be useful for one type.
   compiler warns.
 - Don't share data across tasks without `Arc` + explicit synchronization; what
   goes through a channel is **moved**. `Rc`, `Cell`, `RefCell`, generators and
-  stored closures stay in one task (`PACO-E0505`, spec §3). A struct that wraps a
+  closures without `move` stay in one task (`PACO-E0505`, spec §3). A struct that wraps a
   raw pointer crosses only when marked `#[task_safe]`.
 - Don't build inheritance hierarchies; they don't exist. Share behavior via traits.
 - Prefer defining methods inside the `struct`. Use a separate `methods T {}`
@@ -243,6 +243,8 @@ Ownership and borrowing (`paco-borrow`):
 - `PACO-E0605` — one call passing two conflicting borrows of one value.
 - `PACO-E0606` — moving a value that is still borrowed.
 - `PACO-E0607` — assigning to a value that is still borrowed.
+- `PACO-E0608` — calling a `fn` value through `&`; take it by value or through
+  `&mut`, or declare it `move fn`.
 
 Type, pattern and module errors:
 

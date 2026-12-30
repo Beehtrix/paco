@@ -1,0 +1,3 @@
+error[PACO-E0602] input.paco:3:20: a closure that changes `v` cannot return a borrow of it
+  note at input.paco:5:9: borrowed here
+  note: the next call could change it while the first result is still held; return an owned value

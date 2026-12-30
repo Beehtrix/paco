@@ -248,11 +248,12 @@ impl<'a> TypeLayouts<'a> {
             Ty::RawPointer { mutable, ty, .. } => {
                 Type::RawPointer { mutable: *mutable, ty: Box::new(self.resolve_in(qualifier, ty)) }
             }
-            Ty::Fn { params, return_ty, extern_abi, is_unsafe, .. } => Type::Fn(
+            Ty::Fn { params, return_ty, extern_abi, is_unsafe, is_move, .. } => Type::Fn(
                 params.iter().map(|param| self.resolve_in(qualifier, param)).collect(),
                 Box::new(return_ty.as_ref().map_or(Type::Unit, |ret| self.resolve_in(qualifier, ret))),
                 extern_abi.clone(),
                 *is_unsafe,
+                *is_move,
             ),
             Ty::Never(_) => Type::Never,
             _ => self.resolve_ty_template(ty, &[]),
@@ -540,11 +541,12 @@ impl<'a> TypeLayouts<'a> {
             Ty::Tuple(items, _) => {
                 Type::Tuple(items.iter().map(|item| self.resolve_ty_template(item, generics)).collect())
             }
-            Ty::Fn { params, return_ty, extern_abi, is_unsafe, .. } => Type::Fn(
+            Ty::Fn { params, return_ty, extern_abi, is_unsafe, is_move, .. } => Type::Fn(
                 params.iter().map(|param| self.resolve_ty_template(param, generics)).collect(),
                 Box::new(return_ty.as_ref().map_or(Type::Unit, |ret| self.resolve_ty_template(ret, generics))),
                 extern_abi.clone(),
                 *is_unsafe,
+                *is_move,
             ),
             _ => panic!("aggregate layout for this field type is not implemented yet: {ty:?}"),
         }

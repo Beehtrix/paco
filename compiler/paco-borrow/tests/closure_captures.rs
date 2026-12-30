@@ -31,60 +31,70 @@ fn moving_a_captured_value_out_of_a_closure_is_rejected() {
 }
 
 #[test]
-fn a_spawn_blocking_closure_may_move_a_captured_value() {
+fn a_move_closure_keeps_what_it_captured() {
     let source = r#"
     fn take(s: string) { print(s); }
     fn main() {
         let s = "x" + "y";
-        spawn_blocking(|| take(s));
+        spawn_blocking(move || take(s));
     }
     "#;
-    assert_eq!(check_source(source), None);
+    let message = check_source(source).expect("a closure may run more than once");
+    assert!(message.contains("PACO-E0504"), "{message}");
 }
 
 #[test]
-fn assigning_to_a_captured_value_is_rejected() {
-    let source = r#"
-    fn main() {
-        let mut n = 0;
-        let f = || n = n + 1;
-        f();
-    }
-    "#;
-    let message = check_source(source).expect("the closure holds a copy");
-    assert!(message.contains("PACO-E0381"), "{message}");
-    assert!(message.contains("cannot assign to `n` inside a closure"), "{message}");
-}
-
-#[test]
-fn a_mutating_method_on_a_captured_value_is_rejected() {
+fn a_closure_changes_the_local_it_captured() {
     let source = r#"
     struct Log {
         n: i64,
 
         fn push(&mut self, x: i64) { self.n = self.n + x; }
     }
+    fn add(v: &mut Vec<i64>) { v.push(1); }
     fn main() {
+        let mut n = 0;
+        let bump = || n = n + 1;
+        bump();
+        print(n);
         let mut log = Log { n: 0 };
-        let f = |x: i64| log.push(x);
-        f(1);
+        let write = |x: i64| log.push(x);
+        write(1);
+        print(log.n);
+        let mut items: Vec<i64> = Vec::new();
+        let grow = || add(&mut items);
+        grow();
+        print(items.len());
     }
     "#;
-    let message = check_source(source).expect("the closure holds a copy");
-    assert!(message.contains("PACO-E0381"), "{message}");
-    assert!(message.contains("cannot assign to `log` inside a closure"), "{message}");
+    assert_eq!(check_source(source), None);
 }
 
 #[test]
-fn a_mutable_borrow_of_a_captured_value_is_rejected() {
+fn a_local_is_locked_while_a_closure_that_changes_it_is_live() {
     let source = r#"
-    fn push(v: &mut Vec<i64>) { v.push(1); }
     fn main() {
-        let mut log: Vec<i64> = Vec::new();
-        let f = || push(&mut log);
-        f();
+        let mut n = 0;
+        let bump = || n = n + 1;
+        n = 5;
+        bump();
     }
     "#;
-    let message = check_source(source).expect("the closure holds a copy");
-    assert!(message.contains("PACO-E0381"), "{message}");
+    let message = check_source(source).expect("`bump` still holds `n`");
+    assert!(message.contains("PACO-E0607"), "{message}");
+}
+
+#[test]
+fn a_closure_that_borrows_a_local_does_not_outlive_it() {
+    let source = r#"
+    fn main() {
+        let read = {
+            let s = "x" + "y";
+            || print(s)
+        };
+        read();
+    }
+    "#;
+    let message = check_source(source).expect("`s` dies with its block");
+    assert!(message.contains("PACO-E0601"), "{message}");
 }

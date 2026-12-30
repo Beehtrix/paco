@@ -9,9 +9,10 @@
 as        break     comptime  const     continue  default
 dyn       else      enum      extern    false     fn
 for       if        in        iter      let       loop
-match     methods   module    mut       pub       return
-select    self      spawn     struct    trait     true
-type      unsafe    use       where     while     yield
+match     methods   module    move      mut       pub
+return    select    self      spawn     struct    trait
+true      type      unsafe    use       where     while
+yield
 ```
 
 `self` is a keyword, not an identifier: it appears only as a method receiver

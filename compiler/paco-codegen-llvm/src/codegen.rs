@@ -14,7 +14,8 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, Functi
 use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate, OptimizationLevel};
 
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, element_size,
+    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
+    STATIC_ENV_COUNT, element_size,
 };
 use paco_mir::{
     BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile, Rvalue, Statement, Target,
@@ -996,12 +997,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             _ => {
                 let (address, ty) = self.place_address(frame, place);
                 if self.glue.contains_key(&ty) {
-                    let old = if self.is_real_aggregate(&ty) {
-                        address.into()
-                    } else {
-                        self.load(self.llvm_ty(&ty).expect("owning types are never unit"), address, 0)
-                    };
-                    self.drop_value(frame, &ty, old);
+                    self.drop_at(frame, address, &ty);
                     self.store_field(value, &ty, address, 0);
                     self.check_unwinding();
                 } else {
@@ -1009,6 +1005,19 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 }
             }
         }
+    }
+
+    /// Drops the `ty` value stored at `address`.
+    fn drop_at(&self, frame: &Frame<'ctx, '_>, address: PointerValue<'ctx>, ty: &Type) {
+        if !self.glue.contains_key(ty) {
+            return;
+        }
+        let value = if self.is_real_aggregate(ty) {
+            address.into()
+        } else {
+            self.load(self.llvm_ty(ty).expect("owning types are never unit"), address, 0)
+        };
+        self.drop_value(frame, ty, value);
     }
 
     fn write_unowned(&self, frame: &Frame<'ctx, '_>, place: &Place, value: BasicValueEnum<'ctx>) {
@@ -1248,6 +1257,10 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 }
             }
             Statement::Drop(Place::Local(local)) => self.drop_local_if_owned(frame, *local, true),
+            Statement::Drop(place @ Place::Deref { .. }) => {
+                let (address, ty) = self.place_address(frame, place);
+                self.drop_at(frame, address, &ty);
+            }
             Statement::Forget(Place::Local(local)) => self.set_flag(frame, *local, false),
             Statement::Drop(_) | Statement::Forget(_) | Statement::StorageDead(_) => {}
         }
@@ -1327,6 +1340,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 .as_global_value()
                 .as_pointer_value()
                 .into(),
+            Rvalue::StaticEnv(thunk) => self.static_env(thunk),
             Rvalue::Vtable(functions) => {
                 let addresses: Vec<PointerValue<'ctx>> = functions
                     .iter()
@@ -1344,6 +1358,25 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 global.as_pointer_value().into()
             }
         }
+    }
+
+    /// The environment of a function item: a constant that is never counted.
+    fn static_env(&self, thunk: &str) -> BasicValueEnum<'ctx> {
+        let function = self.module.get_function(thunk);
+        let function = function.unwrap_or_else(|| panic!("undeclared function `{thunk}`"));
+        let contents = self.context.const_struct(
+            &[
+                self.int(STATIC_ENV_COUNT).into(),
+                function.as_global_value().as_pointer_value().into(),
+                self.int(0).into(),
+            ],
+            false,
+        );
+        let global = self.module.add_global(contents.get_type(), None, "fn_item");
+        global.set_initializer(&contents);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        self.offset(global.as_pointer_value(), CLOSURE_HEADER).into()
     }
 
     fn aggregate(
@@ -2397,6 +2430,7 @@ fn rvalue_strings(rvalue: &Rvalue, out: &mut Vec<String>) {
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
         | Rvalue::Vtable(_)
+        | Rvalue::StaticEnv(_)
         | Rvalue::DropGlue(_)
         | Rvalue::Quote { .. } => {}
     }

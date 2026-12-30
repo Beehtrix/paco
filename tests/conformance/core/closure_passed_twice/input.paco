@@ -1,0 +1,11 @@
+fn apply(xs: &Vec<i64>, f: fn(i64)) {
+    for x in xs { f(*x) }
+}
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1);
+    let f = |x: i64| print(x);
+    apply(&v, f);
+    apply(&v, f);
+}

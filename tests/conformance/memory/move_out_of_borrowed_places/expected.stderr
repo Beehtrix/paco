@@ -8,7 +8,6 @@ error[PACO-E0504] input.paco:26:6: cannot move out of `pair.left`: it is behind 
   note: `&pair.left` borrows it and `pair.left.clone()` copies it
 error[PACO-E0504] input.paco:30:36: cannot move out of `pair.right[0]`: it is an element of a collection; borrow it or `clone()` it
   note: `&pair.right[0]` borrows it and `pair.right[0].clone()` copies it
-error[PACO-E0504] input.paco:34:8: cannot move out of `name`: it is captured by a closure; borrow it or `clone()` it
+error[PACO-E0504] input.paco:34:13: cannot move out of `name`: it is captured by a closure; borrow it or `clone()` it
   note: a closure may run more than once; `clone()` `name` or pass it as an argument
 error[PACO-E0503] input.paco:39:16: cannot move a field out of `field`: its type has a `drop` method (moving out of a borrow, an index or a capture is `PACO-E0504`)
-

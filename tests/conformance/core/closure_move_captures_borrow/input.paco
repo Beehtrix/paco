@@ -1,0 +1,10 @@
+use stdlib::string;
+
+fn keep(s: &string) -> move fn() -> i64 {
+    move || s.len()
+}
+
+fn main() {
+    let s = "a" + "b";
+    print(keep(&s)());
+}

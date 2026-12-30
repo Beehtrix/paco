@@ -4,12 +4,14 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::marker::PhantomData;
 
+mod captures;
 mod dims;
 mod floats;
 mod named;
 mod repr;
 mod task_safe;
 
+pub use captures::{CaptureMode, Captures};
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::parse::expr_span;
@@ -207,8 +209,10 @@ pub enum Type {
     /// whether calling it requires `unsafe` (always true for a foreign
     /// function; false otherwise). Only an `extern "C" fn` item or a
     /// foreign function coerces to one with `abi.is_some()`; a closure or
-    /// an ordinary `fn` item never does.
-    Fn(Vec<Type>, Box<Type>, Option<String>, bool),
+    /// an ordinary `fn` item never does. The last flag is `move fn`: a value
+    /// that owns what it captured. Without it (and without an ABI) the value
+    /// may hold borrows of the locals its closure captured.
+    Fn(Vec<Type>, Box<Type>, Option<String>, bool, bool),
     Generic(String),
     /// `type` (`phase-9-comptime` Decision 5): a comptime-only value that
     /// *is* a captured `Type`, not a value of that type. Only meaningful
@@ -253,6 +257,7 @@ pub struct TypedModule<'a> {
     dyn_methods: HashMap<String, Vec<String>>,
     referent_matches: HashSet<*const Expr>,
     borrowed_matches: HashMap<*const Expr, bool>,
+    captures: HashMap<*const Expr, Captures>,
     locals: paco_resolve::Locals,
     atoms: HashMap<String, AtomInfo>,
     atoms_by_local: HashMap<LocalId, Vec<String>>,
@@ -315,6 +320,11 @@ impl<'a> TypedModule<'a> {
 
     /// Each `match` scrutinee that is a place matched through a borrow of it,
     /// with that borrow's mutability.
+    /// How each closure captures the outer locals its body names.
+    pub fn captures(&self) -> &HashMap<*const Expr, Captures> {
+        &self.captures
+    }
+
     pub fn borrowed_matches(&self) -> &HashMap<*const Expr, bool> {
         &self.borrowed_matches
     }
@@ -387,11 +397,12 @@ pub fn erase_symbolic(ty: &Type) -> Type {
         Type::Borrow { mutable, ty } => Type::Borrow { mutable: *mutable, ty: Box::new(erase_symbolic(ty)) },
         Type::RawPointer { mutable, ty } => Type::RawPointer { mutable: *mutable, ty: Box::new(erase_symbolic(ty)) },
         Type::Slice(ty) => Type::Slice(Box::new(erase_symbolic(ty))),
-        Type::Fn(params, ret, extern_abi, is_unsafe) => Type::Fn(
+        Type::Fn(params, ret, extern_abi, is_unsafe, is_move) => Type::Fn(
             params.iter().map(erase_symbolic).collect(),
             Box::new(erase_symbolic(ret)),
             extern_abi.clone(),
             *is_unsafe,
+            *is_move,
         ),
         other => other.clone(),
     }
@@ -467,8 +478,9 @@ pub fn infer_module_with_imports<'a>(
             self_types: program.self_types.into_inner(),
             referent_matches: program.referent_matches.into_inner(),
             borrowed_matches: program.borrowed_matches.into_inner(),
+            captures: program.captures.into_inner(),
             locals: program.locals,
-            task_types: TaskTypes::new(module, imports),
+            task_types: program.task_types,
             generic_calls,
             _module: PhantomData,
         })
@@ -823,6 +835,10 @@ struct Program {
     /// match the referent, as `match *e` would.
     referent_matches: RefCell<HashSet<*const Expr>>,
     borrowed_matches: RefCell<HashMap<*const Expr, bool>>,
+    captures: RefCell<HashMap<*const Expr, Captures>>,
+    /// Receivers whose method borrows the place itself, and whether by `&mut`.
+    receivers: RefCell<HashMap<*const Expr, bool>>,
+    task_types: TaskTypes,
     private_imports: HashSet<String>,
     /// Structs declared by the module being checked; their fields are all
     /// visible to it.
@@ -890,7 +906,7 @@ fn is_copy_type(ty: &Type, copy_types: &HashSet<String>, generic_copy: &dyn Fn(&
             copy_types.contains(name) && args.iter().all(|arg| is_copy_type(arg, copy_types, generic_copy))
         }
         Type::Generic(name) => generic_copy(name),
-        Type::Fn(_, _, extern_abi, _) => extern_abi.is_some(),
+        Type::Fn(_, _, extern_abi, ..) => extern_abi.is_some(),
         _ => false,
     }
 }
@@ -963,6 +979,7 @@ fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&Fu
                 }),
             }
         }
+        Type::Fn(_, _, None, _, false) => trait_name != "Clone",
         _ => true,
     }
 }
@@ -1093,6 +1110,7 @@ impl Program {
             locals: paco_resolve::resolve_locals(
                 std::iter::once(module).chain(imports.iter().map(|(_, imported)| *imported)),
             ),
+            task_types: TaskTypes::new(module, imports),
             ..Self::default()
         };
         program.register_prelude();
@@ -2214,7 +2232,13 @@ impl Program {
     fn register_cell_update(&mut self, name: &str) {
         let value = Type::Generic("T".to_string());
         let self_ty = Type::Struct(name.to_string(), vec![value.clone()]);
-        let f = Type::Fn(vec![Type::Borrow { mutable: true, ty: Box::new(value) }], Box::new(Type::Unit), None, false);
+        let f = Type::Fn(
+            vec![Type::Borrow { mutable: true, ty: Box::new(value) }],
+            Box::new(Type::Unit),
+            None,
+            false,
+            false,
+        );
         self.methods.insert(
             (name.to_string(), "update".to_string()),
             FunctionSig {
@@ -2276,6 +2300,7 @@ impl Program {
 
         let mut context = FunctionContext {
             captured_scopes: 0,
+            frozen_scopes: 0,
             borrows_self: false,
             scopes: Vec::new(),
             expected_return: &Type::Unit,
@@ -3113,7 +3138,7 @@ impl Program {
                 mutable: *mutable,
                 ty: Box::new(self.ty_from_ast_omitted(ty, generics, allow_omitted, reporter)),
             },
-            Ty::Fn { params, return_ty, extern_abi, is_unsafe, .. } => {
+            Ty::Fn { params, return_ty, extern_abi, is_unsafe, is_move, .. } => {
                 let mut resolve = |ty: &Ty| {
                     let resolved = self.ty_from_ast_omitted(ty, generics, allow_omitted, reporter);
                     if extern_abi.is_some() {
@@ -3126,6 +3151,7 @@ impl Program {
                     Box::new(return_ty.as_deref().map_or(Type::Unit, &mut resolve)),
                     extern_abi.clone(),
                     *is_unsafe,
+                    *is_move,
                 )
             }
             Ty::Path(path, span) => self.path_ty_from_ast(ty, path, *span, generics, allow_omitted, reporter),
@@ -3581,6 +3607,9 @@ struct FunctionContext<'a> {
     /// How many of `scopes` belong to the function around the closure being
     /// checked: a local in one of them is a capture.
     captured_scopes: usize,
+    /// How many of `scopes` lie outside a `move` closure being checked, which
+    /// can't change what it captured.
+    frozen_scopes: usize,
     item: String,
     bounds: HashMap<String, Vec<String>>,
     closure_params: HashMap<*const Expr, Vec<Type>>,
@@ -3975,6 +4004,7 @@ fn infer_grad_call(
         Box::new(signature.return_ty.clone()),
         signature.extern_abi.clone(),
         signature.requires_unsafe,
+        false,
     );
     program.types.borrow_mut().insert(function as *const Expr, function_ty);
     let expected_inputs = match signature.params.as_slice() {
@@ -4206,6 +4236,7 @@ fn check_function_body(
         loop_depth: 0,
         in_unsafe: false,
         captured_scopes: 0,
+        frozen_scopes: 0,
         borrows_self: matches!(
             function.params.first(),
             Some(Param { pattern: Pat::Ident(name, _), ty: Ty::Borrow { .. }, .. }) if name == "self"
@@ -4264,7 +4295,7 @@ fn check_function_body(
         let mut actual = resolve_against_expected(&return_ty, actual, &context);
         if let Some(tail) = &function.body.tail {
             recache(program, tail, &actual);
-            actual = coerce_to_dyn(tail, &return_ty, actual, program, &context, reporter);
+            actual = coerce(tail, &return_ty, actual, program, &context, reporter);
         }
         named::check_return(
             function.span,
@@ -4515,7 +4546,7 @@ fn check_let(statement: &LetStmt, program: &Program, context: &mut FunctionConte
         value_ty = resolve_against_expected(declared_ty, value_ty, context);
         if let Some(value) = &statement.value {
             recache(program, value, &value_ty);
-            value_ty = coerce_to_dyn(value, declared_ty, value_ty, program, context, reporter);
+            value_ty = coerce(value, declared_ty, value_ty, program, context, reporter);
         }
     }
 
@@ -4576,7 +4607,36 @@ fn c_function_pointer_value(name: &str, program: &Program) -> Option<Type> {
         Box::new(signature.return_ty.clone()),
         Some(extern_abi),
         signature.requires_unsafe,
+        false,
     ))
+}
+
+/// The value a `fn` item's name has where it is not called: a `move fn` that
+/// captured nothing.
+fn fn_item_value(name: &str, span: Span, program: &Program, reporter: &mut Reporter) -> Option<Type> {
+    let signature = program.functions.get(name)?;
+    if program.builtin_grad.contains(name) || program.builtin_test_asserts.contains(name) {
+        return None;
+    }
+    let reason = if signature.requires_comptime {
+        "runs only at compile time"
+    } else if !program.own_generics.contains_key(name) {
+        "is built into the compiler"
+    } else if signature.requires_unsafe {
+        "is `unsafe`"
+    } else if program.iter_functions.contains(name) {
+        "is an `iter fn`"
+    } else if !signature.generics.is_empty() {
+        "is generic"
+    } else {
+        let ret = Box::new(signature.return_ty.clone());
+        return Some(Type::Fn(signature.params.clone(), ret, None, false, true));
+    };
+    reporter.push(
+        Diagnostic::error("PACO-E0306", span, format!("`{name}` cannot be used as a value: it {reason}"))
+            .with_note(format!("write a closure that calls it, such as `|x| {name}(x)`")),
+    );
+    Some(Type::Error)
 }
 
 fn seed_closure_params(value: &Expr, expected: Option<&Type>, context: &mut FunctionContext<'_>) {
@@ -4584,6 +4644,7 @@ fn seed_closure_params(value: &Expr, expected: Option<&Type>, context: &mut Func
         && params.len() == expected_params.len()
     {
         context.closure_params.entry(value as *const Expr).or_insert_with(|| expected_params.clone());
+        context.dims.hints.insert(value as *const Expr, expected.expect("matched above").clone());
     }
 }
 
@@ -4673,7 +4734,9 @@ fn infer_expr_uncached(
         }
         Expr::Cast { expr, ty, span } => infer_cast(expr, ty, *span, program, context, reporter),
         Expr::Index { base, index, span } => infer_index(base, index, *span, None, program, context, reporter),
-        Expr::Closure { params, body, .. } => infer_closure(expr, params, body, program, context, reporter),
+        Expr::Closure { is_move, params, body, .. } => {
+            infer_closure(expr, *is_move, params, body, program, context, reporter)
+        }
         Expr::Spawn { expr, .. } => {
             warn_blocking_calls_on_worker(expr, program, reporter);
             let inner = infer_expr(expr, program, context, reporter);
@@ -4712,6 +4775,7 @@ fn infer_ident(
         .or_else(|| context.const_values.get(name).cloned())
         .or_else(|| find_zero_field_variant_enum(name, program))
         .or_else(|| c_function_pointer_value(name, program))
+        .or_else(|| fn_item_value(name, span, program, reporter))
         .unwrap_or_else(|| {
             reporter.push(Diagnostic::error("PACO-E0319", span, format!("unresolved identifier `{name}`")));
             Type::Error
@@ -4773,7 +4837,7 @@ fn infer_return(
     let mut actual = resolve_against_expected(context.expected_return, actual, context);
     if let Some(value) = value {
         recache(program, value, &actual);
-        actual = coerce_to_dyn(value, context.expected_return, actual, program, context, reporter);
+        actual = coerce(value, context.expected_return, actual, program, context, reporter);
     }
     named::check_return(span, value, context.expected_return, &actual, program, context, reporter);
     Type::Never
@@ -4923,11 +4987,10 @@ fn infer_borrow(
     reporter: &mut Reporter,
 ) -> Type {
     if mutable && !is_mutable_place(expr, program, context) {
-        reporter.push(Diagnostic::error(
-            "PACO-E0307",
-            span,
-            format!("cannot take a mutable borrow of immutable `{}`", place_name(expr).unwrap_or("place")),
-        ));
+        let name = place_name(expr).unwrap_or("place");
+        let message = format!("cannot take a mutable borrow of immutable `{name}`");
+        let diagnostic = Diagnostic::error("PACO-E0307", span, message);
+        reporter.push(frozen_capture_note(diagnostic, expr, program, context));
     }
     let ty = match expr {
         Expr::Index { base, index, span } => {
@@ -5910,15 +5973,22 @@ fn infer_quote_splices(
 
 fn infer_closure(
     expr: &Expr,
+    is_move: bool,
     params: &[ast::ClosureParam],
     body: &Expr,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
+    // A closure whose expected type returns a function has one as its body.
+    let expected_body = match named::take_hint(expr, context) {
+        Some(Type::Fn(_, ret, ..)) if matches!(*ret, Type::Fn(..)) => Some(*ret),
+        _ => None,
+    };
     let expected_return = Type::Unknown;
     let mut inner = FunctionContext {
         captured_scopes: context.scopes.len(),
+        frozen_scopes: if is_move { context.scopes.len() } else { context.frozen_scopes },
         borrows_self: context.borrows_self,
         scopes: context.scopes.clone(),
         expected_return: &expected_return,
@@ -5935,6 +6005,9 @@ fn infer_closure(
         open_lets: std::mem::take(&mut context.open_lets),
         dims: Default::default(),
     };
+    if is_move {
+        inner.scopes.iter_mut().flat_map(|scope| scope.values_mut()).for_each(|binding| binding.mutable = false);
+    }
     inner.scopes.push(HashMap::new());
     let inferred = inner.closure_params.get(&(expr as *const Expr)).cloned().unwrap_or_default();
     let param_types: Vec<Type> = params
@@ -5955,11 +6028,19 @@ fn infer_closure(
             ty
         })
         .collect();
-    let ret = infer_expr(body, program, &mut inner, reporter);
+    if let Some(expected) = &expected_body {
+        named::set_hint(body, expected.clone(), &mut inner);
+    }
+    let mut ret = infer_expr(body, program, &mut inner, reporter);
+    if let Some(expected) = &expected_body {
+        ret = coerce(body, expected, ret, program, &inner, reporter);
+    }
+    let captures = captures::of_closure(body, is_move, program, &inner);
+    program.captures.borrow_mut().insert(expr as *const Expr, captures);
     context.closure_params = inner.closure_params;
     context.unresolved_closure_params = inner.unresolved_closure_params;
     context.open_lets = inner.open_lets;
-    Type::Fn(param_types, Box::new(ret), None, false)
+    Type::Fn(param_types, Box::new(ret), None, false, is_move)
 }
 
 fn infer_closure_call(
@@ -5970,7 +6051,7 @@ fn infer_closure_call(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    let Type::Fn(params, ret, extern_abi, _) = &binding.ty else {
+    let Type::Fn(params, ret, extern_abi, ..) = fn_behind(&binding.ty) else {
         return Type::Error;
     };
     if extern_abi.is_some() {
@@ -6000,6 +6081,84 @@ fn infer_closure_call(
     (**ret).clone()
 }
 
+/// `ty`, or what it borrows, when that is a function type.
+fn fn_behind(ty: &Type) -> &Type {
+    match strip_borrows(ty) {
+        function @ Type::Fn(..) => function,
+        _ => ty,
+    }
+}
+
+/// Reports a call of a `fn` value that is reached through a shared borrow. A
+/// closure may change what it captured, so calling one needs exclusive access.
+fn check_exclusive_call(
+    callee: &Expr,
+    ty: &Type,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    if !fn_behind(ty).is_exclusive_fn() || borrows_mutably(ty) && !is_shared_place(callee, program, context) {
+        return;
+    }
+    let name = paco_syntax::fmt::format_expr(callee);
+    reporter.push(
+        Diagnostic::error(
+            "PACO-E0608",
+            expr_span(callee),
+            format!("cannot call `{name}` through a shared borrow: a `fn` value may change what it captured"),
+        )
+        .with_note("reach it through `&mut`, or declare its type `move fn`, which any borrow can call"),
+    );
+}
+
+/// Whether the place `expr` is a part of something behind a shared borrow.
+fn is_shared_place(expr: &Expr, program: &Program, context: &FunctionContext<'_>) -> bool {
+    let base = match expr {
+        Expr::Field { base, .. } | Expr::Index { base, .. } => base,
+        Expr::Unary { op: UnaryOp::Deref, expr, .. } => expr,
+        _ => return false,
+    };
+    let borrowed_self = captures::is_borrowed_self(base, context)
+        && !lookup(program, &context.scopes, base).is_some_and(|binding| binding.mutable);
+    let shared = program.types.borrow().get(&std::ptr::from_ref(base.as_ref())).is_some_and(|ty| !borrows_mutably(ty));
+    borrowed_self || shared || is_shared_place(base, program, context)
+}
+
+/// Adds why a `move` closure can't change `place`, when it captured it.
+fn frozen_capture_note(
+    diagnostic: Diagnostic,
+    place: &Expr,
+    program: &Program,
+    context: &FunctionContext<'_>,
+) -> Diagnostic {
+    let mut root = place;
+    while let Expr::Field { base: inner, .. }
+    | Expr::Index { base: inner, .. }
+    | Expr::Unary { op: UnaryOp::Deref, expr: inner, .. } = root
+    {
+        root = inner;
+    }
+    let frozen = program
+        .locals
+        .expr(root)
+        .is_some_and(|id| context.scopes[..context.frozen_scopes].iter().any(|scope| scope.contains_key(&id)));
+    if frozen {
+        diagnostic.with_note("a `move` closure cannot change what it captured; keep the state in a `Mutex`")
+    } else {
+        diagnostic
+    }
+}
+
+/// Notes that calling a method borrows `receiver` itself, not only what it
+/// already borrows.
+fn record_receiver(receiver: &Expr, borrow: Option<bool>, signature: &FunctionSig, program: &Program) {
+    let Some(by) = &signature.receiver else { return };
+    if by.mutable || borrow.is_none() {
+        program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
+    }
+}
+
 fn infer_spawn_blocking(
     args: &[Expr],
     span: Span,
@@ -6016,7 +6175,14 @@ fn infer_spawn_blocking(
         return Type::Error;
     };
     match infer_expr(closure, program, context, reporter) {
-        Type::Fn(params, ret, ..) if params.is_empty() => Type::Struct("JoinHandle".to_string(), vec![*ret]),
+        Type::Fn(params, ret, None, _, is_move) if params.is_empty() => {
+            if !is_move {
+                let expected = Type::Fn(params.clone(), ret.clone(), None, false, true);
+                let actual = Type::Fn(params, ret.clone(), None, false, false);
+                reporter.push(mismatch_diagnostic(expr_span(closure), "", &expected, &actual));
+            }
+            Type::Struct("JoinHandle".to_string(), vec![*ret])
+        }
         Type::Error => Type::Error,
         other => {
             reporter.push(Diagnostic::error(
@@ -6042,7 +6208,8 @@ fn infer_call(
 ) -> Type {
     let Expr::Ident(name, _) = callee else {
         return match infer_expr(callee, program, context, reporter) {
-            ty @ Type::Fn(..) => {
+            ty if matches!(fn_behind(&ty), Type::Fn(..)) => {
+                check_exclusive_call(callee, &ty, program, context, reporter);
                 let binding = Binding { ty, mutable: false, closure: None };
                 infer_closure_call(&binding, args, span, program, context, reporter)
             }
@@ -6058,7 +6225,8 @@ fn infer_call(
         };
     };
     if let Some(binding) = lookup(program, &context.scopes, callee) {
-        if matches!(binding.ty, Type::Fn(..)) {
+        if matches!(fn_behind(&binding.ty), Type::Fn(..)) {
+            check_exclusive_call(callee, &binding.ty, program, context, reporter);
             program.types.borrow_mut().insert(callee as *const Expr, binding.ty.clone());
             return infer_closure_call(&binding, args, span, program, context, reporter);
         }
@@ -6205,6 +6373,7 @@ fn infer_function_signature_call(
         &mut substitutions,
         Some((name, &signature.generics)),
     );
+    check_lending_callbacks(name, &signature, args, &substitutions, program, reporter);
     named::solve_from_hint(call, name, &signature.return_ty, &mut substitutions, program, context);
     named::check_const_params(name, &substitutions, span, program, reporter);
     record_instantiation(call, name, &substitutions, span, program, context);
@@ -6215,6 +6384,61 @@ fn infer_function_signature_call(
     let item_ty = substitute_generics(&signature.return_ty, &substitutions);
     let item_ty = named::open_existentials(item_ty, name, span, program, context);
     if program.iter_functions.contains(name) { Type::Struct("Generator".to_string(), vec![item_ty]) } else { item_ty }
+}
+
+/// A callback declared `fn(&A) -> R` is given a borrow that lasts only for its
+/// call, so the `R` it returns can't hold one.
+fn check_lending_callbacks(
+    callee: &str,
+    signature: &FunctionSig,
+    args: &[Expr],
+    substitutions: &HashMap<String, Type>,
+    program: &Program,
+    reporter: &mut Reporter,
+) {
+    for (param, arg) in signature.params.iter().zip(args) {
+        let Type::Fn(lent, ret, None, ..) = param else { continue };
+        let Type::Generic(result) = ret.as_ref() else { continue };
+        if !signature.generics.contains(result) || !lent.iter().any(|ty| matches!(ty, Type::Borrow { .. })) {
+            continue;
+        }
+        let result = substitute_generics(ret, substitutions);
+        if program.task_types.holds_borrow_or_fn(&result) {
+            reporter.push(
+                Diagnostic::error(
+                    "PACO-E0602",
+                    expr_span(arg),
+                    format!(
+                        "the callback of `{callee}` returns `{}`, which would outlive what it borrows",
+                        result.name()
+                    ),
+                )
+                .with_note(format!("`{callee}` lends the argument only for the call; return an owned value")),
+            );
+        }
+    }
+}
+
+/// `f.clone()` on a function value: only a `move fn` owns what it captured.
+fn infer_fn_clone(
+    receiver: &Expr,
+    ty: Type,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    check_args(args, &[], span, program, context, reporter, &mut HashMap::new(), None);
+    if ty.is_exclusive_fn() {
+        reporter.push(
+            Diagnostic::error("PACO-E0314", span, format!("method `clone` not found for `{}`", ty.name()))
+                .with_note("only a `move fn` value has `clone`: write `move` on the closure"),
+        );
+        return Type::Error;
+    }
+    program.receivers.borrow_mut().insert(receiver as *const Expr, false);
+    ty
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6251,8 +6475,11 @@ fn infer_method_call(
     if matches!(receiver_ty, Type::Slice(_)) && method == "len" && args.is_empty() {
         return Type::Int(IntWidth::I64);
     }
+    if matches!(receiver_ty, Type::Fn(_, _, None, ..)) && method == "clone" {
+        return infer_fn_clone(receiver, receiver_ty, args, span, program, context, reporter);
+    }
     if let Some((trait_name, mutable)) = dyn_receiver(&receiver_ty, receiver_borrow) {
-        return infer_dyn_method_call(&trait_name, mutable, method, args, span, program, context, reporter);
+        return infer_dyn_method_call(receiver, &trait_name, mutable, method, args, span, program, context, reporter);
     }
     if let Type::RawPointer { mutable, ty: pointee } = &receiver_ty {
         return infer_pointer_method(&receiver_ty, *mutable, pointee, method, args, span, program, context, reporter);
@@ -6293,10 +6520,13 @@ fn infer_method_call(
         reporter.push(Diagnostic::error("PACO-E0314", span, format!("method `{method}` not found for `{type_name}`")));
         return Type::Error;
     };
+    record_receiver(receiver, receiver_borrow, &signature, program);
     if signature.receiver.as_ref().is_some_and(|receiver| receiver.mutable)
         && !receiver_borrow.unwrap_or_else(|| is_mutable_place(receiver, program, context))
     {
-        reporter.push(Diagnostic::error("PACO-E0307", span, "mutable method receiver requires a mutable binding"));
+        let message = "mutable method receiver requires a mutable binding";
+        let diagnostic = Diagnostic::error("PACO-E0307", span, message);
+        reporter.push(frozen_capture_note(diagnostic, receiver, program, context));
     }
     let mut substitutions = generic_substitutions(&signature.generics);
     substitutions.insert("Self".to_string(), receiver_ty.clone());
@@ -6310,6 +6540,7 @@ fn infer_method_call(
     let callee = format!("{type_name}::{method}");
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
     check_args(args, &signature.params, span, program, context, reporter, &mut substitutions, None);
+    check_lending_callbacks(method, &signature, args, &substitutions, program, reporter);
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
     named::check_const_params(&callee, &substitutions, span, program, reporter);
     named::check_broadcast(&callee, receiver, &substitutions, span, method, program, reporter);
@@ -6551,10 +6782,13 @@ fn infer_bound_method_call(
         ));
         return Type::Error;
     };
+    record_receiver(receiver, receiver_borrow, &signature, program);
     if signature.receiver.as_ref().is_some_and(|receiver| receiver.mutable)
         && !receiver_borrow.unwrap_or_else(|| is_mutable_place(receiver, program, context))
     {
-        reporter.push(Diagnostic::error("PACO-E0307", span, "mutable method receiver requires a mutable binding"));
+        let message = "mutable method receiver requires a mutable binding";
+        let diagnostic = Diagnostic::error("PACO-E0307", span, message);
+        reporter.push(frozen_capture_note(diagnostic, receiver, program, context));
     }
     let mut substitutions = generic_substitutions(&signature.generics);
     substitutions.insert("Self".to_string(), Type::Generic(name.to_string()));
@@ -6577,6 +6811,7 @@ fn dyn_receiver(ty: &Type, borrow: Option<bool>) -> Option<(String, bool)> {
 /// callee's, since the concrete type is known only at run time.
 #[allow(clippy::too_many_arguments)]
 fn infer_dyn_method_call(
+    receiver: &Expr,
     trait_name: &str,
     mutable: bool,
     method: &str,
@@ -6602,6 +6837,9 @@ fn infer_dyn_method_call(
             Diagnostic::error("PACO-E0307", span, "mutable method receiver requires a mutable binding")
                 .with_note(format!("`{method}` takes `&mut self`, so it needs a `&mut dyn {trait_name}`")),
         );
+    }
+    if let Some(by) = &signature.receiver {
+        program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
     }
     let mut substitutions = HashMap::new();
     check_args(args, &signature.params, span, program, context, reporter, &mut substitutions, None);
@@ -6685,6 +6923,7 @@ fn infer_associated_call(
     let callee = format!("{type_name}::{function}");
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
     check_args(args, &signature.params, span, program, context, reporter, &mut substitutions, None);
+    check_lending_callbacks(function, &signature, args, &substitutions, program, reporter);
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
     named::check_const_params(&callee, &substitutions, span, program, reporter);
     record_instantiation(call, &callee, &substitutions, span, program, context);
@@ -6796,6 +7035,7 @@ fn infer_struct_literal(
             named::set_hint(value, expected_now.clone(), context);
         }
         let actual_ty = infer_expr(value, program, context, reporter);
+        let actual_ty = coerce(value, &expected_now, actual_ty, program, context, reporter);
         take_unproved();
         if !unify_type(expected_ty, &actual_ty, &mut substitutions) {
             let unproved = take_unproved();
@@ -7243,31 +7483,25 @@ fn infer_assign(
             if let Some(binding) = &binding
                 && !binding.mutable
             {
-                reporter.push(Diagnostic::error(
-                    "PACO-E0307",
-                    span,
-                    format!("cannot assign to immutable binding `{name}`"),
-                ));
+                let diagnostic =
+                    Diagnostic::error("PACO-E0307", span, format!("cannot assign to immutable binding `{name}`"));
+                reporter.push(frozen_capture_note(diagnostic, target, program, context));
             }
             binding.map(|binding| binding.ty).unwrap_or(Type::Unknown)
         }
         Expr::Field { base, field, .. } => {
             if !is_assignable_field_base(base, program, context) {
-                reporter.push(Diagnostic::error(
-                    "PACO-E0307",
-                    span,
-                    "cannot assign through immutable binding or shared borrow",
-                ));
+                let message = "cannot assign through immutable binding or shared borrow";
+                let diagnostic = Diagnostic::error("PACO-E0307", span, message);
+                reporter.push(frozen_capture_note(diagnostic, target, program, context));
             }
             infer_field(base, field, span, program, context, reporter)
         }
         Expr::Index { base, index, .. } => {
             if !is_assignable_field_base(base, program, context) {
-                reporter.push(Diagnostic::error(
-                    "PACO-E0307",
-                    span,
-                    "cannot assign through immutable binding or shared borrow",
-                ));
+                let message = "cannot assign through immutable binding or shared borrow";
+                let diagnostic = Diagnostic::error("PACO-E0307", span, message);
+                reporter.push(frozen_capture_note(diagnostic, target, program, context));
             }
             let index_ty = infer_index_mut(base, index, span, program, context, reporter);
             // `infer_index_mut` is called directly here rather than through
@@ -7306,6 +7540,7 @@ fn infer_assign(
     // The assigned value is typed from the place it goes to (`x = 1`).
     named::set_hint(value, target_ty.clone(), context);
     let value_ty = infer_expr(value, program, context, reporter);
+    let value_ty = coerce(value, &target_ty, value_ty, program, context, reporter);
     if let Some(diagnostic) = named::outlives(target, &value_ty, span, program, context) {
         reporter.push(diagnostic);
     } else if !named::decays_to(&value_ty, &target_ty) {
@@ -7838,11 +8073,10 @@ fn check_args_with_secondary(
             infer_expr(arg, program, context, reporter)
         };
         let actual = named::subsume_dyn(expected, actual, program);
-        let actual =
-            coerce_to_dyn(arg, &substitute_generics(expected, substitutions), actual, program, context, reporter);
+        let actual = coerce(arg, &substitute_generics(expected, substitutions), actual, program, context, reporter);
         take_unproved();
         if !unify_type(expected, &actual, substitutions) {
-            if matches!(arg, Expr::Closure { .. }) && matches!(expected, Type::Fn(_, _, Some(_), _)) {
+            if matches!(arg, Expr::Closure { .. }) && matches!(expected, Type::Fn(_, _, Some(_), ..)) {
                 take_unproved();
                 reporter.push(Diagnostic::error(
                     "PACO-E0358",
@@ -8024,6 +8258,17 @@ fn mismatch_diagnostic(span: Span, prefix: &str, expected: &Type, actual: &Type)
     unify_mismatch_diagnostic(span, prefix, expected, actual, &HashMap::new(), None, None)
 }
 
+fn is_opaque(expr: &ConstExpr) -> bool {
+    let opaque = |factor: &dims::Factor| matches!(factor, dims::Factor::Opaque(..));
+    expr.terms().iter().any(|(_, factors)| factors.iter().any(|(factor, _)| opaque(factor)))
+}
+
+/// Whether `actual` would be `expected` if its closure was written `move`.
+fn borrows_where_owned(expected: &Type, actual: &Type) -> bool {
+    matches!((expected, actual), (Type::Fn(.., true), Type::Fn(params, ret, None, _, false))
+        if compatible(&Type::Fn(params.clone(), ret.clone(), None, false, true), expected))
+}
+
 /// The diagnostic for a failed `unify_type` of `expected` (already
 /// substituted) against `actual`, taking the unproved-dimension note that
 /// the failure recorded.
@@ -8047,6 +8292,10 @@ fn unify_mismatch_diagnostic(
     };
     let dyn_note =
         "`Dyn` extents are never proved equal; name the extent or use a `checked_*` operation that returns `Result`";
+    if borrows_where_owned(expected, actual) {
+        return Diagnostic::error("PACO-E0301", span, format!("{prefix}type mismatch: {both}"))
+            .with_note("write `move` on the closure, so that it owns what it captures");
+    }
     if let Some(note) = unproved {
         return cannot_prove(note, dyn_note.to_string());
     }
@@ -8087,13 +8336,8 @@ fn unify_mismatch_diagnostic(
                 );
                 return with_explicit_param_fix(diagnostic, span, param, value, substitutions, callee);
             }
-            let opaque = |expr: &ConstExpr| {
-                expr.terms()
-                    .iter()
-                    .any(|(_, factors)| factors.iter().any(|(factor, _)| matches!(factor, dims::Factor::Opaque(..))))
-            };
             let diagnostic = match dims::verdict(&expected_expr, &actual_expr) {
-                Verdict::CannotProve if names_differ && !opaque(&expected_expr) && !opaque(&actual_expr) => {
+                Verdict::CannotProve if names_differ && !is_opaque(&expected_expr) && !is_opaque(&actual_expr) => {
                     cannot_prove(
                         detail,
                         format!(
@@ -8397,11 +8641,12 @@ fn unify_type(expected: &Type, actual: &Type, substitutions: &mut HashMap<String
         }
         (Type::Slice(expected_elem), Type::Slice(actual_elem)) => unify_type(expected_elem, actual_elem, substitutions),
         (
-            Type::Fn(expected_params, expected_ret, expected_abi, expected_unsafe),
-            Type::Fn(actual_params, actual_ret, actual_abi, actual_unsafe),
+            Type::Fn(expected_params, expected_ret, expected_abi, expected_unsafe, expected_move),
+            Type::Fn(actual_params, actual_ret, actual_abi, actual_unsafe, actual_move),
         ) => {
             expected_abi == actual_abi
                 && expected_unsafe == actual_unsafe
+                && expected_move == actual_move
                 && expected_params.len() == actual_params.len()
                 && expected_params
                     .iter()
@@ -8533,11 +8778,12 @@ pub fn substitute_generics(ty: &Type, substitutions: &HashMap<String, Type>) -> 
         }
         Type::Tuple(items) => Type::Tuple(items.iter().map(|item| substitute_generics(item, substitutions)).collect()),
         Type::Slice(elem) => Type::Slice(Box::new(substitute_generics(elem, substitutions))),
-        Type::Fn(params, ret, extern_abi, is_unsafe) => Type::Fn(
+        Type::Fn(params, ret, extern_abi, is_unsafe, is_move) => Type::Fn(
             params.iter().map(|param| substitute_generics(param, substitutions)).collect(),
             Box::new(substitute_generics(ret, substitutions)),
             extern_abi.clone(),
             *is_unsafe,
+            *is_move,
         ),
         Type::Dim(dim) => dims::substitute_dim(dim, substitutions),
         Type::Pack(items) => {
@@ -8774,8 +9020,9 @@ fn bind_local(pattern: &Pat, ty: Type, mutable: bool, program: &Program, context
 /// `actual` as the `&dyn Trait` that `expected` asks for (spec §6): a
 /// borrow of a type that satisfies the trait coerces to it, and `expr` is
 /// recorded for code generation to attach the vtable. Anything else comes
-/// back unchanged, for the caller's own mismatch check.
-fn coerce_to_dyn(
+/// back unchanged, for the caller's own mismatch check. A `move fn` coerces to
+/// the `fn` expected of it the same way, with nothing to record.
+fn coerce(
     expr: &Expr,
     expected: &Type,
     actual: Type,
@@ -8783,6 +9030,11 @@ fn coerce_to_dyn(
     context: &FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
+    if expected.is_exclusive_fn()
+        && let Type::Fn(params, ret, None, _, true) = actual
+    {
+        return Type::Fn(params, ret, None, false, false);
+    }
     let (Type::Borrow { mutable, ty: target }, Type::Borrow { mutable: actual_mutable, ty: pointee }) =
         (expected, &actual)
     else {
@@ -8910,6 +9162,13 @@ fn compatible(actual: &Type, expected: &Type) -> bool {
 }
 
 fn join_branch_types(left: &Type, right: &Type, known: &HashMap<String, Type>) -> Option<Type> {
+    if let (Type::Fn(params, ret, None, false, a), Type::Fn(other_params, other_ret, None, false, b)) = (left, right)
+        && a != b
+        && params == other_params
+        && ret == other_ret
+    {
+        return Some(Type::Fn(params.clone(), ret.clone(), None, false, false));
+    }
     // A branch whose own type still carries an unresolved generic (an
     // existential from bare variant construction, marked `#`, or a plain
     // callee-own type parameter like `Vec::new()`'s `Vec<T>` that another
@@ -8989,6 +9248,12 @@ fn has_unbound_variant_param(ty: &Type) -> bool {
 }
 
 impl Type {
+    /// A `fn(..)` value without `move`: calling it needs exclusive access, and
+    /// it may hold borrows.
+    pub fn is_exclusive_fn(&self) -> bool {
+        matches!(self, Type::Fn(_, _, None, _, false))
+    }
+
     /// A human-readable name (`"Vec<i64>"`, `"&mut Foo"`, ...), used in
     /// diagnostics and by `comptime`'s `type_name`.
     pub fn name(&self) -> String {
@@ -9014,8 +9279,9 @@ impl Type {
             Type::Tuple(items) => {
                 format!("({})", items.iter().map(Type::name).collect::<Vec<_>>().join(", "))
             }
-            Type::Fn(params, ret, extern_abi, is_unsafe) => format!(
-                "{}{}fn({}) -> {}",
+            Type::Fn(params, ret, extern_abi, is_unsafe, is_move) => format!(
+                "{}{}{}fn({}) -> {}",
+                if *is_move { "move " } else { "" },
                 if *is_unsafe { "unsafe " } else { "" },
                 extern_abi.as_deref().map_or(String::new(), |abi| format!("extern \"{abi}\" ")),
                 params.iter().map(Type::name).collect::<Vec<_>>().join(", "),
