@@ -332,6 +332,9 @@ prints it.
 
 ### Fixed
 
+- An `iter fn` can be a method, with or without `self`, and can be generic, as in
+  `iter fn each(&self) -> &T`. The first had the type of one item, and both crashed the
+  compiler ([#514](https://github.com/pacolang/paco/issues/514)).
 - A borrow of a value that no variable owns, such as `&(a + b)`, `&7` or
   `&(x as f64)`, is an error (`PACO-E0601`) when it is kept past its
   statement. It compiled, and read freed memory. `&"text"`, or a borrow of a
