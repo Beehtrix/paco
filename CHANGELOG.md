@@ -40,7 +40,7 @@ prints it.
   the readers that arrive after it. A panic inside the `update` of a `Mutex` or
   `RwLock` poisons it: `read`, `update` and `replace` then panic, `set` recovers and
   `is_poisoned` tells ([#275](https://github.com/pacolang/paco/issues/275)).
-- A stack overflow in a task or a generator prints `fatal: stack overflow in a task`
+- A stack overflow in a task prints `fatal: stack overflow in a task`
   with the stack's size and ends the process, where it used to die of a bare signal.
   `PACO_TASK_STACK=<bytes>` sets the size, 1 MiB by default. On Linux 6.13 and later
   a program can have more than about 32 000 tasks at a time
@@ -189,6 +189,12 @@ prints it.
 
 ### Changed
 
+- An `iter fn` compiles to a state machine. A generator is one heap block, with no 1 MiB
+  stack and no context switch at each `yield`. One that yields a borrow of its own
+  locals, or of what it reaches through a `&mut`, is now a `LendingGenerator<T>`: `for`
+  and `next` drive it, and it is not an `Iter` (`PACO-E0340`). Keeping an item past the
+  following `next` read freed memory, and is `PACO-E0604`
+  ([#309](https://github.com/pacolang/paco/issues/309)).
 - A `pub` function, method or field whose type mentions a private type is
   `PACO-E0377`, and an `#[allow]` that doesn't name a lint is `PACO-E0378`
   ([#310](https://github.com/pacolang/paco/issues/310)).

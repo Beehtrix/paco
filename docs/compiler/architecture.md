@@ -588,6 +588,20 @@ code generation, `paco_mir::share_exits` merges the exits of a function that has
 many values to drop: they jump to one `Return` through the `drop`s they have in
 common, in the same order.
 
+### 13.2.1 Generators
+
+An `iter fn` lowers to two bodies. The function itself allocates the generator's block and
+moves the arguments into it (`Rvalue::Generator`). The resume function,
+`resume(block, item) -> bool`, is the body: it jumps to where the last `yield` stopped,
+writes the next item to `item` and returns whether there was one. With a null `item` it
+drops what the block holds instead, which is how a generator is dropped.
+
+`paco_mir::generator` lays out the block for both backends and the evaluator: the resume
+function's address, the state, a byte for each kept local that owns something, and the
+locals that are live or borrowed across a `yield`. The other locals stay in registers and
+in the frame. `paco_syntax::generators` decides from the body whether the generator is
+lending.
+
 ### 13.3 Layout decisions
 
 - **Sized only.** All MIR locals have statically known sizes. Unsized values
@@ -880,7 +894,7 @@ Debian headers fetched by `scripts/fetch-sysroot.sh`).
 **Runtime.** The runtime is Rust only (`runtime/paco-runtime-ffi`); no C
 source is compiled when a program is built. Besides the concurrency
 entry points (`paco_rt_spawn`, `paco_rt_join`, `paco_rt_channel`,
-`paco_rt_send`, `paco_rt_recv`, generators and handle retain/release), it
+`paco_rt_send`, `paco_rt_recv` and handle retain/release), it
 exports the print, string, float-conversion and file helpers and the
 process entry: `paco_rt_main` starts the scheduler, calls `__paco_entry`
 and returns its result as the exit code when the `__paco_entry_returns_value`
