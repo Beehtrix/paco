@@ -2201,16 +2201,15 @@ impl<'a> Lowerer<'a> {
             return self.emit_call(CallTarget("print".to_string()), vec![text], Type::Unit);
         }
         if name == "spawn_blocking"
-            && let [Expr::Closure { params, body, .. }] = args.as_slice()
-            && params.is_empty()
-        {
-            return self.lower_spawn_via(body, Some(body), &[], "paco_rt_spawn_blocking");
-        }
-        if name == "spawn_blocking"
             && self.registry.function(name).is_none()
             && let [work] = args.as_slice()
         {
-            return self.lower_spawn_via(work, None, &[work], "paco_rt_spawn_blocking");
+            return match work {
+                Expr::Closure { params, body, .. } if params.is_empty() => {
+                    self.lower_spawn_via(body, Some(body), &[], "paco_rt_spawn_blocking")
+                }
+                _ => self.lower_spawn_via(work, None, &[work], "paco_rt_spawn_blocking"),
+            };
         }
         if self.registry.function(name).is_none() && self.registry.find_enum_by_variant(name).is_some() {
             return self.lower_enum_variant_construction(name, args, expr);
