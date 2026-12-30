@@ -9,6 +9,7 @@ use paco_syntax::ast::{
 };
 use paco_syntax::parse::expr_span;
 
+use crate::deprecated::{self, DEPRECATED};
 use crate::{FloatWidth, Program, Type, float_intrinsic_arity, satisfies, strip_borrows};
 
 pub(crate) const BLOCKING_CALL_ON_WORKER: &str = "blocking_call_on_worker";
@@ -21,7 +22,8 @@ const UNUSED_ALLOW: &str = "unused_allow";
 const EMULATED_FLOAT: &str = "emulated_float";
 
 /// Every name `#[allow(..)]` takes.
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 9] = [
+    DEPRECATED,
     BLOCKING_CALL_ON_WORKER,
     OPAQUE_STRUCT_POINTER,
     UNHANDLED_RESULT,
@@ -34,11 +36,12 @@ const NAMES: [&str; 8] = [
 
 /// Runs the lints on a module that has no error, and drops from `reporter`
 /// those that an `#[allow]` in it covers.
-pub(crate) fn check(module: &Module, program: &Program, reporter: &mut Reporter) {
+pub(crate) fn check(module: &Module, imports: &[(String, &Module)], program: &Program, reporter: &mut Reporter) {
     let mut allows = Allows::default();
     allows.visit_module(module);
     allows.unknown.drain(..).for_each(|diagnostic| reporter.push(diagnostic));
     check_private_types(module, reporter);
+    deprecated::check_attributes(module, reporter);
     let clean = !reporter.has_errors();
     if clean {
         let mut lints = Lints { module, program, found: Vec::new(), emulated: Vec::new() };
@@ -54,6 +57,7 @@ pub(crate) fn check(module: &Module, program: &Program, reporter: &mut Reporter)
                 found.push(emulated_float(&ty, span));
             }
         }
+        found.extend(deprecated::uses(module, imports, program));
         found.into_iter().for_each(|lint| reporter.push(lint));
     }
     reporter.retain(|diagnostic| match diagnostic.lint_name() {

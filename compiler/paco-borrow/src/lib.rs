@@ -16,6 +16,7 @@ use paco_syntax::ast::{
 use paco_syntax::generators::{GENERATOR, LENDING_GENERATOR, Lending, lending_generators};
 
 mod closures;
+mod imports;
 mod lenders;
 mod places;
 mod scopes;
@@ -25,6 +26,7 @@ use closures::{
     ClosureFrame, callee_type, check_closure, check_closure_result, check_closure_stores, check_value_call,
     closure_origins, declare_envs, escaped_env, type_to_ty, value_call_origins,
 };
+use imports::ImportedNames;
 pub use tasks::{TaskModule, TaskSummary, check_task_needs};
 use tasks::{
     check_captures_crossing, check_cell_content, check_channel_crossing, check_result_crossing, check_sent_value,
@@ -301,6 +303,8 @@ struct Program {
     /// Closures checked as code that another task runs.
     crossed: RefCell<HashSet<*const Expr>>,
     tasks: RefCell<TaskSummary>,
+    /// What the value of each checked `loop` borrows, by its body.
+    loop_values: RefCell<HashMap<*const Block, Vec<BorrowOrigin>>>,
     /// The function being checked, as `tasks` names it.
     item: RefCell<String>,
 }
@@ -362,6 +366,14 @@ impl Program {
         })
     }
 
+    /// The name and signature of the imported function that
+    /// `module::function(..)` calls, which parses like a call of a type's.
+    fn module_function(&self, ty: &Ty, function: &str) -> Option<(String, &FunctionSignature)> {
+        let Ty::Path(path, _) = ty else { return None };
+        let name = format!("{}::{function}", path.join("::"));
+        self.functions.get(&name).map(|signature| (name, signature))
+    }
+
     /// `function` as `ty::function(..)` calls it.
     fn associated(&self, ty: &Ty, function: &str) -> Option<&FunctionSignature> {
         self.method(&type_name(ty)?, function, std::ptr::from_ref(ty).cast())
@@ -391,12 +403,15 @@ impl Program {
         matches!(ty, paco_types::Type::Struct(name, _) if name == paco_types::BOX) && !self.own_box
     }
 
-    /// The trait of `expr`, a `Box`, `Rc` or `Arc` of a `dyn Trait` or a
+    /// The trait of `expr`, a `dyn Trait`, a `Box`, `Rc` or `Arc` of a `dyn Trait` or a
     /// borrow of one, when `method` is the trait's and not the pointer's.
     fn object_trait(&self, expr: &Expr, method: &str) -> Option<&str> {
         let mut ty = used_type(expr, self)?;
         while let paco_types::Type::Borrow { ty: referent, .. } = ty {
             ty = referent;
+        }
+        if let paco_types::Type::Dyn(name) = ty {
+            return Some(name);
         }
         let (owner, name) = paco_types::dyn_owner(ty)?;
         (owner == paco_types::BOX || !matches!(method, "clone" | "strong_count")).then_some(name)
@@ -438,22 +453,33 @@ impl Program {
         }
     }
 
-    fn note_variant(&mut self, owner: &str, variant: &ast::EnumVariant) {
+    fn note_variant(&mut self, owner: &str, variant: &ast::EnumVariant, imported: &ImportedNames) {
         let key = (owner.to_string(), variant.name.clone());
         let names = variant.fields.names().into_iter().map(str::to_string).collect();
         self.variant_names.insert(key.clone(), names);
-        self.variants.insert(key, variant.fields.types().into_iter().cloned().collect());
+        let types = variant.fields.types().into_iter().map(|ty| imported.qualified(ty)).collect();
+        self.variants.insert(key, types);
     }
 
-    fn note_trait(&mut self, decl: &ast::TraitDecl) {
+    /// A public type can hold a borrow through a private one.
+    fn note_private_struct(&mut self, name: &str, decl: &ast::StructDecl, imported: &ImportedNames) {
+        let imported = imported.inside(&decl.generics);
+        self.type_params.entry(name.to_string()).or_insert_with(|| ast::generic_names(&decl.generics));
+        for field in &decl.fields {
+            self.fields.insert((name.to_string(), field.name.clone()), imported.qualified(&field.ty));
+        }
+    }
+
+    fn note_trait(&mut self, decl: &ast::TraitDecl, imported: &ImportedNames) {
+        let imported = imported.inside(&decl.generics);
         self.traits.entry(decl.name.clone()).or_insert_with(|| {
             decl.methods
                 .iter()
                 .map(|method| {
                     let signature = FunctionSignature {
                         generics: ast::generic_names(&method.generics),
-                        params: method.params.iter().map(|param| param.ty.clone()).collect(),
-                        return_ty: method.return_ty.clone(),
+                        params: method.params.iter().map(|param| imported.qualified(&param.ty)).collect(),
+                        return_ty: method.return_ty.as_ref().map(|ty| imported.qualified(ty)),
                     };
                     (method.name.clone(), signature)
                 })
@@ -568,7 +594,7 @@ impl Program {
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
-                        self.note_variant(&name, variant);
+                        self.note_variant(&name, variant, &ImportedNames::default());
                     }
                     for method in &decl.methods {
                         self.methods
@@ -591,7 +617,7 @@ impl Program {
                         }
                     }
                 }
-                Item::Trait(decl) => self.note_trait(decl),
+                Item::Trait(decl) => self.note_trait(decl, &ImportedNames::default()),
                 Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
             }
         }
@@ -599,6 +625,7 @@ impl Program {
 
     fn collect_pub_items(&mut self, module: &Module, qualifier: &str) {
         let key = |name: &str| if qualifier.is_empty() { name.to_string() } else { format!("{qualifier}::{name}") };
+        let names = ImportedNames::of(module, qualifier);
         for item in &module.items {
             match item {
                 Item::Fn(function) if function.is_pub => {
@@ -608,29 +635,30 @@ impl Program {
                     }
                     self.note_grad(&name, function);
                     self.note_test_assert(&name, function);
-                    self.functions.insert(name, FunctionSignature::of(function, &self.lending));
+                    self.functions.insert(name, names.signature(function, &self.lending));
                 }
                 Item::Struct(decl) if decl.is_pub => {
                     let name = key(&decl.name);
                     if self.type_params.contains_key(&name) {
                         continue;
                     }
+                    let names = names.inside(&decl.generics);
                     self.note_copy(&name, &decl.name, decl.is_copy());
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.note_tangent(&name, decl);
                     self.note_tangent(&decl.name, decl);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for field in &decl.fields {
-                        self.fields.insert((name.clone(), field.name.clone()), field.ty.clone());
+                        self.fields.insert((name.clone(), field.name.clone()), names.qualified(&field.ty));
                     }
                     for method in &decl.methods {
                         self.methods
                             .entry((name.clone(), method.name.clone()))
-                            .or_insert_with(|| FunctionSignature::of(method, &self.lending));
+                            .or_insert_with(|| names.signature(method, &self.lending));
                         if name != decl.name {
                             self.methods
                                 .entry((decl.name.clone(), method.name.clone()))
-                                .or_insert_with(|| FunctionSignature::of(method, &self.lending));
+                                .or_insert_with(|| names.signature(method, &self.lending));
                         }
                     }
                 }
@@ -639,26 +667,28 @@ impl Program {
                     if self.type_params.contains_key(&name) {
                         continue;
                     }
+                    let names = names.inside(&decl.generics);
                     self.note_copy(&name, &decl.name, ast::has_derive(&decl.attrs, "Copy"));
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
-                        self.note_variant(&name, variant);
+                        self.note_variant(&name, variant, &names);
                     }
                     for method in &decl.methods {
                         self.methods
                             .entry((name.clone(), method.name.clone()))
-                            .or_insert_with(|| FunctionSignature::of(method, &self.lending));
+                            .or_insert_with(|| names.signature(method, &self.lending));
                         if name != decl.name {
                             self.methods
                                 .entry((decl.name.clone(), method.name.clone()))
-                                .or_insert_with(|| FunctionSignature::of(method, &self.lending));
+                                .or_insert_with(|| names.signature(method, &self.lending));
                         }
                     }
                 }
                 Item::Methods(block) => {
                     if let Some(name) = type_name(&block.target) {
                         let qualified = key(&name);
+                        let names = names.inside(&block.generics);
                         self.note_block_tangent(&name, block);
                         self.note_block_tangent(&qualified, block);
                         if block.methods.iter().any(|method| method.name == "drop") {
@@ -668,14 +698,22 @@ impl Program {
                         for method in &block.methods {
                             self.methods
                                 .entry((name.clone(), method.name.clone()))
-                                .or_insert_with(|| FunctionSignature::of(method, &self.lending));
+                                .or_insert_with(|| names.signature(method, &self.lending));
                             self.methods
                                 .entry((qualified.clone(), method.name.clone()))
-                                .or_insert_with(|| FunctionSignature::of(method, &self.lending));
+                                .or_insert_with(|| names.signature(method, &self.lending));
                         }
                     }
                 }
-                Item::Trait(decl) if decl.is_pub => self.note_trait(decl),
+                Item::Struct(decl) => self.note_private_struct(&key(&decl.name), decl, &names),
+                Item::Enum(decl) => {
+                    let (name, names) = (key(&decl.name), names.inside(&decl.generics));
+                    self.type_params.entry(name.clone()).or_insert_with(|| ast::generic_names(&decl.generics));
+                    for variant in &decl.variants {
+                        self.note_variant(&name, variant, &names);
+                    }
+                }
+                Item::Trait(decl) if decl.is_pub => self.note_trait(decl, &names),
                 _ => {}
             }
         }
@@ -1064,6 +1102,8 @@ impl From<BorrowOrigin> for BorrowBinding {
 struct LoopExits {
     breaks: Vec<OwnershipState>,
     continues: Vec<OwnershipState>,
+    /// What the values of its `break`s borrow.
+    values: Vec<BorrowOrigin>,
 }
 
 #[derive(Clone, Debug)]
@@ -1957,6 +1997,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         Expr::Return(value, _) => check_return(expr, value.as_deref(), program, state, reporter),
         Expr::Break(value, _) => {
             if let Some(value) = value {
+                check_break_value(value, program, state, reporter);
                 consume_expr(value, program, state, reporter);
             }
             leave_loop_body(expr, program, state, |exits| &mut exits.breaks);
@@ -2444,6 +2485,41 @@ fn leave_loop_body(
     state.reachable = false;
 }
 
+/// A `break` gives what `value` borrows to the `loop`, unless the owner is
+/// dropped with this iteration.
+fn check_break_value(value: &Expr, program: &Program, state: &OwnershipState, reporter: &mut Reporter) {
+    let Some(exits) = state.loop_exits.last() else { return };
+    let boundary = state.loop_boundaries.last().copied().unwrap_or(0);
+    let ends_here = |origin: &BorrowOrigin| {
+        let in_body = |id| state.scopes[boundary..].iter().any(|scope| scope.contains_key(&id));
+        origin.local_escape
+            || origin.owner.is_temporary()
+            || origin_is_local(origin, state) && origin.owner.id.is_some_and(in_body)
+    };
+    let origins = borrow_origins_from_expr(value, program, state);
+    if let Some(origin) = origins.iter().find(|origin| ends_here(origin)) {
+        let drop_span = state.binding_scope_span(origin.owner.id).map(end_of_span);
+        reporter.push(escaped_origin(origin, expr_span(value), drop_span));
+        return;
+    }
+    exits.borrow_mut().values.extend(origins);
+}
+
+/// What the value of the `loop` with `body` borrows. The `break`s know, so a
+/// loop not checked yet is checked on the side.
+fn loop_origins(expr: &Expr, span: Span, body: &Block, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
+    if !program.expr_types.get(&std::ptr::from_ref(expr)).is_some_and(|ty| program.type_may_hold(ty)) {
+        return Vec::new();
+    }
+    let known = || program.loop_values.borrow().get(&std::ptr::from_ref(body)).cloned();
+    known().unwrap_or_else(|| {
+        check_again(program, &mut Reporter::new(), |found| {
+            check_loop_body(span, body, None, program, &mut state.clone(), found);
+        });
+        known().unwrap_or_default()
+    })
+}
+
 /// Checks a loop body, then leaves `state` as it is after the loop: the merge
 /// of every `break` and, for a `while` (one with a `condition`), of the loop's
 /// entry, where its condition can first be false.
@@ -2469,7 +2545,8 @@ fn check_loop_body(
             check_iteration(body, &entry, program, again)
         });
     }
-    let LoopExits { mut breaks, continues } = exits;
+    let LoopExits { mut breaks, continues, values } = exits;
+    program.loop_values.borrow_mut().insert(body, values);
     // Every path that starts another iteration: the end of the body and each `continue`.
     let repeats: Vec<_> = std::iter::once(&body_state).chain(&continues).filter(|repeat| repeat.reachable).collect();
     for scope_index in 0..before.scopes.len() {
@@ -3265,7 +3342,7 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             }
         }
         Expr::Field { base, span, .. } => {
-            if expr_ty(expr, program, state).as_ref().is_some_and(|ty| ty_is_copy(ty, &state.copy_names)) {
+            if expr_is_copy_or_unknown(expr, program, state) {
                 check_expr(base, program, state, reporter);
                 return;
             }
@@ -3841,6 +3918,7 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
         }
         Expr::ArrayRepeat { value, .. } => borrow_origins_from_expr(value, program, state),
         Expr::Closure { body, is_move, .. } => closure_origins(expr, *is_move, body, program, state),
+        Expr::Loop { body, span } => loop_origins(expr, *span, body, program, state),
         Expr::If { then_branch, else_branch, .. } => {
             let mut origins = borrow_origins_from_block(then_branch, program, state);
             if let Some(else_branch) = else_branch.as_deref() {
@@ -3851,6 +3929,9 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
         Expr::AssociatedCall { ty, function, args, .. } => {
             if let Some((receiver, args)) = program.trait_path_receiver(ty, args) {
                 return method_call_borrow_origins(expr, receiver, function, args, program, state);
+            }
+            if let Some((_, signature)) = program.module_function(ty, function) {
+                return signature_borrow_origins(expr, None, signature, args, program, state);
             }
             let Some(name) = type_name(ty) else {
                 return Vec::new();
@@ -3863,27 +3944,35 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
                 None => Vec::new(),
             }
         }
-        Expr::Match { scrutinee, arms, .. } => {
-            let scrutinee_origins = match_origins(scrutinee, program, state);
-            let (scrutinee_ty, _) = match_subject(scrutinee, program, state);
-            arms.iter()
-                .flat_map(|arm| {
-                    let mut arm_state = state.clone();
-                    arm_state.push_scope(expr_span(&arm.body));
-                    bind_pattern(&arm.pattern, false, scrutinee_ty.clone(), program, &mut arm_state);
-                    bind_pattern_origins(&arm.pattern, &scrutinee_origins, program, &mut arm_state);
-                    let mut origins = borrow_origins_from_expr(&arm.body, program, &arm_state);
-                    let bound = arm_state.scopes.last().expect("this arm's scope was pushed above");
-                    for origin in &mut origins {
-                        origin.local_escape |=
-                            !origin.owner.is_referent() && origin.owner.id.is_some_and(|id| bound.contains_key(&id));
-                    }
-                    origins
-                })
-                .collect()
-        }
+        Expr::Match { scrutinee, arms, .. } => arm_origins(scrutinee, arms, program, state),
         _ => Vec::new(),
     }
+}
+
+/// What the value of a `match` borrows, by way of any arm.
+fn arm_origins(
+    scrutinee: &Expr,
+    arms: &[ast::MatchArm],
+    program: &Program,
+    state: &OwnershipState,
+) -> Vec<BorrowOrigin> {
+    let scrutinee_origins = match_origins(scrutinee, program, state);
+    let (scrutinee_ty, _) = match_subject(scrutinee, program, state);
+    arms.iter()
+        .flat_map(|arm| {
+            let mut arm_state = state.clone();
+            arm_state.push_scope(expr_span(&arm.body));
+            bind_pattern(&arm.pattern, false, scrutinee_ty.clone(), program, &mut arm_state);
+            bind_pattern_origins(&arm.pattern, &scrutinee_origins, program, &mut arm_state);
+            let mut origins = borrow_origins_from_expr(&arm.body, program, &arm_state);
+            let bound = arm_state.scopes.last().expect("this arm's scope was pushed above");
+            for origin in &mut origins {
+                origin.local_escape |=
+                    !origin.owner.is_referent() && origin.owner.id.is_some_and(|id| bound.contains_key(&id));
+            }
+            origins
+        })
+        .collect()
 }
 
 /// What `inner?` takes out holds what the `Result` or `Option` did.
@@ -4051,6 +4140,7 @@ fn lent_by_receiver(
         // `for x in &xs` is `(&xs).iter()`: a borrow even where the type of
         // `xs` is not known here.
         (None, _) if matches!(receiver, Expr::Borrow { expr, .. } if place_root(expr).is_some()) => Vec::new(),
+        (None, _) if !takes_mut && is_static_string(receiver, program, state) => Vec::new(),
         (None, _) => vec![(Owner::temporary(), mutable)],
         (Some(root), _) if matches!(expr_ty(root, program, state), Some(Ty::Borrow { .. })) => {
             borrow_owners(receiver, mutable, state)
@@ -4806,7 +4896,7 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
         Expr::Literal(literal, span) => Some(literal_ty(literal, *span)),
         Expr::Ident(..) => state.get(expr).and_then(|binding| binding.ty.clone()),
         Expr::Block(block) | Expr::Unsafe(block, _) => block_ty(block, program, state),
-        Expr::Try { .. } | Expr::Select { .. } => typed(),
+        Expr::Try { .. } | Expr::Select { .. } | Expr::Loop { .. } => typed(),
         Expr::If { then_branch, else_branch, .. } => {
             let then_ty = block_ty(then_branch, program, state)?;
             let else_ty = else_branch.as_ref().and_then(|branch| expr_ty(branch, program, state))?;
@@ -4848,12 +4938,7 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
             if state.get(callee).is_some() {
                 return typed();
             }
-            if program.grads.contains(name) {
-                return program.grad_result_ty(args, expr_span(expr));
-            }
-            let signature = program.functions.get(name)?;
-            let return_ty = signature.return_ty.clone()?;
-            Some(substitute_ty(return_ty, &call_substitutions(signature, args, program, state)))
+            function_call_ty(name, args, expr_span(expr), program, state)
         }
         Expr::Closure { span, .. } => type_to_ty(program.expr_types.get(&std::ptr::from_ref(expr))?, *span),
         _ => None,
@@ -4886,6 +4971,15 @@ fn method_call_ty(
     })
 }
 
+fn function_call_ty(name: &str, args: &[Expr], span: Span, program: &Program, state: &OwnershipState) -> Option<Ty> {
+    if program.grads.contains(name) {
+        return program.grad_result_ty(args, span);
+    }
+    let signature = program.functions.get(name)?;
+    let return_ty = signature.return_ty.clone()?;
+    Some(substitute_ty(return_ty, &call_substitutions(signature, args, program, state)))
+}
+
 fn associated_call_ty(
     ty: &Ty,
     function: &str,
@@ -4897,14 +4991,8 @@ fn associated_call_ty(
     if let Some((receiver, args)) = program.trait_path_receiver(ty, args) {
         return method_call_ty(receiver, function, args, program, state);
     }
-    if let Ty::Path(path, _) = ty
-        && path.len() == 1
-        && let Some(signature) = program.functions.get(&format!("{}::{function}", path[0]))
-    {
-        if program.grads.contains(&format!("{}::{function}", path[0])) {
-            return program.grad_result_ty(args, span);
-        }
-        return signature.return_ty.clone();
+    if let Some((name, _)) = program.module_function(ty, function) {
+        return function_call_ty(&name, args, span, program, state);
     }
     program
         .associated(ty, function)
@@ -5261,10 +5349,7 @@ fn typed_type_name(expr: &Expr, program: &Program) -> Option<String> {
 }
 
 fn associated_function_params<'a>(ty: &Ty, function: &str, program: &'a Program) -> Option<&'a [Ty]> {
-    if let Ty::Path(path, _) = ty
-        && path.len() == 1
-        && let Some(signature) = program.functions.get(&format!("{}::{function}", path[0]))
-    {
+    if let Some((_, signature)) = program.module_function(ty, function) {
         return Some(&signature.params);
     }
     program.associated(ty, function).map(|signature| signature.params.as_slice())

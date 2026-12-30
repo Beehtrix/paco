@@ -84,6 +84,7 @@ fn visit_reaches_module_level_and_associated_const_initializers() {
                 ty: Ty::Path(vec!["i64".to_string()], span),
                 value: Expr::Literal(Literal::Int(64), span),
                 is_pub: false,
+                attrs: Vec::new(),
                 span,
             }),
             Item::Struct(StructDecl {
@@ -97,6 +98,7 @@ fn visit_reaches_module_level_and_associated_const_initializers() {
                     ty: Ty::Path(vec!["i64".to_string()], span),
                     value: Expr::Literal(Literal::Int(2), span),
                     is_pub: false,
+                    attrs: Vec::new(),
                     span,
                 }],
                 assoc_types: Vec::new(),

@@ -128,6 +128,7 @@ pub struct ConstDecl {
     pub ty: Ty,
     pub value: Expr,
     pub is_pub: bool,
+    pub attrs: Vec<Attribute>,
     pub span: Span,
 }
 
@@ -527,6 +528,8 @@ pub enum Expr {
     MethodCall {
         receiver: Box<Expr>,
         method: String,
+        /// Where `method` is written.
+        name_span: Span,
         type_args: Vec<Ty>,
         args: Vec<Expr>,
         names: Vec<ArgName>,
@@ -537,6 +540,8 @@ pub enum Expr {
     AssociatedCall {
         ty: Ty,
         function: String,
+        /// Where `function` is written.
+        name_span: Span,
         args: Vec<Expr>,
         names: Vec<ArgName>,
         called: bool,

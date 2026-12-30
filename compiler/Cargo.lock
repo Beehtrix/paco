@@ -738,7 +738,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "paco-borrow"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "paco-diag",
  "paco-hir",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "paco-codegen-cranelift"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "paco-codegen-llvm"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "inkwell",
  "paco-borrow",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "paco-comptime"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "clap",
  "paco-borrow",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "paco-diag"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "ariadne",
  "paco-span",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "paco-driver"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "clap",
  "object 0.39.1",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "paco-hir"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "paco-diag",
  "paco-span",
@@ -846,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "paco-link"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "cc",
  "cranelift-codegen",
@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "paco-match"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "paco-span",
  "paco-syntax",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "paco-mir"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "libm",
  "paco-borrow",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "paco-resolve"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "paco-diag",
  "paco-hir",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "paco-runtime"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "corosensei",
  "crossbeam-deque",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "paco-runtime-ffi"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "gimli",
  "libc",
@@ -923,11 +923,11 @@ dependencies = [
 
 [[package]]
 name = "paco-span"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 
 [[package]]
 name = "paco-syntax"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "paco-diag",
  "paco-span",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "paco-test-harness"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "paco-types"
-version = "0.1.0-beta.1"
+version = "0.1.0-rc.1"
 dependencies = [
  "paco-diag",
  "paco-hir",

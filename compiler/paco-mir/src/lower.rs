@@ -882,6 +882,8 @@ struct LoopTargets {
     break_target: BasicBlockId,
     continue_target: BasicBlockId,
     scope_depth: usize,
+    /// Where a `break` leaves the value of a `loop`.
+    result: Option<Local>,
 }
 
 fn placeholder_block() -> BasicBlock {
@@ -2934,6 +2936,7 @@ impl<'a> Lowerer<'a> {
             break_target: exit_id,
             continue_target: header_id,
             scope_depth: self.scopes.len(),
+            result: None,
         });
         self.lower_block(body);
         self.loops.pop();
@@ -2945,6 +2948,7 @@ impl<'a> Lowerer<'a> {
     fn lower_loop(&mut self, body: &Block, ty: &Type) -> Operand {
         let header_id = self.reserve_block();
         let exit_id = self.reserve_block();
+        let result = (!matches!(ty, Type::Unit | Type::Never)).then(|| self.declare_local(None, ty.clone(), false));
 
         self.finish_current(Terminator::Goto(header_id));
         self.switch_to(header_id);
@@ -2953,6 +2957,7 @@ impl<'a> Lowerer<'a> {
             break_target: exit_id,
             continue_target: header_id,
             scope_depth: self.scopes.len(),
+            result,
         });
         self.lower_block(body);
         self.loops.pop();
@@ -2963,7 +2968,11 @@ impl<'a> Lowerer<'a> {
         if matches!(ty, Type::Never) {
             self.dead = Some(exit_id);
         }
-        Operand::Constant(Constant::Unit)
+        match result {
+            Some(local) if self.is_copy(ty) => Operand::Copy(Place::Local(local)),
+            Some(local) => Operand::Move(Place::Local(local)),
+            None => Operand::Constant(Constant::Unit),
+        }
     }
 
     fn lower_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], ty: Type) -> Operand {
@@ -4121,13 +4130,7 @@ impl<'a> Lowerer<'a> {
                 self.terminate_and_abandon(Terminator::Return(operand));
                 Operand::Constant(Constant::Unit)
             }
-            Expr::Break(value, _) => {
-                if let Some(value) = value {
-                    self.lower_operand(value);
-                }
-                let loop_targets = self.loops.last().expect("break outside a loop is rejected before lowering");
-                self.leave_loop_body(loop_targets.break_target, loop_targets.scope_depth)
-            }
+            Expr::Break(value, _) => self.lower_break(value.as_deref()),
             Expr::Continue(_) => {
                 let loop_targets = self.loops.last().expect("continue outside a loop is rejected before lowering");
                 self.leave_loop_body(loop_targets.continue_target, loop_targets.scope_depth)
@@ -4154,6 +4157,20 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+    }
+
+    fn lower_break(&mut self, value: Option<&Expr>) -> Operand {
+        let value = value.map(|value| {
+            let operand = self.lower_operand(value);
+            let ty = self.type_of(value);
+            self.detach(operand, ty)
+        });
+        let result = self.loops.last().expect("break outside a loop is rejected before lowering").result;
+        if let (Some(result), Some(value)) = (result, value) {
+            self.push(Statement::Assign(Place::Local(result), Rvalue::Use(value)));
+        }
+        let loop_targets = self.loops.last().expect("checked just above");
+        self.leave_loop_body(loop_targets.break_target, loop_targets.scope_depth)
     }
 
     /// Drops the scopes inside a loop, from `depth` in, and jumps to `target`.

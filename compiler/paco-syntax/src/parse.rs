@@ -122,7 +122,7 @@ impl Parser<'_, '_> {
             } else if self.matches(TokenKind::Use) {
                 items.push(Item::Use(self.use_decl()?));
             } else if self.matches(TokenKind::Const) {
-                items.push(Item::Const(self.const_decl(is_pub)?));
+                items.push(Item::Const(self.const_decl(is_pub, attrs)?));
             } else if self.matches(TokenKind::Trait) {
                 let mut decl = self.trait_decl(is_pub)?;
                 decl.attrs = attrs;
@@ -397,7 +397,7 @@ impl Parser<'_, '_> {
                 decl.attrs = member_attrs;
                 methods.push(decl);
             } else if self.matches(TokenKind::Const) {
-                consts.push(self.const_decl(member_is_pub)?);
+                consts.push(self.const_decl(member_is_pub, member_attrs)?);
             } else {
                 let mut field = self.field_decl(member_is_pub)?;
                 field.attrs = member_attrs;
@@ -459,7 +459,7 @@ impl Parser<'_, '_> {
                 decl.attrs = member_attrs;
                 methods.push(decl);
             } else if self.matches(TokenKind::Const) {
-                consts.push(self.const_decl(member_is_pub)?);
+                consts.push(self.const_decl(member_is_pub, member_attrs)?);
             } else {
                 if member_is_pub {
                     self.error_here("PACO-E0110", "`pub` is not allowed directly before an enum variant");
@@ -538,7 +538,7 @@ impl Parser<'_, '_> {
                         "a `methods T: Trait` block defines the trait's methods and associated types only",
                     ));
                 }
-                consts.push(self.const_decl(member_is_pub)?);
+                consts.push(self.const_decl(member_is_pub, member_attrs)?);
             } else {
                 let (is_comptime, is_unsafe, is_iter, extern_abi) = self.function_modifiers()?;
                 self.consume(TokenKind::Fn, "expected method declaration")?;
@@ -614,7 +614,7 @@ impl Parser<'_, '_> {
 
     /// `const NAME: Type = Expr [;]`. Modeled on `let_stmt`, but the type
     /// annotation is mandatory (RFC 0008, constants) and a value is always required.
-    fn const_decl(&mut self, is_pub: bool) -> ParseResult<ConstDecl> {
+    fn const_decl(&mut self, is_pub: bool, attrs: Vec<Attribute>) -> ParseResult<ConstDecl> {
         let start = self.previous().span.start();
         let name = self.consume_identifier("expected constant name")?;
         self.consume(TokenKind::Colon, "expected `:` after constant name (const requires a type annotation)")?;
@@ -627,6 +627,7 @@ impl Parser<'_, '_> {
             ty,
             value,
             is_pub,
+            attrs,
             span: Span::new(self.previous().span.file_id(), start, self.previous().span.end()),
         })
     }
@@ -647,7 +648,7 @@ impl Parser<'_, '_> {
             } else if self.matches(TokenKind::Type) {
                 assoc_types.push(self.assoc_type_decl()?);
             } else if self.matches(TokenKind::Const) {
-                consts.push(self.const_decl(false)?);
+                consts.push(self.const_decl(false, Vec::new())?);
             } else {
                 self.error_here("PACO-E0110", "expected item declaration");
                 self.synchronize_trait_member();
@@ -1296,6 +1297,7 @@ impl Parser<'_, '_> {
         Ok(Expr::AssociatedCall {
             ty: Ty::Path(vec![ty.to_string()], span),
             function: "new".to_string(),
+            name_span: span,
             names: Vec::new(),
             args: vec![start, end],
             called: true,
@@ -1427,13 +1429,15 @@ impl Parser<'_, '_> {
                 };
             } else if self.matches(TokenKind::Dot) {
                 let method_or_field = self.consume_name("expected field or method name")?;
+                let name_span = self.previous().span;
                 let type_args = if self.starts_method_type_args() { self.generic_type_args()?.0 } else { Vec::new() };
                 if self.matches(TokenKind::LeftParen) {
                     let (args, names) = self.argument_list()?;
                     let right = self.consume(TokenKind::RightParen, "expected `)` after arguments")?;
                     let span = Span::new(expr_span(&expr).file_id(), expr_span(&expr).start(), right.span.end());
                     let receiver = Box::new(expr);
-                    expr = Expr::MethodCall { receiver, method: method_or_field, type_args, args, names, span };
+                    let method = method_or_field;
+                    expr = Expr::MethodCall { receiver, method, name_span, type_args, args, names, span };
                 } else {
                     let span =
                         Span::new(expr_span(&expr).file_id(), expr_span(&expr).start(), self.previous().span.end());
@@ -1572,8 +1576,9 @@ impl Parser<'_, '_> {
             return self.return_expr();
         }
         if self.matches(TokenKind::Break) {
-            let token = self.previous();
-            return Ok(Expr::Break(None, token.span));
+            let start = self.previous().span;
+            let (value, span) = self.exit_value(start)?;
+            return Ok(Expr::Break(value, span));
         }
         if self.matches(TokenKind::Continue) {
             let token = self.previous();
@@ -1631,6 +1636,7 @@ impl Parser<'_, '_> {
             return self.spliced_associated_call(ty);
         }
         let function = self.consume_identifier("expected associated item name")?;
+        let name_span = self.previous().span;
         if self.allow_struct_literals && self.matches(TokenKind::LeftBrace) {
             let name = Expr::Literal(Literal::String(function), self.previous().span);
             return self.spliced_variant_literal(ty, name);
@@ -1641,6 +1647,7 @@ impl Parser<'_, '_> {
         Ok(Expr::AssociatedCall {
             ty,
             function,
+            name_span,
             args,
             names,
             called,
@@ -1669,6 +1676,7 @@ impl Parser<'_, '_> {
         Ok(Expr::AssociatedCall {
             ty,
             function: SPLICED_NAME.to_string(),
+            name_span: start,
             args,
             names,
             called,
@@ -1729,6 +1737,7 @@ impl Parser<'_, '_> {
                 return self.spliced_associated_call(ty);
             }
             let function = self.consume_identifier("expected associated item name")?;
+            let name_span = self.previous().span;
             if self.allow_struct_literals && self.matches(TokenKind::LeftBrace) {
                 let end = self.previous().span.end();
                 let qualified = match ty {
@@ -1751,6 +1760,7 @@ impl Parser<'_, '_> {
             return Ok(Expr::AssociatedCall {
                 ty,
                 function,
+                name_span,
                 args,
                 names,
                 called,
@@ -1861,6 +1871,12 @@ impl Parser<'_, '_> {
 
     fn return_expr(&mut self) -> ParseResult<Expr> {
         let start = self.previous().span;
+        let (value, span) = self.exit_value(start)?;
+        Ok(Expr::Return(value, span))
+    }
+
+    /// The value after the `return` or `break` at `start`, and the span of both.
+    fn exit_value(&mut self, start: Span) -> ParseResult<(Option<Box<Expr>>, Span)> {
         let ends = [
             TokenKind::RightBrace,
             TokenKind::Semicolon,
@@ -1870,7 +1886,7 @@ impl Parser<'_, '_> {
         ];
         let value = if ends.into_iter().any(|kind| self.check(kind)) { None } else { Some(Box::new(self.expr()?)) };
         let end = value.as_ref().map_or(start.end(), |expr| expr_span(expr).end());
-        Ok(Expr::Return(value, Span::new(start.file_id(), start.start(), end)))
+        Ok((value, Span::new(start.file_id(), start.start(), end)))
     }
 
     /// `[T; N]`, after its `[`.
@@ -2766,6 +2782,7 @@ fn for_iter_expr(start: Span, pattern: Pat, iterable: Expr, body: Block) -> Expr
     let next_call = Expr::MethodCall {
         receiver: Box::new(Expr::Ident(cursor_name.clone(), name_span)),
         method: "next".to_string(),
+        name_span,
         type_args: Vec::new(),
         names: Vec::new(),
         args: Vec::new(),
@@ -2802,6 +2819,7 @@ fn for_iter_expr(start: Span, pattern: Pat, iterable: Expr, body: Block) -> Expr
                 pattern: Pat::Ident(cursor_name, name_span),
                 ty: None,
                 value: Some(Expr::MethodCall {
+                    name_span: expr_span(&iterable),
                     receiver: Box::new(iterable),
                     method: FOR_ITER_METHOD.to_string(),
                     type_args: Vec::new(),

@@ -18,6 +18,7 @@ pub mod safetensors;
 #[cfg(test)]
 mod scratch;
 mod type_names;
+mod unstable;
 
 pub use json::{RUN_HAS_NO_JSON, run_json, usage_error};
 
@@ -882,6 +883,8 @@ struct DiscoveredFile {
     qualifier: String,
     /// Whether the module is part of the standard library.
     is_std: bool,
+    /// The key in `[dependencies]` of the dependency it belongs to.
+    dependency: Option<String>,
     module: Module,
     qualified_heads: Vec<(String, Span)>,
 }
@@ -1326,7 +1329,26 @@ fn discover_used_files(
             .with_note(format!("add \"{dependency}\" to `ffi` in paco.mod if you trust it to run native code")),
         );
     }
+    check_unstable(entry_module, &discovered, project, sources, reporter);
     Ok((discovered, uses))
+}
+
+/// The standard library ships with the compiler, so it may use any feature.
+fn check_unstable(
+    entry: &Module,
+    discovered: &[DiscoveredFile],
+    project: Option<&Result<ProjectManifest, String>>,
+    sources: &mut SourceMap,
+    reporter: &mut Reporter,
+) {
+    let project = project.and_then(|project| project.as_ref().ok());
+    if let Some(project) = project {
+        unstable::check_names(project, sources, reporter);
+    }
+    unstable::check_uses(entry, None, project, reporter);
+    for file in discovered.iter().filter(|file| !file.is_std) {
+        unstable::check_uses(&file.module, file.dependency.as_deref(), project, reporter);
+    }
 }
 
 /// Discovers what each `use` in `module` names, and returns their paths.
@@ -1381,6 +1403,7 @@ fn discover_one(
             use_path: use_path.join("::"),
             qualifier: "core".to_string(),
             is_std: true,
+            dependency: None,
             module,
             qualified_heads: Vec::new(),
         });
@@ -1421,8 +1444,9 @@ fn discover_one(
     let (module, qualified_heads) = match &module_dir {
         Some(dir) => parse_module_dir(dir, None, use_path.last().map(String::as_str), sources, reporter)?,
         None => {
-            let file = parse_file(&file_path, sources, reporter)?;
+            let mut file = parse_file(&file_path, sources, reporter)?;
             if let Some(dependency) = &dependency {
+                add_dependency_files(&mut file, &file_path, sources, reporter)?;
                 ctx.check_native_code(dependency, file.native_code);
             }
             (file.module, file.qualified_heads)
@@ -1443,6 +1467,7 @@ fn discover_one(
         use_path: use_path.join("::"),
         qualifier,
         is_std,
+        dependency,
         module,
         qualified_heads,
     });
@@ -1564,6 +1589,49 @@ fn check_compiler_version(project: Option<&Result<ProjectManifest, String>>) -> 
         }
     }
     Ok(())
+}
+
+/// Adds to `file`, the main file of a dependency's module, the others of that
+/// module: those next to it that declare the same name. A file that declares
+/// another is a module of its own.
+fn add_dependency_files(
+    file: &mut ParsedFile,
+    path: &std::path::Path,
+    sources: &mut SourceMap,
+    reporter: &mut Reporter,
+) -> Result<(), String> {
+    let Some(name) = file.module.name.as_ref().map(|decl| decl.name.clone()) else { return Ok(()) };
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|error| format!("failed to read `{}`: {error}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|other| other != path && other.extension().is_some_and(|ext| ext == "paco") && !is_test_file(other))
+        .collect();
+    paths.sort();
+    for other in paths {
+        let source =
+            fs::read_to_string(&other).map_err(|error| format!("failed to read `{}`: {error}", other.display()))?;
+        if declared_module(&source).as_deref() != Some(name.as_str()) {
+            continue;
+        }
+        let part = parse_source(&other, source, sources, reporter)?;
+        reporter.ignore_lints_in(part.module.span.file_id());
+        file.module.items.extend(part.module.items);
+        file.qualified_heads.extend(part.qualified_heads);
+        file.native_code = file.native_code.or(part.native_code);
+    }
+    Ok(())
+}
+
+/// The name in the `module` line of `source`, which is its first line of code.
+fn declared_module(source: &str) -> Option<String> {
+    let (tokens, _) = lex_with_comments(source, paco_span::FileId::new(0), &mut Reporter::default());
+    match tokens.as_slice() {
+        [first, second, ..] if first.kind == TokenKind::Module && second.kind == TokenKind::Identifier => {
+            source.get(second.span.start()..second.span.end()).map(str::to_string)
+        }
+        _ => None,
+    }
 }
 
 /// Resolves a `Domain`-kind `use` path's segments to a local file, per
@@ -4029,7 +4097,13 @@ mod domain_resolution_tests {
         cache_root: PathBuf,
     ) -> Result<ProjectManifest, String> {
         Ok(ProjectManifest {
-            manifest: manifest::Manifest { module: "m".to_string(), dependencies, paco: None, ffi: Vec::new() },
+            manifest: manifest::Manifest {
+                module: "m".to_string(),
+                dependencies,
+                paco: None,
+                ffi: Vec::new(),
+                unstable: Vec::new(),
+            },
             lock: manifest::Lockfile { packages },
             cache_root: cache_root.clone(),
             project_dir: cache_root,

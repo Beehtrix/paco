@@ -2434,6 +2434,11 @@ fn checked_int_op(
 }
 
 /// A call to a Paco or foreign function by name, then the unwinding check.
+/// The arguments a call passes: a `()` has no place in a signature.
+fn passed<'o>(args: &'o [Operand], cx: &Ctx) -> impl Iterator<Item = (usize, &'o Operand)> {
+    args.iter().enumerate().filter(|(_, arg)| clif_type(&operand_ty(arg, cx)).is_some())
+}
+
 fn compile_direct_call<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
@@ -2455,7 +2460,7 @@ fn compile_direct_call<M: Module>(
         }
     }
     let callee_params = cx.callees.params.get(name);
-    for (index, arg) in args.iter().enumerate() {
+    for (index, arg) in passed(args, cx) {
         let param_ty = callee_params.and_then(|params| params.get(index));
         let auto_ref =
             matches!(param_ty, Some(Type::Borrow { .. })) && !matches!(operand_ty(arg, cx), Type::Borrow { .. });
@@ -2607,7 +2612,7 @@ fn compile_call_indirect<M: Module>(
         let (size, align) = aggregate_layout_size_align(result_ty, cx);
         arg_values.push(allocate_stack_slot(builder, size, align));
     }
-    for (index, arg) in args.iter().enumerate() {
+    for (index, arg) in passed(args, cx) {
         let value =
             if index == 0 { compile_operand(builder, arg, cx) } else { compile_owned_operand(builder, arg, cx) };
         arg_values.push(value);

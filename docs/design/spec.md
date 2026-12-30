@@ -111,6 +111,11 @@ Decisions:
 - **`return`, `break`, `continue` and `panic(..)` are expressions that give no
   value**, so they go where a value of any type is expected: `None => return,` in a
   `match`, or `let n: i64 = panic("not yet");`.
+- **`break value` gives a `loop` its value.** Every `break` of the `loop` gives the
+  same type, and one without a value gives `()` (`PACO-E0304`). A `loop` that no
+  `break` leaves gives no value. A `while` or a `for` can end without a `break`, so a
+  value in one is `PACO-E0308`. The value leaves the loop's body: it can't borrow
+  what the body owns (`PACO-E0601`).
 - **The functions and constants of a module share one set of names.** Declaring a
   name twice is `PACO-E0317`, and assigning to one is `PACO-E0307`: only variables
   can be assigned to.
@@ -2610,6 +2615,11 @@ files are not part of the module a build loads. A file built on its own, with no
 `paco.mod` beside it, is a module by itself, and its `use geo;` loads the
 sibling file `geo.paco`.
 
+The code of a dependency is in its `src/`. `use example.com/team/json;` loads
+`src/json.paco` and the files next to it that declare `module json`. One that
+declares another name is a module of its own: `use example.com/team/json/lines;`
+loads `src/lines.paco`.
+
 A file belongs to the project of the closest `paco.mod`, in its directory or
 above it. Its imports use the dependencies that `paco.mod` declares, and a `path`
 dependency starts from the directory of that `paco.mod`.
@@ -2864,6 +2874,46 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   dependency that uses `extern` or `unsafe` must be listed in `ffi` (§18). See
   [RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md).
 
+### What a release may change
+
+1. A version is `MAJOR.MINOR.PATCH`. The compiler, the runtime and the standard
+   library share one.
+2. A version comes out first as a release candidate, `v0.1.0-rc.1`, `-rc.2` and
+   so on. The version without a suffix comes out when no known bug is left.
+3. Before `1.0.0`, any release may break any program. `CHANGELOG.md` marks each
+   such change **Breaking** and says how to change old code.
+4. From `1.0.0`, these do not change within a major version: that a program which
+   compiles without warnings compiles; what it prints and returns; the public API
+   of the standard library; the meaning of a diagnostic code; the fields of the
+   `--json` output, though new ones may appear; and the formats of `paco.mod`,
+   the lock file and `api.pacoi`.
+5. Three exceptions, each announced in `CHANGELOG.md`: a fix to a soundness bug may
+   reject a program that could corrupt memory or race, and behavior this document
+   calls unspecified may change, as may an unstable feature.
+6. Never promised: compile time, binary size, the wording of diagnostics, the
+   layout of a type without `#[repr(C)]`, the iteration order of `Map` and `Set`,
+   and the output of a command meant for people.
+7. A feature that may change in any release, even after `1.0.0`, is unstable and
+   has a name. A project turns it on in `paco.mod`, above `[dependencies]`:
+
+   ```toml
+   unstable = ["name"]
+   ```
+
+   Using it without the entry is `PACO-E1008`, and so is a dependency that uses it:
+   each program states the unstable features it is built on. A name the compiler
+   doesn't know is `PACO-E1009`. A file outside a project can't turn one on. The
+   section of this document that describes an unstable feature begins with
+   "Unstable:" and its name. No feature is unstable today.
+8. `#[deprecated("why")]` marks a function, a method, a constant, a type or a trait
+   that is to be removed, and `#[deprecated(replace = "new_name")]` names what takes
+   its place; an attribute may have both. Each use is the lint `deprecated`, with the
+   new name as a fix. It is not reported in the deprecated item itself, in the
+   methods of a deprecated type, or in a `#[test]` or `#[bench]` function. A
+   `#[deprecated]` with neither, or anywhere else, is `PACO-E0385`. A deprecated
+   item of the standard library stays for at least two minor releases, and from
+   `1.0.0` only a major release removes one.
+
 ### Lints
 
 A lint is a warning with a name. The compiler reports it in the project's own code,
@@ -2872,6 +2922,7 @@ not in the standard library or a dependency.
 | Lint | Code | Reported for |
 |---|---|---|
 | `blocking_call_on_worker` | `PACO-L0003` | an `extern` function called directly in a task (§18) |
+| `deprecated` | `PACO-L0005` | a use of an item marked `#[deprecated]` |
 | `opaque_struct_pointer` | `PACO-L0006` | an `extern` signature with a pointer to a struct that is not `#[repr(C)]` (§18) |
 | `unhandled_result` | `PACO-L0007` | a `Result` that is a statement's value; `let _ = f();` discards it on purpose |
 | `needless_move_self` | `PACO-L0008` | a method that takes `self` and only reads it |

@@ -611,6 +611,7 @@ pub(crate) fn set_hint(expr: &Expr, ty: Type, context: &mut FunctionContext<'_>)
             | Expr::Unary { op: UnaryOp::Neg, .. }
             | Expr::Binary { .. }
             | Expr::If { .. }
+            | Expr::Loop { .. }
             | Expr::Match { .. }
             | Expr::Tuple(..)
             | Expr::Array(..)
