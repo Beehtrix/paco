@@ -1,0 +1,2 @@
+error[PACO-E0307] input.paco:3:23: cannot assign to immutable binding `n`
+  note: a `move` closure cannot change what it captured; keep the state in a `Mutex`

@@ -59,7 +59,7 @@ pub struct ShapeRow {
 
 #[derive(Default)]
 pub(crate) struct DimState {
-    hints: HashMap<*const Expr, Type>,
+    pub(crate) hints: HashMap<*const Expr, Type>,
     depth: HashMap<String, usize>,
     names: Vec<(usize, String, Option<Type>)>,
     unclaimed: HashMap<String, String>,
@@ -594,6 +594,7 @@ pub(crate) fn end_scope(result: Type, program: &Program, context: &mut FunctionC
 /// The type the context expects of `expr`, for intrinsics and parameters
 /// that only the result type determines.
 pub(crate) fn set_hint(expr: &Expr, ty: Type, context: &mut FunctionContext<'_>) {
+    super::seed_closure_params(expr, Some(&ty), context);
     let consumes = matches!(
         expr,
         Expr::MethodCall { .. }

@@ -1,0 +1,2 @@
+error[PACO-E0314] input.paco:4:13: method `clone` not found for `fn() -> unit`
+  note: only a `move fn` value has `clone`: write `move` on the closure

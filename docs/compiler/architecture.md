@@ -497,7 +497,7 @@ before borrowing exists in the language at all.
 The check is implemented as a flow-sensitive analysis on the HIR's lexical
 structure. The borrow checker emits the numbered ownership and borrowing
 diagnostics listed in AGENTS.md §5 (`PACO-E0501`–`PACO-E0505`,
-`PACO-E0601`–`PACO-E0607`).
+`PACO-E0601`–`PACO-E0608`).
 
 ### 12.3 Lifetime inference
 

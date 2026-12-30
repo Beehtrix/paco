@@ -42,6 +42,14 @@ prints it.
 
 ### Changed
 
+- A closure borrows what it captures instead of copying it, so it can change a
+  captured variable and never allocates. `move |x| ..` captures by value and has
+  the new type `move fn(..) -> ..`, which can be returned, stored past its block,
+  cloned and handed to a task; `fn(..) -> ..` cannot (`PACO-E0602`,
+  `PACO-E0505`). A closure that is returned or passed to `spawn_blocking` needs
+  `move`, a function value is moved when it is passed or assigned, and calling a
+  `fn` value through `&` is `PACO-E0608`. `move` is a keyword. `PACO-E0381` is
+  retired ([#273](https://github.com/pacolang/paco/issues/273)).
 - An `Rc`, `Cell`, `RefCell`, stored closure, generator or bare raw pointer can
   no longer cross into another task, in a `spawn` argument, a capture, a channel
   or a task's result (`PACO-E0505`). A generic function that spawns is checked at
@@ -107,6 +115,12 @@ prints it.
 
 ### Fixed
 
+- A borrow that a method stores in a struct which already holds one is tracked,
+  so the struct can no longer be used after the borrowed value is gone
+  ([#273](https://github.com/pacolang/paco/issues/273)).
+- A function value in a variant of an enum can be bound by a pattern and called
+  instead of crashing the compiler
+  ([#273](https://github.com/pacolang/paco/issues/273)).
 - A borrow used inside a loop stays live for the whole loop: changing a `Vec`
   after reading it through a borrow the next iteration reads again compiled
   ([#271](https://github.com/pacolang/paco/issues/271)).

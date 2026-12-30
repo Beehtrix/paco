@@ -17,7 +17,10 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variab
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 
 use drop::Glue;
-use paco_mir::glue::{CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET};
+use paco_mir::glue::{
+    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
+    STATIC_ENV_COUNT,
+};
 
 use paco_mir::{
     BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, Statement, Terminator, TypeLayouts, UnOp,
@@ -1055,6 +1058,10 @@ fn compile_statement<M: Module>(
             }
         }
         Statement::Drop(Place::Local(local)) => drop_local_if_owned(builder, *local, cx, true),
+        Statement::Drop(place @ Place::Deref { .. }) => {
+            let (addr, ty) = place_address(builder, place, cx);
+            drop_at(builder, addr, &ty, cx);
+        }
         Statement::Forget(Place::Local(local)) => cx.set_flag(builder, *local, false),
         Statement::Drop(_) | Statement::Forget(_) | Statement::StorageDead(_) => {}
     }
@@ -1151,6 +1158,7 @@ fn compile_rvalue<M: Module>(
             let func_ref = module.declare_func_in_func(func_id, builder.func);
             builder.ins().func_addr(types::I64, func_ref)
         }
+        Rvalue::StaticEnv(thunk) => compile_static_env(module, builder, thunk, func_ids),
         Rvalue::Vtable(functions) => {
             // Writable only so a position-independent executable's loader can
             // relocate the addresses; nothing writes to it.
@@ -1173,6 +1181,33 @@ fn compile_rvalue<M: Module>(
             builder.ins().symbol_value(types::I64, table)
         }
     }
+}
+
+/// The environment of a function item: a constant that is never counted.
+fn compile_static_env<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    thunk: &str,
+    func_ids: &HashMap<String, FuncId>,
+) -> Value {
+    // Writable for the loader's relocation, as a vtable is.
+    let data_id = module
+        .declare_anonymous_data(true, false)
+        .unwrap_or_else(|error| panic!("failed to declare a function item's environment: {error}"));
+    let mut description = DataDescription::new();
+    let mut contents = vec![0; 24];
+    contents[..8].copy_from_slice(&STATIC_ENV_COUNT.to_le_bytes());
+    description.define(contents.into_boxed_slice());
+    description.set_align(8);
+    let func_id = *func_ids.get(thunk).unwrap_or_else(|| panic!("undeclared function `{thunk}`"));
+    let func_ref = module.declare_func_in_data(func_id, &mut description);
+    description.write_function_addr(8, func_ref);
+    module
+        .define_data(data_id, &description)
+        .unwrap_or_else(|error| panic!("failed to define a function item's environment: {error}"));
+    let block = module.declare_data_in_func(data_id, builder.func);
+    let header = builder.ins().symbol_value(types::I64, block);
+    builder.ins().iadd_imm_s(header, CLOSURE_HEADER)
 }
 
 fn compile_aggregate(
@@ -1630,13 +1665,7 @@ fn write_place(builder: &mut FunctionBuilder, place: &Place, value: Value, cx: &
         Place::Field { .. } | Place::VariantField { .. } | Place::Index { .. } | Place::Deref { .. } => {
             let (addr, ty) = place_address(builder, place, cx);
             if cx.needs_drop(&ty) {
-                let old = if is_real_aggregate(&ty, cx.layouts) {
-                    addr
-                } else {
-                    let clif_ty = clif_type(&ty).expect("owning types are never unit");
-                    builder.ins().load(clif_ty, MemFlagsData::trusted(), addr, 0)
-                };
-                drop_value(builder, &ty, old, cx);
+                drop_at(builder, addr, &ty, cx);
                 store_field(builder, value, &ty, addr, 0, cx.layouts);
                 cx.panics.check_unwinding(builder);
             } else {
@@ -1644,6 +1673,20 @@ fn write_place(builder: &mut FunctionBuilder, place: &Place, value: Value, cx: &
             }
         }
     }
+}
+
+/// Drops the `ty` value stored at `addr`.
+fn drop_at(builder: &mut FunctionBuilder, addr: Value, ty: &Type, cx: &Ctx) {
+    if !cx.needs_drop(ty) {
+        return;
+    }
+    let value = if is_real_aggregate(ty, cx.layouts) {
+        addr
+    } else {
+        let clif_ty = clif_type(ty).expect("owning types are never unit");
+        builder.ins().load(clif_ty, MemFlagsData::trusted(), addr, 0)
+    };
+    drop_value(builder, ty, value, cx);
 }
 
 /// Stores the bits of `value` into `place` without taking ownership.
@@ -2576,6 +2619,7 @@ fn rvalue_strings<'a>(rvalue: &'a Rvalue, out: &mut Vec<&'a str>) {
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
         | Rvalue::Vtable(_)
+        | Rvalue::StaticEnv(_)
         | Rvalue::DropGlue(_)
         | Rvalue::Quote { .. } => {}
     }

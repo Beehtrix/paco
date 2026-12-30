@@ -1,0 +1,2 @@
+error[PACO-E0602] input.paco:9:5: borrow of local `s` is stored in `h`, which outlives it; `s` is dropped at the end of this scope
+  note at input.paco:9:29: `s` is dropped here

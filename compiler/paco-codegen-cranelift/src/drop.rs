@@ -10,7 +10,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use paco_mir::glue::{
-    CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, glue_fields, handle_fns, is_cell, owning_types,
+    CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, STATIC_ENV_COUNT, glue_fields, handle_fns, is_cell,
+    owning_types,
 };
 use paco_mir::{Body, TypeLayouts};
 use paco_types::Type;
@@ -265,6 +266,12 @@ impl<M: Module> Emitter<'_, '_, M> {
                 builder.ins().brif(env, live, &[], exit, &[]);
                 builder.switch_to_block(live);
                 let header = builder.ins().iadd_imm_s(env, -CLOSURE_HEADER);
+                // A stack slot or a static, which no reference count frees.
+                let count = builder.ins().load(types::I64, MemFlagsData::trusted(), header, 0);
+                let is_static = builder.ins().icmp_imm_s(IntCC::Equal, count, STATIC_ENV_COUNT);
+                let counted = builder.create_block();
+                builder.ins().brif(is_static, exit, &[], counted, &[]);
+                builder.switch_to_block(counted);
                 let one = builder.ins().iconst(types::I64, 1);
                 let previous =
                     builder.ins().atomic_rmw(types::I64, MemFlagsData::trusted(), AtomicRmwOp::Sub, header, one);
@@ -341,6 +348,12 @@ impl<M: Module> Emitter<'_, '_, M> {
                 builder.ins().brif(env, live, &[], exit, &[]);
                 builder.switch_to_block(live);
                 let header = builder.ins().iadd_imm_s(env, -CLOSURE_HEADER);
+                // A stack slot or a static, which no reference count frees.
+                let count = builder.ins().load(types::I64, MemFlagsData::trusted(), header, 0);
+                let is_static = builder.ins().icmp_imm_s(IntCC::Equal, count, STATIC_ENV_COUNT);
+                let counted = builder.create_block();
+                builder.ins().brif(is_static, exit, &[], counted, &[]);
+                builder.switch_to_block(counted);
                 let one = builder.ins().iconst(types::I64, 1);
                 builder.ins().atomic_rmw(types::I64, MemFlagsData::trusted(), AtomicRmwOp::Add, header, one);
                 builder.ins().jump(exit, &[]);

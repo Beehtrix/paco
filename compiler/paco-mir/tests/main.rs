@@ -3,6 +3,7 @@ mod build_profile;
 mod comptime_lowering;
 mod const_items;
 mod lower_channel;
+mod lower_closure;
 mod lower_control_flow;
 mod lower_destructors;
 mod lower_fn_pointer;

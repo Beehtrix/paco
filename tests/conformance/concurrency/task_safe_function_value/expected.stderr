@@ -1,6 +1,6 @@
-error[PACO-E0505] input.paco:11:11: `f` cannot cross into another task: it holds a function value, which does not say what it captured
+error[PACO-E0505] input.paco:11:11: `f` cannot cross into another task: it holds a `fn` value, which may borrow what it captured
   note at input.paco:11:5: crosses into this task
-  note: write the closure in the `spawn` itself, or pass the data and call a named function in the task
-error[PACO-E0505] input.paco:12:16: `Handler { run: |n: i64| n + 1 }` cannot cross into another task: it holds a function value, which does not say what it captured
+  note: write `move` on the closure and `move fn(..)` as its type, so that it owns what it captures
+error[PACO-E0505] input.paco:12:16: `Handler { run: |n: i64| n + 1 }` cannot cross into another task: it holds a `fn` value, which may borrow what it captured
   note at input.paco:2:5: `run` keeps the type in one task
-  note: write the closure in the `spawn` itself, or pass the data and call a named function in the task
+  note: write `move` on the closure and `move fn(..)` as its type, so that it owns what it captures

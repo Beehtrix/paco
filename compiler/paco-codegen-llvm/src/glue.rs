@@ -10,8 +10,8 @@ use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use paco_mir::Body;
 use paco_mir::glue::{
-    CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, element_size, glue_fields, handle_fns, is_cell, owning_types,
-    user_drop_fns,
+    CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, STATIC_ENV_COUNT, element_size, glue_fields, handle_fns,
+    is_cell, owning_types, user_drop_fns,
 };
 use paco_types::Type;
 
@@ -175,6 +175,26 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
 
     /// Adjusts the reference count of the non-null shared block `counted`
     /// points at, calling `release` when a drop brings it to zero.
+    /// Runs `counted` unless `env` is null, or an environment that no
+    /// reference count frees: a stack slot or a static.
+    fn unless_static(&self, env: PointerValue<'ctx>, counted: impl FnOnce()) {
+        let g = self.generator;
+        let live = g.block(self.function);
+        let owned = g.block(self.function);
+        let exit = g.block(self.function);
+        let is_live = g.builder.build_is_not_null(env, "").expect("icmp");
+        g.builder.build_conditional_branch(is_live, live, exit).expect("br");
+        g.builder.position_at_end(live);
+        let count = g.load(g.i64().into(), g.offset(env, -CLOSURE_HEADER), 0).into_int_value();
+        let is_static =
+            g.builder.build_int_compare(IntPredicate::EQ, count, g.int(STATIC_ENV_COUNT), "").expect("icmp");
+        g.builder.build_conditional_branch(is_static, exit, owned).expect("br");
+        g.builder.position_at_end(owned);
+        counted();
+        g.builder.build_unconditional_branch(exit).expect("br");
+        g.builder.position_at_end(exit);
+    }
+
     fn refcounted(
         &self,
         pointer: PointerValue<'ctx>,
@@ -214,19 +234,21 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
         match ty {
             Type::Fn(..) => {
                 let env = g.as_ptr(g.load(g.ptr().into(), address, 0));
-                self.refcounted(env, -CLOSURE_HEADER, true, |header| {
-                    let drop_fn = g.as_ptr(g.load(g.ptr().into(), env, i64::from(CLOSURE_DROP_FN)));
-                    let drop_captures = g.block(self.function);
-                    let free_env = g.block(self.function);
-                    let has_drop = g.builder.build_is_not_null(drop_fn, "").expect("icmp");
-                    g.builder.build_conditional_branch(has_drop, drop_captures, free_env).expect("br");
-                    g.builder.position_at_end(drop_captures);
-                    let glue_type = g.context.void_type().fn_type(&[g.ptr().into()], false);
-                    g.builder.build_indirect_call(glue_type, drop_fn, &[env.into()], "").expect("call");
-                    self.after_call();
-                    g.builder.build_unconditional_branch(free_env).expect("br");
-                    g.builder.position_at_end(free_env);
-                    g.call_runtime("paco_free", &[header.into()], None);
+                self.unless_static(env, || {
+                    self.refcounted(env, -CLOSURE_HEADER, true, |header| {
+                        let drop_fn = g.as_ptr(g.load(g.ptr().into(), env, i64::from(CLOSURE_DROP_FN)));
+                        let drop_captures = g.block(self.function);
+                        let free_env = g.block(self.function);
+                        let has_drop = g.builder.build_is_not_null(drop_fn, "").expect("icmp");
+                        g.builder.build_conditional_branch(has_drop, drop_captures, free_env).expect("br");
+                        g.builder.position_at_end(drop_captures);
+                        let glue_type = g.context.void_type().fn_type(&[g.ptr().into()], false);
+                        g.builder.build_indirect_call(glue_type, drop_fn, &[env.into()], "").expect("call");
+                        self.after_call();
+                        g.builder.build_unconditional_branch(free_env).expect("br");
+                        g.builder.position_at_end(free_env);
+                        g.call_runtime("paco_free", &[header.into()], None);
+                    })
                 });
             }
             Type::String | Type::Slice(_) => {
@@ -266,7 +288,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
         match ty {
             Type::Fn(..) => {
                 let env = g.as_ptr(g.load(g.ptr().into(), address, 0));
-                self.refcounted(env, -CLOSURE_HEADER, false, |_| {});
+                self.unless_static(env, || self.refcounted(env, -CLOSURE_HEADER, false, |_| {}));
             }
             Type::String | Type::Slice(_) => {
                 let data = g.as_ptr(g.load(g.ptr().into(), address, 0));

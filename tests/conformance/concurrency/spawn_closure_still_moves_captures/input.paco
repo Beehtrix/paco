@@ -1,5 +1,5 @@
 fn main() {
     let s = "x";
-    spawn (|| print(s))();
+    spawn (move || print(s))();
     print(s);
 }

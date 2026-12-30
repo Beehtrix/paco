@@ -1,2 +1,3 @@
-error[PACO-E0601] input.paco:5:5: borrow of local `t` cannot outlive its owner
-  note at input.paco:6:1: `t` is dropped here
+error[PACO-E0602] input.paco:5:5: a `move` closure cannot capture `r`: it is a borrow
+  note at input.paco:5:13: the closure captures `r` here
+  note: capture an owned value, such as a `clone()` or an `Arc`

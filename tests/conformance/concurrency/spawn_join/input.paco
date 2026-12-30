@@ -13,7 +13,7 @@ fn main() {
         Result::Ok(value) => print(value),
         Result::Err(e) => print(-1),
     }
-    let blocking = spawn_blocking(|| { square(base) });
+    let blocking = spawn_blocking(move || { square(base) });
     match blocking.join() {
         Result::Ok(value) => print(value),
         Result::Err(e) => print(-1),

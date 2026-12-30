@@ -298,9 +298,10 @@ DynType = "dyn" ( Path | GenericType ) ;
 
 (* fn(i64, string) -> bool — function type for higher-order parameters.
    extern "C" fn(*const u8) -> i32 — a thin, non-capturing C function
-   pointer; unsafe extern "C" fn(..) is what a foreign function coerces to. *)
+   pointer; unsafe extern "C" fn(..) is what a foreign function coerces to.
+   move fn(i64) -> i64 — a function value that owns what it captured. *)
 FnType = [ "unsafe" ] "extern" StringLiteral "fn" "(" [ TypeList ] ")" [ "->" Type ]
-       | "fn" "(" [ TypeList ] ")" [ "->" Type ] ;
+       | [ "move" ] "fn" "(" [ TypeList ] ")" [ "->" Type ] ;
 
 (* Vec<T>   Result<T, E>   Map<string, i64> *)
 GenericType = Path "<" TypeList ">" ;
@@ -487,8 +488,9 @@ ArgList = Arg { "," Arg } [ "," ] ;
 (* Named argument:  capacity: 8    — or positional *)
 Arg = [ Identifier ":" ] Expr ;
 
-(* Closures: |x| x + 1   |x: i64, y: i64| { x + y }   || { ... } *)
-ClosureExpr = "|" [ ClosureParamList ] "|" ( BlockExpr | Expr ) ;
+(* Closures: |x| x + 1   |x: i64, y: i64| { x + y }   || { ... }
+   `move` captures by value instead of by borrow: move |x| x + n *)
+ClosureExpr = [ "move" ] "|" [ ClosureParamList ] "|" ( BlockExpr | Expr ) ;
 
 ClosureParamList = ClosureParam { "," ClosureParam } [ "," ] ;
 

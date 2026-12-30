@@ -279,27 +279,8 @@ fn append(b: &mut StringBuf, c: char) { b.push(c) } // mutable borrow
 Aliasing rule: **either many shared `&` borrows, or a single `&mut`.** This is
 what guarantees safety without a GC.
 
-Closures are values of a function type, written `fn(A, B) -> R` (`fn(A)` when
-the result is `()`). They can be stored in annotated variables and fields,
-passed as arguments and returned. A closure moves the owned values it
-captures; a closure that captures a borrow keeps that borrow alive while the
-closure lives. A closure returned from a function follows the same rule as
-any other value holding a borrow (below): it may capture a borrow derived
-from a reference parameter, but never a borrow of the function's own locals:
-
-```paco
-fn make_greeter(name: string) -> fn(string) -> string {
-    |greeting: string| string_concat(&greeting, &name) // owns `name`
-}
-```
-
-A closure may run more than once, so its body cannot move a captured value
-out of it — the second run would move a value it no longer owns. That is
-`PACO-E0504`, with a note to `clone()` the value or to pass it as an argument.
-Assigning to a captured variable is `PACO-E0381` for the same reason: the
-closure holds its own value, so the caller would never see the assignment. Mutate
-shared state through a `Cell` (or a `Mutex` across tasks) instead.
-
+A function used as a value has one of two types, `fn(A) -> R` and
+`move fn(A) -> R`: see "Closures" below.
 
 A call can store one argument in another. When it passes a `&mut H` and `H` can
 hold a borrow, every borrow in the other arguments counts as held by the `H`
@@ -321,8 +302,9 @@ fn first_word(s: &string) -> &string { /* ... */ }
 
 ### Borrows held inside values
 
-A struct field, enum variant, tuple, `Option`, collection element or closure
-capture may hold a borrow, again with no annotation. Such a value is inferred
+A struct field, enum variant, tuple, `Option` or collection element may hold a
+borrow, again with no annotation. So does a closure written without `move`
+("Closures" below). Such a value is inferred
 to borrow from everything it was built from, and a function whose result may
 hold a borrow borrows from its reference arguments (from `self` for a
 method). The items an iterator's `next` returns are the exception: when each
@@ -342,8 +324,8 @@ it borrows from:
   outside the loop whose body declares `t`;
 - storing it through a reference parameter (`fn fill(v: &mut Vec<&i64>)`),
   which always outlives the function's own locals;
-- handing it to another task — as a `spawn` argument, a local a `spawn` or
-  `spawn_blocking` closure captures, or the value of `Sender::send` — since
+- handing it to another task — as a `spawn` argument, a local a `spawn { }`
+  block captures, or the value of `Sender::send` — since
   the task may outlive the frame it borrows from (`PACO-E0505`;
   share through `Arc` instead).
 
@@ -357,6 +339,137 @@ fn broken() -> View {
     View { r: &t }                                // ERROR: `t` dies here
 }
 ```
+
+### Closures
+
+Two function types, told apart by one word:
+
+| | `fn(A) -> R` | `move fn(A) -> R` |
+|---|---|---|
+| Written as | `\|a\| body` | `move \|a\| body`, or the name of a `fn` item |
+| Captures | by borrow (a `Copy` local that is only read: by copy) | by value |
+| Body may change a capture | yes | no |
+| May hold a borrow | yes: it is treated as a value that holds one | never |
+| `Copy` | no | no; `clone()` is a reference-count increment |
+| Calling it needs | exclusive access | shared access |
+| May cross into a task | no | yes |
+| Environment | in the creating frame; never allocates | one heap allocation, reference-counted |
+
+```paco
+fn apply(xs: &Vec<i64>, f: fn(i64)) {
+    for x in xs { f(*x) }
+}
+
+fn adder(n: i64) -> move fn(i64) -> i64 {
+    move |x| x + n                  // leaves the function, so it owns `n`
+}
+
+let mut total = 0;
+apply(&v, |x| total += x);          // borrows `total`; nothing is allocated
+```
+
+Captures:
+
+1. `|params| body` captures each outer local the body names, in the weakest mode
+   the body needs:
+   - only read, or only used through `&self` methods: `&T`;
+   - assigned, borrowed as `&mut`, or used through a `&mut self` method:
+     `&mut T`, and the local must be declared `mut`;
+   - a captured `fn` value that the body calls: `&mut`; a captured `move fn`
+     value that the body calls: `&`;
+   - a `Copy` local that is only read by value: by copy. If the body takes its
+     address (`&n`), it is captured by `&T` instead, so the borrow is of the outer
+     local and never of the closure's own storage.
+
+   A capture is of a whole local: a closure that uses `self.count` captures
+   `self`. Changing something through a captured `&mut T` binding (`out.push(x)`
+   with `out: &mut Vec<i64>`) needs no `mut` on the binding, as outside a closure.
+2. `move |params| body` captures every named local by value: a `Copy` local is
+   copied; any other is moved into the closure and is unusable afterwards
+   (`PACO-E0501`).
+3. In either kind, the body cannot move out of a captured variable
+   (`PACO-E0504`): a closure may run more than once.
+4. In a `move` closure the captures are immutable: assigning to one, borrowing it
+   as `&mut` or calling a `&mut self` method on it is `PACO-E0307`. State that a
+   `move` closure changes goes in a `Mutex` that it captures.
+5. A `move` closure must be self-contained. Capturing a value whose type holds a
+   borrow (`&T`, `&mut T`, a `fn(..)` value, or a struct, enum, tuple or generic
+   argument holding one) is `PACO-E0602`. Capturing a value that is not task-safe
+   is `PACO-E0505`.
+
+Types:
+
+6. `|..| ..` has type `fn(A) -> R`. `move |..| ..` has type `move fn(A) -> R`, and
+   so has the name of a `fn` item used as a value.
+7. `move fn(A) -> R` coerces to `fn(A) -> R` wherever a type is expected. Nothing
+   coerces the other way: a `fn` value where a `move fn` is expected is
+   `PACO-E0301`. The coercion is of the value only: `&mut move fn()` does not
+   coerce to `&mut fn()`, which would let a borrowing closure be written into a
+   `move fn` binding.
+8. Neither type is `Copy`: passing or assigning a function value moves it.
+   `move fn` has `clone(&self)`, which increments the environment's count and
+   allocates nothing. `fn` has no `clone`. A `fn` item can be named again as often
+   as needed.
+9. `fn(A) -> R` is a type that holds a borrow, for every rule of "Borrows held
+   inside values". `move fn(A) -> R` holds none. What a value borrows is tracked
+   per value: a closure written `|..|` borrows its environment and the locals it
+   captured, while a `move` closure or a `fn` item coerced to `fn` borrows
+   nothing, so it can be returned from the function that built it and stored
+   anywhere. Crossing into a task is the one thing decided by the type alone.
+10. A closure written `|..|` borrows its own environment, which is a hidden local
+    of the block containing the statement the closure is part of. So
+    `let f = if a { |x| x + 1 } else { |x| x - 1 };` is fine: both environments
+    live in the block of the `let`. The closure cannot be returned from the
+    function that wrote it, stored in a value that outlives that block, or kept
+    across iterations of a loop whose body wrote it (`PACO-E0602`; the fix is
+    `move`).
+
+Calls:
+
+11. Calling a `fn` value needs exclusive access to it: the callee is an owned
+    binding, a field path or an index of one (`handlers[i]()`), or reached through
+    `&mut`. The binding does not have to be `mut`. For the borrow checker the call
+    is a `&mut` use of the value for the duration of the call, so calling it while
+    it is borrowed is `PACO-E0604`. Calling it through `&` is `PACO-E0608`.
+12. Calling a `move fn` value needs only `&`.
+13. When a call of a function value returns a type that holds a borrow, the result
+    borrows from the arguments that hold a borrow and from what the function value
+    holds (the locals its closure borrowed), not from the function value itself. To
+    keep that sound, a `move` closure cannot return a borrow of one of its
+    captures, and a closure that captured a variable by `&mut` cannot return a
+    borrow of it or of anything reached through it, which the next call could
+    change (`PACO-E0602`).
+14. A borrow that a function makes for its callback cannot leave the callback
+    (`PACO-E0602`):
+    - a closure body cannot store a borrow parameter, or anything built from it,
+      in a captured variable or through another parameter;
+    - where a function's parameter has the type `fn(&A) -> R` or
+      `fn(&mut A) -> R`, with `R` a type parameter of that function, a call cannot
+      instantiate `R` with a type that holds a borrow. `fn(A) -> R` is not
+      affected: there the callee passes on a value it was given.
+
+Tasks:
+
+15. A `fn` value never crosses into a task: as a `spawn` argument, through
+    `Sender::send`, or captured by something that does, it is `PACO-E0505`.
+16. `spawn_blocking` takes `move fn() -> T`. A `spawn { ... }` block captures by
+    value under rules 2 and 5, and, because a block runs exactly once, owns what it
+    captured: it may move out of a capture and mutate one. Rules 3 and 4 do not
+    apply to it.
+
+Representation:
+
+17. Both types are one 8-byte pointer to an environment
+    `[count, thunk, drop_fn, captures...]`. The environment of a closure written
+    `|..|` is a stack slot of the creating function with a count of -1; its
+    captures are pointers and `Copy` values, so it has nothing to drop. A `move`
+    closure's is one heap block whose count is updated atomically. A `fn` item's is
+    a static with a count of -1. Dropping or cloning a value whose count is -1 does
+    nothing.
+18. A struct with `call(&self)` is called with `f(...)` through `&`. It is not a
+    function type and does not coerce to one.
+19. An `extern "C" fn` value is a bare code address, and a closure is never one
+    (`PACO-E0358`).
 
 ### Escape hatch: reference counting
 
@@ -384,9 +497,8 @@ implement and no annotation, except for raw pointers (rule 2).
 1. A type is not *task-safe* when it is, or contains in a field, a variant, a
    tuple, a slice element, a generic argument, or behind a `&` or `&mut`, any of:
    - `Rc<T>`, `Cell<T>` or `RefCell<T>`;
-   - a `fn(..)` value. A closure written in the `spawn` or `spawn_blocking`
-     itself is judged by what it captures instead. An `extern "C" fn` value is
-     a plain address and is task-safe;
+   - a `fn(..)` value, whatever it was made from. A `move fn(..)` value is
+     task-safe, and so is an `extern "C" fn` value, which is a plain address;
    - `&dyn Trait` or `&mut dyn Trait`;
    - `Generator<T>`;
    - a raw pointer, unless rule 2 applies.
@@ -412,7 +524,7 @@ implement and no annotation, except for raw pointers (rule 2).
    function that sends a `T` to a task is accepted, and a call that gives it an
    `Rc<i64>` or a borrow is reported at that call.
 4. These values pass into a task: the arguments of `spawn f(args)`, what a
-   `spawn { }` block or a `spawn_blocking` closure captures, and the element
+   `spawn { }` block or a `move` closure captures, and the element
    type of a channel, checked where `channel<T>` is written.
 5. These pass out of one: the result of `spawn` and `spawn_blocking`, which
    `join` returns, and the element type of a channel.
@@ -2243,7 +2355,7 @@ A foreign call blocks its OS thread, and the M:N scheduler (§8) cannot suspend
 opaque native code. Run it on the blocking pool:
 
 ```paco
-let result = spawn_blocking(|| {
+let result = spawn_blocking(move || {
     unsafe { cblas_sgemm(/* ... */) }
 }).join()?;
 ```
