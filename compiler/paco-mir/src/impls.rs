@@ -24,6 +24,7 @@ pub struct ImplTable<'a> {
     assoc_types: Vec<AssocEntry>,
     /// The entry module's prefix: its types are written bare everywhere.
     entry: String,
+    entry_types: HashSet<String>,
 }
 
 /// How a module writes the names of its own types and traits.
@@ -41,12 +42,6 @@ impl Names<'_> {
         } else {
             format!("{}::{name}", self.prefix)
         }
-    }
-
-    /// Whether `own`, as this module writes it, names the type the table
-    /// calls `name`.
-    fn same(&self, name: &str, own: &str) -> bool {
-        name == own || (self.own_types.contains(own) && self.qualified(own) == name) || same_name(name, own)
     }
 
     fn trait_id(&self, id: &str) -> String {
@@ -72,13 +67,6 @@ fn rename(ty: &Type, name: &dyn Fn(&str) -> String) -> Type {
         }
         other => other.clone(),
     }
-}
-
-/// A bare name is one the module lowering a generic body cannot place.
-fn same_name(a: &str, b: &str) -> bool {
-    let bare_of =
-        |bare: &str, name: &str| !bare.contains("::") && name.rsplit_once("::").is_some_and(|(_, last)| last == bare);
-    a == b || bare_of(a, b) || bare_of(b, a)
 }
 
 /// The type a `methods` block names, as its methods' symbols spell it.
@@ -113,6 +101,7 @@ impl<'a> ImplTable<'a> {
     pub fn new(modules: &[(&TypedModule<'a>, &str)]) -> Self {
         let mut table = Self {
             entry: modules.first().map_or_else(String::new, |(_, prefix)| (*prefix).to_string()),
+            entry_types: modules.first().map_or_else(HashSet::new, |(typed, _)| typed.own_types().clone()),
             ..Self::default()
         };
         for (typed, prefix) in modules {
@@ -137,6 +126,25 @@ impl<'a> ImplTable<'a> {
         table
     }
 
+    /// Whether two names, at least one as the whole program sees it, are of one
+    /// type. A bare one is the entry module's own type if it has one of that
+    /// name; otherwise it is one the module lowering a generic body can't place.
+    fn same_name(&self, a: &str, b: &str) -> bool {
+        let bare_of = |bare: &str, name: &str| {
+            !bare.contains("::")
+                && name.rsplit_once("::").is_some_and(|(module, last)| {
+                    last == bare && (module == self.entry || !self.entry_types.contains(bare))
+                })
+        };
+        a == b || bare_of(a, b) || bare_of(b, a)
+    }
+
+    /// Whether `own`, as the module `names` describes writes it, names the type
+    /// the table calls `name`. A module's own type hides any other of its name.
+    fn same(&self, names: Names<'_>, name: &str, own: &str) -> bool {
+        if names.own_types.contains(own) { names.qualified(own) == name } else { self.same_name(name, own) }
+    }
+
     /// `method` of the block that makes `ty` satisfy `trait_id<args>`, all as
     /// the module `names` describes writes them.
     pub(crate) fn method(
@@ -150,9 +158,10 @@ impl<'a> ImplTable<'a> {
         let trait_id = names.trait_id(trait_id);
         self.impls.iter().filter(|info| info.trait_id == trait_id && info.args.len() == args.len()).find_map(|info| {
             let mut bound = HashMap::new();
-            let matches = std::iter::once((&info.target, ty))
-                .chain(info.args.iter().zip(args))
-                .all(|(template, ty)| paco_types::match_types(template, ty, &mut bound, &|a, b| names.same(a, b)));
+            let matches =
+                std::iter::once((&info.target, ty)).chain(info.args.iter().zip(args)).all(|(template, ty)| {
+                    paco_types::match_types(template, ty, &mut bound, &|a, b| self.same(names, a, b))
+                });
             if !matches {
                 return None;
             }
@@ -173,7 +182,7 @@ impl<'a> ImplTable<'a> {
     pub(crate) fn defines(&self, names: Names<'_>, ty: &Type, method: &str) -> bool {
         self.impls.iter().any(|info| {
             info.block.methods.iter().any(|own| ast::base_method_name(&own.name) == method)
-                && paco_types::match_types(&info.target, ty, &mut HashMap::new(), &|a, b| names.same(a, b))
+                && paco_types::match_types(&info.target, ty, &mut HashMap::new(), &|a, b| self.same(names, a, b))
         })
     }
 
@@ -184,7 +193,7 @@ impl<'a> ImplTable<'a> {
         let names = Names { prefix: "", own_types: &none };
         let info = self.impls.iter().find(|info| {
             trait_name(&info.trait_id) == name
-                && paco_types::match_types(&info.target, ty, &mut HashMap::new(), &same_name)
+                && paco_types::match_types(&info.target, ty, &mut HashMap::new(), &|a, b| self.same_name(a, b))
         })?;
         let callee = self.method(names, ty, &info.trait_id, &info.args, method)?;
         Some((callee.symbol, callee.args))
@@ -242,7 +251,7 @@ impl<'a> ImplTable<'a> {
             };
             let matches = std::iter::once((&entry.target, ty))
                 .chain(entry.args.iter().zip(args))
-                .all(|(template, ty)| paco_types::match_types(template, ty, &mut bound, &same_name));
+                .all(|(template, ty)| paco_types::match_types(template, ty, &mut bound, &|a, b| self.same_name(a, b)));
             matches.then(|| self.resolved(&entry.ty, bound))
         })
     }

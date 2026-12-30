@@ -1,0 +1,19 @@
+module dep;
+
+struct Key {
+    a: i64,
+}
+
+methods Key: Hash {
+    fn hash(&self) -> u64 {
+        99
+    }
+}
+
+pub fn own() -> u64 {
+    via(&Key { a: 1 })
+}
+
+fn via<T: Hash>(t: &T) -> u64 {
+    t.hash()
+}
