@@ -136,10 +136,12 @@ fn run_checks(
         program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
         program.coerced = Rc::new(typed.coerced().collect());
         program.seen_through = Rc::new(typed.seen_through().clone());
-        let mut calls = TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new() };
+        let mut calls =
+            TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new(), string_consts: HashSet::new() };
         calls.visit_module(module);
         program.trait_calls = Rc::new(calls.resolved);
         program.trait_paths = Rc::new(calls.trait_paths);
+        program.string_consts = Rc::new(calls.string_consts);
         program.captures = Rc::new(typed.captures().clone());
         program.opened = Rc::new(typed.opened().clone());
         program.tasks = RefCell::new(TaskSummary::new(module, typed));
@@ -187,10 +189,15 @@ struct TraitCalls<'t> {
     typed: &'t paco_types::TypedModule<'t>,
     resolved: HashMap<*const (), paco_types::TraitCall>,
     trait_paths: HashSet<*const Ty>,
+    /// The paths to a constant that is a `string`.
+    string_consts: HashSet<*const Expr>,
 }
 
 impl Visit for TraitCalls<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
+        if self.typed.const_path(expr).is_some() && self.typed.type_of(expr) == Some(&paco_types::Type::String) {
+            self.string_consts.insert(expr);
+        }
         if let Some(call) = self.typed.trait_call(expr) {
             let key: Option<*const ()> = match expr {
                 Expr::MethodCall { receiver, .. } | Expr::Call { callee: receiver, .. } => {
@@ -227,6 +234,8 @@ struct Program {
     /// The module declares a `Box` of its own.
     own_box: bool,
     trait_paths: Rc<HashSet<*const Ty>>,
+    /// See [`TraitCalls`].
+    string_consts: Rc<HashSet<*const Expr>>,
     fields: HashMap<(String, String), Ty>,
     /// The field names of each variant that names its fields, in the order of
     /// `variants`.
@@ -2333,6 +2342,9 @@ fn check_assign(
     match target {
         Expr::Ident(_, span) => {
             check_assignment_while_borrowed(target, *span, state, reporter);
+            if assigned_borrows.iter().flatten().any(|borrow| borrow.owner.is_temporary()) {
+                reporter.push(escaped_borrow(TEMPORARY_BORROW_OWNER, *span, None));
+            }
             if let Some(binding) = state.get_mut(target) {
                 binding.moved_at = None;
                 binding.maybe_kept = false;
@@ -3861,6 +3873,10 @@ fn define_let_pattern(
             if borrow.owner.is_temporary() || borrow.local_escape {
                 let drop_span = state.binding_scope_span(borrow.owner.id).map(end_of_span);
                 reporter.push(escaped_borrow(&borrow.owner.name, *span, drop_span));
+                // One value may borrow several temporaries: say it once.
+                if borrow.owner.is_temporary() {
+                    break;
+                }
             } else if !borrow_checked_at_value && borrow.created_at.start() >= state.current_statement {
                 check_borrow_conflict(*span, borrow, state, reporter);
             }
@@ -3868,6 +3884,14 @@ fn define_let_pattern(
         state.define_with_borrows(pattern, copy, ty, borrows);
     } else {
         bind_destructuring_pattern(pattern, copy, ty, borrows, program, state);
+        let mut ids = HashSet::new();
+        collect_pattern_ids(pattern, &program.locals, &mut ids);
+        let bound = ids.into_iter().filter_map(|id| state.binding_by_id(Some(id)));
+        let mut held = bound.filter(|binding| binding.ty.as_ref().is_some_and(|ty| ty_may_hold_borrow(ty, program)));
+        let temporary = held.find_map(|binding| binding.borrows.iter().find(|borrow| borrow.owner.is_temporary()));
+        if let Some(borrow) = temporary {
+            reporter.push(escaped_borrow(TEMPORARY_BORROW_OWNER, borrow.created_at, None));
+        }
     }
 }
 
@@ -4050,9 +4074,8 @@ fn borrow_expr_origins(
 ) -> Vec<BorrowOrigin> {
     // An element or a range of what a call returned as a borrow is borrowed
     // from the call's own origins: `&view(&buf)[0..2]` borrows `buf`.
-    let value = indexed_value(expr);
-    if !std::ptr::eq(value, expr) && matches!(expr_ty(value, program, state), Some(Ty::Borrow { .. })) {
-        return borrow_origins_from_expr(value, program, state);
+    if let Some(source) = borrowed_source(expr, program, state) {
+        return borrow_origins_from_expr(source, program, state);
     }
     borrow_owners_or_temporary(expr, mutable, program, state)
         .into_iter()
@@ -4377,12 +4400,48 @@ fn borrow_owners_or_temporary(
     state: &OwnershipState,
 ) -> Vec<(Owner, bool)> {
     let owners = borrow_owners(expr, mutable, state);
-    if !owners.is_empty() {
+    // A constant is written like a local, but each use makes a new value.
+    let is_const = place_root(expr).is_some_and(|root| {
+        state.id(root).is_none()
+            && !matches!(program.expr_types.get(&std::ptr::from_ref(root)), None | Some(paco_types::Type::Fn(..)))
+    });
+    if !owners.is_empty() && !is_const {
         owners
-    } else if !matches!(expr, Expr::Literal(..)) && expr_ty(indexed_value(expr), program, state).is_some() {
-        vec![(Owner::temporary(), mutable)]
-    } else {
+    } else if place_root(expr).is_some_and(|root| state.get(root).is_some())
+        || !mutable && is_static_string(expr, program, state)
+    {
         Vec::new()
+    } else if let Some(source) = borrowed_source(expr, program, state) {
+        let origins = borrow_origins_from_expr(source, program, state);
+        origins.into_iter().map(|origin| (origin.owner, mutable && origin.mutable)).collect()
+    } else {
+        vec![(Owner::temporary(), mutable)]
+    }
+}
+
+/// The borrow that `expr`, a field, an element or the referent of something
+/// that isn't a place, is reached through: `view(&buf)` in `view(&buf).name`.
+fn borrowed_source<'e>(expr: &'e Expr, program: &Program, state: &OwnershipState) -> Option<&'e Expr> {
+    let base = match expr {
+        _ if place_root(expr).is_some() => return None,
+        Expr::Field { base, .. } | Expr::Index { base, .. } | Expr::Unary { op: UnaryOp::Deref, expr: base, .. } => {
+            base
+        }
+        _ => return None,
+    };
+    let is_borrow = matches!(expr_ty(base, program, state), Some(Ty::Borrow { .. }))
+        || matches!(used_type(base, program), Some(paco_types::Type::Borrow { .. }));
+    if is_borrow { Some(base) } else { borrowed_source(base, program, state) }
+}
+
+/// Whether `expr` is a string literal or a constant that is one, which lives
+/// as long as the program.
+fn is_static_string(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    let is_string = || matches!(program.expr_types.get(&std::ptr::from_ref(expr)), Some(paco_types::Type::String));
+    match expr {
+        Expr::Literal(Literal::String(_), _) => true,
+        Expr::Ident(..) => state.get(expr).is_none() && is_string(),
+        _ => program.string_consts.contains(&std::ptr::from_ref(expr)),
     }
 }
 
