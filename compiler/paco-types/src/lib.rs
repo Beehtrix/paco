@@ -309,7 +309,7 @@ impl<'a> TypedModule<'a> {
 
     /// A trait's methods in vtable order (declaration order).
     pub fn dyn_methods(&self, trait_name: &str) -> &[String] {
-        self.dyn_methods.get(trait_name).map_or(&[], Vec::as_slice)
+        self.dyn_methods.get(trait_name).unwrap_or_else(|| panic!("no trait `{trait_name}` to take a vtable from"))
     }
 
     /// The `Self` type a struct/enum/`methods` function was declared on,
@@ -800,6 +800,20 @@ struct TraitInfo {
     vtable_unsafe: Option<(String, &'static str)>,
 }
 
+impl TraitInfo {
+    /// What `decl` says without resolving a type; `method_sigs` comes later.
+    fn declared(decl: &ast::TraitDecl) -> Self {
+        Self {
+            generics: ast::generic_names(&decl.generics),
+            methods: decl.methods.iter().map(|method| method.name.clone()).collect(),
+            method_order: decl.methods.iter().map(|method| method.name.clone()).collect(),
+            method_sigs: HashMap::new(),
+            assoc_types: decl.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
+            vtable_unsafe: vtable_unsafe_method(decl),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Program {
     /// User types marked `#[derive(Copy)]`, by plain and qualified name.
@@ -1144,6 +1158,8 @@ impl Program {
         for (qualifier, imported_module) in imports {
             program.import_type_shapes(imported_module, qualifier, &mut imported_shapes);
         }
+        // Before the functions, whose signatures may name a trait.
+        program.import_traits(imports);
         for (qualifier, imported_module) in imports {
             *program.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.clone());
             program.import_functions_and_methods(imported_module, qualifier, &imported_shapes, &mut Reporter::new());
@@ -1151,9 +1167,6 @@ impl Program {
         *program.import_qualifier.borrow_mut() = None;
         program.collect_types(module, &imported_shapes, reporter);
         program.collect_traits(module, reporter);
-        for (qualifier, imported_module) in imports {
-            program.import_traits(imported_module, qualifier);
-        }
         program.check_generic_bounds_declared(module, reporter);
         // Only the prelude is checked without a prelude among its imports.
         if imports.iter().any(|(qualifier, _)| qualifier.is_empty()) {
@@ -2451,11 +2464,13 @@ impl Program {
     }
 
     fn collect_traits(&mut self, module: &Module, reporter: &mut Reporter) {
+        let mut own: Vec<&ast::TraitDecl> = Vec::new();
         for item in &module.items {
             let Item::Trait(decl) = item else { continue };
+            // An imported trait of the same name is shadowed instead.
             if self.structs.contains_key(&decl.name)
                 || self.enums.contains_key(&decl.name)
-                || self.traits.contains_key(&decl.name)
+                || own.iter().any(|declared| declared.name == decl.name)
             {
                 reporter.push(Diagnostic::error("PACO-E0310", decl.span, format!("duplicate type `{}`", decl.name)));
                 continue;
@@ -2483,20 +2498,23 @@ impl Program {
                 }
             }
 
-            let trait_generics = ast::generic_names(&decl.generics);
-            let method_sigs = decl
-                .methods
-                .iter()
-                .map(|method| (method.name.clone(), self.trait_method_sig(method, &trait_generics, reporter)))
-                .collect();
-
-            let method_order = decl.methods.iter().map(|method| method.name.clone()).collect();
-            let vtable_unsafe = vtable_unsafe_method(decl);
-            self.traits.insert(
-                decl.name.clone(),
-                TraitInfo { generics: trait_generics, methods, method_order, method_sigs, assoc_types, vtable_unsafe },
-            );
+            self.traits.insert(decl.name.clone(), TraitInfo::declared(decl));
+            own.push(decl);
         }
+        for decl in own {
+            let method_sigs = self.trait_method_sigs(decl, reporter);
+            self.traits.get_mut(&decl.name).expect("declared above").method_sigs = method_sigs;
+        }
+    }
+
+    /// The signature of each method of `decl`. Every trait must be declared
+    /// by now, since a signature may name any of them as `&dyn Trait`.
+    fn trait_method_sigs(&self, decl: &ast::TraitDecl, reporter: &mut Reporter) -> HashMap<String, FunctionSig> {
+        let generics = ast::generic_names(&decl.generics);
+        decl.methods
+            .iter()
+            .map(|method| (method.name.clone(), self.trait_method_sig(method, &generics, reporter)))
+            .collect()
     }
 
     /// Resolves a trait method's parameter and return types with `Self`,
@@ -2544,37 +2562,65 @@ impl Program {
         }
     }
 
-    /// An imported module's public traits, so bounds naming them are checked
+    /// The imported modules' public traits, so bounds naming them are checked
     /// and provide their methods (`T: Clone` gives `x.clone()`); a trait the
-    /// importing module declares itself shadows them.
-    fn import_traits(&mut self, module: &Module, qualifier: &str) {
-        *self.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.to_string());
-        for item in &module.items {
-            let Item::Trait(decl) = item else { continue };
-            if !decl.is_pub {
-                continue;
+    /// importing module declares itself shadows them. A private one is kept
+    /// too, for the signatures of its module that name it.
+    fn import_traits(&mut self, imports: &[(String, &Module)]) {
+        let mut declared = Vec::new();
+        for (qualifier, module) in imports {
+            for item in &module.items {
+                let Item::Trait(decl) = item else { continue };
+                let bare = decl.is_pub && !self.traits.contains_key(&decl.name);
+                if bare {
+                    self.traits.insert(decl.name.clone(), TraitInfo::declared(decl));
+                }
+                let key = format!("{qualifier}::{}", decl.name);
+                let qualified = !qualifier.is_empty() && !self.traits.contains_key(&key);
+                if qualified {
+                    self.traits.insert(key.clone(), TraitInfo::declared(decl));
+                    if !decl.is_pub {
+                        self.private_imports.insert(key.clone());
+                    }
+                }
+                let names = [bare.then(|| decl.name.clone()), qualified.then_some(key)];
+                declared.push((qualifier, decl, names));
             }
-            let generics = ast::generic_names(&decl.generics);
+        }
+        for (qualifier, decl, names) in declared {
+            *self.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.clone());
             // The imported module reported its own signature errors when it was checked.
-            let method_sigs = decl
-                .methods
-                .iter()
-                .map(|method| (method.name.clone(), self.trait_method_sig(method, &generics, &mut Reporter::new())))
-                .collect();
-            let info = TraitInfo {
-                generics,
-                methods: decl.methods.iter().map(|method| method.name.clone()).collect(),
-                method_order: decl.methods.iter().map(|method| method.name.clone()).collect(),
-                method_sigs,
-                assoc_types: decl.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
-                vtable_unsafe: vtable_unsafe_method(decl),
-            };
-            if !qualifier.is_empty() {
-                self.traits.entry(format!("{qualifier}::{}", decl.name)).or_insert_with(|| info.clone());
+            let method_sigs = self.trait_method_sigs(decl, &mut Reporter::new());
+            for name in names.into_iter().flatten() {
+                self.traits.get_mut(&name).expect("declared above").method_sigs = method_sigs.clone();
             }
-            self.traits.entry(decl.name.clone()).or_insert(info);
         }
         *self.import_qualifier.borrow_mut() = None;
+    }
+
+    /// The key in `traits` of the trait that `path` names, in the imported
+    /// module whose names are being resolved if there is one.
+    fn trait_key(&self, path: &[String]) -> Option<String> {
+        let name = path.join("::");
+        let known = self.traits.contains_key(&name);
+        let import_qualifier = self.import_qualifier.borrow();
+        let Some(qualifier) = import_qualifier.as_deref() else {
+            return (known && !self.is_private_import(&name)).then_some(name);
+        };
+        if let [name] = path {
+            let own = format!("{qualifier}::{name}");
+            if self.traits.contains_key(&own) {
+                return Some(own);
+            }
+        }
+        if known {
+            return Some(name);
+        }
+        // The imported module knows the trait's module by a name that this
+        // one doesn't (`use b as z`), so the trait's own name must do.
+        let suffix = format!("::{}", path.last()?);
+        let mut candidates = self.traits.keys().filter(|key| key.ends_with(&suffix));
+        candidates.next().filter(|_| candidates.next().is_none()).cloned()
     }
 
     /// `T: Trait1 + Trait2` naming something that is not a declared trait
@@ -3167,11 +3213,12 @@ impl Program {
 
     /// The trait `dyn path` names, checked to fit a vtable.
     fn dyn_trait(&self, path: &[String], span: Span, reporter: &mut Reporter) -> Type {
-        let name = path.join("::");
-        let Some(info) = self.traits.get(&name) else {
+        let Some(name) = self.trait_key(path) else {
+            let name = path.join("::");
             reporter.push(Diagnostic::error("PACO-E0349", span, format!("`{name}` is not a trait")));
             return Type::Error;
         };
+        let info = &self.traits[&name];
         let reason = if info.generics.is_empty() {
             info.vtable_unsafe.as_ref().map(|(method, why)| format!("method `{method}` {why}"))
         } else {

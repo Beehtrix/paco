@@ -137,6 +137,10 @@ prints it.
 
 ### Fixed
 
+- A `&T` passed to another module's `&dyn Trait` parameter becomes one instead
+  of crashing the program, and an argument that can't is an error: the parameter
+  accepted any value. A trait's signature may name a trait declared after it
+  ([#397](https://github.com/pacolang/paco/issues/397)).
 - Integer patterns work on every integer type, not only `i64`, and may be
   negative, alone or as a range bound (`-10..=-1`)
   ([#358](https://github.com/pacolang/paco/issues/358)).
