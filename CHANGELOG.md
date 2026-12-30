@@ -145,6 +145,13 @@ prints it.
   borrowed value there compiled and read freed memory. A `&mut self` method can
   no longer store a borrow of one of its fields in another (`PACO-E0602`)
   ([#387](https://github.com/pacolang/paco/issues/387)).
+- Integer patterns work on every integer type, not only `i64`, and may be
+  negative, alone or as a range bound (`-10..=-1`)
+  ([#358](https://github.com/pacolang/paco/issues/358)).
+- An integer literal above `i64::MAX`, or `-9223372036854775808`, no longer
+  becomes `0`: `u64` literals work up to `18446744073709551615`, and a literal
+  that does not fit its type is `PACO-E0329` with no annotation and in patterns
+  too ([#349](https://github.com/pacolang/paco/issues/349)).
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).
@@ -200,6 +207,11 @@ prints it.
   number of arguments to a variant is reported at the call, with the
   declaration as a secondary label
   ([#266](https://github.com/pacolang/paco/issues/266)).
+- `paco fmt` keeps attributes, `pub`, explicit type arguments and `comptime`
+  in files without comments, where it used to delete them. A file whose
+  formatted text would not mean the same as its source is left as it is
+  ([#347](https://github.com/pacolang/paco/issues/347),
+  [#348](https://github.com/pacolang/paco/issues/348)).
 
 ## [0.1.0-beta.1] - 2026-12-09
 
