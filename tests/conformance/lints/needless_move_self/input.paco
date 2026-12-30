@@ -16,6 +16,8 @@ struct Area {
     fn wider(self) -> Area { Area { w: self.w + 1, h: self.h, name: self.name } }
     fn same(self) -> Area { self }
 
+    fn passed_on(self) -> string { self.title() }
+
     #[allow(needless_move_self)]
     fn last_look(self) -> i64 { self.w }
 }

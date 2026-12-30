@@ -2541,6 +2541,11 @@ files are not part of the module a build loads. A file built on its own, with no
 `paco.mod` beside it, is a module by itself, and its `use geo;` loads the
 sibling file `geo.paco`.
 
+The code of a dependency is in its `src/`. `use example.com/team/json;` loads
+`src/json.paco` and the files next to it that declare `module json`. One that
+declares another name is a module of its own: `use example.com/team/json/lines;`
+loads `src/lines.paco`.
+
 A file belongs to the project of the closest `paco.mod`, in its directory or
 above it. Its imports use the dependencies that `paco.mod` declares, and a `path`
 dependency starts from the directory of that `paco.mod`.

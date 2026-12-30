@@ -18,6 +18,7 @@ mod concurrency_codegen_differential;
 mod concurrency_front_end;
 mod conformance;
 mod cross_file_modules;
+mod dependency_files;
 mod deref_and_tuples;
 mod derive_deliverable;
 mod derive_display;

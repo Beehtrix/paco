@@ -106,7 +106,8 @@ paco mod init   write a paco.mod in a directory that has none
 
 - Add the line to `paco.mod`, run `paco get`, then `use` the address. Commit
   `paco.lock`.
-- The code of a dependency is in its `src/`: `src/json.paco` for `example.com/team/json`.
+- The code of a dependency is in its `src/`: `src/json.paco` for `example.com/team/json`,
+  and the files next to it that declare the same `module json`.
 - `paco` is the range of compiler versions the module supports. It is optional.
 
 A dependency that contains `extern` or `unsafe` is `PACO-E1010` until the project says

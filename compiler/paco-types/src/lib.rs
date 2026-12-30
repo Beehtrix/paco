@@ -7367,7 +7367,7 @@ fn frozen_capture_note(
 /// already borrows.
 fn record_receiver(receiver: &Expr, borrow: Option<bool>, signature: &FunctionSig, program: &Program) {
     let Some(by) = &signature.receiver else { return };
-    if by.mutable || borrow.is_none() {
+    if !by.by_value && (by.mutable || borrow.is_none()) {
         program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
     }
 }
@@ -8706,7 +8706,7 @@ fn infer_dyn_method_call(
                 .with_note(format!("`{method}` takes `&mut self`, so it needs {need}")),
         );
     }
-    if let Some(by) = &signature.receiver {
+    if let Some(by) = signature.receiver.as_ref().filter(|by| !by.by_value) {
         program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
     }
     let mut substitutions = HashMap::new();
@@ -10843,12 +10843,13 @@ fn instantiated_struct_fields(ty: &Type, program: &Program, reporter: &mut Repor
         ));
         return Some(HashMap::new());
     }
-    Some(
-        info.fields
-            .iter()
-            .map(|(name, field, _)| (name.clone(), instantiate_ty(field, ty, program, reporter)))
-            .collect(),
-    )
+    // A field that this module can't name may have a type that it doesn't know.
+    let mut hidden = Reporter::new();
+    let fields = info.fields.iter().map(|(field, declared, _)| {
+        let reporter = if field_is_visible(program, name, field) { &mut *reporter } else { &mut hidden };
+        (field.clone(), instantiate_ty(declared, ty, program, reporter))
+    });
+    Some(fields.collect())
 }
 
 fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Reporter) -> Type {
