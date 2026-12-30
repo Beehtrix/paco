@@ -4757,7 +4757,9 @@ fn infer_expr_uncached(
             Type::Code
         }
         Expr::Yield(expr, span) => infer_yield(expr, *span, program, context, reporter),
-        Expr::Borrow { mutable, expr, span } => infer_borrow(*mutable, expr, *span, program, context, reporter),
+        Expr::Borrow { mutable, expr: operand, span } => {
+            infer_borrow(expr, *mutable, operand, *span, program, context, reporter)
+        }
     }
 }
 
@@ -4773,7 +4775,10 @@ fn infer_ident(
         .map(|binding| binding.ty)
         .or_else(|| program.consts.get(name).map(|info| info.ty.clone()))
         .or_else(|| context.const_values.get(name).cloned())
-        .or_else(|| find_zero_field_variant_enum(name, program))
+        .or_else(|| {
+            let variant = find_zero_field_variant_enum(name, program)?;
+            Some(expected_variant(expr, variant, context))
+        })
         .or_else(|| c_function_pointer_value(name, program))
         .or_else(|| fn_item_value(name, span, program, reporter))
         .unwrap_or_else(|| {
@@ -4979,6 +4984,7 @@ fn infer_yield(
 }
 
 fn infer_borrow(
+    borrow: &Expr,
     mutable: bool,
     expr: &Expr,
     span: Span,
@@ -4991,6 +4997,12 @@ fn infer_borrow(
         let message = format!("cannot take a mutable borrow of immutable `{name}`");
         let diagnostic = Diagnostic::error("PACO-E0307", span, message);
         reporter.push(frozen_capture_note(diagnostic, expr, program, context));
+    }
+    // `&value` where a `&dyn Trait` is expected says nothing about the value.
+    if let Some(Type::Borrow { ty, .. }) = named::peek_hint(borrow, context)
+        && !matches!(*ty, Type::Dyn(_))
+    {
+        named::set_hint(expr, *ty, context);
     }
     Type::Borrow { mutable, ty: Box::new(infer_expr(expr, program, context, reporter)) }
 }
@@ -5280,6 +5292,21 @@ fn find_zero_field_variant_enum(name: &str, program: &Program) -> Option<Type> {
         let args = info.generics.iter().cloned().map(Type::Generic).collect();
         fresh_enum_params(Type::Enum((*enum_name).clone(), args))
     })
+}
+
+/// The type of a bare variant such as `None`: the enum with the type arguments
+/// the context expects, when it expects that enum.
+fn expected_variant(expr: &Expr, variant: Type, context: &FunctionContext<'_>) -> Type {
+    let mut substitutions = HashMap::new();
+    match named::peek_hint(expr, context) {
+        Some(hint)
+            if !type_has_foreign_generic(&hint, &context.generics)
+                && unify_type(&variant, &hint, &mut substitutions) =>
+        {
+            substitute_generics(&variant, &substitutions)
+        }
+        _ => variant,
+    }
 }
 
 fn is_zero_field_variant(expected: &Type, name: &str, program: &Program) -> bool {
@@ -7639,6 +7666,19 @@ fn infer_binary(
     }
 }
 
+/// Whether `expr` may be a value of a generic type that says nothing about the
+/// type arguments: `None`, `Option::None`, `Vec::new()`, or a borrow or a tuple
+/// that holds one.
+fn is_empty_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(name, _) => name.starts_with(char::is_uppercase),
+        Expr::AssociatedCall { ty: Ty::Path(..), args, .. } => args.is_empty(),
+        Expr::Borrow { expr, .. } => is_empty_value(expr),
+        Expr::Tuple(items, _) => items.iter().any(is_empty_value),
+        _ => false,
+    }
+}
+
 /// Whether `expr` is a numeric literal, or arithmetic over them, and so has
 /// no type of its own until its context gives it one.
 fn is_untyped_literal(expr: &Expr) -> bool {
@@ -8026,9 +8066,10 @@ fn check_args_with_secondary(
     }
     let (closures, mut others): (Vec<_>, Vec<_>) =
         args.iter().zip(expected).partition(|(arg, _)| matches!(arg, Expr::Closure { .. }));
-    // An untyped literal goes last, so a generic parameter (`max(x, 0)`) is
-    // already bound by the typed arguments when the literal needs its type.
-    others.sort_by_key(|(arg, _)| is_untyped_literal(arg));
+    // What needs its type from the context goes last, so a generic parameter
+    // (`max(x, 0)`, `get_or(&None, x)`) is already bound by the typed arguments:
+    // literals, which have a default, and then empty values, which have none.
+    others.sort_by_key(|(arg, _)| (is_empty_value(arg), is_untyped_literal(arg)));
     let mut deferred = Vec::new();
     for (arg, expected) in others.into_iter().chain(closures) {
         let actual = if let (Type::TypeValue(_), Expr::Ident(name, ident_span)) = (expected, arg) {
@@ -9199,6 +9240,18 @@ fn refine_children(program: &Program, expr: &Expr, target: &Type) {
         Expr::Match { arms, .. } => {
             for arm in arms {
                 refine_branch(program, &arm.body, target);
+            }
+        }
+        Expr::Borrow { expr, .. } => {
+            if let Type::Borrow { ty, .. } = target {
+                refine_branch(program, expr, ty);
+            }
+        }
+        Expr::Tuple(items, _) => {
+            if let Type::Tuple(types) = target {
+                for (item, ty) in items.iter().zip(types) {
+                    refine_branch(program, item, ty);
+                }
             }
         }
         _ => {}

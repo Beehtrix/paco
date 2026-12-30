@@ -1,0 +1,8 @@
+fn or_zero(x: &Option<i64>) -> i64 { 0 }
+
+fn byte(x: &u8) -> u8 { *x }
+
+fn main() {
+    print(or_zero(&Some("x")));
+    print(byte(&300));
+}

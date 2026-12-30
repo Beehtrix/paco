@@ -133,6 +133,11 @@ prints it.
 
 ### Fixed
 
+- A borrow passes the expected type on to its operand, and a bare `None` takes
+  the type its context expects: `f(&None)`, `f(&(None, true))` and
+  `v.contains(&Vec::new())` no longer crash the compiler, and `&2` is a `&u8`
+  where one is expected
+  ([#375](https://github.com/pacolang/paco/issues/375)).
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).

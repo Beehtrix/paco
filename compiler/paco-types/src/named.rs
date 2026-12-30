@@ -609,6 +609,8 @@ pub(crate) fn set_hint(expr: &Expr, ty: Type, context: &mut FunctionContext<'_>)
             | Expr::If { .. }
             | Expr::Match { .. }
             | Expr::Tuple(..)
+            | Expr::Borrow { .. }
+            | Expr::Ident(..)
             | Expr::StructLiteral { .. }
     );
     if consumes && !matches!(ty, Type::Unknown | Type::Error) {
