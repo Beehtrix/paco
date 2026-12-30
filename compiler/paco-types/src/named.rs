@@ -611,7 +611,8 @@ pub(crate) fn set_hint(expr: &Expr, ty: Type, context: &mut FunctionContext<'_>)
             | Expr::Tuple(..)
             | Expr::StructLiteral { .. }
     );
-    if consumes && !matches!(ty, Type::Unknown | Type::Error) {
+    // `Box::new(value)` makes a `Box<T>`, which then coerces to `Box<dyn Trait>`.
+    if consumes && !matches!(ty, Type::Unknown | Type::Error) && crate::dyn_owner(&ty).is_none() {
         context.dims.hints.insert(expr as *const Expr, ty);
     }
 }

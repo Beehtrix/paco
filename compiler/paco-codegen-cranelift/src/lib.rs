@@ -19,11 +19,12 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use drop::Glue;
 use paco_mir::glue::{
     CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
-    STATIC_ENV_COUNT,
+    STATIC_ENV_COUNT, VTABLE_HEADER, boxed,
 };
 
 use paco_mir::{
-    BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, Statement, Terminator, TypeLayouts, UnOp,
+    BOX_NEW, BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, Statement, Terminator, TypeLayouts,
+    UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
 
@@ -1099,6 +1100,39 @@ fn compile_discriminant(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) 
     }
 }
 
+fn compile_vtable<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    ty: &Type,
+    methods: &[String],
+    func_ids: &HashMap<String, FuncId>,
+    cx: &Ctx,
+) -> Value {
+    // Writable only so a position-independent executable's loader can
+    // relocate the addresses; nothing writes to it.
+    let data_id = module
+        .declare_anonymous_data(true, false)
+        .unwrap_or_else(|error| panic!("failed to declare a vtable: {error}"));
+    let mut description = DataDescription::new();
+    // Explicit bytes, not `define_zeroinit`: zero-initialised data goes to
+    // `.bss`, where the relocations below cannot land.
+    let (size, align) = cx.layouts.size_align(ty);
+    let mut bytes = vec![0; 8 * (VTABLE_HEADER + methods.len())];
+    bytes[8..16].copy_from_slice(&size.to_ne_bytes());
+    bytes[16..24].copy_from_slice(&align.to_ne_bytes());
+    description.define(bytes.into_boxed_slice());
+    let methods = methods.iter().enumerate().map(|(index, name)| {
+        (VTABLE_HEADER + index, *func_ids.get(name).unwrap_or_else(|| panic!("undeclared function `{name}`")))
+    });
+    for (index, func_id) in cx.glue.drop_fn(ty).map(|drop| (0, drop)).into_iter().chain(methods) {
+        let func_ref = module.declare_func_in_data(func_id, &mut description);
+        description.write_function_addr(8 * index as u32, func_ref);
+    }
+    module.define_data(data_id, &description).unwrap_or_else(|error| panic!("failed to define a vtable: {error}"));
+    let table = module.declare_data_in_func(data_id, builder.func);
+    builder.ins().symbol_value(types::I64, table)
+}
+
 fn compile_rvalue<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
@@ -1177,27 +1211,7 @@ fn compile_rvalue<M: Module>(
             function_address(module, builder, func_id)
         }
         Rvalue::StaticEnv(thunk) => compile_static_env(module, builder, thunk, func_ids),
-        Rvalue::Vtable(functions) => {
-            // Writable only so a position-independent executable's loader can
-            // relocate the addresses; nothing writes to it.
-            let data_id = module
-                .declare_anonymous_data(true, false)
-                .unwrap_or_else(|error| panic!("failed to declare a vtable: {error}"));
-            let mut description = DataDescription::new();
-            // Explicit bytes, not `define_zeroinit`: zero-initialised data goes to
-            // `.bss`, where the relocations below cannot land.
-            description.define(vec![0; 8 * functions.len()].into_boxed_slice());
-            for (index, name) in functions.iter().enumerate() {
-                let func_id = *func_ids.get(name).unwrap_or_else(|| panic!("undeclared function `{name}`"));
-                let func_ref = module.declare_func_in_data(func_id, &mut description);
-                description.write_function_addr(8 * index as u32, func_ref);
-            }
-            module
-                .define_data(data_id, &description)
-                .unwrap_or_else(|error| panic!("failed to define a vtable: {error}"));
-            let table = module.declare_data_in_func(data_id, builder.func);
-            builder.ins().symbol_value(types::I64, table)
-        }
+        Rvalue::Vtable { ty, methods } => compile_vtable(module, builder, ty, methods, func_ids, cx),
     }
 }
 
@@ -1451,23 +1465,27 @@ fn compile_owned_operand(builder: &mut FunctionBuilder, operand: &Operand, cx: &
     }
 }
 
-/// Whether `place` is a field or payload of a local this frame owns, reached
-/// through aggregates without a `Drop` of their own: moving it out may take
+/// Whether `place` is a field or payload of a local this frame owns, or what a
+/// `Box` in one holds, reached through aggregates without a `Drop` of their own: moving it out may take
 /// its bytes, since the local then drops the zeroed hole as nothing.
 fn owned_projection(place: &Place, cx: &Ctx) -> bool {
+    let owned = |place: &Place| match place {
+        Place::Local(local) => !cx.body.is_load_alias(*local),
+        place => owned_projection(place, cx),
+    };
+    if let Place::Deref { address, .. } = place
+        && let Operand::Copy(pointer) = address.as_ref()
+    {
+        return boxed(&place_ty(pointer, cx), cx.layouts).is_some() && owned(pointer);
+    }
     let (Place::Field { base, .. } | Place::VariantField { base, .. }) = place else { return false };
     let base_ty = place_ty(base, cx);
-    let owned = match &base_ty {
+    let aggregate = match &base_ty {
         Type::Struct(name, _) => cx.layouts.has_struct(name),
         Type::Enum(..) | Type::Tuple(_) => true,
         _ => false,
     };
-    owned
-        && cx.layouts.live_offset(&base_ty).is_none()
-        && match base.as_ref() {
-            Place::Local(local) => !cx.body.is_load_alias(*local),
-            base => owned_projection(base, cx),
-        }
+    aggregate && cx.layouts.live_offset(&base_ty).is_none() && owned(base)
 }
 
 /// Moves the `ty` value at `addr` out: copies its bytes, then zeroes them,
@@ -2426,6 +2444,19 @@ fn compile_builtin_call<M: Module>(
         compile_cell_call(module, builder, op, args, destination, cx);
         return true;
     }
+    if name == BOX_NEW {
+        let ty = operand_ty(&args[0], cx);
+        let count = builder.ins().iconst(types::I64, 1);
+        let size = builder.ins().iconst(types::I64, value_size(&ty, cx).max(1) as i64);
+        let address =
+            call_runtime(module, builder, "paco_calloc", &[types::I64, types::I64], types::I64, &[count, size]);
+        if ty != Type::Unit {
+            let value = compile_owned_operand(builder, &args[0], cx);
+            store_field(builder, value, &ty, address, 0, cx.layouts);
+        }
+        write_place(builder, destination.expect("`Box::new` returns a value"), address, cx);
+        return true;
+    }
     if !RUNTIME_INTRINSICS.contains(&name) {
         return false;
     }
@@ -2714,7 +2745,7 @@ fn rvalue_strings<'a>(rvalue: &'a Rvalue, out: &mut Vec<&'a str>) {
         }
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
-        | Rvalue::Vtable(_)
+        | Rvalue::Vtable { .. }
         | Rvalue::StaticEnv(_)
         | Rvalue::DropGlue(_)
         | Rvalue::Quote { .. } => {}

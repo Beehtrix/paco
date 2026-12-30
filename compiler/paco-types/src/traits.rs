@@ -229,6 +229,8 @@ pub fn match_types(template: &Type, ty: &Type, bound: &mut HashMap<String, Type>
         return true;
     }
     match (template, ty) {
+        // A parameter stands for a type of a known size.
+        (Type::Generic(_), Type::Dyn(_)) => false,
         (Type::Generic(name), _) if !super::is_atom(name) => match bound.get(name) {
             Some(existing) => equal_types(existing, ty, names),
             None => {
@@ -1224,6 +1226,11 @@ impl Program {
                 })
             });
         }
+        if let Type::Fn(_, _, abi, _, is_move) = ty
+            && id == "Clone"
+        {
+            return decided(abi.is_some() || *is_move);
+        }
         if id == "Iter" && self.is_lending(ty) {
             return unmet(LENDING_NOTE);
         }
@@ -1345,6 +1352,12 @@ impl Program {
                 .impls
                 .iter()
                 .any(|info| info.trait_id == "Drop" && target_type_name(&info.target).as_deref() == Some(type_name))
+    }
+
+    /// Whether `ty` itself has a method of this name.
+    pub(crate) fn has_member(&self, ty: &Type, method: &str) -> bool {
+        target_type_name(ty)
+            .is_some_and(|name| !matches!(self.member(ty, &name, method, true, &mut Vec::new), Member::Missing))
     }
 
     /// What `method` names on `ty`: an inherent method, or else the one

@@ -470,6 +470,7 @@ pub(super) fn type_to_ty(ty: &Type, span: Span) -> Option<Ty> {
             is_move: *is_move,
             span,
         },
+        Type::Dyn(name) => Ty::Dyn { trait_path: path(name), span },
         _ => return None,
     })
 }

@@ -1,0 +1,27 @@
+trait Named {
+    fn name(&self, extra: i64) -> i64;
+}
+
+methods i64: Named {
+    fn name(&self, extra: i64) -> i64 {
+        self + extra
+    }
+}
+
+methods string: Named {
+    fn name(&self, extra: i64) -> i64 {
+        extra
+    }
+}
+
+fn main() {
+    let number = 5;
+    let borrowed: &dyn Named = &number;
+    print(borrowed.name(1));
+    let boxed: Box<dyn Named> = Box::new(8);
+    print(boxed.name(2));
+    let text: Rc<dyn Named> = Rc::new("a");
+    print(text.name(3));
+    let shown: &dyn Display = &number;
+    print(shown.display());
+}

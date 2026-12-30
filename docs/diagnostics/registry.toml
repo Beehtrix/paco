@@ -122,14 +122,15 @@ status = "active"
 lint = false
 
 [E0361]
-message_template = "`dyn {trait}` is only usable behind a borrow: `&dyn {trait}` or `&mut dyn {trait}`"
+message_template = "`dyn {name}` is only usable behind `&`, `&mut`, `Box`, `Rc` or `Arc`"
 severity = "error"
 explanation = """
-A `dyn Trait` value's concrete type, and so its size, is known only at run time. A borrow of one is \
-the value's address plus its vtable, so `&dyn Trait` and `&mut dyn Trait` have a fixed size; \
-`dyn Trait` on its own, or as a generic argument such as `Rc<dyn Trait>`, does not."""
-cause = "A type names `dyn Trait` outside `&dyn Trait` or `&mut dyn Trait`."
-fix = "Borrow it: `&dyn Trait` or `&mut dyn Trait`. For one type known at compile time, use a generic `T: Trait`."
+A `dyn Trait` value's concrete type, and so its size, is known only at run time. A pointer to one is \
+the value's address plus its vtable, so `&dyn Trait`, `&mut dyn Trait`, `Box<dyn Trait>`, `Rc<dyn Trait>` \
+and `Arc<dyn Trait>` have a fixed size. `dyn Trait` on its own, or as another generic argument such as \
+`Vec<dyn Trait>`, does not, and neither does the value inside a `Box<dyn Trait>`."""
+cause = "A type names `dyn Trait` outside those five pointers, or the code moves, copies or replaces the value inside a `Box<dyn Trait>`."
+fix = "Own it with `Box<dyn Trait>`, share it with `Rc<dyn Trait>` or `Arc<dyn Trait>`, or borrow it with `&dyn Trait` or `&mut dyn Trait`. For one type known at compile time, use a generic `T: Trait`."
 spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
 introduced_in = "dyn-trait"
 status = "active"
@@ -1194,9 +1195,9 @@ lint = false
 message_template = "recursive by-value field in `{name}`"
 severity = "error"
 explanation = """
-A struct that contains itself by value would have infinite size. Recursion must go through an owning indirection such as `Rc<T>` or `Vec<T>`."""
+A struct that contains itself by value would have infinite size. Recursion must go through an owning indirection such as `Box<T>`, `Rc<T>` or `Vec<T>`."""
 cause = "A struct field's type contains the struct itself, directly or through other by-value fields."
-fix = "Wrap the recursive field in `Rc<T>`, `Vec<T>` or `Option<Rc<T>>`."
+fix = "Wrap the recursive field in `Box<T>`, `Option<Box<T>>`, `Rc<T>` or `Vec<T>`."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0001-ownership-and-borrowing.md"
 introduced_in = "phase-3"
@@ -1601,7 +1602,7 @@ lint = false
 message_template = "cannot move out of `{place}`: it is {reason}; borrow it or `clone()` it"
 severity = "error"
 explanation = """
-Only a local the code owns, or a field path of one, can be moved from. A place behind a borrow, inside a collection or captured by a closure belongs to someone else, so reading it as an owned value would leave the real owner's storage invalid."""
+Only a local the code owns, a field path of one, or `*b` for an owned `Box`, can be moved from. A place behind a borrow, inside a collection or captured by a closure belongs to someone else, so reading it as an owned value would leave the real owner's storage invalid."""
 cause = "A non-`Copy` value was read out of a borrow, a collection element or a closure capture in a position that needs an owned value."
 fix = "Borrow the value with `&`, borrow the place explicitly (`&v[i]`, `&r.field`), or call `clone()` to make an owned copy."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
@@ -1613,7 +1614,7 @@ lint = false
 message_template = "`{name}` cannot cross into another task: {reason}"
 severity = "error"
 explanation = """
-A spawned task may run on another worker thread, concurrently with the code that spawned it and after that code's stack frame is gone. Values shared across that boundary must be safe to use from two tasks at once: owned, not borrowed, and free of `Rc`, `Cell`, `RefCell`, `fn` values (a closure without `move`), `dyn Trait` borrows, generators and bare raw pointers. A type parameter is judged by the type each call gives it."""
+A spawned task may run on another worker thread, concurrently with the code that spawned it and after that code's stack frame is gone. Values shared across that boundary must be safe to use from two tasks at once: owned, not borrowed, and free of `Rc`, `Cell`, `RefCell`, `fn` values (a closure without `move`), `dyn Trait` borrows, `Rc<dyn Trait>`, generators and bare raw pointers. A type parameter is judged by the type each call gives it. `Box<dyn Trait>` and `Arc<dyn Trait>` may always cross, so the value is checked when it is made into one."""
 cause = "A `spawn` argument, a captured value, a channel element or a task result holds a borrow or a part that only works inside one task."
 fix = "Use `Arc` for shared ownership and `Arc<Mutex<T>>` when both tasks write. Write `move` on a closure, and `move fn(..)` as its type. Wrap a raw pointer in a struct marked `#[task_safe]`."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
@@ -1637,8 +1638,8 @@ lint = false
 message_template = "borrow of local `{name}` is stored in `{holder}`, which outlives it"
 severity = "error"
 explanation = """
-Storing a borrow in a value that lives longer than the borrowed owner leaves the holder pointing at dropped storage. A closure written without `move` borrows what it captures and lives in the block that wrote it, so it cannot leave that block, and a `move` closure cannot capture a borrow."""
-cause = "A borrow of a local is stored in a binding, field or collection that is still used after the owner's scope ends, including on a later loop iteration."
+Storing a borrow in a value that lives longer than the borrowed owner leaves the holder pointing at dropped storage. A closure written without `move` borrows what it captures and lives in the block that wrote it, so it cannot leave that block, and a `move` closure cannot capture a borrow. `Box<dyn Trait>`, `Rc<dyn Trait>` and `Arc<dyn Trait>` hide the type they hold, so a value that holds a borrow cannot become one."""
+cause = "A borrow of a local is stored in a binding, field or collection that is still used after the owner's scope ends, including on a later loop iteration, or a value that holds a borrow is made into an owned trait object."
 fix = "Store an owned value, shorten the holder's lifetime, keep the owner alive for as long as the holder is used, or write `move` on the closure."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "1.0.0"

@@ -1,0 +1,6 @@
+error[PACO-E0602] input.paco:23:29: `View` cannot be hidden behind `Box<dyn Shape>`: it holds a borrow
+  note: store an owned value or an `Arc`, or use `&dyn`, which may hide a borrow
+error[PACO-E0505] input.paco:24:29: `Shared` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
+  note at input.paco:14:5: `r` keeps the type in one task
+  note: `Arc<dyn Shape>` may cross into any task, so what it hides has to; share through `Arc` and `Mutex`
+

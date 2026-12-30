@@ -15,11 +15,11 @@ use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntP
 
 use paco_mir::glue::{
     CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
-    STATIC_ENV_COUNT, element_size,
+    STATIC_ENV_COUNT, VTABLE_HEADER, boxed, element_size,
 };
 use paco_mir::{
-    BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile, Rvalue, Statement, Target,
-    Terminator, TypeLayouts, UnOp,
+    BOX_NEW, BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile, Rvalue,
+    Statement, Target, Terminator, TypeLayouts, UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
 
@@ -1103,24 +1103,28 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    /// Whether `place` is a field or payload of a local this frame owns,
-    /// reached through aggregates without a `Drop` of their own: moving it
+    /// Whether `place` is a field or payload of a local this frame owns, or
+    /// what a `Box` in one holds, reached through aggregates without a `Drop` of their own: moving it
     /// out may take its bytes, since the local then drops the zeroed hole as
     /// nothing.
     fn owned_projection(&self, frame: &Frame<'ctx, '_>, place: &Place) -> bool {
+        let owned = |place: &Place| match place {
+            Place::Local(local) => !frame.body.is_load_alias(*local),
+            place => self.owned_projection(frame, place),
+        };
+        if let Place::Deref { address, .. } = place
+            && let Operand::Copy(pointer) = address.as_ref()
+        {
+            return boxed(&self.place_ty(frame, pointer), self.layouts).is_some() && owned(pointer);
+        }
         let (Place::Field { base, .. } | Place::VariantField { base, .. }) = place else { return false };
         let base_ty = self.place_ty(frame, base);
-        let owned = match &base_ty {
+        let aggregate = match &base_ty {
             Type::Struct(name, _) => self.layouts.has_struct(name),
             Type::Enum(..) | Type::Tuple(_) => true,
             _ => false,
         };
-        owned
-            && self.layouts.live_offset(&base_ty).is_none()
-            && match base.as_ref() {
-                Place::Local(local) => !frame.body.is_load_alias(*local),
-                base => self.owned_projection(frame, base),
-            }
+        aggregate && self.layouts.live_offset(&base_ty).is_none() && owned(base)
     }
 
     /// Moves the `ty` value at `address` out: copies its bytes, then zeroes
@@ -1341,16 +1345,21 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 .as_pointer_value()
                 .into(),
             Rvalue::StaticEnv(thunk) => self.static_env(thunk),
-            Rvalue::Vtable(functions) => {
-                let addresses: Vec<PointerValue<'ctx>> = functions
-                    .iter()
-                    .map(|name| {
-                        let function = self.module.get_function(name);
-                        function.unwrap_or_else(|| panic!("undeclared function `{name}`")).as_global_value()
-                    })
-                    .map(|function| function.as_pointer_value())
-                    .collect();
-                let table = self.ptr().const_array(&addresses);
+            Rvalue::Vtable { ty, methods } => {
+                let (size, align) = self.layouts.size_align(ty);
+                let drop = match self.glue.get(ty) {
+                    Some(&(drop, _)) => drop.as_global_value().as_pointer_value(),
+                    None => self.ptr().const_null(),
+                };
+                let mut words: Vec<BasicValueEnum<'ctx>> =
+                    vec![drop.into(), self.int(size as i64).into(), self.int(align as i64).into()];
+                debug_assert_eq!(words.len(), VTABLE_HEADER);
+                words.extend(methods.iter().map(|name| {
+                    let function = self.module.get_function(name);
+                    let function = function.unwrap_or_else(|| panic!("undeclared function `{name}`"));
+                    BasicValueEnum::from(function.as_global_value().as_pointer_value())
+                }));
+                let table = self.context.const_struct(&words, false);
                 let global = self.module.add_global(table.get_type(), None, "vtable");
                 global.set_initializer(&table);
                 global.set_constant(true);
@@ -2017,6 +2026,19 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             self.cell(frame, op, args, destination);
             return true;
         }
+        if name == BOX_NEW {
+            let ty = self.operand_ty(frame, &args[0]);
+            let size = self.value_size(&ty).max(1) as i64;
+            let address = self
+                .call_runtime("paco_calloc", &[self.int(1).into(), self.int(size).into()], Some(self.i64().into()))
+                .expect("paco_calloc");
+            if ty != Type::Unit {
+                let value = self.owned_operand(frame, &args[0]);
+                self.store_field(value, &ty, self.as_ptr(address), 0);
+            }
+            self.write_place(frame, destination.expect("`Box::new` returns a value"), address);
+            return true;
+        }
         if !RUNTIME_INTRINSICS.contains(&name) {
             return false;
         }
@@ -2429,7 +2451,7 @@ fn rvalue_strings(rvalue: &Rvalue, out: &mut Vec<String>) {
         }
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
-        | Rvalue::Vtable(_)
+        | Rvalue::Vtable { .. }
         | Rvalue::StaticEnv(_)
         | Rvalue::DropGlue(_)
         | Rvalue::Quote { .. } => {}

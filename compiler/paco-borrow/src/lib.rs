@@ -137,6 +137,7 @@ fn run_checks(
         program.trait_calls = Rc::new(calls.resolved);
         program.trait_paths = Rc::new(calls.trait_paths);
         program.captures = Rc::new(typed.captures().clone());
+        program.opened = Rc::new(typed.opened().clone());
         program.tasks = RefCell::new(TaskSummary::new(module, typed));
     }
     let check_function = |function: &FnDecl, owner: Option<&str>, generics: &[_], reporter: &mut Reporter| {
@@ -144,6 +145,9 @@ fn run_checks(
             program.item.replace(tasks::item_key(function, typed));
         }
         check_function(function, owner, generics, &program, reporter);
+        if let Some(typed) = typed {
+            tasks::check_object_coercions(function, typed, &program, reporter);
+        }
     };
     for item in &module.items {
         match item {
@@ -207,6 +211,11 @@ struct Program {
     /// See [`TraitCalls`].
     trait_calls: Rc<HashMap<*const (), paco_types::TraitCall>>,
     /// The types of the calls written `Trait::method(receiver, ..)`.
+    /// The expressions used as what their boxes hold, and so typed, with the
+    /// type each has itself.
+    opened: Rc<HashMap<*const Expr, paco_types::SeeThrough>>,
+    /// The module declares a `Box` of its own.
+    own_box: bool,
     trait_paths: Rc<HashSet<*const Ty>>,
     fields: HashMap<(String, String), Ty>,
     /// The field names of each variant that names its fields, in the order of
@@ -256,6 +265,11 @@ struct Program {
 impl Program {
     fn from_module_with_imports(module: &Module, imports: &[(String, &Module)]) -> Self {
         let mut program = Self { locals: Rc::new(paco_resolve::resolve_locals([module])), ..Self::default() };
+        program.own_box = module.items.iter().any(|item| match item {
+            Item::Struct(decl) => decl.name == paco_types::BOX,
+            Item::Enum(decl) => decl.name == paco_types::BOX,
+            _ => false,
+        });
         program.register_prelude();
         program.collect_items(module, "");
         for (qualifier, imported_module) in imports {
@@ -296,6 +310,35 @@ impl Program {
     /// checked as `receiver.method(..)`.
     fn trait_path_receiver<'e>(&self, ty: &Ty, args: &'e [Expr]) -> Option<(&'e Expr, &'e [Expr])> {
         self.trait_paths.contains(&std::ptr::from_ref(ty)).then(|| args.split_first())?
+    }
+
+    /// What `expr`, an owned `Box` that auto-dereference goes through, holds.
+    /// Like a borrow, that lets nothing be moved out.
+    fn opens_owned_box(&self, expr: &Expr) -> bool {
+        self.opened
+            .get(&std::ptr::from_ref(expr))
+            .is_some_and(|seen| !matches!(seen.raw, paco_types::Type::Borrow { .. }))
+    }
+
+    /// Whether `expr` is a `Box` this expression can own, so that `*expr` may
+    /// move the value out of it.
+    fn is_box(&self, expr: &Expr) -> bool {
+        self.expr_types.get(&std::ptr::from_ref(expr)).is_some_and(|ty| self.boxes(ty))
+    }
+
+    fn boxes(&self, ty: &paco_types::Type) -> bool {
+        matches!(ty, paco_types::Type::Struct(name, _) if name == paco_types::BOX) && !self.own_box
+    }
+
+    /// The trait of `expr`, a `Box`, `Rc` or `Arc` of a `dyn Trait` or a
+    /// borrow of one, when `method` is the trait's and not the pointer's.
+    fn object_trait(&self, expr: &Expr, method: &str) -> Option<&str> {
+        let mut ty = self.expr_types.get(&std::ptr::from_ref(expr))?;
+        while let paco_types::Type::Borrow { ty: referent, .. } = ty {
+            ty = referent;
+        }
+        let (owner, name) = paco_types::dyn_owner(ty)?;
+        (owner == paco_types::BOX || !matches!(method, "clone" | "strong_count")).then_some(name)
     }
 
     fn note_grad(&mut self, name: &str, function: &FnDecl) {
@@ -648,7 +691,22 @@ impl Program {
             );
         }
         self.register_shared_cells(root, &self_ref);
+        if !self.own_box {
+            self.register_box(root);
+        }
         self.register_prelude_iteration_methods();
+    }
+
+    fn register_box(&mut self, root: Span) {
+        let t = Ty::Path(vec!["T".to_string()], root);
+        let name = paco_types::BOX.to_string();
+        let new = FunctionSignature {
+            generics: vec!["T".to_string()],
+            params: vec![t.clone()],
+            return_ty: Some(Ty::Generic { path: vec![name.clone()], args: vec![t], span: root }),
+        };
+        self.methods.insert((name.clone(), "new".to_string()), new);
+        self.type_params.insert(name, vec!["T".to_string()]);
     }
 
     fn register_shared_cells(&mut self, root: Span, self_ref: &Ty) {
@@ -2327,6 +2385,7 @@ fn check_method_call(
     let receiver_is_borrowed = slice_len
         || signature.is_none() && is_native_method(receiver, method, program)
         || clones_fn
+        || program.object_trait(receiver, method).is_some()
         || signature.and_then(|signature| signature.params.first()).is_some_and(|ty| matches!(ty, Ty::Borrow { .. }));
     let receiver_borrows = signature
         .and_then(|signature| signature.params.first())
@@ -2777,8 +2836,11 @@ fn moves_borrowed_self(expr: &Expr, program: &Program, state: &OwnershipState) -
 /// Why the place `expr` can't be moved out of.
 fn unowned_reason(expr: &Expr, program: &Program, state: &OwnershipState) -> &'static str {
     match expr {
+        _ if program.opens_owned_box(expr) => "inside a `Box`",
         Expr::Index { .. } => "an element of a collection",
+        Expr::Unary { op: UnaryOp::Deref, expr, .. } if program.is_box(expr) => unowned_reason(expr, program, state),
         Expr::Unary { op: UnaryOp::Deref, .. } => "behind a borrow",
+        Expr::Field { base, .. } if program.opens_owned_box(base) => "inside a `Box`",
         Expr::Field { base, .. }
             if !expr_ty(base, program, state).is_some_and(|ty| matches!(ty, Ty::Borrow { .. })) =>
         {
@@ -2818,8 +2880,39 @@ fn report_move_out_of_place(expr: &Expr, reason: &str, reporter: &mut Reporter) 
     );
 }
 
+/// Whether `*expr`, with `expr` a `Box`, is a place this function owns, so
+/// that its value can move out: a local, or a part of one reached through
+/// fields and `*` only.
+fn owns_boxed_place(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    let borrowed = |ty: Option<Ty>| matches!(ty, Some(Ty::Borrow { .. } | Ty::RawPointer { .. }));
+    match expr {
+        _ if program.opens_owned_box(expr) => false,
+        Expr::Ident(..) => !borrowed(state.get(expr).and_then(|binding| binding.ty.clone())),
+        Expr::Field { base, .. } => !borrowed(expr_ty(base, program, state)) && owns_boxed_place(base, program, state),
+        Expr::Unary { op: UnaryOp::Deref, expr, .. } => program.is_box(expr) && owns_boxed_place(expr, program, state),
+        Expr::Index { .. } => false,
+        _ => true,
+    }
+}
+
+/// The first part of the place `expr` whose type has a `drop` of its own.
+fn part_with_drop<'e>(expr: &'e Expr, program: &Program, state: &OwnershipState) -> Option<&'e Expr> {
+    let inner = match expr {
+        Expr::Field { base, .. } => part_with_drop(base, program, state),
+        Expr::Unary { op: UnaryOp::Deref, expr, .. } => part_with_drop(expr, program, state),
+        _ => None,
+    };
+    inner.or_else(|| expr_ty(expr, program, state).is_some_and(|ty| ty_has_drop(&ty, program)).then_some(expr))
+}
+
 fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
     match expr {
+        _ if program.opens_owned_box(expr) => {
+            check_expr(expr, program, state, reporter);
+            if !expr_is_copy_or_unknown(expr, program, state) {
+                report_move_out_of_place(expr, "inside a `Box`", reporter);
+            }
+        }
         Expr::Ident(_, span) => {
             if moves_borrowed_self(expr, program, state) {
                 check_expr(expr, program, state, reporter);
@@ -2836,6 +2929,7 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             let root = place_root(base);
             let root_ty = root.and_then(|root| expr_ty(root, program, state));
             let owned_root = matches!(root, Some(Expr::Ident(..)))
+                && !program.opens_owned_box(base)
                 && !root_ty.as_ref().is_some_and(|ty| matches!(ty, Ty::Borrow { .. } | Ty::RawPointer { .. }));
             let has_index = place_has_index(base);
             // Moving a non-`Copy` field out of an owned local is an ordinary
@@ -2844,9 +2938,9 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             // sound, since nothing later can use a remaining field without
             // the flat, whole-binding move tracking flagging it.
             if owned_root && !has_index {
-                if root_ty.as_ref().is_some_and(|ty| ty_has_drop(ty, program)) {
+                if let Some(part) = part_with_drop(base, program, state) {
                     check_expr(base, program, state, reporter);
-                    report_move_out_of_drop_type(base, *span, reporter);
+                    report_move_out_of_drop_type(part, *span, reporter);
                 } else {
                     consume_expr(base, program, state, reporter);
                 }
@@ -2862,6 +2956,13 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
                 return;
             }
             report_move_out_of_place(expr, unowned_reason(expr, program, state), reporter);
+        }
+        Expr::Unary { op: UnaryOp::Deref, expr: pointer, .. }
+            if program.is_box(pointer)
+                && !expr_is_copy_or_unknown(expr, program, state)
+                && owns_boxed_place(pointer, program, state) =>
+        {
+            consume_expr(pointer, program, state, reporter)
         }
         Expr::Index { .. } | Expr::Unary { op: UnaryOp::Deref, .. } => {
             check_expr(expr, program, state, reporter);
@@ -4155,7 +4256,12 @@ fn expr_is_copy(expr: &Expr, program: &Program, state: &OwnershipState) -> bool 
 }
 
 fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty> {
+    let typed = || type_to_ty(program.expr_types.get(&std::ptr::from_ref(expr))?, expr_span(expr));
+    if program.opened.contains_key(&std::ptr::from_ref(expr)) {
+        return typed();
+    }
     match expr {
+        Expr::Unary { op: UnaryOp::Deref, expr: pointer, .. } if program.is_box(pointer) => typed(),
         Expr::Binary { op, left, right, .. }
             if let Some(method) = operator_method(*op)
                 && let Some(signature) = method_signature(left, method, program, state) =>
@@ -4209,10 +4315,10 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
         }),
         Expr::Call { callee, args, .. } => {
             let Expr::Ident(name, _) = callee.as_ref() else {
-                return type_to_ty(program.expr_types.get(&std::ptr::from_ref(expr))?, expr_span(expr));
+                return typed();
             };
             if state.get(callee).is_some() {
-                return type_to_ty(program.expr_types.get(&std::ptr::from_ref(expr))?, expr_span(expr));
+                return typed();
             }
             if program.grads.contains(name) {
                 return program.grad_result_ty(args, expr_span(expr));
@@ -4568,6 +4674,9 @@ fn method_signature<'a>(
 ) -> Option<&'a FunctionSignature> {
     // `for_iter_value` has already turned an iterator's `$iter` into the iterator itself.
     let method = if method == ast::FOR_ITER_METHOD { for_iter_method(receiver, program, state) } else { method };
+    if let Some(name) = program.object_trait(receiver, method) {
+        return program.traits.get(paco_types::trait_name(name))?.get(method);
+    }
     let site = std::ptr::from_ref(receiver).cast();
     let lookup = |name: String| program.method(&name, method, site);
     expr_ty(receiver, program, state)

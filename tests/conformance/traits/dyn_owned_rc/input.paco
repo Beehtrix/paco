@@ -1,0 +1,40 @@
+trait Shape {
+    fn area(&self) -> i64;
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+
+    pub fn area(&self) -> i64 {
+        self.w * self.h
+    }
+}
+
+struct Named {
+    name: string,
+
+    pub fn area(&self) -> i64 {
+        1
+    }
+
+    pub fn drop(&mut self) {
+        print(self.name);
+    }
+}
+
+fn main() {
+    let first: Rc<dyn Shape> = Rc::new(Rect { w: 2, h: 5 });
+    let second = first.clone();
+    print(first.area());
+    print(second.area());
+    print(first.strong_count());
+    let mut shapes: Vec<Rc<dyn Shape>> = Vec::new();
+    shapes.push(second);
+    let named: Rc<dyn Shape> = Rc::new(Named { name: "last owner gone" });
+    shapes.push(named.clone());
+    shapes.push(named);
+    for shape in &shapes {
+        print(shape.area())
+    }
+}

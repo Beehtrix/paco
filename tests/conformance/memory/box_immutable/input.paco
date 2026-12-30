@@ -1,0 +1,19 @@
+struct Point {
+    x: i64,
+
+    pub fn bump(&mut self) {
+        self.x += 1;
+    }
+}
+
+fn change(p: &mut Point) {
+    p.x = 0;
+}
+
+fn main() {
+    let b = Box::new(Point { x: 1 });
+    b.bump();
+    b.x = 3;
+    *b = Point { x: 2 };
+    change(&mut b);
+}

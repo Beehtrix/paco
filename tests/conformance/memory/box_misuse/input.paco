@@ -1,0 +1,57 @@
+struct Owner {
+    s: string,
+
+    pub fn give(self) -> string {
+        self.s
+    }
+}
+
+struct Guard {
+    s: string,
+
+    pub fn drop(&mut self) {}
+}
+
+struct Holder {
+    held: Box<Owner>,
+
+    pub fn borrowed(&self) -> Owner {
+        *self.held
+    }
+
+    pub fn owned(self) -> Owner {
+        *self.held
+    }
+}
+
+fn through_borrow(b: &Box<Owner>) -> string {
+    let owner = *b;
+    owner.give()
+}
+
+fn local() -> &Owner {
+    let b = Box::new(Owner { s: "a" });
+    &b
+}
+
+fn main() {
+    let b = Box::new(Owner { s: "a" });
+    let given = b.give();
+    let field = b.s;
+    let moved = (*b).s;
+    print(b.s);
+    let g = Box::new(Guard { s: "a" });
+    let part = (*g).s;
+    let v: Vec<Box<Owner>> = Vec::new();
+    let element = *v[0];
+}
+
+fn conflicts() {
+    let mut b = Box::new(Owner { s: "a" });
+    let inside = &b.s;
+    *b = Owner { s: "b" };
+    print(*inside);
+    let whole = &*b;
+    let taken = b;
+    print(whole.s);
+}
