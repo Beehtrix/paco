@@ -43,13 +43,30 @@ prints it.
 - `mem::replace` (`stdlib::mem`) and `Option::take` move a value out of a place
   that cannot be moved from, such as a field reached through `&mut`, without
   cloning it ([#271](https://github.com/pacolang/paco/issues/271)).
-
+- `methods T: Trait<Args> { ... }` satisfies a trait explicitly. It is how a type
+  converts from several error types (`methods AppError: From<IoError>`), supports
+  several index types, satisfies two traits whose method names collide, and
+  satisfies a trait for a type from another module. A bound can fix an associated
+  type, `I: Iter<Item = i64>`, and an ambiguous call names its trait,
+  `Trait<Args>::method(value)`
+  ([#274](https://github.com/pacolang/paco/issues/274)).
 - `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
   resource behind it may be used from any task (`PACO-E0380` elsewhere)
   ([#312](https://github.com/pacolang/paco/issues/312)).
 
 ### Changed
 
+- **Breaking:** a type satisfies a trait by the trait's full signatures, not by
+  method names. Methods that another module adds, or that are less visible than a
+  `pub` type, no longer count; `Copy`, `Numeric` and `Float` are computed by the
+  compiler; a trait with no required method needs a block; and a reference
+  satisfies a trait only where spec §6 says so (`PACO-E0340`).
+- **Breaking:** `From`, `Into`, `Index` and `IndexMut` are satisfied only by a
+  `methods T: Trait<Args>` block. Move `fn from(e: IoError) -> Self` out of the
+  type and into `methods AppError: From<IoError> { ... }`; `?` reports a missing
+  one as `PACO-E0324`. `v[i] = x` calls `index_mut`, where it used to call
+  `index`. New codes: `PACO-E0367`, `PACO-E0368` and `PACO-E0369`
+  ([#274](https://github.com/pacolang/paco/issues/274)).
 - An `Rc`, `Cell`, `RefCell`, stored closure, generator or bare raw pointer can
   no longer cross into another task, in a `spawn` argument, a capture, a channel
   or a task's result (`PACO-E0505`). A generic function that spawns is checked at
