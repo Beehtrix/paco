@@ -1,0 +1,5 @@
+module t;
+
+pub struct Num {
+    pub n: i64,
+}

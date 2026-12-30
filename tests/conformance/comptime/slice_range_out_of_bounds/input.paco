@@ -1,0 +1,12 @@
+module main;
+
+comptime fn past_end() -> i64 {
+    let buf = slice_of_zeros<i64>(4);
+    (&buf[2..5]).len()
+}
+
+const LEN: i64 = comptime { past_end() };
+
+fn main() {
+    print(LEN);
+}

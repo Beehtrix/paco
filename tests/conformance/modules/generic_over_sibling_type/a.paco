@@ -1,0 +1,33 @@
+module a;
+
+pub struct Item {
+    pub n: i64,
+
+    pub fn eq(&self, other: &Item) -> bool {
+        self.n == other.n
+    }
+
+    pub fn clone(&self) -> Item {
+        Item { n: self.n }
+    }
+
+    pub fn show(&self) -> string {
+        "item " + self.n.to_string()
+    }
+}
+
+pub enum Slot {
+    Full(Item),
+    Empty,
+}
+
+pub fn full(n: i64) -> Slot {
+    Slot::Full(Item { n })
+}
+
+pub fn count(slot: Slot) -> i64 {
+    match slot {
+        Slot::Full(item) => item.n,
+        Slot::Empty => 0,
+    }
+}

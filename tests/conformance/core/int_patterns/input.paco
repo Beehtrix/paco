@@ -1,0 +1,236 @@
+fn exact_i8(x: i8) -> string {
+    match x {
+        -128 => "min",
+        7 => "seven",
+        127 => "max",
+        _ => "other",
+    }
+}
+
+fn range_i8(x: i8) -> string {
+    match x {
+        -128..=-1 => "negative",
+        0..10 => "digit",
+        118..=127 => "top",
+        _ => "other",
+    }
+}
+
+fn exact_i16(x: i16) -> string {
+    match x {
+        -32768 => "min",
+        7 => "seven",
+        32767 => "max",
+        _ => "other",
+    }
+}
+
+fn range_i16(x: i16) -> string {
+    match x {
+        -32768..=-1 => "negative",
+        0..10 => "digit",
+        32758..=32767 => "top",
+        _ => "other",
+    }
+}
+
+fn exact_i32(x: i32) -> string {
+    match x {
+        -2147483648 => "min",
+        7 => "seven",
+        2147483647 => "max",
+        _ => "other",
+    }
+}
+
+fn range_i32(x: i32) -> string {
+    match x {
+        -2147483648..=-1 => "negative",
+        0..10 => "digit",
+        2147483638..=2147483647 => "top",
+        _ => "other",
+    }
+}
+
+fn exact_i64(x: i64) -> string {
+    match x {
+        -9223372036854775808 => "min",
+        7 => "seven",
+        9223372036854775807 => "max",
+        _ => "other",
+    }
+}
+
+fn range_i64(x: i64) -> string {
+    match x {
+        -9223372036854775808..=-1 => "negative",
+        0..10 => "digit",
+        9223372036854775798..=9223372036854775807 => "top",
+        _ => "other",
+    }
+}
+
+fn exact_u8(x: u8) -> string {
+    match x {
+        0 => "min",
+        7 => "seven",
+        255 => "max",
+        _ => "other",
+    }
+}
+
+fn range_u8(x: u8) -> string {
+    match x {
+        0..10 => "digit",
+        246..=255 => "top",
+        _ => "other",
+    }
+}
+
+fn exact_u16(x: u16) -> string {
+    match x {
+        0 => "min",
+        7 => "seven",
+        65535 => "max",
+        _ => "other",
+    }
+}
+
+fn range_u16(x: u16) -> string {
+    match x {
+        0..10 => "digit",
+        65526..=65535 => "top",
+        _ => "other",
+    }
+}
+
+fn exact_u32(x: u32) -> string {
+    match x {
+        0 => "min",
+        7 => "seven",
+        4294967295 => "max",
+        _ => "other",
+    }
+}
+
+fn range_u32(x: u32) -> string {
+    match x {
+        0..10 => "digit",
+        4294967286..=4294967295 => "top",
+        _ => "other",
+    }
+}
+
+fn exact_u64(x: u64) -> string {
+    match x {
+        0 => "min",
+        7 => "seven",
+        18446744073709551615 => "max",
+        _ => "other",
+    }
+}
+
+fn range_u64(x: u64) -> string {
+    match x {
+        0..10 => "digit",
+        18446744073709551606..=18446744073709551615 => "top",
+        _ => "other",
+    }
+}
+
+fn byte(x: u8) -> u8 {
+    x
+}
+
+fn borrowed(x: &u8) -> string {
+    match x {
+        1 | 2 => "low",
+        200..=255 => "high",
+        _ => "other",
+    }
+}
+
+fn nested(x: Option<i32>) -> string {
+    match x {
+        Some(-1) => "minus one",
+        Some(-0x10..=-2) => "small",
+        Some(n @ 1..=9) if n > 5 => "large digit",
+        Some(_) => "other",
+        None => "none",
+    }
+}
+
+fn main() {
+    print(exact_i8(-128));
+    print(exact_i8(7));
+    print(exact_i8(127));
+    print(exact_i8(50));
+    print(range_i8(-128));
+    print(range_i8(7));
+    print(range_i8(127));
+    print(range_i8(50));
+    print(exact_i16(-32768));
+    print(exact_i16(7));
+    print(exact_i16(32767));
+    print(exact_i16(50));
+    print(range_i16(-32768));
+    print(range_i16(7));
+    print(range_i16(32767));
+    print(range_i16(50));
+    print(exact_i32(-2147483648));
+    print(exact_i32(7));
+    print(exact_i32(2147483647));
+    print(exact_i32(50));
+    print(range_i32(-2147483648));
+    print(range_i32(7));
+    print(range_i32(2147483647));
+    print(range_i32(50));
+    print(exact_i64(-9223372036854775808));
+    print(exact_i64(7));
+    print(exact_i64(9223372036854775807));
+    print(exact_i64(50));
+    print(range_i64(-9223372036854775808));
+    print(range_i64(7));
+    print(range_i64(9223372036854775807));
+    print(range_i64(50));
+    print(exact_u8(0));
+    print(exact_u8(7));
+    print(exact_u8(255));
+    print(exact_u8(50));
+    print(range_u8(0));
+    print(range_u8(7));
+    print(range_u8(255));
+    print(range_u8(50));
+    print(exact_u16(0));
+    print(exact_u16(7));
+    print(exact_u16(65535));
+    print(exact_u16(50));
+    print(range_u16(0));
+    print(range_u16(7));
+    print(range_u16(65535));
+    print(range_u16(50));
+    print(exact_u32(0));
+    print(exact_u32(7));
+    print(exact_u32(4294967295));
+    print(exact_u32(50));
+    print(range_u32(0));
+    print(range_u32(7));
+    print(range_u32(4294967295));
+    print(range_u32(50));
+    print(exact_u64(0));
+    print(exact_u64(7));
+    print(exact_u64(18446744073709551615));
+    print(exact_u64(50));
+    print(range_u64(0));
+    print(range_u64(7));
+    print(range_u64(18446744073709551615));
+    print(range_u64(50));
+    print(borrowed(&byte(2)));
+    print(borrowed(&byte(200)));
+    print(borrowed(&byte(3)));
+    print(nested(Some(-1)));
+    print(nested(Some(-16)));
+    print(nested(Some(-17)));
+    print(nested(Some(6)));
+    print(nested(None));
+}

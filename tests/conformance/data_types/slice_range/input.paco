@@ -1,0 +1,103 @@
+module main;
+
+use stdlib::string;
+
+struct Window {
+    data: []f64,
+    len: i64,
+
+    fn head(&self) -> &[]f64 {
+        &self.data[0..self.len]
+    }
+}
+
+struct Held {
+    view: &[]i64,
+}
+
+fn sum(xs: &[]i64) -> i64 {
+    let mut total = 0;
+    for x in xs {
+        total += *x;
+    }
+    total
+}
+
+fn tail(xs: &[]i64) -> &[]i64 {
+    &xs[1..xs.len()]
+}
+
+fn whole<T>(x: &T) -> &T {
+    x
+}
+
+fn fill() -> []i64 {
+    let mut buf = slice_of_zeros<i64>(6);
+    for i in 0..6 {
+        buf[i] = i + 1;
+    }
+    buf
+}
+
+fn double_middle(xs: &mut []i64) -> i64 {
+    xs[2] = xs[2] * 2;
+    sum(&xs[1..4])
+}
+
+fn main() {
+    let mut buf = fill();
+
+    // A view of a view, and views that outlive the call that made them.
+    let middle = &buf[1..4];
+    print(sum(middle));
+    print(sum(&middle[1..3]));
+    print(sum(tail(tail(middle))));
+
+    // Each iteration makes its own view.
+    let mut pairs: Vec<&[]i64> = Vec::new();
+    for i in 0..3 {
+        pairs.push(&buf[i..i + 2]);
+    }
+    for pair in &pairs {
+        print(sum(*pair));
+    }
+    let mut rest = &buf[0..6];
+    while rest.len() > 0 {
+        print(sum(rest));
+        rest = &rest[2..rest.len()];
+    }
+
+    // Stored in an enum, a struct, a tuple and a map, and behind another borrow.
+    let range = 2..5;
+    match Option::Some(&buf[range]) {
+        Option::Some(view) => print(sum(view)),
+        Option::None => print(0),
+    }
+    let held = Held { view: &buf[0..3] };
+    print(sum(held.view));
+    let (view, extra) = (&buf[0..2], 10);
+    print(sum(view) + extra);
+    let mut by_key: Map<i64, &[]i64> = Map::new();
+    by_key.insert(1, &buf[4..6]);
+    match by_key.get(&1) {
+        Option::Some(found) => print(sum(*found)),
+        Option::None => print(0),
+    }
+    print(sum(whole(view)));
+
+    // An empty range is valid up to the end.
+    print((&buf[6..6]).len());
+    print((&fill()[1..3]).len());
+
+    let window = Window { data: slice_of_zeros<f64>(5), len: 3 };
+    print(window.head().len());
+    let raw = "café".as_bytes();
+    print((&raw[3..5])[0]);
+
+    let mut names = slice_of_zeros<string>(3);
+    names[1] = "b" + "1";
+    names[2] = "c" + "2";
+    print((&names[1..3])[1]);
+
+    print(double_middle(&mut buf));
+}
