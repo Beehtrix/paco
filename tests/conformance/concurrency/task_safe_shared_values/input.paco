@@ -63,7 +63,7 @@ fn main() {
         Err(p) => print(p.message()),
     }
     let count = Arc::new(Mutex::new(5));
-    show(spawn_blocking(|| count.get().lock()));
+    show(spawn_blocking(move || count.get().lock()));
     show(spawn hold(Block { raw: unsafe { malloc(8 as u64) } }));
     run(Arc::new(Mutex::new(1)));
 }

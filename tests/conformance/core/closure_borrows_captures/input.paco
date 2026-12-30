@@ -1,0 +1,21 @@
+fn apply(xs: &Vec<i64>, f: fn(i64)) {
+    for x in xs { f(*x) }
+}
+
+fn adder(n: i64) -> move fn(i64) -> i64 {
+    move |x| x + n
+}
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1); v.push(2); v.push(3);
+    let mut total = 0;
+    apply(&v, |x| total += x);
+    print(total);
+    let names: Vec<string> = Vec::new();
+    let count = |extra: i64| v.len() + names.len() + extra;
+    print(count(0));
+    let inc = adder(1);
+    let again = inc.clone();
+    print(again(inc(0)));
+}

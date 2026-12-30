@@ -64,7 +64,7 @@ fn spawn_blocking_join_matches_run_and_release_build() {
 
         fn main() {
             let base = 40;
-            let handle = spawn_blocking(|| { base + 2 });
+            let handle = spawn_blocking(move || { base + 2 });
             match handle.join() {
                 Result::Ok(value) => print(value),
                 Result::Err(e) => print(-1),

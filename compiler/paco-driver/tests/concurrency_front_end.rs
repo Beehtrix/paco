@@ -427,7 +427,7 @@ fn run_source(name: &str, source: &str) -> Result<DriverOutput, String> {
 fn check_types_spawn_blocking_as_a_join_handle_of_the_closure_result() {
     let source = r#"
 fn main() {
-    let handle = spawn_blocking(|| { 40 + 2 });
+    let handle = spawn_blocking(move || { 40 + 2 });
     let n: i64 = handle;
 }
 "#;
@@ -450,7 +450,7 @@ extern "C" {
 }
 
 fn main() {
-    spawn { spawn_blocking(|| unsafe { slow_work() }) };
+    spawn { spawn_blocking(move || unsafe { slow_work() }) };
 }
 "#;
     let output = check_source("spawn_blocking_extern_no_warning", source).unwrap();
@@ -464,7 +464,7 @@ struct Box { value: i64 }
 
 fn main() {
     let b = Box { value: 1 };
-    let h = spawn_blocking(|| b.value);
+    let h = spawn_blocking(move || b.value);
     let again = b;
 }
 "#;
@@ -503,7 +503,7 @@ enum Result<T, E> { Ok(T), Err(E) }
 
 fn main() {
     let base = 40;
-    let handle = spawn_blocking(|| { base + 2 });
+    let handle = spawn_blocking(move || { base + 2 });
     match handle.join() {
         Result::Ok(value) => print(value),
         Result::Err(e) => print(0),

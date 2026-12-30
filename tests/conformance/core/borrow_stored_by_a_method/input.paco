@@ -1,0 +1,11 @@
+struct H {
+    f: &i64,
+
+    fn set(&mut self, f: &i64) { self.f = f; }
+}
+fn main() {
+    let z = 0;
+    let mut h = H { f: &z };
+    { let s = 3; h.set(&s); }
+    print(*h.f);
+}

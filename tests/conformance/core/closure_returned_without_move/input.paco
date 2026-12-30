@@ -1,0 +1,10 @@
+use stdlib::string;
+
+fn make() -> fn() -> i64 {
+    let s = "a" + "b";
+    || s.len()
+}
+
+fn main() {
+    print(make()());
+}

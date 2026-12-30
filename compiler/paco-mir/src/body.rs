@@ -314,6 +314,10 @@ pub enum Rvalue {
     /// The address of a table, never written, holding the address of each named
     /// top-level function, in order: the vtable a `&dyn Trait` carries.
     Vtable(Vec<String>),
+    /// The address of a closure environment, never written, that captures
+    /// nothing and whose thunk is the named top-level function. Its reference
+    /// count is `-1`.
+    StaticEnv(String),
     /// The address of `ty`'s generated drop glue, or a null pointer when the
     /// type has nothing to drop. Codegen has the glue; MIR only names the
     /// type.

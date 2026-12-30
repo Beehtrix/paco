@@ -85,7 +85,7 @@ fn main() {
         Err(e) => print(e.message()),
     }
 
-    let blocking = spawn_blocking(|| { string_concat(&"off ", &"pool") });
+    let blocking = spawn_blocking(move || { string_concat(&"off ", &"pool") });
     match blocking.join() {
         Ok(text) => print(text),
         Err(e) => print(e.message()),

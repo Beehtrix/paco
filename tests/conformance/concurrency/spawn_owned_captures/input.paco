@@ -26,12 +26,12 @@ fn start(name: string, p: Point) -> JoinHandle<i64> {
 
 fn start_blocking(word: string) -> JoinHandle<i64> {
     let doubled = string_concat(&word, &word);
-    spawn_blocking(|| score(&doubled, &"abcabc") * 3)
+    spawn_blocking(move || score(&doubled, &"abcabc") * 3)
 }
 
 fn start_closure(tag: string) -> JoinHandle<i64> {
     let suffix = string_concat(&tag, &"!");
-    spawn (|n: i64| n * 2 + score(&suffix, &"beta!"))(20)
+    spawn (move |n: i64| n * 2 + score(&suffix, &"beta!"))(20)
 }
 
 fn report(handle: JoinHandle<i64>) {
