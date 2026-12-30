@@ -2602,7 +2602,7 @@ fn join_expr_span(left: &Expr, right: &Expr, fallback: Span) -> Span {
     Span::new(left.file_id(), left.start().min(fallback.start()), right.end().max(fallback.end()))
 }
 
-fn ty_span(ty: &Ty) -> Span {
+pub fn ty_span(ty: &Ty) -> Span {
     match ty {
         Ty::Path(_, span)
         | Ty::Generic { span, .. }

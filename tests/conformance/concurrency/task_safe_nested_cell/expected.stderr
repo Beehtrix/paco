@@ -1,0 +1,2 @@
+error[PACO-E0505] input.paco:12:16: `w` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
+  note at input.paco:3:5: `inner` keeps the type in one task

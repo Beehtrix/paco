@@ -1,0 +1,9 @@
+fn main() {
+    let count = Cell::new(1);
+    let total = RefCell::new(2);
+    spawn {
+        count.set(3);
+        print(count.get())
+    };
+    spawn_blocking(|| print(total.get()));
+}

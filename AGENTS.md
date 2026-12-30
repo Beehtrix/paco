@@ -196,7 +196,9 @@ happens to be useful for one type.
 - Don't write `self` (move) on a method that only reads — use `&self`. The
   compiler warns.
 - Don't share data across tasks without `Arc` + explicit synchronization; what
-  goes through a channel is **moved**.
+  goes through a channel is **moved**. `Rc`, `Cell`, `RefCell`, generators and
+  stored closures stay in one task (`PACO-E0505`, spec §3). A struct that wraps a
+  raw pointer crosses only when marked `#[task_safe]`.
 - Don't build inheritance hierarchies; they don't exist. Share behavior via traits.
 - Prefer defining methods inside the `struct`. Use a separate `methods T {}`
   block **only** to extend a type from another module.
