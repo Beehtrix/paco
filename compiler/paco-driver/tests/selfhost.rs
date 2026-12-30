@@ -8,15 +8,18 @@ use crate::scratch::{Scratch, dir};
 
 #[path = "../../paco-syntax/examples/dump.rs"]
 mod dump;
+#[path = "../../paco-match/examples/dump_matches.rs"]
+mod dump_matches;
 #[path = "../../paco-resolve/examples/dump_names.rs"]
 mod dump_names;
 
-const COMMANDS: [&str; 4] = ["tokens", "ast", "resolve", "locals"];
+const COMMANDS: [&str; 5] = ["tokens", "ast", "resolve", "locals", "matches"];
 
 /// What the Rust compiler prints for `pacoc <command> <path>`.
 fn expected(command: &str, path: &str, source: &str) -> Result<String, String> {
     match command {
         "tokens" | "ast" => dump::run(command, path, source),
+        "matches" => dump_matches::run(command, path, source),
         _ => dump_names::run(command, path, source),
     }
 }

@@ -1,0 +1,44 @@
+module text;
+
+use stdlib::string;
+
+/// `text` as a Paco literal between two `delimiter`s.
+pub fn quoted(text: &string, delimiter: char) -> string {
+    let mut out = StringBuf::new();
+    push_quoted(&mut out, text, delimiter);
+    out.to_string()
+}
+
+/// Adds `text` to `out` as a Paco literal between two `delimiter`s.
+pub fn push_quoted(out: &mut StringBuf, text: &string, delimiter: char) {
+    out.push(delimiter);
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            '\\' => out.push_str("\\\\"),
+            _ if ch == delimiter => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\u{1}'..='\u{1f}' | '\u{7f}' => {
+                let code = ch as i64;
+                out.push_str("\\u{");
+                if code >= 16 {
+                    out.push(hexadecimal_digit(code / 16));
+                }
+                out.push(hexadecimal_digit(code % 16));
+                out.push('}');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push(delimiter);
+}
+
+fn hexadecimal_digit(value: i64) -> char {
+    let code = if value < 10 { '0' as i64 + value } else { 'a' as i64 + value - 10 };
+    code as u8 as char
+}
