@@ -343,6 +343,23 @@ struct Lexer {
   the variable (`PACO-E0606`).
 - A borrow that one iteration of a loop leaves in a variable from outside the
   loop is still live when the next iteration starts.
+- A borrow that a call of a closure leaves in a variable the closure captures is
+  still live when the closure is called again (`PACO-E0604`).
+- A `drop` method uses the borrows its value holds. When dropping a value runs
+  one that can reach a borrow, in the value or in a value inside it, the borrow
+  is live until the drop: to the end of the scope, or until the value is moved on
+  every path. Locals are dropped last declared first, so such a value can't
+  borrow a local declared after it (`PACO-E0602`):
+
+  ```paco
+  fn read() -> i64 {
+      let mut n = 1;
+      let guard = Guard { p: &mut n };  // `Guard` has a `drop` that writes `*p`
+      n                                 // error: `guard` is dropped after this
+  }
+  ```
+
+  A value whose drop runs no such method keeps its borrows only while it is used.
 
 A function used as a value has one of two types, `fn(A) -> R` and
 `move fn(A) -> R`: see "Closures" below.

@@ -267,6 +267,18 @@ prints it.
 
 ### Fixed
 
+- A value whose `drop` method can reach what it borrows keeps the borrow until it
+  is dropped. A local could be read, changed or moved before that, and the `drop`
+  then changed the value that had been read or read one that was gone. It is
+  `PACO-E0604`, `PACO-E0606` or `PACO-E0607`, and `PACO-E0602` when the borrowed
+  local is dropped first
+  ([#403](https://github.com/pacolang/paco/issues/403)).
+- A closure can't change what an earlier call of it left borrowed: the next call
+  read freed memory. It is `PACO-E0604`
+  ([#402](https://github.com/pacolang/paco/issues/402)).
+- `self` of a `#[derive(Copy)]` type, put in a tuple, a variant or a `Box` by a
+  method that takes `&self`, is the value and not its address
+  ([#390](https://github.com/pacolang/paco/issues/390)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be
