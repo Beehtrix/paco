@@ -36,7 +36,7 @@ const FFI_FUNCTIONS: &[(&str, usize, FfiReturn)] = &[
     ("paco_rt_spawn", 4, FfiReturn::Pointer),
     ("paco_rt_spawn_blocking", 4, FfiReturn::Pointer),
     ("paco_calloc", 2, FfiReturn::Pointer),
-    ("paco_rt_receiver_is_ready", 1, FfiReturn::Status),
+    ("paco_rt_select", 3, FfiReturn::Pointer),
     ("paco_rt_generator_new", 3, FfiReturn::Pointer),
     ("paco_rt_generator_yield", 2, FfiReturn::Status),
     ("paco_rt_generator_next", 3, FfiReturn::Status),
@@ -985,7 +985,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let address = match frame.locals[local.0 as usize] {
                     Storage::Register(slot, ty) => self.as_ptr(self.load(ty, slot, 0)),
                     Storage::Stack(slot, _) | Storage::Aggregate(slot, _) => slot,
-                    Storage::Unit => panic!("place has no value (unit-typed local {local:?})"),
+                    // No bytes are read or written through it; it is only not null.
+                    Storage::Unit => self.as_ptr(self.context.i64_type().const_int(1, false).into()),
                 };
                 (address, ty)
             }

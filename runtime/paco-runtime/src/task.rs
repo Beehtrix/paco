@@ -79,6 +79,15 @@ impl Waker {
             self.scheduler.enqueue(self.task.clone());
         }
     }
+
+    /// Whether `wake` has put the task back in the scheduler's queue.
+    pub(crate) fn fired(&self) -> bool {
+        self.fired.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.fired, &other.fired)
+    }
 }
 
 #[inline(never)]

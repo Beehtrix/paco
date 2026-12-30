@@ -114,9 +114,9 @@ lint = false
 message_template = "cannot infer the type of this binding (`{type}`); add a type annotation"
 severity = "error"
 explanation = """
-A call like `Vec::new()` or `Map::new()` does not say what its collection holds. An unannotated `let` \
-bound to it takes that type from the first later use that determines it: `v.push(1)`, an argument \
-of a known type, a struct field. When nothing in the function determines it, the binding's type is \
+A call like `Vec::new()` or `Map::new()` does not say what its collection holds, and `None` or `Err("bad")` \
+does not say what the other variant holds. An unannotated `let` bound to one takes that type from the first \
+later use that determines it: `v.push(1)`, an argument of a known type, a struct field, an assignment. When nothing in the function determines it, the binding's type is \
 left incomplete, shown with `_` in the message, and the compiler cannot lay the value out. The operands \
 of a comparison complete each other (`x == Option::None`), so two that both leave the type open, as in \
 `Option::None == Option::None`, have the same problem."""
@@ -1384,9 +1384,9 @@ lint = false
 message_template = "malformed `select`"
 severity = "error"
 explanation = """
-A `select` needs at least one arm, and an arm that binds a received value must bind it to a plain identifier."""
-cause = "The `select` has no arms, or an arm's binding target is not an identifier."
-fix = "Add at least one `.recv()` arm and bind received values to identifiers."
+A `select` needs at least one arm. Each waits for a channel's `recv()` or `send(value)`, or is `timeout(duration)` or `default`. `default` means the `select` never waits, so it does not go with `timeout`, and one `timeout` is enough."""
+cause = "The `select` has no arms, an arm waits for something else, or it has two `timeout` arms or a `timeout` and a `default`."
+fix = "Wait for `rx.recv()`, `tx.send(value)` or `timeout(duration)`, and keep one of `timeout` and `default`."
 spec_ref = "docs/design/spec.md#8-concurrency-tasks-generators-and-channels"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0017-tasks-and-channels.md"
 introduced_in = "phase-8"

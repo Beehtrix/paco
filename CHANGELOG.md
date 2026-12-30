@@ -133,6 +133,10 @@ prints it.
   `for x in &self.a { self.b.push(*x); }` compiles. Borrow errors name the field,
   `self.b`, instead of the variable
   ([#387](https://github.com/pacolang/paco/issues/387)).
+- `select` waits. Without a `default` arm it suspends the task until a channel is
+  ready, or until a `timeout(duration)` arm's time has passed; both crashed the
+  compiler. `r = tx.send(value) => ..` is an arm too, and `value` moves only if it
+  runs ([#298](https://github.com/pacolang/paco/issues/298)).
 
 ### Changed
 
@@ -264,9 +268,40 @@ prints it.
   with a `drop` method is `PACO-E0503`; moving through a borrow or an element
   is `PACO-E0504`
   ([#283](https://github.com/pacolang/paco/issues/283)).
+- A `select` arm binds the `Result` of its operation: `v = rx.recv() => ..` gives a
+  `Result<T, RecvError>` where it gave the bare value, since a closed channel makes
+  the arm ready too. When several arms are ready, one is picked at random instead
+  of the first, and arms of different types are `PACO-E0304`
+  ([#298](https://github.com/pacolang/paco/issues/298)).
 
 ### Fixed
 
+- A `channel<()>`, and a borrow of any `()`, no longer crash the compiler
+  ([#512](https://github.com/pacolang/paco/issues/512)).
+- `let x = None;` takes its type from a later use, an assignment included, as
+  `Vec::new()` does, and is `PACO-E0360` when nothing decides it. It crashed the
+  compiler, and `let mut x = None; x = Some(1);` was rejected
+  ([#394](https://github.com/pacolang/paco/issues/394)).
+- `TaskPanic`, `SendError` and `RecvError` can be printed, so `print(h.join())`
+  works. Printing an `Option`, a `Result` or a collection of something without
+  `display` is `PACO-E0340`; both crashed the compiler
+  ([#481](https://github.com/pacolang/paco/issues/481)).
+- A generic function can be called with a callback that never returns
+  ([#406](https://github.com/pacolang/paco/issues/406)).
+- A `match` whose first arm takes any value builds in release for every type
+  ([#493](https://github.com/pacolang/paco/issues/493)).
+- A value whose `drop` method can reach what it borrows keeps the borrow until it
+  is dropped. A local could be read, changed or moved before that, and the `drop`
+  then changed the value that had been read or read one that was gone. It is
+  `PACO-E0604`, `PACO-E0606` or `PACO-E0607`, and `PACO-E0602` when the borrowed
+  local is dropped first
+  ([#403](https://github.com/pacolang/paco/issues/403)).
+- A closure can't change what an earlier call of it left borrowed: the next call
+  read freed memory. It is `PACO-E0604`
+  ([#402](https://github.com/pacolang/paco/issues/402)).
+- `self` of a `#[derive(Copy)]` type, put in a tuple, a variant or a `Box` by a
+  method that takes `&self`, is the value and not its address
+  ([#390](https://github.com/pacolang/paco/issues/390)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be
@@ -329,6 +364,11 @@ prints it.
   variable used after that borrow ends: with `let part = &mut buf`,
   `set(&mut part[0]); print(part[0]);` was rejected with `PACO-E0604`
   ([#369](https://github.com/pacolang/paco/issues/369)).
+- A `&mut` variable that a call keeps, in its result or in another argument, can't
+  be used until that is no longer used: with `r: &mut Vec<string>`, both
+  `let held = hold(r)` and `all.push(r)` let `r.push(x)` change the `Vec` that
+  `held` and `all` still pointed to. It is `PACO-E0604`
+  ([#459](https://github.com/pacolang/paco/issues/459)).
 - `paco test` compiles a test with its whole module instead of one file. A
   `main_test.paco` next to a `main.paco` works, a test sees what the other files
   of its directory declare, and a test in a subdirectory can use the project's

@@ -6,7 +6,7 @@ use paco_span::Span;
 
 use paco_diag::{Diagnostic, Reporter};
 use paco_syntax::ast::{
-    Block, Expr, FnDecl, GenericParam, Item, LetStmt, Module, Pat, QuoteBody, Stmt, Visit, walk_expr,
+    Block, Expr, FnDecl, GenericParam, Item, LetStmt, Module, Pat, QuoteBody, SelectOperation, Stmt, Visit, walk_expr,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -497,17 +497,13 @@ impl Resolver<'_, '_> {
             Expr::Select { arms, default, .. } => {
                 for arm in arms {
                     self.scopes.push(Scope::new());
-                    match &arm.operation {
-                        Expr::Assign { target, value, .. } => {
-                            self.expr(value);
-                            if let Expr::Ident(name, span) = target.as_ref() {
-                                if let Some(reporter) = self.reporter.as_deref_mut() {
-                                    check_reserved_name(name, *span, reporter);
-                                }
-                                self.bind(name, *span, None, &mut HashMap::new());
-                            }
-                        }
-                        other => self.expr(other),
+                    match arm.waits_for() {
+                        Some(SelectOperation::Timeout { limit }) => self.expr(limit),
+                        _ => self.expr(&arm.operation),
+                    }
+                    if let Some(binding) = &arm.binding {
+                        self.reserve_pattern(binding);
+                        self.bind_pattern(binding, None, &mut HashMap::new());
                     }
                     self.block(&arm.body);
                     self.scopes.pop();

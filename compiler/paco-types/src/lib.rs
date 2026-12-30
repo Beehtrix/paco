@@ -324,6 +324,11 @@ impl<'a> TypedModule<'a> {
         self.coercions.get(&(expr as *const Expr))
     }
 
+    /// Every expression [`TypedModule::coercion`] has an answer for.
+    pub fn coerced(&self) -> impl Iterator<Item = *const Expr> {
+        self.coercions.keys().copied()
+    }
+
     /// Every expression [`TypedModule::see_through`] has an answer for.
     pub fn opened(&self) -> &HashMap<*const Expr, SeeThrough> {
         &self.see_through
@@ -4689,13 +4694,10 @@ fn open_let(statement: &LetStmt, ty: &Type, program: &Program, context: &mut Fun
 }
 
 /// Type parameters in `ty` that are not `known`, open variables included,
-/// leaving out a variant's own parameter (marked `#`, refined by its
-/// branches) and a dimension or const argument, which has its own inference.
+/// leaving out a dimension or const argument, which has its own inference.
 fn unbound_generics(ty: &Type, known: &HashMap<String, Type>, program: &Program, out: &mut Vec<String>) {
     match ty {
-        Type::Generic(name) if type_has_foreign_generic(ty, known) && !name.contains('#') && !out.contains(name) => {
-            out.push(name.clone())
-        }
+        Type::Generic(name) if type_has_foreign_generic(ty, known) && !out.contains(name) => out.push(name.clone()),
         Type::Struct(name, args) | Type::Enum(name, args) => {
             let kinds = program.structs.get(name).map(|info| &info.kinds);
             let kinds = kinds.or_else(|| program.enums.get(name).map(|info| &info.kinds));
@@ -6360,10 +6362,9 @@ fn require_comptime(reporter: &mut Reporter, span: Span, in_comptime: bool, what
     }
 }
 
-/// The binding form (`name = expr.recv() => body`) unwraps the channel's
-/// `Result<T, RecvError>` to a plain `T` inside `body` — by the time an arm
-/// runs, `select` has already established that channel had a value ready,
-/// so the `RecvError` case cannot occur there.
+/// The type of a `select`: what its arms' bodies have in common (spec §8). An
+/// arm binds the `Result` its operation gives, since a closed channel makes
+/// it ready too.
 fn infer_select(
     arms: &[ast::SelectArm],
     default: Option<&Block>,
@@ -6372,51 +6373,112 @@ fn infer_select(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    let mut branch_types = Vec::new();
-    for arm in arms {
-        context.scopes.push(HashMap::new());
-        match &arm.operation {
-            Expr::Assign { target, value, .. } => {
-                let Expr::Ident(..) = target.as_ref() else {
-                    reporter.push(Diagnostic::error(
-                        "PACO-E0327",
-                        arm.span,
-                        "select binding target must be an identifier",
-                    ));
-                    context.scopes.pop();
-                    continue;
-                };
-                let value_ty = infer_expr(value, program, context, reporter);
-                let item_ty = match &value_ty {
-                    Type::Enum(name, args) if name == "Result" && !args.is_empty() => args[0].clone(),
-                    other => other.clone(),
-                };
-                if let Some(id) = program.locals.expr(target) {
-                    context
-                        .scopes
-                        .last_mut()
-                        .expect("every construct that binds names pushes a scope first")
-                        .insert(id, Binding { ty: item_ty, mutable: false, closure: None });
-                }
-            }
-            other => {
-                infer_expr(other, program, context, reporter);
-            }
-        }
-        branch_types.push(infer_block(&arm.body, program, context, reporter));
-        context.scopes.pop();
-    }
-    if let Some(default) = default {
-        branch_types.push(infer_block(default, program, context, reporter));
-    }
-    if branch_types.is_empty() {
+    if arms.is_empty() && default.is_none() {
         reporter.push(Diagnostic::error("PACO-E0327", span, "select must have at least one arm"));
         return Type::Error;
     }
-    branch_types
-        .into_iter()
-        .reduce(|a, b| join_branch_types(&a, &b, &context.generics).unwrap_or(Type::Unit))
-        .unwrap_or(Type::Unit)
+    let mut result_ty = None;
+    let mut join = |ty: Type, span: Span, context: &FunctionContext<'_>, reporter: &mut Reporter| {
+        result_ty = Some(match result_ty.take() {
+            None => ty,
+            Some(previous) => join_branch_types(&previous, &ty, &context.generics).unwrap_or_else(|| {
+                if previous != Type::Error && ty != Type::Error {
+                    reporter.push(Diagnostic::error(
+                        "PACO-E0304",
+                        span,
+                        format!("select arms have incompatible types: {} and {}", previous.name(), ty.name()),
+                    ));
+                }
+                Type::Error
+            }),
+        });
+    };
+    let mut timeout: Option<Span> = None;
+    for arm in arms {
+        context.scopes.push(HashMap::new());
+        let operation_ty = infer_select_operation(arm, program, context, reporter);
+        if let Some(binding) = &arm.binding {
+            bind_pattern_types(binding, &operation_ty, program, context, reporter);
+        }
+        if matches!(arm.waits_for(), Some(ast::SelectOperation::Timeout { .. })) {
+            let span = expr_span(&arm.operation);
+            if let Some(first) = timeout {
+                reporter.push(
+                    Diagnostic::error("PACO-E0327", span, "a select has at most one `timeout` arm")
+                        .with_secondary(first, "the first one is here"),
+                );
+            } else if default.is_some() {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0327",
+                    span,
+                    "a select with a `default` arm never waits, so it can't have a `timeout` arm",
+                ));
+            }
+            timeout.get_or_insert(span);
+        }
+        let ty = infer_block(&arm.body, program, context, reporter);
+        context.scopes.pop();
+        join(ty, arm.span, context, reporter);
+    }
+    if let Some(default) = default {
+        let ty = infer_block(default, program, context, reporter);
+        join(ty, default.span, context, reporter);
+    }
+    let result_ty = result_ty.expect("the select has an arm");
+    for body in arms.iter().map(|arm| &arm.body).chain(default) {
+        if let Some(tail) = &body.tail {
+            refine_branch(program, tail, &result_ty);
+        }
+    }
+    result_ty
+}
+
+/// The type of what a `select` arm waits for: the operation's own `Result`, or
+/// unit for `timeout(limit)`.
+fn infer_select_operation(
+    arm: &ast::SelectArm,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    let span = expr_span(&arm.operation);
+    let (channel, wanted) = match arm.waits_for() {
+        Some(ast::SelectOperation::Timeout { limit }) => {
+            let ty = infer_expr(limit, program, context, reporter);
+            if ty != Type::Error && !matches!(&ty, Type::Struct(name, _) if name == "time::Duration") {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0303",
+                    expr_span(limit),
+                    format!("`timeout` takes a `time::Duration`, found {}", ty.name()),
+                ));
+            }
+            return Type::Unit;
+        }
+        Some(ast::SelectOperation::Recv { receiver }) => (receiver, "Receiver"),
+        Some(ast::SelectOperation::Send { sender, .. }) => (sender, "Sender"),
+        None => {
+            reporter.push(Diagnostic::error(
+                "PACO-E0327",
+                span,
+                "a select arm waits for `rx.recv()`, `tx.send(value)` or `timeout(duration)`",
+            ));
+            return Type::Error;
+        }
+    };
+    let ty = infer_expr(&arm.operation, program, context, reporter);
+    let channel_ty = program.types.borrow().get(&std::ptr::from_ref(channel)).cloned();
+    if ty != Type::Error
+        && let Some(channel_ty) = channel_ty
+        && !matches!(strip_borrows(&channel_ty), Type::Struct(name, _) if name == wanted)
+    {
+        reporter.push(Diagnostic::error(
+            "PACO-E0327",
+            span,
+            format!("a select arm waits on a channel's `{wanted}`, found {}", channel_ty.name()),
+        ));
+        return Type::Error;
+    }
+    ty
 }
 
 /// Type-checks a `quote { .. }` template's splice points only
@@ -6771,7 +6833,7 @@ fn infer_call(
                     Diagnostic::error("PACO-E0314", span, message)
                         .with_note(format!("`#[derive(Display)]` on `{name}` generates it")),
                 );
-            } else if matches!(ty, Type::Tuple(items) if !items.is_empty())
+            } else if matches!(ty, Type::Tuple(args) | Type::Struct(_, args) | Type::Enum(_, args) if !args.is_empty())
                 && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
             {
                 let message = format!("`{}` does not satisfy `Display`; `print` requires it", ty.name());
@@ -8737,9 +8799,13 @@ fn infer_assign(
     named::set_hint(value, target_ty.clone(), context);
     let value_ty = infer_expr(value, program, context, reporter);
     let value_ty = coerce(value, &target_ty, value_ty, program, context, reporter);
+    // The value decides what an open `let` left out (`let mut x = None; x = Some(1);`).
+    let mut names = Vec::new();
+    unbound_generics(&target_ty, &context.generics, program, &mut names);
+    let decided = names.iter().any(|name| is_open_var(name)) && unify_type(&target_ty, &value_ty, &mut HashMap::new());
     if let Some(diagnostic) = named::outlives(target, &value_ty, span, program, context) {
         reporter.push(diagnostic);
-    } else if !named::decays_to(&value_ty, &target_ty) {
+    } else if !decided && !named::decays_to(&value_ty, &target_ty) {
         if let Some((axis, name)) = named::dyn_escape(&target_ty, &value_ty, program) {
             let diagnostic = named::escape_diagnostic(span, axis, &name, "assigned to a `Dyn` place");
             reporter.push(named::escape_fixes(diagnostic, Some(value), axis, &name, None, program));
@@ -10595,6 +10661,11 @@ fn refine_children(program: &Program, expr: &Expr, target: &Type) {
             }
             if let Some(else_branch) = else_branch {
                 refine_branch(program, else_branch, target);
+            }
+        }
+        Expr::Select { arms, default, .. } => {
+            for tail in arms.iter().map(|arm| &arm.body).chain(default).filter_map(|body| body.tail.as_deref()) {
+                refine_branch(program, tail, target);
             }
         }
         Expr::Match { arms, .. } => {

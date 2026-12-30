@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use corosensei::{Coroutine, CoroutineResult, Yielder};
+use paco_runtime::select::{Arm, Limit, select};
 
 mod autodiff;
 mod env;
@@ -289,20 +290,62 @@ pub unsafe extern "C" fn paco_rt_receiver_close(receiver: *mut ReceiverOpaque) {
     unsafe { &*receiver }.0.close();
 }
 
-/// # Safety
-/// `sender` must be a live pointer from [`paco_rt_channel`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn paco_rt_sender_is_ready(sender: *mut SenderOpaque) -> i32 {
-    // SAFETY: the caller guarantees `sender` is a live handle.
-    i32::from(unsafe { &*sender }.0.is_ready())
+/// One channel arm of [`paco_rt_select`]: three words.
+#[repr(C)]
+pub struct SelectArmRaw {
+    /// [`SELECT_RECV`] or [`SELECT_SEND`]. In the arm that ran it becomes the
+    /// status that `paco_rt_recv` or `paco_rt_send` would have returned.
+    kind: i64,
+    /// The `ReceiverOpaque` or `SenderOpaque`.
+    channel: *mut std::ffi::c_void,
+    /// Where a received value goes, or the value to send.
+    value: *mut u8,
 }
 
+const SELECT_RECV: i64 = 0;
+const SELECT_SEND: i64 = 1;
+
+/// Runs one of `count` arms, waiting up to `timeout_ns` for one that can
+/// proceed (`-1` for no limit, `0` to try once). Returns its index, or `count`
+/// when none could. Only the value of the arm that ran is moved.
+///
 /// # Safety
-/// `receiver` must be a live pointer from [`paco_rt_channel`].
+/// `arms` must point to `count` arms, or may be anything when `count` is zero.
+/// Each one's `channel` must be a live handle of its `kind`, and its `value`
+/// must point to what `paco_rt_recv` or `paco_rt_send` asks for.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn paco_rt_receiver_is_ready(receiver: *mut ReceiverOpaque) -> i32 {
-    // SAFETY: the caller guarantees `receiver` is a live handle.
-    i32::from(unsafe { &*receiver }.0.is_ready())
+pub unsafe extern "C" fn paco_rt_select(arms: *mut SelectArmRaw, count: i64, timeout_ns: i64) -> i64 {
+    let arms: &mut [SelectArmRaw] = match count {
+        0 => &mut [],
+        // SAFETY: the caller guarantees `count` arms, which only this call uses.
+        _ => unsafe { std::slice::from_raw_parts_mut(arms, count as usize) },
+    };
+    let operations: Vec<Arm<'_>> = arms
+        .iter()
+        .map(|arm| {
+            if arm.kind == SELECT_SEND {
+                // SAFETY: the caller guarantees a live handle of this kind.
+                Arm::Send(unsafe { &(*arm.channel.cast::<SenderOpaque>()).0 }, arm.value)
+            } else {
+                debug_assert_eq!(arm.kind, SELECT_RECV);
+                // SAFETY: as above.
+                Arm::Recv(unsafe { &(*arm.channel.cast::<ReceiverOpaque>()).0 }, arm.value)
+            }
+        })
+        .collect();
+    let limit = match timeout_ns {
+        0 => Limit::TryOnce,
+        1.. => Limit::After(std::time::Duration::from_nanos(timeout_ns.unsigned_abs())),
+        _ => Limit::None,
+    };
+    // SAFETY: the caller guarantees each arm's value pointer.
+    match unsafe { select(runtime(), &operations, limit) } {
+        Some((index, moved)) => {
+            arms[index].kind = i64::from(!moved);
+            index as i64
+        }
+        None => count,
+    }
 }
 
 // ---------------------------------------------------------------------

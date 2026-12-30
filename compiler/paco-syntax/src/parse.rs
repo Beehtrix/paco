@@ -1850,26 +1850,20 @@ impl Parser<'_, '_> {
 
     fn select_arm(&mut self) -> ParseResult<SelectArm> {
         let start = self.peek().span.start();
-        let operation =
-            if self.check(TokenKind::Identifier) && self.peek_next().is_some_and(|t| t.kind == TokenKind::Equal) {
-                let name = self.advance().clone();
-                self.advance();
-                let channel_expr = self.expr_without_struct_literals()?;
-                let span = Span::new(name.span.file_id(), name.span.start(), expr_span(&channel_expr).end());
-                Expr::Assign {
-                    target: Box::new(Expr::Ident(name.lexeme.clone(), name.span)),
-                    value: Box::new(channel_expr),
-                    op: None,
-                    span,
-                }
-            } else {
-                self.expr_without_struct_literals()?
-            };
+        let binds = self.peek_next().is_some_and(|token| token.kind == TokenKind::Equal);
+        let binding = if binds && (self.check(TokenKind::Identifier) || self.check(TokenKind::Underscore)) {
+            let binding = self.pattern_atom()?;
+            self.advance();
+            Some(binding)
+        } else {
+            None
+        };
+        let operation = self.expr()?;
         self.consume(TokenKind::FatArrow, "expected `=>` in select arm")?;
         let body_expr = self.expr()?;
         let end = expr_span(&body_expr).end();
         let body = self.expr_to_block(body_expr);
-        Ok(SelectArm { operation, body, span: Span::new(self.previous().span.file_id(), start, end) })
+        Ok(SelectArm { binding, operation, body, span: Span::new(self.previous().span.file_id(), start, end) })
     }
 
     fn expr_to_block(&self, expr: Expr) -> Block {

@@ -104,7 +104,9 @@ doesn't compile or that contradicts the design.
   the runtime suspends on I/O automatically. `spawn` returns a handle;
   `h.join() -> Result` recovers the value or the task's isolated panic (a panic
   in a task does NOT bring down the process). Channels: `channel<T>(capacity: n)`,
-  `tx.send(x)?`, `rx.recv()`, `tx.close()`, and `select { ... }` (with optional `default =>`).
+  `tx.send(x)?`, `rx.recv()`, `tx.close()`, and `select { ... }`, whose arms are
+  `v = rx.recv() =>`, `r = tx.send(x) =>`, `timeout(d) =>` and `default =>`; `v` and
+  `r` are the `Result` of the call.
   A read-modify-write on shared state is `m.update(|v| *v += 1)`, which holds
   the lock across the closure; `read` then `set` is two critical sections and
   loses updates. Don't block inside `read` or `update`, and don't use the same
