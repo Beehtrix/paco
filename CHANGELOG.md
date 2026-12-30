@@ -31,6 +31,11 @@ prints it.
 - Integers have `wrapping_neg`, `saturating_neg`, `checked_neg` and
   `overflowing_neg`, and the `wrapping_*`, `checked_*` and `overflowing_*` forms
   of `shl` and `shr` ([#476](https://github.com/pacolang/paco/issues/476)).
+- `stdlib::net` has time limits, TLS and a way to stop. `connect_timeout` bounds a
+  connection and `Stream::set_deadline` what is done on it; `Listener::close` and
+  `Stream::close` wake the tasks waiting on them; `listen_on` listens on one address;
+  and `Stream::start_tls` makes a connection a TLS one, checking the server's
+  certificate ([#513](https://github.com/pacolang/paco/issues/513)).
 - Structs, enums and tuples can be `Map` keys and `Set` elements.
   `#[derive(Hash)]` hashes a type's fields, a tuple satisfies `Eq` and `Hash` when
   its elements do, `hash` can be called on every type that satisfies `Hash`,
@@ -177,6 +182,10 @@ prints it.
   other tasks, where it used to spin, so blocking inside `read` or `update` no longer
   wastes a processor. `Rc`, `Cell` and `RefCell` take no lock and use no atomic
   operation ([#275](https://github.com/pacolang/paco/issues/275)).
+- A Linux program no longer contains the functions it never calls, nor the parts of
+  the runtime only they use. The distribution has `THIRD-PARTY-NOTICES.txt`, the
+  licenses of what the runtime links into a program
+  ([#513](https://github.com/pacolang/paco/issues/513)).
 - `paco test` keeps the binary of each test file in the build cache, so a file
   whose sources didn't change isn't compiled again. Its tests always run. A file
   with many tests also compiles faster: 200 tests went from 18.9 to 3.6 seconds

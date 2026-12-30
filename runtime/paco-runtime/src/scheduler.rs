@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 
 use crate::blocking::BlockingPool;
-use crate::io::IoDriver;
+use crate::io::{IoDriver, Signal, Wake};
 use crate::join::{Finish, JoinHandle};
 use crate::task::{self, TaskPoll, TaskRef};
 
@@ -77,11 +78,38 @@ impl Runtime {
     }
 
     pub fn wait_readable(&self, source: &impl crate::io::Source) -> std::io::Result<()> {
-        self.io.wait_readable(source, &self.shared)
+        self.io.wait_readable(source, None, None, &self.shared).map(|_| ())
+    }
+
+    /// Suspends the caller until `source` can be read, `deadline` passes or
+    /// `stop` fires, whichever comes first.
+    pub fn wait_readable_until(
+        &self,
+        source: &impl crate::io::Source,
+        deadline: Option<Instant>,
+        stop: Option<&Signal>,
+    ) -> std::io::Result<Wake> {
+        self.io.wait_readable(source, deadline, stop, &self.shared)
     }
 
     pub fn wait_writable(&self, source: &impl crate::io::Source) -> std::io::Result<()> {
-        self.io.wait_writable(source, &self.shared)
+        self.io.wait_writable(source, None, None, &self.shared).map(|_| ())
+    }
+
+    /// As `wait_readable_until`, for writing.
+    pub fn wait_writable_until(
+        &self,
+        source: &impl crate::io::Source,
+        deadline: Option<Instant>,
+        stop: Option<&Signal>,
+    ) -> std::io::Result<Wake> {
+        self.io.wait_writable(source, deadline, stop, &self.shared)
+    }
+
+    /// Suspends the caller until `signal` fires, or until `deadline` passes.
+    /// Returns whether it fired.
+    pub fn wait_signal(&self, signal: &Signal, deadline: Option<Instant>) -> bool {
+        self.io.wait_signal(signal, deadline, &self.shared)
     }
 
     /// Suspends the calling task (or, outside the scheduler, the calling
@@ -97,7 +125,7 @@ impl Runtime {
 
     /// Suspends the calling task (or, outside the scheduler, the calling
     /// thread) until `deadline`, without blocking a worker.
-    pub fn sleep_until(&self, deadline: std::time::Instant) {
+    pub fn sleep_until(&self, deadline: Instant) {
         self.io.sleep_until(deadline, &self.shared)
     }
 

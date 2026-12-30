@@ -126,6 +126,11 @@ jobs:
         working-directory: runtime
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Third-party notices are up to date (Linux)
+        if: runner.os == 'Linux' && !cancelled()
+        working-directory: .
+        run: scripts/third_party_notices.py --check
+
       - name: Static link every std module (Linux)
         if: runner.os == 'Linux' && !cancelled() && !matrix.leaks
         working-directory: .

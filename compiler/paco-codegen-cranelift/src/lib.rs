@@ -95,8 +95,12 @@ impl paco_mir::Backend for CraneliftBackend<'_> {
     fn finish(self, target: &paco_mir::Target) -> Result<paco_mir::ObjectFile, String> {
         let debug = target.profile == Profile::Debug;
         let isa = target_isa_with(target.triple.as_deref(), debug, if debug { "none" } else { "speed" })?;
-        let builder = cranelift_object::ObjectBuilder::new(isa, "paco", cranelift_module::default_libcall_names())
+        // A section per function lets `--gc-sections` drop the ones nothing
+        // calls, and the parts of the runtime only they use.
+        let elf = isa.triple().binary_format == target_lexicon::BinaryFormat::Elf;
+        let mut builder = cranelift_object::ObjectBuilder::new(isa, "paco", cranelift_module::default_libcall_names())
             .map_err(|error| error.to_string())?;
+        builder.per_function_section(elf);
         let mut module = cranelift_object::ObjectModule::new(builder);
         let locator = self.sources.map(paco_mir::SourceLocator::new);
         let mut panic_data = PanicData { locator: locator.as_ref(), debug, ..PanicData::default() };
@@ -611,7 +615,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 65] = [
+const RUNTIME_INTRINSICS: [&str; 69] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -648,11 +652,15 @@ const RUNTIME_INTRINSICS: [&str; 65] = [
     "rt_exit",
     "rt_tcp_listen",
     "rt_tcp_port",
+    "rt_tcp_stop_listening",
     "rt_tcp_connect",
     "rt_tcp_accept",
     "rt_tcp_read",
     "rt_tcp_read_string",
     "rt_tcp_write",
+    "rt_tcp_set_deadline",
+    "rt_tcp_close",
+    "rt_tls_start",
     "rt_fs_read",
     "rt_fs_write",
     "rt_fs_list",
@@ -2660,14 +2668,20 @@ fn compile_builtin_call<M: Module>(
         }
         "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
         | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
-        | "rt_tcp_write" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir" | "rt_env_current_exe"
-        | "rt_path_part" => {
+        | "rt_tcp_write" | "rt_tls_start" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir"
+        | "rt_env_current_exe" | "rt_path_part" => {
             compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
         }
         _ if name.starts_with("rt_fs_") => {
             compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
         }
-        "stderr_write" | "slice_sort" | "rt_sleep_ns" | "rt_exit" => call_void(module, builder, &runtime_name, &values),
+        "stderr_write"
+        | "slice_sort"
+        | "rt_sleep_ns"
+        | "rt_exit"
+        | "rt_tcp_stop_listening"
+        | "rt_tcp_set_deadline"
+        | "rt_tcp_close" => call_void(module, builder, &runtime_name, &values),
         _ => {
             let out = allocate_stack_slot(builder, 16, 8);
             values.push(out);
