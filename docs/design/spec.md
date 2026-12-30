@@ -870,6 +870,8 @@ enum Color { Red = 4, Green, Blue = 9 }    // Green is 5
 - **Mandatory exhaustiveness** — forgetting a case is a compile error.
 - **Guards**: `Shape::Circle(r) if r > 0.0 => ...`
 - **`@` bindings**: `n @ 1..=9 => ...`
+- **Integer patterns**, `7`, `-1` or `-10..=-1`, on any integer type. The literal
+  takes the matched value's type (§9).
 - **Destructuring** of structs, tuples, and slices.
 - `if let` / `while let` as sugar for single cases.
 
@@ -1645,8 +1647,8 @@ type that satisfies it. Indexing is not valid on strings (§10,
 
 A numeric literal has no type of its own. It takes the type its context
 expects: a `let` annotation, a parameter, the other operand of a binary
-operator, a field, an assignment's target, a return type or an element of a
-typed collection. With no context it is `i64` (integer) or `f64` (float).
+operator, a field, an assignment's target, a return type, an element of a typed
+collection or, in a pattern, the matched value. With no context it is `i64` (integer) or `f64` (float).
 
 ```paco
 fn scale(x: f32) -> f32 { x * 2.0 }   // 2.0 is an f32

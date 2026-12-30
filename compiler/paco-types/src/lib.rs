@@ -5331,7 +5331,10 @@ fn bind_pattern_types(
         }
         Pat::Wildcard(_) => {}
         Pat::Literal(literal, span) => {
-            let actual = literal_type(literal);
+            let actual = match (literal, subject) {
+                (Literal::Int(_), Type::Int(width)) => Type::Int(*width),
+                _ => literal_type(literal),
+            };
             if !compatible(&actual, subject) {
                 reporter.push(mismatch_diagnostic(*span, "pattern ", subject, &actual));
             } else if let (Literal::Int(value), Type::Int(width)) = (literal, subject) {
