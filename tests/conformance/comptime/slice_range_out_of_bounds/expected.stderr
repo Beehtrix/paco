@@ -1,0 +1,2 @@
+error[PACO-E0350] input.paco:5:6: comptime evaluation failed: range 2..5 out of bounds for length 4
+
