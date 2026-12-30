@@ -54,6 +54,9 @@ prints it.
 
 ### Fixed
 
+- A field or an index reached through a borrow stored in a field (`view.data[i]`
+  with `data: &[]T`) follows that borrow instead of reading the borrow's own
+  bytes ([#271](https://github.com/pacolang/paco/issues/271)).
 - A generic function can pass `Option<T>` to another generic function whose own
   parameter is also named `T`
   ([#271](https://github.com/pacolang/paco/issues/271)).

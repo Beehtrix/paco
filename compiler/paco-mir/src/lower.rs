@@ -1437,6 +1437,21 @@ impl<'a> Lowerer<'a> {
         place
     }
 
+    /// The place a field or an index projects from. A borrow in a local is seen
+    /// through by the projection itself; one stored anywhere else (`it.data`
+    /// with `data: &[]T`) is followed first.
+    fn lower_projection_base(&mut self, base: &Expr) -> Place {
+        let ty = self.type_of(base);
+        let Type::Borrow { ty: referent, .. } = &ty else { return self.lower_place(base) };
+        if matches!(referent.as_ref(), Type::Borrow { .. }) {
+            return self.lower_place_through_borrows(base);
+        }
+        match self.lower_place(base) {
+            place @ Place::Local(_) => place,
+            place => Place::Deref { address: Box::new(Operand::Copy(place)), ty: referent.as_ref().clone() },
+        }
+    }
+
     /// Lowers `generator.next()` to a `paco_rt_generator_next` call,
     /// wrapping its status into `Option<T>` — `Some(value)` when a value
     /// was yielded, `None` both when the generator is exhausted *and*
@@ -3436,7 +3451,7 @@ impl<'a> Lowerer<'a> {
                 }
             },
             Expr::Field { base, field, .. } => {
-                Place::Field { base: Box::new(self.lower_place(base)), field: field.clone() }
+                Place::Field { base: Box::new(self.lower_projection_base(base)), field: field.clone() }
             }
             Expr::Index { base, index, .. } if index.len() > 1 => {
                 let address = self.lower_index_dispatch_address(base, index);
@@ -3446,7 +3461,7 @@ impl<'a> Lowerer<'a> {
             Expr::Index { base, index, .. } => {
                 let base_ty = self.type_of(base);
                 if slice_elem_ty(&base_ty).is_some() {
-                    let base_place = self.lower_place(base);
+                    let base_place = self.lower_projection_base(base);
                     let index_operand = self.lower_operand(&index[0]);
                     Place::Index { base: Box::new(base_place), index: Box::new(index_operand) }
                 } else {
