@@ -3926,6 +3926,8 @@ struct OpenLets {
     open: Vec<(*const LetStmt, Type, Span)>,
     /// The previous pass's solutions, read as annotations.
     solved: HashMap<*const LetStmt, Type>,
+    /// How many names `separate_open_params` has given out.
+    separated: usize,
 }
 
 fn check_attached_function(
@@ -4589,7 +4591,7 @@ fn check_function_body(
         bounds: program.bounds.get(item).into_iter().flatten().cloned().collect(),
         closure_params,
         unresolved_closure_params: Vec::new(),
-        open_lets: OpenLets { open: Vec::new(), solved: solved_lets },
+        open_lets: OpenLets { solved: solved_lets, ..OpenLets::default() },
         dims: Default::default(),
     };
     let dim_params = named::open_dim_params(owner_params.iter().chain(&function.generics), program, &mut context);
@@ -4686,6 +4688,33 @@ fn open_let(statement: &LetStmt, ty: &Type, program: &Program, context: &mut Fun
     let opened = substitute_generics(ty, &vars);
     context.open_lets.open.push((statement as *const LetStmt, opened.clone(), statement.span));
     opened
+}
+
+/// The type of a value that is one part of a larger one (a field, a tuple
+/// element, an argument), with each parameter its callee left unbound under a
+/// name of its own: two `Vec::new()` both leave `Vec`'s `T`, and one name for
+/// both would give them one type.
+fn separate_open_params(ty: Type, program: &Program, context: &mut FunctionContext<'_>) -> Type {
+    let mut names = Vec::new();
+    unbound_generics(&ty, &context.generics, program, &mut names);
+    names.retain(|name| !is_open_var(name) && !is_separated(name));
+    if names.is_empty() {
+        return ty;
+    }
+    let mut separated = HashMap::new();
+    for name in names {
+        context.open_lets.separated += 1;
+        let written = name.split('#').next().unwrap_or(&name);
+        let own = Type::Generic(format!("{written}#{}", context.open_lets.separated));
+        separated.insert(name, own);
+    }
+    substitute_generics(&ty, &separated)
+}
+
+/// Whether `separate_open_params` made this name; `fresh_enum_params` puts an
+/// enum's name after the `#` instead.
+fn is_separated(name: &str) -> bool {
+    name.rsplit_once('#').is_some_and(|(_, index)| index.starts_with(|first: char| first.is_ascii_digit()))
 }
 
 /// Type parameters in `ty` that are not `known`, open variables included,
@@ -4862,7 +4891,7 @@ fn infer_tuple(
             ty = Type::Borrow { mutable, ty: Box::new(ty) };
             program.types.borrow_mut().insert(std::ptr::from_ref(item), ty.clone());
         }
-        types.push(ty);
+        types.push(separate_open_params(ty, program, context));
     }
     Type::Tuple(types)
 }
@@ -8231,6 +8260,7 @@ fn infer_struct_literal(
             named::set_hint(value, expected_now.clone(), context);
         }
         let actual_ty = infer_expr(value, program, context, reporter);
+        let actual_ty = separate_open_params(actual_ty, program, context);
         let actual_ty = coerce(value, &expected_now, actual_ty, program, context, reporter);
         take_unproved();
         if !unify_type(expected_ty, &actual_ty, &mut substitutions) {
@@ -9352,7 +9382,8 @@ fn check_args_with_secondary(
                 seed_closure_params(arg, Some(&expected_now), context);
                 named::set_hint(arg, expected_now, context);
             }
-            infer_expr(arg, program, context, reporter)
+            let actual = infer_expr(arg, program, context, reporter);
+            separate_open_params(actual, program, context)
         };
         let actual = named::subsume_dyn(expected, actual, program);
         let actual = coerce(arg, &substitute_generics(expected, substitutions), actual, program, context, reporter);

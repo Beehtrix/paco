@@ -267,6 +267,9 @@ prints it.
 
 ### Fixed
 
+- Two empty collections in one struct literal, tuple or call each take a type of
+  their own from later uses. They were given the same one
+  ([#509](https://github.com/pacolang/paco/issues/509)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be
