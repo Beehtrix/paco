@@ -1,9 +1,16 @@
 <p align="center">
-  <a href="https://pacolang.org/"><img src="docs/assets/pacolang.svg" alt="Pacolang" width="180"></a>
+  <a href="https://pacolang.org/"><img src="docs/assets/pacolang.svg" alt="Pacolang" width="166"></a>
 </p>
 
 <p align="center">
   <strong>Paco is a general-purpose language that compiles to a single native binary.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/pacolang/paco/releases"><img alt="Latest release, including beta builds" src="https://img.shields.io/github/v/release/pacolang/paco?include_prereleases&amp;label=release&amp;color=476527&amp;labelColor=24292f"></a>
+  <a href="https://github.com/pacolang/paco/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/pacolang/paco/ci.yml?branch=main&amp;label=CI&amp;labelColor=24292f"></a>
+  <a href="#star-history"><img alt="GitHub stars" src="https://img.shields.io/github/stars/pacolang/paco?style=flat&amp;color=9c6200&amp;labelColor=24292f"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/pacolang/paco?color=38675b&amp;labelColor=24292f"></a>
 </p>
 
 <p align="center">
@@ -19,7 +26,12 @@
 
 https://github.com/user-attachments/assets/0223c01c-d31e-4775-989f-f757ada706f9
 
-Build a command-line tool, a concurrent service or an AI system in Paco. Ownership and borrowing keep track of memory without a garbage collector. Lightweight tasks communicate over typed channels.
+## Why Paco?
+
+- **Memory without a garbage collector.** Ownership and borrowing let the compiler reject a read after a value has moved.
+- **Errors you can see.** A return type of `Result<T, E>` names both outcomes. Use `?` to pass an error to the caller or `match` to handle it here.
+- **Concurrent tasks.** Start work with `spawn` and [pass a message](https://pacolang.org/#channels) over a typed channel.
+- **Dimensions in the type.** Paco can [catch incompatible matrix shapes](https://pacolang.org/#shapes) before the program runs.
 
 > Paco is in beta. The language and standard library are still evolving.
 
@@ -119,7 +131,9 @@ Change `Grid<512, 3072>` in `main` to `Grid<768, 3072>` and check again. Run `pa
 | --- | --- |
 | `paco check main.paco` | Check types and borrowing without building a binary |
 | `paco fmt --write main.paco` | Format the file in place |
+| `paco get` | Fetch the dependencies declared in `paco.mod` |
 | `paco test` | Run the project’s tests |
+| `paco explain PACO-E0336` | Look up the cause and fix for a diagnostic |
 | `paco run` | Build with Cranelift and run the cached executable |
 | `paco build --release` | Build an optimized native executable with LLVM in the official distribution |
 
@@ -138,19 +152,60 @@ Add `compiler/target/release` to `PATH` and keep `paco` and `paco-compile` toget
 
 </details>
 
+### Editors and coding agents
+
+An editor or agent can use the [diagnostic code](docs/diagnostics/README.md) and source location to find a problem even when the wording changes. On `v0.1.0-beta.1`, use `paco check main.paco --format json`. On `main`, use `paco check main.paco --json` for [JSON Lines](AGENTS.md#diagnostic-contract).
+
+[Give your coding agent the Paco quick reference](AGENTS.md)
+
 ## Explore Paco
 
-- [Run a small HTTP server](https://github.com/pacolang/examples/blob/main/http-server/main.paco) that starts a task for each connection.
+- [Run a small HTTP server](tests/conformance/programs/http_server/input.paco) that starts a task for each connection.
 - [Follow a tensor through matrix multiplication](tests/conformance/numerics/tensor_matmul/input.paco) with a dynamic batch size and fixed feature dimensions.
 - [Compute a constant at compile time](tests/conformance/comptime/constant_every_command/input.paco) using the same function you can call at runtime.
 
-## Contributing
+[Explore the examples online](https://pacolang.org/#examples) · [Step through compile-time evaluation](https://pacolang.org/#comptime)
+
+| Area | Libraries |
+| --- | --- |
+| Data formats | [JSON](https://github.com/pacolang/json) · [TOML](https://github.com/pacolang/toml) |
+| Numerical computing | [Tensor](https://github.com/pacolang/tensor) · [Math](https://github.com/pacolang/math) |
+
+The [ecosystem guide](docs/ecosystem.md) explains how libraries are versioned separately from the compiler.
+
+## Community
+
+<img align="right" width="112" alt="" src="docs/assets/paco-inspects.svg">
+
+- [Report a compiler bug](https://github.com/pacolang/paco/issues/new?template=bug_report.yml) with the smallest program that reproduces it, the command and the output of `paco --version`.
+- [Propose a design change](https://github.com/pacolang/paco/issues/new?template=design.yml) or review [open questions](context.md#open) and [language decisions](https://github.com/pacolang/rfcs/blob/main/INDEX.md).
+
+[Meet the contributors](https://github.com/pacolang/paco/graphs/contributors) · [Browse open issues](https://github.com/pacolang/paco/issues)
+
+<br clear="right">
+
+<details>
+<summary>Working on Paco</summary>
 
 The [compiler](compiler/) and [runtime](runtime/) are written in Rust. The [standard library](stdlib/) is written in Paco. See the [compiler architecture](docs/compiler/architecture.md), [ecosystem](docs/ecosystem.md) and [roadmap](docs/implementation/requirements.md).
 
 Start with an [issue](https://github.com/pacolang/paco/issues). Read [AGENTS.md](AGENTS.md), branch from `main` as `<type>/<issue>` and use [Conventional Commits](https://www.conventionalcommits.org/). Link the issue in your pull request.
 
-For language or ecosystem changes, start with a “Design change” issue. Longer proposals belong in [pacolang/rfcs](https://github.com/pacolang/rfcs).
+</details>
+
+## Star history
+
+<p align="center">
+  <a href="https://www.star-history.com/?repos=pacolang%2Fpaco&amp;type=date&amp;legend=top-left">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=pacolang/paco&amp;type=date&amp;theme=dark&amp;legend=top-left">
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=pacolang/paco&amp;type=date&amp;legend=top-left">
+      <img width="700" src="https://api.star-history.com/chart?repos=pacolang/paco&amp;type=date&amp;legend=top-left" alt="GitHub stars for pacolang/paco over time">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><a href="https://www.star-history.com/?repos=pacolang%2Fpaco&amp;type=date&amp;legend=top-left">Open the interactive chart</a></p>
 
 ## License
 

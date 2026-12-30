@@ -1,9 +1,16 @@
 <p align="center">
-  <a href="https://pacolang.org/"><img src="docs/assets/pacolang.svg" alt="Pacolang" width="180"></a>
+  <a href="https://pacolang.org/"><img src="docs/assets/pacolang.svg" alt="Pacolang" width="166"></a>
 </p>
 
 <p align="center">
   <strong>Paco é uma linguagem de propósito geral que compila para um único binário nativo.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/pacolang/paco/releases"><img alt="Versão mais recente, incluindo versões beta" src="https://img.shields.io/github/v/release/pacolang/paco?include_prereleases&amp;label=release&amp;color=476527&amp;labelColor=24292f"></a>
+  <a href="https://github.com/pacolang/paco/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI da branch main" src="https://img.shields.io/github/actions/workflow/status/pacolang/paco/ci.yml?branch=main&amp;label=CI&amp;labelColor=24292f"></a>
+  <a href="#histórico-de-estrelas"><img alt="Estrelas no GitHub" src="https://img.shields.io/github/stars/pacolang/paco?style=flat&amp;color=9c6200&amp;labelColor=24292f"></a>
+  <a href="LICENSE"><img alt="Licença" src="https://img.shields.io/github/license/pacolang/paco?color=38675b&amp;labelColor=24292f"></a>
 </p>
 
 <p align="center">
@@ -19,7 +26,12 @@
 
 https://github.com/user-attachments/assets/0223c01c-d31e-4775-989f-f757ada706f9
 
-Com Paco, você pode criar ferramentas de linha de comando, serviços concorrentes e sistemas de IA. Regras de posse e empréstimo controlam a memória sem coletor de lixo. Tarefas leves trocam mensagens por canais tipados.
+## Por que Paco?
+
+- **Memória sem coletor de lixo.** Com as regras de posse e empréstimo, o compilador detecta quando você tenta ler um valor depois de movê-lo.
+- **Erros explícitos.** O retorno `Result<T, E>` indica os dois resultados possíveis. Use `?` para propagar o erro ou `match` para tratá-lo ali mesmo.
+- **Tarefas concorrentes.** Inicie uma tarefa com `spawn` e [envie uma mensagem](https://pacolang.org/#channels) por um canal tipado.
+- **Dimensões no tipo.** Paco pode [detectar matrizes com dimensões incompatíveis](https://pacolang.org/#shapes) antes de o programa rodar.
 
 > Paco está em beta. A linguagem e a biblioteca padrão ainda podem mudar.
 
@@ -119,7 +131,9 @@ Em `main`, troque `Grid<512, 3072>` por `Grid<768, 3072>` e repita a verificaç�
 | --- | --- |
 | `paco check main.paco` | Verifica tipos e empréstimos sem gerar um binário |
 | `paco fmt --write main.paco` | Formata e salva o arquivo |
+| `paco get` | Baixa as dependências declaradas em `paco.mod` |
 | `paco test` | Executa os testes do projeto |
+| `paco explain PACO-E0336` | Explica a causa de um diagnóstico e como corrigi-lo |
 | `paco run` | Compila com Cranelift e executa o binário em cache |
 | `paco build --release` | Gera um executável nativo otimizado com LLVM na distribuição oficial |
 
@@ -138,19 +152,60 @@ Adicione `compiler/target/release` ao `PATH` e mantenha `paco` e `paco-compile` 
 
 </details>
 
+### Editores e agentes de IA
+
+Um editor ou agente pode usar o [código do diagnóstico](docs/diagnostics/README.md) e a posição no arquivo para localizar um problema mesmo que o texto da mensagem mude. Na versão `v0.1.0-beta.1`, use `paco check main.paco --format json`. Na `main`, use `paco check main.paco --json` para obter [JSON Lines](AGENTS.md#diagnostic-contract).
+
+[Consulte o guia rápido do Paco para agentes de programação](AGENTS.md)
+
 ## Explore o Paco
 
-- [Execute um servidor HTTP](https://github.com/pacolang/examples/blob/main/http-server/main.paco) que inicia uma tarefa por conexão.
+- [Execute um servidor HTTP](tests/conformance/programs/http_server/input.paco) que inicia uma tarefa por conexão.
 - [Acompanhe uma multiplicação de matrizes](tests/conformance/numerics/tensor_matmul/input.paco) com tamanho de lote dinâmico e dimensões fixas de entrada e saída.
 - [Calcule uma constante durante a compilação](tests/conformance/comptime/constant_every_command/input.paco) com a mesma função que você pode chamar em tempo de execução.
 
-## Como contribuir
+[Explore os exemplos no site](https://pacolang.org/#examples) · [Acompanhe o cálculo em tempo de compilação](https://pacolang.org/#comptime)
+
+| Área | Bibliotecas |
+| --- | --- |
+| Formatos de dados | [JSON](https://github.com/pacolang/json) · [TOML](https://github.com/pacolang/toml) |
+| Computação numérica | [Tensor](https://github.com/pacolang/tensor) · [Math](https://github.com/pacolang/math) |
+
+O [guia do ecossistema](docs/ecosystem.md) explica como as bibliotecas são versionadas separadamente do compilador.
+
+## Comunidade
+
+<img align="right" width="112" alt="" src="docs/assets/paco-inspects.svg">
+
+- [Relate um bug do compilador](https://github.com/pacolang/paco/issues/new?template=bug_report.yml) com o menor programa que reproduz o problema, o comando usado e a saída de `paco --version`.
+- [Proponha uma mudança na linguagem](https://github.com/pacolang/paco/issues/new?template=design.yml) ou consulte as [questões em aberto](context.md#open) e as [decisões de projeto](https://github.com/pacolang/rfcs/blob/main/INDEX.md).
+
+[Conheça quem contribui](https://github.com/pacolang/paco/graphs/contributors) · [Veja as issues abertas](https://github.com/pacolang/paco/issues)
+
+<br clear="right">
+
+<details>
+<summary>Desenvolvimento do Paco</summary>
 
 O [compilador](compiler/) e o [runtime](runtime/) são escritos em Rust. A [biblioteca padrão](stdlib/) é escrita em Paco. Consulte a [arquitetura do compilador](docs/compiler/architecture.md), o [ecossistema](docs/ecosystem.md) e o [roteiro de implementação](docs/implementation/requirements.md).
 
 Comece por uma [issue](https://github.com/pacolang/paco/issues). Leia [AGENTS.md](AGENTS.md), crie uma branch a partir de `main` no formato `<tipo>/<issue>` e siga o padrão [Conventional Commits](https://www.conventionalcommits.org/). Vincule a issue ao pull request.
 
-Para propor mudanças na linguagem ou no ecossistema, abra uma issue do tipo “Design change”. Propostas mais extensas ficam em [pacolang/rfcs](https://github.com/pacolang/rfcs).
+</details>
+
+## Histórico de estrelas
+
+<p align="center">
+  <a href="https://www.star-history.com/?repos=pacolang%2Fpaco&amp;type=date&amp;legend=top-left">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=pacolang/paco&amp;type=date&amp;theme=dark&amp;legend=top-left">
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=pacolang/paco&amp;type=date&amp;legend=top-left">
+      <img width="700" src="https://api.star-history.com/chart?repos=pacolang/paco&amp;type=date&amp;legend=top-left" alt="Evolução das estrelas de pacolang/paco no GitHub">
+    </picture>
+  </a>
+</p>
+
+<p align="center"><a href="https://www.star-history.com/?repos=pacolang%2Fpaco&amp;type=date&amp;legend=top-left">Abrir o gráfico interativo</a></p>
 
 ## Licença
 
