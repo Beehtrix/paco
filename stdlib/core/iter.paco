@@ -1,0 +1,170 @@
+module core;
+
+/// What `Iter::map` returns.
+pub struct MappedIter<I: Iter<Item = T>, T, U> {
+    source: I,
+    f: fn(T) -> U,
+
+    pub fn next(&mut self) -> Option<U> {
+        match self.source.next() {
+            Option::Some(item) => Option::Some((self.f)(item)),
+            Option::None => Option::None,
+        }
+    }
+}
+
+/// What `Iter::filter` returns.
+pub struct FilterIter<I: Iter<Item = T>, T> {
+    source: I,
+    f: fn(&T) -> bool,
+
+    pub fn next(&mut self) -> Option<T> {
+        while let Option::Some(item) = self.source.next() {
+            if (self.f)(&item) {
+                return Option::Some(item);
+            }
+        }
+        Option::None
+    }
+}
+
+/// What `Iter::take` returns.
+pub struct TakeIter<I: Iter> {
+    source: I,
+    left: i64,
+
+    /// Never asks the iterator for an item past the last one it yields.
+    pub fn next(&mut self) -> Option<I::Item> {
+        if self.left == 0 {
+            return Option::None;
+        }
+        self.left -= 1;
+        self.source.next()
+    }
+}
+
+/// What `Iter::skip` returns.
+pub struct SkipIter<I: Iter> {
+    source: I,
+    left: i64,
+
+    pub fn next(&mut self) -> Option<I::Item> {
+        while self.left > 0 {
+            self.left -= 1;
+            if self.source.next().is_none() {
+                self.left = 0;
+                return Option::None;
+            }
+        }
+        self.source.next()
+    }
+}
+
+/// What `Iter::enumerate` returns.
+pub struct EnumerateIter<I: Iter> {
+    source: I,
+    index: i64,
+
+    pub fn next(&mut self) -> Option<(i64, I::Item)> {
+        match self.source.next() {
+            Option::Some(item) => {
+                let index = self.index;
+                self.index += 1;
+                Option::Some((index, item))
+            }
+            Option::None => Option::None,
+        }
+    }
+}
+
+/// What `Iter::zip` returns.
+pub struct ZipIter<A: Iter, B: Iter> {
+    first: A,
+    second: B,
+
+    pub fn next(&mut self) -> Option<(A::Item, B::Item)> {
+        match self.first.next() {
+            Option::Some(a) => match self.second.next() {
+                Option::Some(b) => Option::Some((a, b)),
+                Option::None => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+/// What `Iter::chain` returns.
+pub struct ChainIter<A: Iter, B: Iter<Item = A::Item>> {
+    first: A,
+    second: B,
+    on_second: bool,
+
+    pub fn next(&mut self) -> Option<A::Item> {
+        if !self.on_second {
+            match self.first.next() {
+                Option::Some(item) => return Option::Some(item),
+                Option::None => self.on_second = true,
+            }
+        }
+        self.second.next()
+    }
+}
+
+methods<T> Vec<T>: FromIter<T> {
+    fn from_iter<I: Iter<Item = T>>(it: I) -> Vec<T> {
+        let mut result: Vec<T> = Vec::new();
+        for item in it {
+            result.push(item);
+        }
+        result
+    }
+}
+
+methods<T: Hash + Eq> Set<T>: FromIter<T> {
+    fn from_iter<I: Iter<Item = T>>(it: I) -> Set<T> {
+        let mut result: Set<T> = Set::new();
+        for item in it {
+            result.insert(item);
+        }
+        result
+    }
+}
+
+/// Of the pairs with equal keys, the last one stays.
+methods<K: Hash + Eq, V> Map<K, V>: FromIter<(K, V)> {
+    fn from_iter<I: Iter<Item = (K, V)>>(it: I) -> Map<K, V> {
+        let mut result: Map<K, V> = Map::new();
+        for (key, value) in it {
+            result.insert(key, value);
+        }
+        result
+    }
+}
+
+methods string: FromIter<char> {
+    fn from_iter<I: Iter<Item = char>>(it: I) -> string {
+        let mut result = StringBuf::new();
+        for c in it {
+            result.push(c);
+        }
+        result.to_string()
+    }
+}
+
+methods string: FromIter<&string> {
+    fn from_iter<I: Iter<Item = &string>>(it: I) -> string {
+        let mut result = StringBuf::new();
+        for piece in it {
+            result.push_borrowed(piece);
+        }
+        result.to_string()
+    }
+}
+
+methods<T> []T: FromIter<T> {
+    fn from_iter<I: Iter<Item = T>>(it: I) -> []T {
+        let mut items: Vec<T> = Vec::from_iter(it);
+        items.shrink();
+        items.data
+    }
+}

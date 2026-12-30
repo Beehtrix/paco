@@ -20,12 +20,9 @@ fn git(dir: &std::path::Path, args: &[&str]) {
     assert!(output.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&output.stderr));
 }
 
-/// The fixed placeholder version `paco fix` writes into `paco.mod` for
-/// any of the three moved libraries, tagged on each throwaway repo below,
-/// while no real tag has been cut for any of them yet
-/// (`extract-domain-libraries` design.md's "latest tag compatible with
-/// the running compiler" note).
-const LIBRARY_TAG: &str = "v0.1.0";
+/// The version `paco fix` writes into `paco.mod` for any of the three moved
+/// libraries, tagged on each throwaway repo below.
+const LIBRARY_TAG: &str = "v0.1.0-rc.1";
 
 const FAKE_TENSOR_MODULE: &str = r#"
 pub struct ShapeError {

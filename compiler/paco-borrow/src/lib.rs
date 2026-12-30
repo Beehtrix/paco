@@ -300,8 +300,23 @@ impl Program {
     fn method(&self, name: &str, method: &str, site: *const ()) -> Option<&FunctionSignature> {
         let get = |method: &str| self.methods.get(&(name.to_string(), method.to_string()));
         let resolved = self.trait_calls.get(&site).filter(|call| call.method == method);
-        resolved.and_then(|call| get(call.target.as_deref()?)).or_else(|| get(method)).or_else(|| {
-            self.block_methods.get(&(name.to_string(), method.to_string()))?.iter().find_map(|key| get(key))
+        // The body a trait gives the method, which the type inherits.
+        let inherited = || {
+            self.traits
+                .get(paco_types::trait_name(&resolved.filter(|call| call.inherits.is_some())?.trait_id))?
+                .get(method)
+        };
+        resolved.and_then(|call| get(call.target.as_deref()?)).or_else(inherited).or_else(|| get(method)).or_else(
+            || self.block_methods.get(&(name.to_string(), method.to_string()))?.iter().find_map(|key| get(key)),
+        )
+    }
+
+    /// Whether `Self` is the borrow `receiver` gives, in the default method the
+    /// call runs: a `&mut I` is an iterator, so `(&mut it).take(2)` moves the
+    /// borrow and leaves `it` where it is.
+    fn takes_borrow_as_self(&self, receiver: &Expr, method: &str) -> bool {
+        self.trait_calls.get(&std::ptr::from_ref(receiver).cast()).is_some_and(|call| {
+            call.method == method && matches!(call.inherits, Some(paco_types::Type::Borrow { mutable: true, .. }))
         })
     }
 
@@ -2596,7 +2611,8 @@ fn check_method_call(
     } else {
         consume_expr_with_temporary_borrows(receiver, &temporaries, program, state, reporter);
     }
-    if !receiver_is_borrowed && signature.is_some() && shared.is_none() {
+    let owned_receiver = !receiver_is_borrowed && shared.is_none() && !program.takes_borrow_as_self(receiver, method);
+    if owned_receiver && signature.is_some() {
         check_receiver_is_owned(receiver, method, program, state, reporter);
     }
     check_method_arguments(args, signature, &temporaries, program, state, reporter);
@@ -2608,7 +2624,7 @@ fn check_method_call(
 /// Whether the call is a method the compiler supplies on a `string` or a
 /// tuple, which only reads its receiver.
 fn is_native_method(receiver: &Expr, method: &str, program: &Program) -> bool {
-    matches!(method, "hash" | "eq" | "cmp" | "clone")
+    matches!(method, "hash" | "eq" | "cmp" | "clone" | "display")
         && matches!(
             program.expr_types.get(&std::ptr::from_ref(receiver)),
             Some(paco_types::Type::String | paco_types::Type::Tuple(_))
@@ -3791,9 +3807,12 @@ fn held_borrow_origins(
     program: &Program,
     state: &OwnershipState,
 ) -> Vec<BorrowOrigin> {
+    let checked = program.expr_types.get(&std::ptr::from_ref(call));
     let may_hold = match expr_ty(call, program, state) {
-        Some(ty) => ty_may_hold_borrow(&ty, program),
-        None => program.expr_types.get(&std::ptr::from_ref(call)).is_some_and(|ty| program.type_may_hold(ty)),
+        // A declared type may name a parameter (`collect` returns its `C`),
+        // where the checked one says what it is.
+        Some(ty) => ty_may_hold_borrow(&ty, program) || checked.is_some_and(|ty| program.type_holds(ty)),
+        None => checked.is_some_and(|ty| program.type_may_hold(ty)),
     };
     if !may_hold {
         return Vec::new();
@@ -4589,7 +4608,7 @@ fn method_call_ty(
             let mut substitutions = method_call_substitutions(signature, args, program, state);
             if let Some(receiver_ty) = used_ty(receiver, program, state) {
                 let receiver_ty = match receiver_ty {
-                    Ty::Borrow { ty, .. } => *ty,
+                    Ty::Borrow { ty, .. } if !program.takes_borrow_as_self(receiver, method) => *ty,
                     other => other,
                 };
                 // The receiver's own type arguments: `T` is `i64` in `SliceIter<i64>`'s `next`.
@@ -4966,10 +4985,11 @@ fn for_iter_method(iterated: &Expr, program: &Program, state: &OwnershipState) -
 }
 
 fn typed_type_name(expr: &Expr, program: &Program) -> Option<String> {
-    match used_type(expr, program)? {
-        paco_types::Type::Borrow { ty, .. } => paco_types::target_type_name(ty),
-        ty => paco_types::target_type_name(ty),
+    let mut ty = used_type(expr, program)?;
+    while let paco_types::Type::Borrow { ty: referent, .. } = ty {
+        ty = referent;
     }
+    paco_types::target_type_name(ty)
 }
 
 fn associated_function_params<'a>(ty: &Ty, function: &str, program: &'a Program) -> Option<&'a [Ty]> {

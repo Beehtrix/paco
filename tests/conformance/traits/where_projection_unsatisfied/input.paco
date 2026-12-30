@@ -1,0 +1,12 @@
+module main;
+
+struct Plain { n: i64 }
+
+fn first<I: Iter>(it: I) -> bool where I::Item: Ord {
+    true
+}
+
+fn main() {
+    let v: Vec<Plain> = Vec::new();
+    print(first(v.into_iter()));
+}

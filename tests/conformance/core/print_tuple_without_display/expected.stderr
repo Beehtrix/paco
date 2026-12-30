@@ -1,0 +1,3 @@
+error[PACO-E0340] input.paco:6:5: `(i64, Plain)` does not satisfy `Display`; `print` requires it
+  note: its element `Plain` does not: it has no method `display`
+

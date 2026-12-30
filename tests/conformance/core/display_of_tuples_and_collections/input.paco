@@ -1,0 +1,34 @@
+#[derive(Display)]
+struct Report {
+    small: u8,
+    ratio: f32,
+    counts: Map<string, i64>,
+    seen: Set<char>,
+    pairs: Vec<(i64, string)>,
+    last: Option<i64>,
+    outcome: Result<bool, string>,
+    next: Box<i64>,
+}
+
+fn show<T: Display>(value: &T) -> string {
+    value.display()
+}
+
+fn main() {
+    let mut counts: Map<string, i64> = Map::new();
+    counts.insert("a", 1);
+    let mut seen: Set<char> = Set::new();
+    seen.insert('x');
+    let mut pairs: Vec<(i64, string)> = Vec::new();
+    pairs.push((1, "one"));
+    pairs.push((2, "two"));
+    print(pairs);
+    let own = (1, "own", (true, 2.5));
+    print(own);
+    print(show(&own));
+    let wide: i32 = -7;
+    print(show(&wide));
+    let none: Option<string> = Option::None;
+    print(none);
+    print(Report { small: 255, ratio: 0.5, counts, seen, pairs, last: Option::Some(3), outcome: Result::Err("bad"), next: Box::new(4) });
+}

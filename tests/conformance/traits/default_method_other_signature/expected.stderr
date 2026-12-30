@@ -1,0 +1,3 @@
+error[PACO-E0340] input.paco:28:11: `Square` does not satisfy `Shape`, required by `T` in `show`
+  note: its `describe` is `fn(&self) -> i64`, but `Shape` declares `fn(&self) -> string`
+

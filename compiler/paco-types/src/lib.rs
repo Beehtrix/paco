@@ -276,6 +276,7 @@ pub struct TypedModule<'a> {
     trait_calls: HashMap<*const Expr, TraitCall>,
     own_types: HashSet<String>,
     impls: Vec<ImplBlock<'a>>,
+    own_methods: Vec<(Type, String)>,
     assoc_types: Vec<AssocEntry>,
     projections: HashMap<*const FnDecl, Vec<Projection>>,
     dyn_traits: HashMap<String, TraitId>,
@@ -346,6 +347,12 @@ impl<'a> TypedModule<'a> {
     }
 
     /// The qualified blocks this module declares.
+    /// The methods the module's own types have outside qualified blocks, which
+    /// take the place of a trait's default ones.
+    pub fn own_methods(&self) -> &[(Type, String)] {
+        &self.own_methods
+    }
+
     pub fn impls(&self) -> &[ImplBlock<'a>] {
         &self.impls
     }
@@ -529,6 +536,7 @@ pub fn infer_module_with_imports<'a>(
     } else {
         let assoc_types = program.assoc_entries();
         let impls = program.own_impls(module);
+        let own_methods = program.own_methods();
         let own_types = std::mem::take(&mut program.own_types);
         let atoms = program.atoms.into_inner();
         let mut atoms_by_local: HashMap<LocalId, Vec<String>> = HashMap::new();
@@ -548,6 +556,7 @@ pub fn infer_module_with_imports<'a>(
         generic_calls.sort_by_key(|call| (call.span.file_id(), call.span.start(), call.span.end()));
         Ok(TypedModule {
             impls,
+            own_methods,
             assoc_types,
             projections: program.fn_projections.take(),
             dyn_traits: program.traits.iter().map(|(name, info)| (name.clone(), info.id.clone())).collect(),
@@ -766,7 +775,8 @@ fn record_instantiation(
     program: &Program,
     context: &FunctionContext<'_>,
 ) {
-    let bound = substitutions.iter().filter(|(name, _)| name.as_str() != "Self");
+    let is_default = callee.split_once("::<").is_some_and(|(owner, _)| traits::is_default_owner(owner));
+    let bound = substitutions.iter().filter(|(name, _)| is_default || name.as_str() != "Self");
     let bound: Vec<_> = bound.map(|(name, ty)| (name.clone(), ty.clone())).collect();
     if !bound.is_empty() {
         record_generic_call(call, Callee::Item(callee.to_string()), bound, span, program, context);
@@ -822,7 +832,7 @@ fn param_kinds(params: &[ast::GenericParam]) -> Vec<ParamKind> {
     params
         .iter()
         .filter_map(|param| match param.kind {
-            ast::GenericParamKind::Lifetime => None,
+            ast::GenericParamKind::Lifetime | ast::GenericParamKind::Projection => None,
             ast::GenericParamKind::Type => Some(ParamKind::Type),
             ast::GenericParamKind::Const(_) => Some(ParamKind::Const),
             ast::GenericParamKind::ConstPack(_) => Some(ParamKind::Pack),
@@ -901,6 +911,9 @@ struct TraitInfo {
     /// `Type::Generic` placeholders), an imported trait's resolved in its own
     /// module. Keyed the same as `methods`.
     method_sigs: HashMap<String, FunctionSig>,
+    /// What each method requires of its own type parameters, in the terms of
+    /// its signature.
+    method_bounds: HashMap<String, Bounds>,
     assoc_types: HashSet<String>,
     /// The first method a vtable cannot hold, and why, which makes `dyn`
     /// of this trait an error.
@@ -917,6 +930,7 @@ impl TraitInfo {
             methods: decl.methods.iter().map(|method| method.name.clone()).collect(),
             method_order: decl.methods.iter().map(|method| method.name.clone()).collect(),
             method_sigs: HashMap::new(),
+            method_bounds: HashMap::new(),
             assoc_types: decl.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
             vtable_unsafe: vtable_unsafe_method(decl),
         }
@@ -927,6 +941,8 @@ impl TraitInfo {
 struct Program {
     /// User types marked `#[derive(Copy)]`, by plain and qualified name.
     copy_types: HashSet<String>,
+    /// What this module's types derive.
+    derives: HashMap<String, Derives>,
     /// Iterators whose items don't borrow the iterator, by plain and
     /// qualified name. Only these satisfy `Iter`.
     detached: HashSet<String>,
@@ -941,6 +957,9 @@ struct Program {
     private_traits: HashSet<String>,
     /// The qualified blocks in scope, `methods T: Trait<Args> { .. }`.
     impls: Vec<ImplInfo>,
+    /// The default methods of each trait in scope, as a block of their own
+    /// (`paco_syntax::defaults`). It satisfies nothing.
+    defaults: Vec<ImplInfo>,
     /// The type each method was declared on, over its block's own parameters.
     templates: HashMap<(String, String), Type>,
     /// The methods that never make their type satisfy a trait, and why.
@@ -1134,6 +1153,8 @@ fn check_bounds(
             }
         }
     }
+    // `Self::<Iter>::max` is how a trait's default method is stored.
+    let what = what.rsplit_once("Self::<").map_or(what.to_string(), |(_, method)| method.replacen('>', "", 1));
     for (param, bounds) in bounds {
         let Some(ty) = substitutions.get(param) else { continue };
         // A parameter nothing has bound yet stands for itself, unless the
@@ -2031,6 +2052,8 @@ impl Program {
     fn register_prelude_runtime_builtins(&mut self) {
         let string_ref = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
         let string_mut = Type::Borrow { mutable: true, ty: Box::new(Type::String) };
+        let bytes = Type::Slice(Box::new(Type::Int(IntWidth::U8)));
+        let bytes_ref = Type::Borrow { mutable: false, ty: Box::new(bytes) };
         let u64_ty = Type::Int(IntWidth::U64);
         let i32_ty = Type::Int(IntWidth::I32);
         let safe_builtins = [
@@ -2040,9 +2063,13 @@ impl Program {
             ("rt_wall_ns", Vec::new(), u64_ty),
             ("rt_exit", vec![i32_ty.clone()], Type::Unit),
             ("fs_read_to_string", vec![string_ref.clone(), string_mut.clone()], i32_ty.clone()),
-            ("fs_write_string", vec![string_ref.clone(), string_ref], i32_ty.clone()),
+            ("fs_write_string", vec![string_ref.clone(), string_ref.clone()], i32_ty.clone()),
             ("stdin_read_to_string", vec![string_mut.clone()], i32_ty.clone()),
-            ("stdin_read_line", vec![string_mut], i32_ty),
+            ("stdin_read_line", vec![string_mut], i32_ty.clone()),
+            ("stdout_write_string", vec![string_ref.clone()], i32_ty.clone()),
+            ("stdout_write_bytes", vec![bytes_ref], i32_ty.clone()),
+            ("stdout_flush", Vec::new(), i32_ty.clone()),
+            ("stderr_write_string", vec![string_ref], i32_ty),
         ];
         for (name, params, return_ty) in safe_builtins {
             self.functions.insert(
@@ -2628,9 +2655,11 @@ impl Program {
             own.push(decl);
         }
         for decl in own {
+            let method_bounds = self.trait_method_bounds(decl);
             let method_sigs = self.trait_method_sigs(decl, reporter);
             let info = self.traits.get_mut(&decl.name).expect("declared above");
             info.method_sigs = method_sigs;
+            info.method_bounds = method_bounds;
             self.trait_infos.insert(info.id.clone(), info.clone());
         }
     }
@@ -2643,6 +2672,21 @@ impl Program {
             .iter()
             .map(|method| (method.name.clone(), self.trait_method_sig(method, &generics, reporter)))
             .collect()
+    }
+
+    fn trait_method_bounds(&self, decl: &ast::TraitDecl) -> HashMap<String, Bounds> {
+        let own = std::iter::once("Self".to_string()).chain(ast::generic_names(&decl.generics));
+        let own: Vec<String> = own.collect();
+        let bounds = decl.methods.iter().filter(|method| !method.generics.is_empty()).map(|method| {
+            let names = own.iter().cloned().chain(ast::generic_names(&method.generics));
+            let mut env: HashMap<String, Type> = names.map(|name| (name.clone(), Type::Generic(name))).collect();
+            for assoc in &decl.assoc_types {
+                let name = format!("Self::{}", assoc.name);
+                env.insert(name.clone(), Type::Generic(name));
+            }
+            (method.name.clone(), self.resolve_bounds(&method.generics, &env))
+        });
+        bounds.collect()
     }
 
     /// Resolves a trait method's parameter and return types with `Self`,
@@ -2726,11 +2770,16 @@ impl Program {
             *self.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.clone());
             // The imported module reported its own signature errors when it was checked.
             let method_sigs = self.trait_method_sigs(decl, &mut Reporter::new());
+            let method_bounds = self.trait_method_bounds(decl);
             for name in names.into_iter().flatten() {
-                self.traits.get_mut(&name).expect("declared above").method_sigs = method_sigs.clone();
+                let info = self.traits.get_mut(&name).expect("declared above");
+                info.method_sigs = method_sigs.clone();
+                info.method_bounds = method_bounds.clone();
             }
             if let Some(id) = id {
-                self.trait_infos.get_mut(&id).expect("declared above").method_sigs = method_sigs;
+                let info = self.trait_infos.get_mut(&id).expect("declared above");
+                info.method_sigs = method_sigs;
+                info.method_bounds = method_bounds;
             }
         }
         *self.import_qualifier.borrow_mut() = None;
@@ -2980,7 +3029,46 @@ impl Program {
         }
     }
 
-    fn validate_declared_types(&self, module: &Module, reporter: &mut Reporter) {
+    fn record_derives(
+        &mut self,
+        name: &str,
+        attrs: &[ast::Attribute],
+        generics: &[ast::GenericParam],
+        fields: &[(String, Type, Span)],
+    ) {
+        let args = attrs.iter().filter(|attr| attr.name == "derive").flat_map(|attr| &attr.args);
+        let traits: Vec<String> = args
+            .filter_map(|arg| match arg {
+                ast::AttributeArg::Path(path, _) => self.trait_id(path).filter(|id| !id.contains("::")),
+                _ => None,
+            })
+            .collect();
+        if !traits.is_empty() {
+            let derives = Derives { traits, params: generics.to_vec(), fields: fields.to_vec() };
+            self.derives.insert(name.to_string(), derives);
+        }
+    }
+
+    /// Why `id` cannot be derived: the first field that does not satisfy it.
+    fn underivable_field(&self, id: &str, derives: &Derives) -> Option<Diagnostic> {
+        let env = generic_substitutions(&ast::generic_names(&derives.params));
+        let mut scope = self.resolve_bounds(&derives.params, &env);
+        for param in &derives.params {
+            scope.push((param.name.clone(), vec![Bound::plain(id)]));
+        }
+        derives.fields.iter().find_map(|(name, ty, span)| {
+            let reason = self.unmet_among(ty, id, &scope).err()?;
+            let message =
+                format!("cannot derive `{id}`: field `{name}` has type `{}`, which does not satisfy `{id}`", ty.name());
+            let diagnostic = Diagnostic::error("PACO-E0354", *span, message);
+            Some(match reason {
+                Some(reason) => diagnostic.with_note(reason),
+                None => diagnostic,
+            })
+        })
+    }
+
+    fn validate_declared_types(&mut self, module: &Module, reporter: &mut Reporter) {
         let consts = module_consts(module);
         for item in &module.items {
             match item {
@@ -2992,6 +3080,7 @@ impl Program {
                         .map(|field| (field.name.clone(), self.ty_from_ast(&field.ty, &env, reporter), field.span))
                         .collect();
                     self.check_derived_copy(&decl.attrs, &decl.generics, &fields, reporter);
+                    self.record_derives(&decl.name, &decl.attrs, &decl.generics, &fields);
                     if !decl.fields.iter().any(|field| task_safe::names_raw_pointer(&field.ty)) {
                         report_idle_task_safe(&decl.name, &decl.attrs, reporter);
                     }
@@ -3019,6 +3108,7 @@ impl Program {
                         }
                     }
                     self.check_derived_copy(&decl.attrs, &decl.generics, &payloads, reporter);
+                    self.record_derives(&decl.name, &decl.attrs, &decl.generics, &payloads);
                     report_idle_task_safe(&decl.name, &decl.attrs, reporter);
                     if let Err(diagnostic) = enum_repr(decl, &consts) {
                         reporter.push(*diagnostic);
@@ -3898,7 +3988,7 @@ fn check_method_generics_inferable(
     reporter: &mut Reporter,
 ) {
     for param in &function.generics {
-        if matches!(param.kind, ast::GenericParamKind::Lifetime | ast::GenericParamKind::Dim) {
+        if !param.takes_argument() || param.is_dim() {
             continue;
         }
         let appears = signature
@@ -4335,15 +4425,46 @@ fn const_value_types(params: &[ast::GenericParam]) -> impl Iterator<Item = (Stri
     })
 }
 
+/// The traits a type derives, and its fields.
+#[derive(Clone, Debug, Default)]
+struct Derives {
+    traits: Vec<String>,
+    params: Vec<ast::GenericParam>,
+    fields: Vec<(String, Type, Span)>,
+}
+
+/// Checks the body of `methods`' `function`. Errors in one a derive generated
+/// that come from a field without the trait are one error, at the field.
+fn check_derived_function(
+    function: &FnDecl,
+    type_name: &str,
+    program: &Program,
+    reporter: &mut Reporter,
+    check: impl FnOnce(&mut Reporter),
+) {
+    let derived = program.derives.get(type_name).and_then(|derives| {
+        let id = derives.traits.iter().find(|id| program.requires_method(id, &function.name))?;
+        Some((id, derives))
+    });
+    let Some((id, derives)) = derived else { return check(reporter) };
+    let mut own = Reporter::new();
+    check(&mut own);
+    let missing = own.has_errors().then(|| program.underivable_field(id, derives)).flatten();
+    match missing {
+        Some(diagnostic) => reporter.push(diagnostic),
+        None => own.diagnostics().iter().for_each(|diagnostic| reporter.push(diagnostic.clone())),
+    }
+}
+
 fn check_methods_block(block: &MethodsBlock, program: &Program, reporter: &mut Reporter) {
     let target_ty =
         program.ty_from_ast(&block.target, &generic_substitutions(&ast::generic_names(&block.generics)), reporter);
-    let Some(type_name) = target_type_name(&target_ty) else {
-        return;
-    };
     if block.trait_ref.is_some() && !program.is_collected(block) {
         return;
     }
+    let Some(type_name) = target_type_name(&target_ty).or_else(|| program.default_owner_of(block)) else {
+        return;
+    };
     let mut owner_params = block.generics.clone();
     for arg in nominal_generic_args(&target_ty) {
         if let Type::Generic(name) = arg
@@ -4358,7 +4479,9 @@ fn check_methods_block(block: &MethodsBlock, program: &Program, reporter: &mut R
         }
     }
     for method in &block.methods {
-        check_attached_function(method, &type_name, &target_ty, &owner_params, program, reporter);
+        check_derived_function(method, &type_name, program, reporter, |reporter| {
+            check_attached_function(method, &type_name, &target_ty, &owner_params, program, reporter);
+        });
     }
 }
 
@@ -4904,6 +5027,22 @@ fn infer_expr(expr: &Expr, program: &Program, context: &mut FunctionContext<'_>,
     ty
 }
 
+/// Reports type arguments on a method call that recorded none.
+fn check_takes_type_args(
+    call: &Expr,
+    method: &str,
+    type_args: &[Ty],
+    span: Span,
+    program: &Program,
+    reporter: &mut Reporter,
+) {
+    if !type_args.is_empty() && !program.call_generics.borrow().contains_key(&std::ptr::from_ref(call)) {
+        let found = type_args.len();
+        let message = format!("generic arity mismatch for `{method}`: expected 0, found {found}");
+        reporter.push(Diagnostic::error("PACO-E0316", span, message));
+    }
+}
+
 fn infer_expr_uncached(
     expr: &Expr,
     program: &Program,
@@ -4940,8 +5079,12 @@ fn infer_expr_uncached(
         Expr::Call { callee, type_args, args, span } => {
             infer_call(expr, callee, type_args, args, *span, program, context, reporter)
         }
-        Expr::MethodCall { receiver, method, args, span } => {
-            infer_method_call(expr, receiver, method, args, *span, program, context, reporter)
+        Expr::MethodCall { receiver, method, type_args, args, span } => {
+            let ty = infer_method_call(expr, receiver, method, args, *span, program, context, reporter);
+            if ty != Type::Error {
+                check_takes_type_args(expr, method, type_args, *span, program, reporter);
+            }
+            ty
         }
         Expr::AssociatedCall { ty, function, args, span } => {
             infer_associated_call(expr, ty, function, args, *span, program, context, reporter)
@@ -5344,6 +5487,7 @@ fn infer_try(
             method: "from".to_string(),
             target,
             receiver_is_argument: false,
+            inherits: None,
         },
     );
 
@@ -6626,6 +6770,15 @@ fn infer_call(
                     Diagnostic::error("PACO-E0314", span, message)
                         .with_note(format!("`#[derive(Display)]` on `{name}` generates it")),
                 );
+            } else if matches!(ty, Type::Tuple(items) if !items.is_empty())
+                && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
+            {
+                let message = format!("`{}` does not satisfy `Display`; `print` requires it", ty.name());
+                let diagnostic = Diagnostic::error("PACO-E0340", span, message);
+                reporter.push(match reason {
+                    Some(reason) => diagnostic.with_note(reason),
+                    None => diagnostic,
+                });
             }
         }
         return Type::Unit;
@@ -6696,27 +6849,7 @@ fn infer_function_signature_call(
         require_comptime(reporter, span, context.in_comptime, &format!("`{name}`"));
     }
     let mut substitutions = generic_substitutions(&signature.generics);
-    if !type_args.is_empty() {
-        if type_args.len() != signature.generics.len() {
-            reporter.push(Diagnostic::error(
-                "PACO-E0316",
-                span,
-                format!(
-                    "generic arity mismatch for `{name}`: expected {}, found {}",
-                    signature.generics.len(),
-                    type_args.len()
-                ),
-            ));
-        } else {
-            for (generic_name, type_arg) in signature.generics.iter().zip(type_args) {
-                let resolved = match type_arg {
-                    Ty::Const(..) | Ty::DynDim(_) => program.const_arg_from_ast(type_arg, &context.generics, reporter),
-                    _ => program.ty_from_ast(type_arg, &context.generics, reporter),
-                };
-                substitutions.insert(generic_name.clone(), resolved);
-            }
-        }
-    }
+    bind_type_args(name, type_args, &signature.generics, &mut substitutions, span, program, context, reporter);
     hint_literal_args(call, args, &signature.return_ty, &mut substitutions, context);
     // The expected type of the call settles its own type parameters before
     // its arguments are inferred, so a nested `Mutex::new(Map::new())` hands
@@ -6815,10 +6948,13 @@ fn open_receiver<'a>(
     method: &'a str,
     span: Span,
     program: &Program,
+    context: &FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Result<(Type, &'a str), Type> {
     if method != ast::FOR_ITER_METHOD {
-        let boxes = program.peel_while(&ty, &mut |ty| program.has_member(ty, method));
+        let boxes = program.peel_while(&ty, &mut |ty| {
+            program.has_member(ty, method) || !program.inherited(ty, method, true, context, &mut Vec::new).is_empty()
+        });
         return Ok((program.see_through(receiver, ty, boxes), method));
     }
     let boxes = program.peel_while(&ty, &mut |ty| checked_for_iter_method(ty, program).is_ok());
@@ -6894,7 +7030,7 @@ fn infer_method_call(
         named::forward_hint(call, receiver, context);
     }
     let receiver_ty = infer_expr(receiver, program, context, reporter);
-    let (receiver_ty, method) = match open_receiver(receiver, receiver_ty, method, span, program, reporter) {
+    let (receiver_ty, method) = match open_receiver(receiver, receiver_ty, method, span, program, context, reporter) {
         Ok(opened) => opened,
         Err(ty) => return ty,
     };
@@ -6947,6 +7083,20 @@ fn infer_method_call(
         return report_ambiguous(&type_name, method, traits, args, span, program, context, reporter);
     }
     let Member::Found(key, trait_call) = member else {
+        if let Some(ty) = infer_inherited_call(
+            call,
+            &receiver_ty,
+            receiver_borrow,
+            method,
+            args,
+            receiver,
+            span,
+            program,
+            context,
+            reporter,
+        ) {
+            return ty;
+        }
         if let Some(ty) = named::infer_intrinsic(call, &receiver_ty, method, args, span, program, context, reporter) {
             return ty;
         }
@@ -6972,6 +7122,128 @@ fn infer_method_call(
         context,
         reporter,
     )
+}
+
+/// Binds the type arguments a call of `name` writes, `name<A, B>(..)`.
+#[allow(clippy::too_many_arguments)]
+fn bind_type_args(
+    name: &str,
+    type_args: &[Ty],
+    generics: &[String],
+    substitutions: &mut HashMap<String, Type>,
+    span: Span,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    if type_args.is_empty() {
+        return;
+    }
+    if type_args.len() != generics.len() {
+        let (expected, found) = (generics.len(), type_args.len());
+        let message = format!("generic arity mismatch for `{name}`: expected {expected}, found {found}");
+        reporter.push(Diagnostic::error("PACO-E0316", span, message));
+        return;
+    }
+    for (generic, type_arg) in generics.iter().zip(type_args) {
+        let resolved = match type_arg {
+            Ty::Const(..) | Ty::DynDim(_) => program.const_arg_from_ast(type_arg, &context.generics, reporter),
+            _ => program.ty_from_ast(type_arg, &context.generics, reporter),
+        };
+        substitutions.insert(generic.clone(), resolved);
+    }
+}
+
+/// `bind_type_args` of a method call. Where the method has no type parameters
+/// `infer_expr` reports them, as for a method the compiler supplies.
+fn bind_method_type_args(
+    call: &Expr,
+    method: &str,
+    generics: &[String],
+    substitutions: &mut HashMap<String, Type>,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    if let Expr::MethodCall { type_args, span, .. } = call
+        && !generics.is_empty()
+    {
+        let name = ast::base_method_name(method);
+        bind_type_args(name, type_args, generics, substitutions, *span, program, context, reporter);
+    }
+}
+
+/// `receiver.method(args)` where the type has no such method and a trait it
+/// satisfies gives one a body.
+#[allow(clippy::too_many_arguments)]
+fn infer_inherited_call(
+    call: &Expr,
+    receiver_ty: &Type,
+    receiver_borrow: Option<bool>,
+    method: &str,
+    args: &[Expr],
+    receiver: &Expr,
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Option<Type> {
+    let bounds = program.inherited(receiver_ty, method, true, context, &mut Vec::new);
+    let bounds = if bounds.len() > 1 {
+        let types = scratch_types(args, program, context);
+        program.inherited(receiver_ty, method, true, context, &mut || types.clone())
+    } else {
+        bounds
+    };
+    match bounds.as_slice() {
+        [] => None,
+        [bound] => infer_default_call(
+            call,
+            bound,
+            receiver_ty,
+            receiver_borrow,
+            method,
+            args,
+            receiver,
+            span,
+            program,
+            context,
+            reporter,
+        ),
+        _ => {
+            let traits: Vec<String> = bounds.iter().map(Bound::text).collect();
+            Some(report_ambiguous(&receiver_ty.name(), method, &traits, args, span, program, context, reporter))
+        }
+    }
+}
+
+/// A call of the body the trait `bound` names gives `method`, on a type that
+/// satisfies it; `None` when the trait gives it none.
+#[allow(clippy::too_many_arguments)]
+fn infer_default_call(
+    call: &Expr,
+    bound: &Bound,
+    receiver_ty: &Type,
+    receiver_borrow: Option<bool>,
+    method: &str,
+    args: &[Expr],
+    receiver: &Expr,
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Option<Type> {
+    let (owner, key, _) = program.default_method(receiver_ty, bound, method)?;
+    let by_value =
+        program.methods.get(&(owner.clone(), key.clone()))?.receiver.as_ref().is_some_and(|receiver| receiver.by_value);
+    // `self` of `(&mut it).take(2)` is the borrow, which satisfies `Iter` too.
+    let borrowed = Type::Borrow { mutable: true, ty: Box::new(receiver_ty.clone()) };
+    let absorbs = by_value && receiver_borrow == Some(true) && program.unmet(&borrowed, bound, Some(context)).is_ok();
+    let (this, borrow) = if absorbs { (&borrowed, None) } else { (receiver_ty, receiver_borrow) };
+    let (_, _, trait_call) = program.default_method(this, bound, method)?;
+    let is_argument = program.trait_calls.borrow().get(&(call as *const Expr)).is_some_and(|c| c.receiver_is_argument);
+    program.record_trait_call(call, TraitCall { receiver_is_argument: is_argument, ..trait_call });
+    Some(infer_member_call(call, receiver, this, borrow, &owner, &key, args, span, program, context, reporter))
 }
 
 /// The types of `args`, inferred to choose between several methods; the
@@ -7032,7 +7304,7 @@ fn infer_member_call(
     };
     record_receiver(receiver, receiver_borrow, &signature, program);
     if signature.receiver.as_ref().is_some_and(|receiver| receiver.mutable)
-        && !receiver_borrow.unwrap_or_else(|| is_mutable_place(receiver, program, context))
+        && !receiver_borrow.unwrap_or_else(|| is_temporary(receiver) || is_mutable_place(receiver, program, context))
     {
         let message = "mutable method receiver requires a mutable binding";
         let diagnostic = Diagnostic::error("PACO-E0307", span, message);
@@ -7047,6 +7319,7 @@ fn infer_member_call(
             &mut substitutions,
         );
     }
+    bind_method_type_args(call, method, &signature.generics, &mut substitutions, program, context, reporter);
     let callee = format!("{type_name}::{method}");
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
     let bounds = program.bounds.get(&callee).map_or(&[][..], Vec::as_slice);
@@ -7159,6 +7432,7 @@ fn infer_primitive_method(
             "hash" => Type::Int(IntWidth::U64),
             "eq" => Type::Bool,
             "clone" => receiver_ty,
+            "display" => Type::String,
             _ => Type::Int(IntWidth::I64),
         });
     }
@@ -7303,10 +7577,19 @@ fn infer_bound_method_call(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    let Some(signature) = infer_bound_member(call, name, method, true, args, span, program, context, reporter) else {
+    let member = infer_bound_member(call, name, method, true, args, span, program, context, reporter);
+    let Some((bound, signature)) = member else {
         return Type::Error;
     };
+    let ty = Type::Generic(name.to_string());
+    if let Some(ty) =
+        infer_default_call(call, &bound, &ty, receiver_borrow, method, args, receiver, span, program, context, reporter)
+    {
+        return ty;
+    }
     infer_bound_signature_call(
+        call,
+        &bound,
         &signature,
         name,
         method,
@@ -7322,6 +7605,8 @@ fn infer_bound_method_call(
 
 #[allow(clippy::too_many_arguments)]
 fn infer_bound_signature_call(
+    call: &Expr,
+    bound: &Bound,
     signature: &FunctionSig,
     name: &str,
     method: &str,
@@ -7335,7 +7620,7 @@ fn infer_bound_signature_call(
 ) -> Type {
     record_receiver(receiver, receiver_borrow, signature, program);
     if signature.receiver.as_ref().is_some_and(|receiver| receiver.mutable)
-        && !receiver_borrow.unwrap_or_else(|| is_mutable_place(receiver, program, context))
+        && !receiver_borrow.unwrap_or_else(|| is_temporary(receiver) || is_mutable_place(receiver, program, context))
     {
         let message = "mutable method receiver requires a mutable binding";
         let diagnostic = Diagnostic::error("PACO-E0307", span, message);
@@ -7343,9 +7628,32 @@ fn infer_bound_signature_call(
     }
     let mut substitutions = generic_substitutions(&signature.generics);
     substitutions.insert("Self".to_string(), Type::Generic(name.to_string()));
-    check_args(args, &signature.params, span, program, context, reporter, &mut substitutions, None);
+    bind_method_type_args(call, method, &signature.generics, &mut substitutions, program, context, reporter);
+    let bounds = program.method_bounds(name, bound, method, context);
+    check_bound_args(call, signature, method, args, &bounds, &mut substitutions, span, program, context, reporter);
     let result = substitute_generics(&signature.return_ty, &substitutions);
     named::open_existentials(result, method, span, program, context)
+}
+
+/// The arguments and the method's own type arguments of a call that reaches a
+/// trait's method through a bound.
+#[allow(clippy::too_many_arguments)]
+fn check_bound_args(
+    call: &Expr,
+    signature: &FunctionSig,
+    method: &str,
+    args: &[Expr],
+    bounds: &Bounds,
+    substitutions: &mut HashMap<String, Type>,
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    let params = &signature.params;
+    check_args_with_secondary(args, params, span, program, context, reporter, substitutions, None, None, bounds);
+    record_call_generics(call, &signature.generics, substitutions, program);
+    check_bounds(bounds, substitutions, method, span, program, Some(context), reporter);
 }
 
 /// The signature `method` has in the one trait among the bounds of the
@@ -7362,7 +7670,7 @@ fn infer_bound_member(
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
-) -> Option<FunctionSig> {
+) -> Option<(Bound, FunctionSig)> {
     let bounds = context.bounds.get(name).cloned().unwrap_or_default();
     let mut found = program.bound_members(name, &bounds, method, has_receiver, context);
     if found.len() > 1 && found.iter().all(|(bound, _)| bound.id == found[0].0.id) {
@@ -7386,14 +7694,15 @@ fn infer_bound_member(
             program.record_trait_call(
                 call,
                 TraitCall {
-                    trait_id: bound.id,
-                    args: bound.args,
+                    trait_id: bound.id.clone(),
+                    args: bound.args.clone(),
                     method: method.to_string(),
                     target: None,
                     receiver_is_argument: false,
+                    inherits: None,
                 },
             );
-            Some(signature)
+            Some((bound, signature))
         }
         0 => {
             for arg in args {
@@ -7483,13 +7792,33 @@ fn infer_trait_path_call(
             method: method.to_string(),
             target: target.clone(),
             receiver_is_argument: true,
+            inherits: None,
         },
     );
+    let inherits =
+        matches!(receiver_ty, Type::Generic(_)) || target.is_none() && program.inherits(&receiver_ty, &bound, method);
+    if inherits
+        && let Some(ty) = infer_default_call(
+            call,
+            &bound,
+            &receiver_ty,
+            borrow,
+            method,
+            rest,
+            receiver,
+            span,
+            program,
+            context,
+            reporter,
+        )
+    {
+        return ty;
+    }
     if let Type::Generic(name) = &receiver_ty {
         let signature = program.bound_signature(name, &bound, method, context);
         let Some(signature) = signature else { return Type::Error };
         return infer_bound_signature_call(
-            &signature, name, method, rest, receiver, borrow, span, program, context, reporter,
+            call, &bound, &signature, name, method, rest, receiver, borrow, span, program, context, reporter,
         );
     }
     let key = target.unwrap_or_else(|| method.to_string());
@@ -7640,10 +7969,25 @@ fn infer_associated_call(
 
     let target_ty = program.ty_from_ast_omitted(ty, &context.generics, true, reporter);
     if let Type::Generic(name) = &target_ty {
-        let signature = infer_bound_member(call, name, function, false, args, span, program, context, reporter);
-        let Some(signature) = signature else { return Type::Error };
+        let member = infer_bound_member(call, name, function, false, args, span, program, context, reporter);
+        let Some((bound, signature)) = member else { return Type::Error };
+        if let Some(default) = program.default_method(&target_ty, &bound, function) {
+            return infer_owned_call(call, ty, target_ty, function, default, args, span, program, context, reporter);
+        }
         let mut substitutions = generic_substitutions(&signature.generics);
-        check_args(args, &signature.params, span, program, context, reporter, &mut substitutions, None);
+        let bounds = program.method_bounds(name, &bound, function, context);
+        check_bound_args(
+            call,
+            &signature,
+            function,
+            args,
+            &bounds,
+            &mut substitutions,
+            span,
+            program,
+            context,
+            reporter,
+        );
         return substitute_generics(&signature.return_ty, &substitutions);
     }
     let Some(type_name) = target_type_name(&target_ty) else {
@@ -7668,8 +8012,64 @@ fn infer_associated_call(
     };
     if let Some(trait_call) = trait_call {
         program.record_trait_call(call, trait_call);
+    } else if !program.associated.contains_key(&(type_name.clone(), key.clone())) {
+        let mut types = None;
+        if program.inherited(&target_ty, function, false, context, &mut Vec::new).len() > 1 {
+            types = Some(scratch_types(args, program, context));
+        }
+        let mut types = || types.clone().unwrap_or_default();
+        match program.inherited(&target_ty, function, false, context, &mut types).as_slice() {
+            [] => {}
+            [bound] => {
+                if let Some(default) = program.default_method(&target_ty, bound, function) {
+                    return infer_owned_call(
+                        call, ty, target_ty, function, default, args, span, program, context, reporter,
+                    );
+                }
+            }
+            bounds => {
+                let traits: Vec<String> = bounds.iter().map(Bound::text).collect();
+                return report_ambiguous(&type_name, function, &traits, args, span, program, context, reporter);
+            }
+        }
     }
-    let Some(signature) = program.associated.get(&(type_name.clone(), key.clone())).cloned() else {
+    infer_keyed_call(call, ty, target_ty, function, &type_name, &key, args, span, program, context, reporter)
+}
+
+/// `Type::function(args)` where the body is a trait's default one.
+#[allow(clippy::too_many_arguments)]
+fn infer_owned_call(
+    call: &Expr,
+    ty: &Ty,
+    target_ty: Type,
+    function: &str,
+    (owner, key, trait_call): (String, String, TraitCall),
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    program.record_trait_call(call, trait_call);
+    infer_keyed_call(call, ty, target_ty, function, &owner, &key, args, span, program, context, reporter)
+}
+
+/// A call of the function kept under `type_name` and `key`, on `target_ty`.
+#[allow(clippy::too_many_arguments)]
+fn infer_keyed_call(
+    call: &Expr,
+    ty: &Ty,
+    target_ty: Type,
+    function: &str,
+    type_name: &str,
+    key: &str,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    let Some(signature) = program.associated.get(&(type_name.to_string(), key.to_string())).cloned() else {
         reporter.push(Diagnostic::error(
             "PACO-E0314",
             span,
@@ -7682,7 +8082,7 @@ fn infer_associated_call(
     }
     let mut substitutions = generic_substitutions(&signature.generics);
     substitutions.insert("Self".to_string(), target_ty.clone());
-    if let Some(info) = program.structs.get(&type_name) {
+    if let Some(info) = program.structs.get(type_name) {
         for (name, arg) in info.generics.iter().zip(nominal_generic_args(&target_ty)) {
             if !matches!(arg, Type::Unknown | Type::Generic(_)) {
                 substitutions.insert(name.clone(), arg.clone());
@@ -8214,6 +8614,7 @@ fn infer_operator_method(
                 method: method_name.to_string(),
                 target: Some(key.clone()),
                 receiver_is_argument: false,
+                inherits: None,
             },
         );
     }
@@ -8713,8 +9114,8 @@ fn infer_ordering(
         Type::Error
     } else if (matches!(&left_ty, Type::Int(_) | Type::Char | Type::Float(_) | Type::Bool | Type::String)
         && compatible(&left_ty, &right_ty))
-        || (matches!(&left_ty, Type::Generic(_))
-            && left_ty == right_ty
+        || (matches!(&left_ty, Type::Generic(_) | Type::Tuple(_))
+            && compatible(&left_ty, &right_ty)
             && satisfies(&left_ty, "Ord", program, Some(context)))
     {
         Type::Bool
@@ -9374,7 +9775,7 @@ fn instantiated_struct_fields(ty: &Type, program: &Program, reporter: &mut Repor
 }
 
 fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Reporter) -> Type {
-    let (env, owner_name) = match owner {
+    let (mut env, owner_name): (HashMap<String, Type>, _) = match owner {
         Type::Struct(name, args) => (
             program
                 .structs
@@ -9393,6 +9794,10 @@ fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Repor
         ),
         _ => (HashMap::new(), None),
     };
+    // `I::Item`, where the struct's `I: Iter` is a type that says what it is.
+    if let Some(bounds) = owner_name.and_then(|name| program.struct_bounds.get(name)) {
+        program.bind_projections(bounds, &mut env, None);
+    }
     // `ty` names types the way `owner`'s own module spells them (bare,
     // even for a cross-module struct); resolve bare names against that
     // module's qualifier, as `import_functions_and_methods` does.
@@ -9769,6 +10174,27 @@ pub fn target_type_name(ty: &Type) -> Option<String> {
         Type::Slice(_) => Some(SLICE_TYPE_NAME.to_string()),
         Type::Int(_) | Type::Float(_) | Type::Bool | Type::String | Type::Char | Type::Code => Some(ty.name()),
         _ => None,
+    }
+}
+
+/// Whether `expr` makes the value it gives, which nothing else can see: a
+/// method may change it before it is dropped.
+fn is_temporary(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::AssociatedCall { .. } | Expr::StructLiteral { .. }
+    )
+}
+
+/// The one borrow that a borrow of a borrow comes to where it is looked
+/// through: `&T` from a `&&T`, and `&mut T` only when every one is `&mut`.
+fn single_borrow(ty: Type) -> Type {
+    match ty {
+        Type::Borrow { mutable, ty } if matches!(ty.as_ref(), Type::Borrow { .. }) => match single_borrow(*ty) {
+            Type::Borrow { mutable: inner, ty } => Type::Borrow { mutable: mutable && inner, ty },
+            other => other,
+        },
+        other => other,
     }
 }
 

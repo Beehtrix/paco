@@ -1,0 +1,25 @@
+module main;
+
+use stdlib::string;
+
+struct User { name: string, admin: bool }
+
+fn main() {
+    let squares = (1..=5).map(|n| n * n).collect<Vec<i64>>();
+    print(squares.len());
+    print("héé".chars().count());
+
+    let mut us: Vec<User> = Vec::new();
+    us.push(User { name: "a", admin: false });
+    us.push(User { name: "b", admin: true });
+    match us.iter().find(|u| u.admin) {
+        Some(u) => print(u.name),
+        None => print("none"),
+    }
+
+    let limit = 2;
+    let big = squares.iter().filter(|x| **x > limit).enumerate().skip(1).take(1);
+    for (i, x) in big { print(i + *x - 3) }
+
+    print((1..=4).fold(0, |acc, n| acc + n));
+}

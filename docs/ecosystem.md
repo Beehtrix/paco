@@ -47,7 +47,7 @@ them is a reason to keep a specific type in `stdlib`.
 |--------|------|---------|-------|
 | `core` | `stdlib/core/` | 2 | The prelude itself (spec §13): `Option`/`Result`, the operator and conversion traits, `Vec`/`Map`/`Set`/`StringBuf` (over the compiler-resolved slice builtins `slice_of_zeros`, `slice_take`, `slice_sort_native` and `hash_of`), and the comptime-reflection types (`FieldInfo`/`FieldIter`) behind the compiler-resolved `fields_of`/`type_name`/`splice_field`/`code_to_string` builtins. `paco-driver` also loads this one module implicitly, before any `use`. |
 | `string` | `stdlib/string.paco` | 3 | `methods string { ... }` wraps the runtime-intrinsic string functions (`string_char_at`, `string_slice_utf8`, `string_to_bytes`, `string_from_bytes`, `string_len_bytes`, `string_byte_at`, `string_next_char_boundary`, `string_parse_float`) that `paco-resolve` resolves by name. Not in the prelude — `use stdlib::string;` is required (spec §13). |
-| `io` | `stdlib/io.paco` | 3 | `read_file`/`write_file`/`read_stdin`/`read_line`/`print_err` wrap the runtime intrinsics `fs_read_to_string`/`fs_write_string`/`stdin_read_to_string`/`stdin_read_line`/`stderr_write`. On Unix, reading stdin from a pipe, socket or terminal suspends the task, not its worker. |
+| `io` | `stdlib/io.paco` | 3 | `read_file`/`write_file`/`read_stdin`/`read_line`/`print_err` wrap the runtime intrinsics `fs_read_to_string`/`fs_write_string`/`stdin_read_to_string`/`stdin_read_line`/`stderr_write`, and `write`/`write_bytes`/`flush`/`write_err` wrap `stdout_write_string`/`stdout_write_bytes`/`stdout_flush`/`stderr_write_string`. On Unix, reading stdin from a pipe, socket or terminal suspends the task, not its worker. |
 | `fs` | `stdlib/fs.paco` | 3 | Files as bytes, directories, renaming and metadata, over the runtime intrinsics `rt_fs_*`. Every operation returns a `Result` with an `io::IoError`. |
 | `process` | `stdlib/process.paco` | 3 | `Command`, `ExitStatus` and `Output` wrap the runtime intrinsics `rt_process_run`, which waits on the blocking pool, and `rt_process_replace`. |
 | `time` | `stdlib/time.paco` | 3 | `Duration`/`Instant`/`SystemTime`/`sleep` wrap the runtime intrinsics `rt_sleep_ns`/`rt_monotonic_ns`/`rt_wall_ns`. |
@@ -110,6 +110,14 @@ existing imports keep resolving to the tag they were pinned to
   release of all three.
 - Each official library follows its own semantic version, independent of the
   core's.
+- A version of a library starts as a release candidate. Its first tag is
+  `vX.Y.Z-rc.1`, and a fix found while testing it goes into the next one,
+  `vX.Y.Z-rc.2`. `vX.Y.Z` is created on the commit of the last candidate, when no
+  bug is known in it.
+- An official library that depends on another one at a candidate stays a candidate.
+- A published tag never moves and is never deleted.
+- `paco get` never chooses a version, so a candidate is used only by a `paco.mod`
+  that names it ([RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md)).
 - Each official library's `paco.mod` states the range of core versions it
   supports; `paco` checks a dependency's declared range against the core's own
   version before compiling.

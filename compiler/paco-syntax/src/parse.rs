@@ -32,6 +32,10 @@ pub fn parse_module(tokens: &[Token], reporter: &mut Reporter) -> ParseResult<Mo
         allow_assoc_bindings: false,
     }
     .parse_module()
+    .map(|mut module| {
+        crate::defaults::add_default_blocks(&mut module);
+        module
+    })
 }
 
 struct Parser<'a, 'reporter> {
@@ -454,6 +458,12 @@ impl Parser<'_, '_> {
         let start = self.previous().span.start();
         let mut generics = self.generic_params()?;
         let target = self.ty()?;
+        if let Ty::Path(path, span) = &target
+            && path == &["Self"]
+        {
+            let message = "`methods Self` names no type: `Self` has a meaning only inside a type, a trait or a block";
+            self.reporter.push(Diagnostic::error("PACO-E0310", *span, message));
+        }
         let trait_ref = if self.matches(TokenKind::Colon) { Some(self.ty()?) } else { None };
         self.where_clause(&mut generics)?;
         self.consume(TokenKind::LeftBrace, "expected `{` before methods body")?;
@@ -750,13 +760,20 @@ impl Parser<'_, '_> {
     /// folded into the same `GenericParam.bounds` so every later pass sees
     /// one shape regardless of which syntax the source used. A `where`
     /// clause naming a parameter not declared in `generics` is an error.
-    fn where_clause(&mut self, generics: &mut [GenericParam]) -> ParseResult<()> {
+    /// `where T::Item: A` has no parameter to fold into, and adds a
+    /// `GenericParamKind::Projection`.
+    fn where_clause(&mut self, generics: &mut Vec<GenericParam>) -> ParseResult<()> {
         if !self.matches(TokenKind::Where) {
             return Ok(());
         }
         loop {
             let name_span = self.peek().span;
             let name = self.consume_identifier("expected a generic parameter name after `where`")?;
+            let assoc = match self.matches(TokenKind::ColonColon) {
+                true => Some(self.consume_identifier("expected an associated type name after `::`")?),
+                false => None,
+            };
+            let span = Span::new(name_span.file_id(), name_span.start(), self.previous().span.end());
             self.consume(TokenKind::Colon, "expected `:` after a `where` parameter name")?;
             let mut bounds = Vec::new();
             loop {
@@ -765,9 +782,16 @@ impl Parser<'_, '_> {
                     break;
                 }
             }
-            match generics.iter_mut().find(|param| param.name == name) {
-                Some(param) => param.bounds.extend(bounds),
-                None => self.reporter.push(Diagnostic::error(
+            let declared = name == "Self" || generics.iter().any(|param| param.name == name);
+            match (generics.iter_mut().find(|param| param.name == name), assoc) {
+                (_, Some(assoc)) if declared => generics.push(GenericParam {
+                    name: format!("{name}::{assoc}"),
+                    kind: GenericParamKind::Projection,
+                    bounds,
+                    span,
+                }),
+                (Some(param), None) => param.bounds.extend(bounds),
+                _ => self.reporter.push(Diagnostic::error(
                     "PACO-E0114",
                     name_span,
                     format!("`where` names `{name}`, which is not a declared generic parameter"),
@@ -1351,11 +1375,13 @@ impl Parser<'_, '_> {
                 };
             } else if self.matches(TokenKind::Dot) {
                 let method_or_field = self.consume_name("expected field or method name")?;
+                let type_args = if self.starts_method_type_args() { self.generic_type_args()?.0 } else { Vec::new() };
                 if self.matches(TokenKind::LeftParen) {
                     let args = self.argument_list()?;
                     let right = self.consume(TokenKind::RightParen, "expected `)` after arguments")?;
                     let span = Span::new(expr_span(&expr).file_id(), expr_span(&expr).start(), right.span.end());
-                    expr = Expr::MethodCall { receiver: Box::new(expr), method: method_or_field, args, span };
+                    let receiver = Box::new(expr);
+                    expr = Expr::MethodCall { receiver, method: method_or_field, type_args, args, span };
                 } else {
                     let span =
                         Span::new(expr_span(&expr).file_id(), expr_span(&expr).start(), self.previous().span.end());
@@ -2042,10 +2068,21 @@ impl Parser<'_, '_> {
         Ok((args, end))
     }
 
-    /// Whether the `<` here opens generic arguments rather than comparing: it
-    /// has a matching `>`, with `{`, `::` or `(` after it and nothing between
-    /// the two that a list of types and const expressions can't hold.
+    /// Whether the `<` after a type's or a function's name opens generic
+    /// arguments.
     fn starts_generic_type_application(&self) -> bool {
+        self.starts_type_args(&[TokenKind::LeftBrace, TokenKind::ColonColon, TokenKind::LeftParen])
+    }
+
+    /// Whether the `<` after `value.name` opens a method's type arguments.
+    fn starts_method_type_args(&self) -> bool {
+        self.starts_type_args(&[TokenKind::LeftParen])
+    }
+
+    /// Whether the `<` here opens generic arguments rather than comparing: it
+    /// has a matching `>`, with one of `follows` after it and nothing between
+    /// the two that a list of types and const expressions can't hold.
+    fn starts_type_args(&self, follows: &[TokenKind]) -> bool {
         if !self.check(TokenKind::Less) {
             return false;
         }
@@ -2057,9 +2094,7 @@ impl Parser<'_, '_> {
                 TokenKind::Greater => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        return self.tokens.get(index + 1).is_some_and(|next| {
-                            matches!(next.kind, TokenKind::LeftBrace | TokenKind::ColonColon | TokenKind::LeftParen)
-                        });
+                        return self.tokens.get(index + 1).is_some_and(|next| follows.contains(&next.kind));
                     }
                 }
                 TokenKind::LeftParen | TokenKind::LeftBracket => brackets += 1,
@@ -2569,6 +2604,7 @@ fn for_iter_expr(start: Span, pattern: Pat, iterable: Expr, body: Block) -> Expr
     let next_call = Expr::MethodCall {
         receiver: Box::new(Expr::Ident(cursor_name.clone(), name_span)),
         method: "next".to_string(),
+        type_args: Vec::new(),
         args: Vec::new(),
         span: full_span,
     };
@@ -2605,6 +2641,7 @@ fn for_iter_expr(start: Span, pattern: Pat, iterable: Expr, body: Block) -> Expr
                 value: Some(Expr::MethodCall {
                     receiver: Box::new(iterable),
                     method: FOR_ITER_METHOD.to_string(),
+                    type_args: Vec::new(),
                     args: Vec::new(),
                     span: full_span,
                 }),

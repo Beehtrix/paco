@@ -1,0 +1,124 @@
+module main;
+
+trait Shape {
+    fn area(&self) -> i64;
+
+    fn describe(&self) -> string {
+        "area " + self.area().to_string()
+    }
+
+    fn bigger<B: Shape>(&self, other: &B) -> bool {
+        self.area() > other.area()
+    }
+
+    fn twice(self) -> i64 {
+        self.area() * 2
+    }
+
+    fn both<U>(&self, f: fn(i64) -> U) -> (U, string) {
+        (f(self.area()), self.describe())
+    }
+
+    fn zero() -> i64 {
+        0
+    }
+}
+
+struct Square {
+    side: i64,
+
+    fn area(&self) -> i64 {
+        self.side * self.side
+    }
+}
+
+struct Named {
+    name: string,
+
+    fn area(&self) -> i64 {
+        3
+    }
+
+    fn describe(&self) -> string {
+        self.name + "!"
+    }
+}
+
+struct Wrap<T> {
+    inner: T,
+}
+
+methods<T: Shape> Wrap<T>: Shape {
+    fn area(&self) -> i64 {
+        self.inner.area() + 1
+    }
+
+    fn twice(self) -> i64 {
+        1000
+    }
+}
+
+methods i64: Shape {
+    fn area(&self) -> i64 {
+        self
+    }
+}
+
+trait Greets<T> {
+    fn greeting(&self, to: T) -> string;
+
+    fn loudly(&self, to: T) -> string {
+        self.greeting(to) + "!!"
+    }
+}
+
+methods Square: Greets<i64> {
+    fn greeting(&self, to: i64) -> string {
+        "hi " + to.to_string()
+    }
+}
+
+methods Square: Greets<string> {
+    fn greeting(&self, to: string) -> string {
+        "hello " + to
+    }
+}
+
+trait Tagged {
+    fn tag(&self) -> string {
+        "tagged"
+    }
+}
+
+methods Square: Tagged {}
+
+fn show<T: Shape>(t: T) -> string {
+    t.describe() + " " + t.bigger(&Square { side: 1 }).to_string() + " " + T::zero().to_string() + " " + t.twice().to_string()
+}
+
+fn greet<T: Greets<string>>(t: &T) -> string {
+    t.loudly("you")
+}
+
+fn main() {
+    let s = Square { side: 3 };
+    print(s.describe());
+    print(s.bigger(&Named { name: "n" }));
+    let (x, y) = s.both(|a| a + 1);
+    print(x);
+    print(y);
+    print(s.tag());
+    print(s.loudly(4));
+    print(s.loudly("a"));
+    print(greet(&s));
+    print(Square::zero());
+    print(show(Named { name: "bob" }));
+    print(show(Wrap { inner: s }));
+    print(show(7));
+    print(8.describe());
+    let q = Square { side: 2 };
+    let d: &dyn Tagged = &q;
+    print(d.tag());
+    print(Shape::describe(&Wrap { inner: 5 }));
+    print(Wrap { inner: 5 }.describe());
+}

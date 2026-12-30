@@ -1,5 +1,5 @@
-//! Lowering of the `Eq`, `Ord` and `Hash` the compiler supplies itself: on
-//! primitives, and `Eq`, `Hash` and `Clone` on tuples, element by element.
+//! Lowering of the `Eq`, `Ord`, `Hash` and `Display` the compiler supplies itself: on
+//! primitives, and with `Clone` on tuples, element by element.
 
 use super::*;
 
@@ -30,7 +30,7 @@ impl Lowerer<'_> {
         Operand::Copy(Place::Local(result))
     }
 
-    /// `hash`, `eq`, `cmp` and a tuple's `clone` on a type whose traits the compiler supplies,
+    /// `hash`, `eq`, `cmp`, `display` and a tuple's `clone` on a type whose traits the compiler supplies,
     /// unless a `methods` block declares the method; `None` for any other call.
     pub(super) fn lower_native_trait_method(
         &mut self,
@@ -52,16 +52,80 @@ impl Lowerer<'_> {
                 let (place, ty) = self.lower_read_place(receiver, false);
                 Some(self.clone_place(place, &ty))
             }
+            ("display", []) if !matches!(ty, Type::String) => Some(self.lower_native_display(receiver)),
             ("cmp", [other]) => Some(self.lower_native_cmp(receiver, other)),
             _ => None,
         }
     }
 
-    /// `left.cmp(right)` on a primitive: -1, 0 or 1. Floats follow the IEEE
-    /// total order, as `sort` does.
-    fn lower_native_cmp(&mut self, left: &Expr, right: &Expr) -> Operand {
+    /// `expr.display()` on a primitive or a tuple, `(1, a)`.
+    pub(super) fn lower_native_display(&mut self, expr: &Expr) -> Operand {
+        let (place, ty) = self.lower_read_place(expr, false);
+        self.display_place(place, &ty)
+    }
+
+    fn display_place(&mut self, place: Place, ty: &Type) -> Operand {
+        let (place, ty, _) = follow_borrows(place, ty.clone(), None);
+        match &ty {
+            Type::Tuple(items) => {
+                let text = |text: &str| Operand::Constant(Constant::Str(text.to_string()));
+                let mut parts = vec![text("(")];
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        parts.push(text(", "));
+                    }
+                    parts.push(self.display_place(tuple_field(&place, index), item));
+                }
+                parts.push(text(")"));
+                self.concat_strings(parts)
+            }
+            Type::Struct(..) | Type::Enum(..) | Type::String => {
+                let value = self.borrow_of(place, &ty);
+                self.call_operator_method(&ty, "display", vec![value], Type::String)
+            }
+            _ => self.primitive_to_string(Operand::Copy(place), &ty),
+        }
+    }
+
+    /// `left.cmp(right)` on a primitive or a tuple. Both are only read.
+    pub(super) fn lower_native_cmp(&mut self, left: &Expr, right: &Expr) -> Operand {
         let (left, ty) = self.lower_read_place(left, has_effects(right));
         let (right, _) = self.lower_read_place(right, false);
+        self.compare_places(left, right, &ty)
+    }
+
+    /// The order of the values at `left` and `right`: a negative number, 0 or
+    /// a positive one. A tuple's is that of its first elements to differ.
+    fn compare_places(&mut self, left: Place, right: Place, ty: &Type) -> Operand {
+        let (left, _, _) = follow_borrows(left, ty.clone(), None);
+        let (right, ty, _) = follow_borrows(right, ty.clone(), None);
+        let i64_ty = Type::Int(IntWidth::I64);
+        match &ty {
+            Type::Tuple(items) => {
+                let zero = || Operand::Constant(Constant::Int(0, IntWidth::I64));
+                let order = self.declare_local(None, i64_ty, false);
+                self.push(Statement::Assign(Place::Local(order), Rvalue::Use(zero())));
+                let done = self.reserve_block();
+                for (index, item) in items.iter().enumerate() {
+                    let element = self.compare_places(tuple_field(&left, index), tuple_field(&right, index), item);
+                    self.push(Statement::Assign(Place::Local(order), Rvalue::Use(element)));
+                    let same = self.binary(BinOp::Eq, Operand::Copy(Place::Local(order)), zero(), Type::Bool);
+                    self.branch_unless(same, done);
+                }
+                self.finish_current(Terminator::Goto(done));
+                self.switch_to(done);
+                Operand::Copy(Place::Local(order))
+            }
+            Type::Struct(..) | Type::Enum(..) => {
+                let operands = vec![self.borrow_of(left, &ty), self.borrow_of(right, &ty)];
+                self.call_operator_method(&ty, "cmp", operands, i64_ty)
+            }
+            _ => self.compare_primitives(left, right, ty),
+        }
+    }
+
+    /// -1, 0 or 1. Floats follow the IEEE total order, as `sort` does.
+    fn compare_primitives(&mut self, left: Place, right: Place, ty: Type) -> Operand {
         let (left, right) = match ty {
             Type::Float(width) => (self.total_order_key(left, width), self.total_order_key(right, width)),
             _ => (Operand::Copy(left), Operand::Copy(right)),

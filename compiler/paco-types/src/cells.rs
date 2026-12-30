@@ -28,7 +28,7 @@ pub(crate) fn method_receiver(receiver: &Expr, ty: Type, method: &str, program: 
         shared_layers(&ty, program, |ty| program.has_member(ty, method))
     };
     let receiver_ty = note_seen_through(receiver, ty, count, program);
-    let (ty, borrow) = match receiver_ty {
+    let (ty, borrow) = match crate::single_borrow(receiver_ty) {
         Type::Borrow { mutable, ty } => (*ty, Some(mutable)),
         other => (other, None),
     };
@@ -43,7 +43,7 @@ pub(crate) fn method_receiver(receiver: &Expr, ty: Type, method: &str, program: 
 /// around it.
 pub(crate) fn field_base(base: &Expr, ty: Type, program: &Program) -> Type {
     let count = shared_layers(&ty, program, |_| false);
-    match note_seen_through(base, ty, count, program) {
+    match crate::single_borrow(note_seen_through(base, ty, count, program)) {
         Type::Borrow { ty, .. } => *ty,
         ty => ty,
     }

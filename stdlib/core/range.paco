@@ -25,6 +25,17 @@ pub methods<T: Numeric + Copy + Add + Ord> Range<T> {
     }
 }
 
+pub methods<T: Numeric + Copy + Sub + Ord> Range<T> {
+    /// The values it has left, last one first.
+    pub fn rev(self) -> RevRange<T> {
+        if self.start < self.end {
+            RevRange { start: self.start, last: self.end - (1 as T), done: false }
+        } else {
+            RevRange { start: self.start, last: self.end, done: true }
+        }
+    }
+}
+
 /// What `start..=end` makes: each value from `start` up to `end`, `end`
 /// included. It stops after `end` without computing the value past it, so a
 /// range ending at its type's largest value (`0..=255` over `u8`) ends rather
@@ -51,6 +62,37 @@ pub methods<T: Numeric + Copy + Add + Ord + Eq> RangeInclusive<T> {
             self.done = true;
         } else {
             self.start = self.start + (1 as T);
+        }
+        Option::Some(value)
+    }
+}
+
+pub methods<T: Numeric + Copy + Sub + Ord> RangeInclusive<T> {
+    /// The values it has left, last one first.
+    pub fn rev(self) -> RevRange<T> {
+        RevRange { start: self.start, last: self.end, done: self.done || self.start > self.end }
+    }
+}
+
+/// What `rev` on a range makes: each value from `last` down to `start`, both
+/// included. It stops after `start` without computing the value below it.
+pub struct RevRange<T> {
+    start: T,
+    last: T,
+    done: bool,
+}
+
+pub methods<T: Numeric + Copy + Sub + Eq> RevRange<T> {
+    /// The current `last`, which then moves down by one.
+    pub fn next(&mut self) -> Option<T> {
+        if self.done {
+            return Option::None;
+        }
+        let value = self.last;
+        if value == self.start {
+            self.done = true;
+        } else {
+            self.last = value - (1 as T);
         }
         Option::Some(value)
     }

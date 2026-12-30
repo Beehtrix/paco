@@ -63,7 +63,7 @@ doesn't compile or that contradicts the design.
   without payloads, whose variants may then have values: `Red = 4`); structs
   cross by pointer, never by value. Export with `pub extern "C" fn`.
 - **Prelude**: `Option`/`Result` and their variants, `Range`/`RangeInclusive`,
-  the operator traits (`Add`, `Display`, `Iter`, `Index`, `From`...),
+  the operator traits (`Add`, `Display`, `Iter`, `FromIter`, `Index`, `From`...),
   `Vec`/`Map`/`Set`/`StringBuf`,
   `Box`/`Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`RwLock`, `channel`/`Sender`/`Receiver`/
   `spawn_blocking`/`TaskPanic`, and `print`/`panic` are in scope without import.
@@ -111,6 +111,11 @@ doesn't compile or that contradicts the design.
   `Mutex` or `RwLock` in its own closure: the lock spins (spec §3).
 - **Synchronous generators**: `iter fn name() -> T { ... yield x ... }`. Pulled by
   the consumer (`for x in name()`), with no task cost. `yield` only appears here.
+- **Iterators**: every type with `next` has `map`, `filter`, `take`, `skip`,
+  `enumerate`, `zip`, `chain` (lazy, no allocation) and `collect<Vec<T>>()`, `fold`,
+  `count`, `last`, `nth`, `find`, `position`, `any`, `all`, `min`, `max`.
+  `v.iter()` yields `&T`, so `filter` and `find` see `&&T`: fields and methods work
+  (`|u| u.admin`), a comparison needs `**x`. Return an adaptor with a `move` closure.
 - **Methods**: defined **inside** the `struct`/`enum` block. Receivers:
   `&self` (reads — the common case), `&mut self` (mutates), `self` (consumes —
   rare). To extend a type defined in another module, use a separate
@@ -129,7 +134,8 @@ doesn't compile or that contradicts the design.
 - **Generics**: `fn f<T>(v: T)`, bounds via `T: Trait`. Monomorphized (zero cost).
 - **Metaprogramming**: `comptime` (compile-time execution, type introspection,
   code generation) + special traits (`Add`, `Index`, `Display`, `Iter`...).
-  Derives via attribute: `#[derive(Display, Clone, Eq, Hash)]`. On a generic
+  Derives via attribute: `#[derive(Display, Clone, Eq, Ord, Hash, Default)]`;
+  there is no `Debug`, `Display` shows the fields. On a generic
   type, each type parameter is bounded by the derived trait. A `Map` key or a
   `Set` element needs `Eq` and `Hash`; a tuple has both when its elements do.
 - **Tests**: `#[test]`, `#[bench]`, `#[should_panic]` above the function, in a

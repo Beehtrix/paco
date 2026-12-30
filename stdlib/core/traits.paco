@@ -32,6 +32,10 @@ pub trait Eq {
     fn eq(&self, other: &Self) -> bool;
 }
 
+/// Satisfied natively by every arithmetic type, `bool`, `char` and `string`,
+/// and by a tuple whose elements satisfy it. `cmp` is negative when `self`
+/// orders first, zero when both are equal and positive otherwise.
+#[derivable(derive_ord)]
 pub trait Ord {
     fn cmp(&self, other: &Self) -> i64;
 }
@@ -41,6 +45,12 @@ pub trait Ord {
 #[derivable(derive_hash)]
 pub trait Hash {
     fn hash(&self) -> u64;
+}
+
+/// A value to start from: zero, `false`, an empty string or collection, `None`.
+#[derivable(derive_default)]
+pub trait Default {
+    fn default() -> Self;
 }
 
 /// Satisfied natively by every arithmetic type and by `string`, whose
@@ -79,9 +89,185 @@ pub trait IndexMut<Idx> {
     fn index_mut(&mut self, i: Idx) -> &mut Self::Output;
 }
 
+/// A sequence of values, handed out one at a time. A type satisfies it with
+/// `next` alone and gets every other method from here.
+///
+/// The methods that return another iterator (`map`, `filter`, `take`, `skip`,
+/// `enumerate`, `zip`, `chain`) run nothing and allocate nothing: each `next`
+/// of the result pulls only the items it needs. The others run the iterator.
 pub trait Iter {
     type Item;
+
+    /// The next item, or `None` when there are no more.
     fn next(&mut self) -> Option<Self::Item>;
+
+    /// `f(item)` for each item.
+    fn map<U>(self, f: fn(Self::Item) -> U) -> MappedIter<Self, Self::Item, U> {
+        MappedIter { source: self, f: f }
+    }
+
+    /// The items for which `f` is true.
+    fn filter(self, f: fn(&Self::Item) -> bool) -> FilterIter<Self, Self::Item> {
+        FilterIter { source: self, f: f }
+    }
+
+    /// The first `n` items. Panics when `n` is negative.
+    fn take(self, n: i64) -> TakeIter<Self> {
+        if n < 0 {
+            panic("take of a negative count: " + n.to_string());
+        }
+        TakeIter { source: self, left: n }
+    }
+
+    /// The items after the first `n`. Panics when `n` is negative.
+    fn skip(self, n: i64) -> SkipIter<Self> {
+        if n < 0 {
+            panic("skip of a negative count: " + n.to_string());
+        }
+        SkipIter { source: self, left: n }
+    }
+
+    /// Each item with its position, from 0.
+    fn enumerate(self) -> EnumerateIter<Self> {
+        EnumerateIter { source: self, index: 0 }
+    }
+
+    /// Each item with the one `other` has at the same position, as long as
+    /// both have one.
+    fn zip<B: Iter>(self, other: B) -> ZipIter<Self, B> {
+        ZipIter { first: self, second: other }
+    }
+
+    /// The items of this iterator and then those of `other`.
+    fn chain<B: Iter<Item = Self::Item>>(self, other: B) -> ChainIter<Self, B> {
+        ChainIter { first: self, second: other, on_second: false }
+    }
+
+    /// Every item, gathered in a `C`: `it.collect<Vec<i64>>()`. This is the
+    /// one method of `Iter` that allocates.
+    fn collect<C: FromIter<Self::Item>>(self) -> C {
+        C::from_iter(self)
+    }
+
+    /// `f(f(f(init, a), b), c)` for the items `a`, `b` and `c`.
+    fn fold<B>(self, init: B, f: fn(B, Self::Item) -> B) -> B {
+        let mut result = init;
+        for item in self {
+            result = f(result, item);
+        }
+        result
+    }
+
+    /// How many items there are.
+    fn count(self) -> i64 {
+        let mut n = 0;
+        for _ in self {
+            n += 1;
+        }
+        n
+    }
+
+    /// The last item.
+    fn last(self) -> Option<Self::Item> {
+        let mut found: Option<Self::Item> = Option::None;
+        for item in self {
+            found = Option::Some(item);
+        }
+        found
+    }
+
+    /// The item after the next `n`, consuming those too. Panics when `n` is
+    /// negative.
+    fn nth(&mut self, n: i64) -> Option<Self::Item> {
+        if n < 0 {
+            panic("nth of a negative position: " + n.to_string());
+        }
+        for _ in 0..n {
+            if self.next().is_none() {
+                return Option::None;
+            }
+        }
+        self.next()
+    }
+
+    /// The first item for which `f` is true. The items after it are left.
+    fn find(&mut self, f: fn(&Self::Item) -> bool) -> Option<Self::Item> {
+        while let Option::Some(item) = self.next() {
+            if f(&item) {
+                return Option::Some(item);
+            }
+        }
+        Option::None
+    }
+
+    /// The position of the first item for which `f` is true.
+    fn position(&mut self, f: fn(&Self::Item) -> bool) -> Option<i64> {
+        let mut index = 0;
+        while let Option::Some(item) = self.next() {
+            if f(&item) {
+                return Option::Some(index);
+            }
+            index += 1;
+        }
+        Option::None
+    }
+
+    /// Whether `f` is true for some item. Stops at the first.
+    fn any(&mut self, f: fn(&Self::Item) -> bool) -> bool {
+        while let Option::Some(item) = self.next() {
+            if f(&item) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether `f` is true for every item. Stops at the first for which it is
+    /// not.
+    fn all(&mut self, f: fn(&Self::Item) -> bool) -> bool {
+        while let Option::Some(item) = self.next() {
+            if !f(&item) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The smallest item, the first of them when several are equal.
+    fn min(self) -> Option<Self::Item> where Self::Item: Ord {
+        let mut rest = self;
+        let mut best = match rest.next() {
+            Option::Some(item) => item,
+            Option::None => return Option::None,
+        };
+        for item in rest {
+            if item.cmp(&best) < 0 {
+                best = item;
+            }
+        }
+        Option::Some(best)
+    }
+
+    /// The largest item, the last of them when several are equal.
+    fn max(self) -> Option<Self::Item> where Self::Item: Ord {
+        let mut rest = self;
+        let mut best = match rest.next() {
+            Option::Some(item) => item,
+            Option::None => return Option::None,
+        };
+        for item in rest {
+            if item.cmp(&best) >= 0 {
+                best = item;
+            }
+        }
+        Option::Some(best)
+    }
+}
+
+/// What `Iter::collect` can build: a collection made of the items of an
+/// iterator over `T`.
+pub trait FromIter<T> {
+    fn from_iter<I: Iter<Item = T>>(it: I) -> Self;
 }
 
 pub trait Call {

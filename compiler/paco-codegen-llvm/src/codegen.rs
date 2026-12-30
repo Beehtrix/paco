@@ -206,7 +206,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 61] = [
+const RUNTIME_INTRINSICS: [&str; 65] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -217,6 +217,10 @@ const RUNTIME_INTRINSICS: [&str; 61] = [
     "stdin_read_to_string",
     "stdin_read_line",
     "stderr_write",
+    "stdout_write_string",
+    "stdout_write_bytes",
+    "stdout_flush",
+    "stderr_write_string",
     "string_concat",
     "string_join",
     "int_to_string",
@@ -2122,7 +2126,15 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let written = self.call_runtime(&runtime_name, &values, Some(self.i8().into())).expect("i8");
                 self.write_place(frame, destination(), written);
             }
-            "rt_wait_fd" | "fs_read_to_string" | "fs_write_string" | "stdin_read_to_string" | "stdin_read_line" => {
+            "rt_wait_fd"
+            | "fs_read_to_string"
+            | "fs_write_string"
+            | "stdin_read_to_string"
+            | "stdin_read_line"
+            | "stdout_write_string"
+            | "stdout_write_bytes"
+            | "stdout_flush"
+            | "stderr_write_string" => {
                 let status =
                     self.call_runtime(&runtime_name, &values, Some(self.context.i32_type().into())).expect("i32");
                 self.write_place(frame, destination(), status);

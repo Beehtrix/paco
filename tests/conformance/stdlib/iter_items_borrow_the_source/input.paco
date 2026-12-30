@@ -1,0 +1,13 @@
+module main;
+
+fn main() {
+    let mut v = (1..4).collect<Vec<i64>>();
+    let refs = v.iter().collect<Vec<&i64>>();
+    v.push(4);
+    print(refs.len());
+
+    let mut range = 0..9;
+    let head = (&mut range).take(2);
+    print(range.next());
+    print(head.count());
+}
