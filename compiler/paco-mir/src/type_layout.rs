@@ -67,7 +67,7 @@ fn collect_imported_decls<'a>(
     }
 }
 
-/// No ADR specifies a concrete number (ADR 0023's own "configurable cap"
+/// No RFC specifies a concrete number (RFC 0020, shape generics's own "configurable cap"
 /// precedent doesn't either) — this is a deliberately generous default that
 /// only exists to turn runaway recursive-generic construction into a clear
 /// error instead of unbounded memory growth. `with_max_instantiations`

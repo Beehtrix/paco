@@ -5,18 +5,15 @@
 # in practice, toward Rust, since that is the strongest habit both humans and
 # models bring to this repository.
 #
-# `except_in` exists so an ADR's "Considered options" section can *show* the
-# rejected spelling while explaining why it was rejected.
+# `except_in` exists so a document can *show* the rejected spelling while
+# explaining why it was rejected.
 
 [[rule]]
 id = "receiver-order"
 forbidden = 'self&mut\b|self&(?!mut)'
 canonical = "&self, &mut self"
-message = "Receivers put the borrow sigil before `self` (ADR 0020), matching every other borrow position in the language."
+message = "Receivers put the borrow sigil before `self` (RFC 0003, methods), matching every other borrow position in the language."
 except_in = [
-  "docs/design/decisions/0020-rust-alignment-and-slices.md",
-  "docs/design/decisions/0002-struct-methods.md",
-  "docs/design/decisions/0008-struct-mutability.md",
   "docs/compiler/architecture.md",
 ]
 
@@ -24,8 +21,8 @@ except_in = [
 id = "attribute-syntax"
 forbidden = '(?<![\[`])@(derive|test|bench|should_panic|allow|repr)\b'
 canonical = "#[derive(...)], #[test], #[repr(C)]"
-message = "Attributes are `#[name(...)]` (ADR 0020). `@` means pattern binding only (`n @ 1..=9`)."
-except_in = ["docs/design/decisions/0020-rust-alignment-and-slices.md"]
+message = "Attributes are `#[name(...)]` (RFC 0016, compile-time execution). `@` means pattern binding only (`n @ 1..=9`)."
+except_in = []
 
 [[rule]]
 id = "string-type-name"
@@ -38,30 +35,29 @@ except_in = []
 id = "rust-slice-syntax"
 forbidden = '&\[[A-Za-z_][A-Za-z0-9_]*\]'
 canonical = "&[]T"
-message = "A slice type is `[]T`; a view of one is `&[]T` (ADR 0020). `&[T]` is Rust's spelling, not Paco's."
+message = "A slice type is `[]T`; a view of one is `&[]T` (RFC 0009, arrays and slices). `&[T]` is Rust's spelling, not Paco's."
 except_in = []
 
 [[rule]]
 id = "selective-import"
 forbidden = 'use\s+[\w:./]+::\{'
 canonical = "use std::io  (then io::read_file(...))"
-message = "Imports bind whole modules and call sites stay qualified (ADR 0015). There is no selective or wildcard import."
-except_in = ["docs/design/decisions/0015-modules-and-visibility.md"]
+message = "Imports bind whole modules and call sites stay qualified (RFC 0012, modules and visibility). There is no selective or wildcard import."
+except_in = []
 
 [[rule]]
 id = "impl-block"
 forbidden = '^\s*impl\s+[A-Z]'
 canonical = "methods T { ... }"
-message = "Methods live inside the type's block; `methods T {}` extends a type from another module (ADR 0002). There is no `impl`."
+message = "Methods live inside the type's block; `methods T {}` extends a type from another module (RFC 0003, methods). There is no `impl`."
 except_in = []
 
 [[rule]]
 id = "no-mutable-globals"
 forbidden = 'static\s+mut\b'
 canonical = "Arc<Mutex<T>>"
-message = "Paco has no mutable global state (ADR 0016). Shared mutable state goes behind Arc<Mutex<T>>."
+message = "Paco has no mutable global state (RFC 0008, constants). Shared mutable state goes behind Arc<Mutex<T>>."
 except_in = [
-  "docs/design/decisions/0016-constants-and-global-state.md",
   "docs/design/spec.md",
   "docs/grammar/grammar.ebnf",
   "context.md",

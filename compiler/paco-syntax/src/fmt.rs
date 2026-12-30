@@ -1330,13 +1330,17 @@ impl<'a> Formatter<'a> {
                 if i > 0 {
                     self.write(", ");
                 }
-                self.format_field(name, val);
+                match val {
+                    Expr::Ident(value, _) if value == name => self.write(name),
+                    _ => self.format_field(name, val),
+                }
             }
             self.write(" }");
         }
     }
 
     /// `name: value`, or a quote template's `#(name): value` or `#(fields)`.
+    /// Never the shorthand: `quote { w }` would parse back as an expression.
     fn format_field(&mut self, name: &str, value: &Expr) {
         match (name, value) {
             (SPLICED_LIST, splice) => self.format_expr(splice),

@@ -1,6 +1,6 @@
 // Minimal HTTP/1.1 server: accepts connections and spawns one task per
 // connection, so a slow client's request never delays any other client's
-// response (ADR 0004's M:N scheduler suspends only the task blocked on
+// response (the M:N scheduler suspends only the task blocked on
 // that connection's socket). Every network error is a value: a busy port,
 // a failed accept or a client hanging up is reported, never a panic.
 //

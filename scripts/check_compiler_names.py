@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Defense-in-depth: the compiler and runtime name no library type.
 
-The real guarantee is structural (RFC 0030 reasons 1-3, checked by
-`check_std_scope.py` and the static-link CI job: no `#[builtin]`, no prelude
+The real guarantee is structural (RFC 0015, standard library scope, reasons 1-3,
+checked by `check_std_scope.py` and the static-link CI job: no `#[builtin]`, no prelude
 entry, no `extern`/`paco_rt_*` symbol names a library type). This script
 catches the lexical case those miss: a library's public item name leaking into
 a compiler diagnostic string or comment, which would tie the compiler to that
