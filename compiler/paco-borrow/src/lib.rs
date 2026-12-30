@@ -163,6 +163,9 @@ struct Program {
     copy_types: HashSet<String>,
     /// User types declaring `fn drop(&mut self)`, by plain and qualified name.
     drop_types: HashSet<String>,
+    /// Iterator types whose items borrow what the iterator borrows, not the
+    /// iterator itself, by plain and qualified name.
+    detached: HashSet<String>,
     /// Each owner's generic parameters bounded by `Copy`.
     copy_params: HashMap<String, Vec<String>>,
     expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
@@ -177,6 +180,12 @@ impl Program {
         for (qualifier, imported_module) in imports {
             program.collect_pub_items(imported_module, qualifier);
         }
+        program.detached = paco_syntax::iteration::detached_iterators(
+            std::iter::once(("", module))
+                .chain(imports.iter().map(|(qualifier, module)| (qualifier.as_str(), *module))),
+        );
+        // `Receiver` and `Generator` move each item out.
+        program.detached.extend(["Receiver", "Generator"].map(String::from));
         program
     }
 
@@ -1407,35 +1416,54 @@ fn store_argument_borrows(
 }
 
 fn ty_may_hold_borrow(ty: &Ty, program: &Program) -> bool {
-    fn walk(ty: &Ty, own_params: &[String], program: &Program, seen: &mut HashSet<String>) -> bool {
-        match ty {
-            Ty::Borrow { .. } | Ty::Fn { .. } => true,
-            Ty::Tuple(items, _) => items.iter().any(|item| walk(item, own_params, program, seen)),
-            Ty::Slice(item, _) => walk(item, own_params, program, seen),
-            Ty::Generic { path, args, .. } => {
-                args.iter().any(|arg| walk(arg, own_params, program, seen)) || named(path, program, seen)
+    ty_reaches(ty, program, &|ty| matches!(ty, Ty::Borrow { .. } | Ty::Fn { .. }))
+}
+
+fn ty_may_hold_mutable_borrow(ty: &Ty, program: &Program) -> bool {
+    ty_reaches(ty, program, &|ty| matches!(ty, Ty::Borrow { mutable: true, .. }))
+}
+
+/// Whether `ty`, or anything a value of it stores inline or on the heap,
+/// satisfies `holds`.
+fn ty_reaches(ty: &Ty, program: &Program, holds: &dyn Fn(&Ty) -> bool) -> bool {
+    struct Walk<'a> {
+        program: &'a Program,
+        holds: &'a dyn Fn(&Ty) -> bool,
+        seen: HashSet<String>,
+    }
+    impl Walk<'_> {
+        fn ty(&mut self, ty: &Ty, own_params: &[String]) -> bool {
+            if (self.holds)(ty) {
+                return true;
             }
-            Ty::Path(path, _) => !(path.len() == 1 && own_params.contains(&path[0])) && named(path, program, seen),
-            _ => false,
+            match ty {
+                Ty::Tuple(items, _) => items.iter().any(|item| self.ty(item, own_params)),
+                Ty::Slice(item, _) => self.ty(item, own_params),
+                Ty::Generic { path, args, .. } => args.iter().any(|arg| self.ty(arg, own_params)) || self.named(path),
+                Ty::Path(path, _) => !(path.len() == 1 && own_params.contains(&path[0])) && self.named(path),
+                _ => false,
+            }
+        }
+
+        fn named(&mut self, path: &[String]) -> bool {
+            let name = path.join("::");
+            let program = self.program;
+            let Some(params) = program.type_params.get(&name) else {
+                return false;
+            };
+            if !self.seen.insert(name.clone()) {
+                return false;
+            }
+            program
+                .fields
+                .iter()
+                .filter(|((owner, _), _)| *owner == name)
+                .map(|(_, ty)| ty)
+                .chain(program.variants.iter().filter(|((owner, _), _)| *owner == name).flat_map(|(_, tys)| tys))
+                .any(|ty| self.ty(ty, params))
         }
     }
-    fn named(path: &[String], program: &Program, seen: &mut HashSet<String>) -> bool {
-        let name = path.join("::");
-        let Some(params) = program.type_params.get(&name) else {
-            return false;
-        };
-        if !seen.insert(name.clone()) {
-            return false;
-        }
-        program
-            .fields
-            .iter()
-            .filter(|((owner, _), _)| *owner == name)
-            .map(|(_, ty)| ty)
-            .chain(program.variants.iter().filter(|((owner, _), _)| *owner == name).flat_map(|(_, tys)| tys))
-            .any(|ty| walk(ty, params, program, seen))
-    }
-    walk(ty, &[], program, &mut HashSet::new())
+    Walk { program, holds, seen: HashSet::new() }.ty(ty, &[])
 }
 
 fn ty_may_hold_borrow_or_generic(ty: &Ty, program: &Program) -> bool {
@@ -2174,7 +2202,7 @@ fn check_method_call(
             _ => None,
         })
         .map(|mutable| {
-            borrow_owners(receiver, mutable, state)
+            conflicting_owners(receiver, mutable, state)
                 .into_iter()
                 .map(|(owner, mutable)| BorrowBinding {
                     owner,
@@ -2187,8 +2215,9 @@ fn check_method_call(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let reborrows_through_binding =
-        root_place_name(receiver).and_then(|root| state.get(root)).is_some_and(|binding| !binding.borrows.is_empty());
+    let reborrows_through_binding = root_place_name(receiver)
+        .and_then(|root| state.get(root))
+        .is_some_and(|binding| !binding.borrows.is_empty() && !holds_by_value(binding));
     for receiver_borrow in receiver_borrows.iter().filter(|_| !reborrows_through_binding) {
         check_borrow_conflict(expr_span(receiver), receiver_borrow, state, reporter);
     }
@@ -3063,7 +3092,7 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
             }
             match program.methods.get(&(name, function.clone())) {
                 Some(signature) if !matches!(signature.return_ty, Some(Ty::Borrow { .. })) => {
-                    held_borrow_origins(expr, None, &signature.params, args, program, state)
+                    held_borrow_origins(expr, None, signature, args, program, state)
                 }
                 _ => Vec::new(),
             }
@@ -3102,7 +3131,7 @@ fn call_borrow_origins(
         return Vec::new();
     };
     let Some(Ty::Borrow { mutable, lifetime: return_lifetime, .. }) = &signature.return_ty else {
-        return held_borrow_origins(expr, None, &signature.params, args, program, state);
+        return held_borrow_origins(expr, None, signature, args, program, state);
     };
     borrow_origins_from_params(&signature.params, args, None, *mutable, return_lifetime.as_ref(), program, state)
 }
@@ -3119,7 +3148,7 @@ fn method_call_borrow_origins(
         return Vec::new();
     };
     let Some(Ty::Borrow { mutable, lifetime: return_lifetime, .. }) = &signature.return_ty else {
-        return held_borrow_origins(expr, Some(receiver), &signature.params, args, program, state);
+        return held_borrow_origins(expr, Some((receiver, method)), signature, args, program, state);
     };
     borrow_origins_from_params(
         &signature.params,
@@ -3134,8 +3163,8 @@ fn method_call_borrow_origins(
 
 fn held_borrow_origins(
     call: &Expr,
-    receiver: Option<&Expr>,
-    params: &[Ty],
+    receiver: Option<(&Expr, &str)>,
+    signature: &FunctionSignature,
     args: &[Expr],
     program: &Program,
     state: &OwnershipState,
@@ -3143,7 +3172,12 @@ fn held_borrow_origins(
     if !expr_ty(call, program, state).is_some_and(|ty| ty_may_hold_borrow(&ty, program)) {
         return Vec::new();
     }
-    let mut origins = receiver.map_or_else(Vec::new, |receiver| borrow_origins_from_expr(receiver, program, state));
+    let mut origins = receiver.map_or_else(Vec::new, |(receiver, method)| {
+        let mut origins = borrow_origins_from_expr(receiver, program, state);
+        origins.extend(lent_by_receiver(receiver, method, signature, program, state));
+        origins
+    });
+    let params = &signature.params;
     let arg_params = if receiver.is_some() { params.get(1..).unwrap_or_default() } else { params };
     for (param, arg) in arg_params.iter().zip(args) {
         if receiver.is_some() && matches!(param, Ty::Borrow { .. }) {
@@ -3152,6 +3186,54 @@ fn held_borrow_origins(
         origins.extend(borrow_origins_from_expr(arg, program, state));
     }
     origins
+}
+
+/// The borrow of the receiver itself that `receiver.method()` returns inside
+/// another value, as `Vec::get` does in its `Option<&T>`. None when the result
+/// holds a borrow only through a type argument (`Vec<&T>::pop`), and none for
+/// an iterator whose items are detached: they borrow what it borrows.
+fn lent_by_receiver(
+    receiver: &Expr,
+    method: &str,
+    signature: &FunctionSignature,
+    program: &Program,
+    state: &OwnershipState,
+) -> Vec<BorrowOrigin> {
+    let (Some(Ty::Borrow { .. }), Some(return_ty)) = (signature.params.first(), &signature.return_ty) else {
+        return Vec::new();
+    };
+    if !ty_may_hold_borrow(return_ty, program) {
+        return Vec::new();
+    }
+    let receiver_ty = expr_ty(receiver, program, state);
+    if method == "next"
+        && receiver_ty
+            .as_ref()
+            .and_then(type_name)
+            .or_else(|| typed_type_name(receiver, program))
+            .is_some_and(|name| program.detached.contains(&name))
+    {
+        return Vec::new();
+    }
+    let mutable = ty_may_hold_mutable_borrow(return_ty, program);
+    let owners = match (place_root(receiver), receiver_ty) {
+        (None, Some(Ty::Borrow { .. })) => Vec::new(),
+        (None, _) => vec![(Owner::temporary(), mutable)],
+        (Some(root), _) if matches!(expr_ty(root, program, state), Some(Ty::Borrow { .. })) => {
+            borrow_owners(receiver, mutable, state)
+        }
+        (Some(root), _) => vec![(state.owner(root), mutable)],
+    };
+    owners
+        .into_iter()
+        .map(|(owner, mutable)| BorrowOrigin {
+            owner,
+            mutable,
+            created_at: expr_span(receiver),
+            local_escape: false,
+            field_path: None,
+        })
+        .collect()
 }
 
 fn borrow_origins_from_block(block: &Block, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
@@ -3263,7 +3345,7 @@ fn borrow_origins_from_params(
 }
 
 fn temporary_borrow_bindings(mutable: bool, expr: &Expr, span: Span, state: &OwnershipState) -> Vec<BorrowBinding> {
-    borrow_owners(expr, mutable, state)
+    conflicting_owners(expr, mutable, state)
         .into_iter()
         .map(|(owner, mutable)| BorrowBinding {
             owner,
@@ -3369,18 +3451,36 @@ fn place_field_path(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
-/// Reborrowing through a binding that holds borrows reaches their owners, but
-/// never more mutably than the held borrow itself.
+/// Reborrowing through a reference reaches the owners of what it borrows, but
+/// never more mutably than the held borrow itself. A value that only holds
+/// borrows, such as an iterator, is an owner too.
 fn borrow_owners(expr: &Expr, mutable: bool, state: &OwnershipState) -> Vec<(Owner, bool)> {
     let Some(root) = place_root(expr) else {
         return Vec::new();
     };
+    let own = (state.owner(root), mutable);
     match state.get(root) {
         Some(binding) if !binding.borrows.is_empty() => {
-            binding.borrows.iter().map(|borrow| (borrow.owner.clone(), mutable && borrow.mutable)).collect()
+            let held = binding.borrows.iter().map(|borrow| (borrow.owner.clone(), mutable && borrow.mutable));
+            if holds_by_value(binding) { std::iter::once(own).chain(held).collect() } else { held.collect() }
         }
-        _ => vec![(state.owner(root), mutable)],
+        _ => vec![own],
     }
+}
+
+/// The owners a borrow of `expr` may conflict over: `borrow_owners`, without
+/// what a value holds, whose own borrows are what keeps those owners busy.
+fn conflicting_owners(expr: &Expr, mutable: bool, state: &OwnershipState) -> Vec<(Owner, bool)> {
+    let mut owners = borrow_owners(expr, mutable, state);
+    if place_root(expr).and_then(|root| state.get(root)).is_some_and(holds_by_value) {
+        owners.truncate(1);
+    }
+    owners
+}
+
+/// Whether `binding` is a value that may hold borrows, not a reference.
+fn holds_by_value(binding: &BindingState) -> bool {
+    binding.ty.as_ref().is_some_and(|ty| !matches!(ty, Ty::Borrow { .. }))
 }
 
 fn check_borrow_conflict(span: Span, new_borrow: &BorrowBinding, state: &OwnershipState, reporter: &mut Reporter) {

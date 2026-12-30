@@ -325,7 +325,10 @@ A struct field, enum variant, tuple, `Option`, collection element or closure
 capture may hold a borrow, again with no annotation. Such a value is inferred
 to borrow from everything it was built from, and a function whose result may
 hold a borrow borrows from its reference arguments (from `self` for a
-method). The compiler rejects every way such a value could outlive the owner
+method). The items an iterator's `next` returns are the exception: when each
+borrow in them comes from a shared borrow the iterator holds, they borrow what
+it borrows and may outlive it (*detached*). Any other item borrows the iterator
+and must be dead before the next `next` (*lending*, `PACO-E0604`). The compiler rejects every way such a value could outlive the owner
 it borrows from:
 
 - returning it from the function that owns the borrowed local — as a tail

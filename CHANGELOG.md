@@ -54,6 +54,12 @@ prints it.
 
 ### Fixed
 
+- A method that returns a borrow inside another value (`Option<&T>`, a struct
+  with a borrowed field) keeps its receiver borrowed, like one that returns
+  `&T`. Changing or dropping the receiver while the result was in use compiled
+  and read freed memory. The items of an iterator borrow the iterator too,
+  unless they come from a borrow it holds
+  ([#271](https://github.com/pacolang/paco/issues/271)).
 - A field or an index reached through a borrow stored in a field (`view.data[i]`
   with `data: &[]T`) follows that borrow instead of reading the borrow's own
   bytes ([#271](https://github.com/pacolang/paco/issues/271)).
