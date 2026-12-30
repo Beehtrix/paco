@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use polling::{Event, Events, Poller};
 
@@ -282,6 +282,10 @@ impl IoDriver {
     }
 }
 
+/// How long the poller waits at most before it looks at the timers again. macOS
+/// rejects a wait of more than about three years, and no event would arrive.
+const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+
 fn poll_loop(driver: Arc<IoDriver>) {
     let mut events = Events::new();
     loop {
@@ -290,7 +294,7 @@ fn poll_loop(driver: Arc<IoDriver>) {
         }
         events.clear();
         let wait_result = match driver.next_deadline() {
-            Some(deadline) => driver.poller.wait_deadline(&mut events, deadline),
+            Some(deadline) => driver.poller.wait_deadline(&mut events, deadline.min(Instant::now() + LONGEST_WAIT)),
             None => driver.poller.wait(&mut events, None),
         };
         if wait_result.is_err() {

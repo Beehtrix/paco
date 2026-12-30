@@ -78,3 +78,18 @@ fn a_signal_wait_times_out() {
 
     assert!(!runtime.wait_signal(&Signal::new(), Some(Instant::now() + SHORT)));
 }
+
+/// macOS refuses a poll that long, and the poller then reported nothing.
+#[test]
+fn a_deadline_centuries_away_does_not_stop_events() {
+    let runtime = Runtime::new(1);
+    let (near, mut far) = pair();
+    let writer = std::thread::spawn(move || {
+        std::thread::sleep(SHORT);
+        far.write_all(b"x").map(|()| far)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(200 * 365 * 86_400);
+    assert_eq!(runtime.wait_readable_until(&near, Some(deadline), None).unwrap(), Wake::Ready);
+    writer.join().unwrap().unwrap();
+}
