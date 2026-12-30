@@ -236,14 +236,15 @@ status = "active"
 lint = false
 
 [E0365]
-message_template = "a pattern splice `#(..)` belongs inside a `quote`"
+message_template = "a splice `#(..)` belongs inside a `quote`"
 severity = "error"
 explanation = """
-`#(p)` in a pattern is a splice point of a `quote` template: when the template is evaluated, a \
-`Code` expression spelling a pattern takes its place. Ordinary code has no template to fill, so \
-the splice has nothing to stand for."""
-cause = "A `match` arm, `let` or other pattern outside a `quote { .. }` starts with `#(`."
-fix = "Write the pattern itself, or move the code into a `quote` that a `comptime` function evaluates."
+`#(expr)` is a splice point of a `quote` template: when the template is evaluated, the value of \
+the expression takes its place. Ordinary code has no template to fill, so the splice has nothing \
+to stand for. The expression inside a splice is ordinary code too, and needs a `quote` of its own \
+to hold another splice."""
+cause = "An expression, type, pattern, field or function name outside a `quote { .. }` is written `#(..)`."
+fix = "Write the code itself, or move it into a `quote` that a `comptime` function evaluates."
 spec_ref = "docs/design/spec.md#building-code-reflection-and-quote"
 introduced_in = "first-beta"
 status = "active"

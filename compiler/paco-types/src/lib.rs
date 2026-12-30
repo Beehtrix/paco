@@ -6057,10 +6057,8 @@ fn bind_pattern_types(
             bind_pattern_types(inner, &referent, program, context, reporter);
             report_moves_in_pattern(inner, "it is behind a borrow", program, context, reporter);
         }
-        Pat::Splice(_, span) => {
-            reporter.push(Diagnostic::error("PACO-E0365", *span, "a pattern splice `#(..)` belongs inside a `quote`"));
-        }
-        Pat::Wildcard(_) => {}
+        // The parser rejects a splice outside a `quote`.
+        Pat::Wildcard(_) | Pat::Splice(..) => {}
         Pat::Literal(literal, span) => {
             let actual = match (literal, subject) {
                 (Literal::Int(_), Type::Int(width)) => Type::Int(*width),

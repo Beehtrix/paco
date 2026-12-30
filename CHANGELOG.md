@@ -313,6 +313,14 @@ prints it.
 
 ### Fixed
 
+- A trailing comma is accepted in struct literals, tuple types and patterns, enum
+  variants and type arguments, as it was in calls, and `paco fmt` drops it from type
+  arguments ([#517](https://github.com/pacolang/paco/issues/517)).
+- `return` with no value can be the body of a `match` arm that another follows
+  ([#518](https://github.com/pacolang/paco/issues/518)).
+- Every splice `#(..)` outside a `quote` is `PACO-E0365`. Only one in a pattern was;
+  the others crashed the compiler, were ignored, or got an error about something else
+  ([#530](https://github.com/pacolang/paco/issues/530)).
 - A `channel<()>`, and a borrow of any `()`, no longer crash the compiler
   ([#512](https://github.com/pacolang/paco/issues/512)).
 - `let x = None;` takes its type from a later use, an assignment included, as

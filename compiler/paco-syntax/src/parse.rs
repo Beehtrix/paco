@@ -39,6 +39,7 @@ pub fn parse_written_module(tokens: &[Token], reporter: &mut Reporter) -> ParseR
         allow_struct_literals: true,
         allow_existentials: false,
         allow_assoc_bindings: false,
+        quotes: 0,
     }
     .parse_module()
     .map(|mut module| {
@@ -58,6 +59,9 @@ struct Parser<'a, 'reporter> {
     allow_existentials: bool,
     /// Inside a bound, whose arguments may be `Item = Type`.
     allow_assoc_bindings: bool,
+    /// How many `quote` templates enclose this point, less the splices that
+    /// step back out of one.
+    quotes: usize,
 }
 
 impl Parser<'_, '_> {
@@ -147,10 +151,7 @@ impl Parser<'_, '_> {
     ) -> ParseResult<FnDecl> {
         let start = self.previous().span.start();
         let (name, name_splice) = if self.matches(TokenKind::Hash) {
-            self.consume(TokenKind::LeftParen, "expected `(` after `#`")?;
-            let inner = self.expr()?;
-            self.consume(TokenKind::RightParen, "expected `)` after splice expression")?;
-            (String::new(), Some(Box::new(inner)))
+            (String::new(), Some(Box::new(self.splice_operand()?.0)))
         } else {
             (self.consume_name("expected function name")?, None)
         };
@@ -700,7 +701,7 @@ impl Parser<'_, '_> {
             if !self.check(TokenKind::RightParen) {
                 loop {
                     tys.push(self.ty()?);
-                    if !self.matches(TokenKind::Comma) {
+                    if !self.matches(TokenKind::Comma) || self.check(TokenKind::RightParen) {
                         break;
                     }
                 }
@@ -712,7 +713,7 @@ impl Parser<'_, '_> {
             if !self.check(TokenKind::RightBrace) {
                 loop {
                     fields.push(self.field_decl(false)?);
-                    if !self.matches(TokenKind::Comma) {
+                    if !self.matches(TokenKind::Comma) || self.check(TokenKind::RightBrace) {
                         break;
                     }
                 }
@@ -969,11 +970,7 @@ impl Parser<'_, '_> {
         // `#(expr)` in a type position — only meaningful inside a `quote {
         // .. }` template (`phase-9-comptime` Decision 7).
         if self.matches(TokenKind::Hash) {
-            let start = self.previous().span;
-            self.consume(TokenKind::LeftParen, "expected `(` after `#`")?;
-            let inner = self.bracketed(Self::expr)?;
-            let right = self.consume(TokenKind::RightParen, "expected `)` after splice expression")?;
-            let span = Span::new(start.file_id(), start.start(), right.span.end());
+            let (inner, span) = self.splice_operand()?;
             return Ok(Ty::Splice(Box::new(inner), span));
         }
         if self.matches(TokenKind::LeftParen) {
@@ -982,7 +979,7 @@ impl Parser<'_, '_> {
             if !self.check(TokenKind::RightParen) {
                 loop {
                     items.push(self.ty()?);
-                    if !self.matches(TokenKind::Comma) {
+                    if !self.matches(TokenKind::Comma) || self.check(TokenKind::RightParen) {
                         break;
                     }
                 }
@@ -1046,7 +1043,7 @@ impl Parser<'_, '_> {
             if !self.check(TokenKind::Greater) {
                 loop {
                     args.push(self.generic_arg()?);
-                    if !self.matches(TokenKind::Comma) {
+                    if !self.matches(TokenKind::Comma) || self.check(TokenKind::Greater) {
                         break;
                     }
                 }
@@ -1386,10 +1383,8 @@ impl Parser<'_, '_> {
                 // lookahead the way `matches(..) && check(..)` would.
                 self.advance();
                 self.advance();
-                self.consume(TokenKind::LeftParen, "expected `(` after `#`")?;
-                let name_expr = self.bracketed(Self::expr)?;
-                let right = self.consume(TokenKind::RightParen, "expected `)` after splice expression")?;
-                let span = Span::new(expr_span(&expr).file_id(), expr_span(&expr).start(), right.span.end());
+                let (name_expr, splice) = self.splice_operand()?;
+                let span = Span::new(splice.file_id(), expr_span(&expr).start(), splice.end());
                 expr = Expr::Call {
                     callee: Box::new(Expr::Ident("splice_field".to_string(), span)),
                     type_args: Vec::new(),
@@ -1519,9 +1514,7 @@ impl Parser<'_, '_> {
             return self.quote_expr();
         }
         // `#(expr)` in expression position — only meaningful inside a
-        // `quote { .. }` template (unchecked here; a `paco-types` check
-        // rejects a `Splice` reached outside one, mirroring `comptime
-        // fn`'s own `requires_comptime` restriction).
+        // `quote { .. }` template (`splice_operand` rejects it elsewhere).
         if self.matches(TokenKind::Hash) {
             let splice = self.splice_after_hash()?;
             return self.spliced_type_head(splice);
@@ -1550,12 +1543,26 @@ impl Parser<'_, '_> {
 
     /// `(expr)` after a consumed `#`, as an `Expr::Splice`.
     fn splice_after_hash(&mut self) -> ParseResult<Expr> {
+        let (inner, span) = self.splice_operand()?;
+        Ok(Expr::Splice(Box::new(inner), span))
+    }
+
+    /// `(expr)` after a consumed `#`, and the span of the whole splice. The
+    /// expression is ordinary code of the function around the `quote`.
+    fn splice_operand(&mut self) -> ParseResult<(Expr, Span)> {
         let start = self.previous().span;
         self.consume(TokenKind::LeftParen, "expected `(` after `#`")?;
-        let inner = self.bracketed(Self::expr)?;
+        let quotes = self.quotes;
+        self.quotes = quotes.saturating_sub(1);
+        let inner = self.bracketed(Self::expr);
+        self.quotes = quotes;
+        let inner = inner?;
         let right = self.consume(TokenKind::RightParen, "expected `)` after splice expression")?;
         let span = Span::new(start.file_id(), start.start(), right.span.end());
-        Ok(Expr::Splice(Box::new(inner), span))
+        if quotes == 0 {
+            self.reporter.push(Diagnostic::error("PACO-E0365", span, "a splice `#(..)` belongs inside a `quote`"));
+        }
+        Ok((inner, span))
     }
 
     /// A type splice heading a struct literal (`#(t) { .. }`) or an
@@ -1736,7 +1743,10 @@ impl Parser<'_, '_> {
     fn quote_expr(&mut self) -> ParseResult<Expr> {
         let start = self.previous().span;
         self.consume(TokenKind::LeftBrace, "expected `{` after `quote`")?;
-        let body = self.bracketed(Self::quote_body)?;
+        self.quotes += 1;
+        let body = self.bracketed(Self::quote_body);
+        self.quotes -= 1;
+        let body = body?;
         let right = self.consume(TokenKind::RightBrace, "expected `}` after quote template")?;
         let span = Span::new(start.file_id(), start.start(), right.span.end());
         Ok(Expr::Quote(Box::new(body), span))
@@ -1797,11 +1807,14 @@ impl Parser<'_, '_> {
 
     fn return_expr(&mut self) -> ParseResult<Expr> {
         let start = self.previous().span;
-        let value = if self.check(TokenKind::RightBrace) || self.check(TokenKind::Semicolon) {
-            None
-        } else {
-            Some(Box::new(self.expr()?))
-        };
+        let ends = [
+            TokenKind::RightBrace,
+            TokenKind::Semicolon,
+            TokenKind::Comma,
+            TokenKind::RightParen,
+            TokenKind::RightBracket,
+        ];
+        let value = if ends.into_iter().any(|kind| self.check(kind)) { None } else { Some(Box::new(self.expr()?)) };
         let end = value.as_ref().map_or(start.end(), |expr| expr_span(expr).end());
         Ok(Expr::Return(value, Span::new(start.file_id(), start.start(), end)))
     }
@@ -2022,7 +2035,7 @@ impl Parser<'_, '_> {
                 if !self.check(TokenKind::RightParen) {
                     loop {
                         fields.push(self.pattern()?);
-                        if !self.matches(TokenKind::Comma) {
+                        if !self.matches(TokenKind::Comma) || self.check(TokenKind::RightParen) {
                             break;
                         }
                     }
@@ -2045,7 +2058,7 @@ impl Parser<'_, '_> {
             if !self.check(TokenKind::RightParen) {
                 loop {
                     fields.push(self.pattern()?);
-                    if !self.matches(TokenKind::Comma) {
+                    if !self.matches(TokenKind::Comma) || self.check(TokenKind::RightParen) {
                         break;
                     }
                 }
@@ -2096,7 +2109,7 @@ impl Parser<'_, '_> {
         if !self.check(TokenKind::Greater) {
             loop {
                 args.push(self.generic_arg()?);
-                if !self.matches(TokenKind::Comma) {
+                if !self.matches(TokenKind::Comma) || self.check(TokenKind::Greater) {
                     break;
                 }
             }
@@ -2161,7 +2174,7 @@ impl Parser<'_, '_> {
         if !self.check(TokenKind::RightBrace) {
             loop {
                 fields.push(self.struct_field()?);
-                if !self.matches(TokenKind::Comma) {
+                if !self.matches(TokenKind::Comma) || self.check(TokenKind::RightBrace) {
                     break;
                 }
             }
