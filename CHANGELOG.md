@@ -31,6 +31,10 @@ prints it.
   same name: `Linear { w, b }` is `Linear { w: w, b: b }`. `paco fmt` writes the
   shorthand wherever it applies
   ([#256](https://github.com/pacolang/paco/issues/256)).
+- `&buf[a..b]` borrows a range of a `[]T`, or of a view of one, as a `&[]T`. A
+  range that doesn't fit panics with its bounds and the length. `&[]T` is now a
+  data pointer and a length in compiled code, not a pointer to its owner's
+  ([#350](https://github.com/pacolang/paco/issues/350)).
 
 ### Changed
 
