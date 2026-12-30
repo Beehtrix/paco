@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use paco_borrow::DropPlan;
 use paco_resolve::LocalId;
-use paco_span::Span;
+use paco_span::{Node, NodeId, NodeMap, Span};
 use paco_syntax::ast::UnaryOp as AstUnOp;
 use paco_syntax::ast::{
     BinaryOp, Block, ClosureParam, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam, GenericParamKind, Item,
@@ -854,7 +854,7 @@ struct Lowerer<'a> {
     /// A `spawn f(args)` thunk's arguments (and a `spawn recv.m(args)`
     /// thunk's receiver), already evaluated by the spawner and loaded from
     /// the captures buffer, keyed by the expression.
-    evaluated: HashMap<*const Expr, Local>,
+    evaluated: NodeMap<Local>,
     /// Raw source text for a call to any of `stdlib::test`'s
     /// `#[builtin(assert)]`-family functions' own argument sub-expressions
     /// (`unit-testing`'s design.md), keyed by that sub-expression's own
@@ -864,17 +864,17 @@ struct Lowerer<'a> {
     /// The place a compound assignment's target already evaluated to, keyed
     /// by the copy of the target that reads it, so `v[next()] += 1` calls
     /// `next` once.
-    evaluated_places: HashMap<*const Expr, Place>,
+    evaluated_places: NodeMap<Place>,
     /// The coerced expression being lowered as its own `&T`, before the
     /// vtable is attached.
-    uncoerced: Option<*const Expr>,
+    uncoerced: Option<NodeId>,
     /// The type of each receiver and field base being lowered as the value in
     /// an `Rc`; `evaluated_places` has the borrow of that value.
-    seen_through: HashMap<*const Expr, Type>,
+    seen_through: NodeMap<Type>,
     /// The expression being lowered as the `Box` it is, not as what it holds.
-    unopened: Option<*const Expr>,
-    /// Which alternative each or-pattern matched, by its list of alternatives.
-    or_choices: HashMap<*const Pat, Local>,
+    unopened: Option<NodeId>,
+    /// Which alternative each or-pattern matched, by its first alternative.
+    or_choices: NodeMap<Local>,
     /// Set while binding an arm with a guard: how to return what the pattern
     /// moved out of the scrutinee if the guard rejects the arm.
     give_backs: Option<Vec<GiveBack>>,
@@ -917,13 +917,13 @@ impl<'a> Lowerer<'a> {
             outlined: Vec::new(),
             in_comptime: false,
             atom_values: HashMap::new(),
-            evaluated: HashMap::new(),
+            evaluated: NodeMap::new(),
             source_text,
-            evaluated_places: HashMap::new(),
+            evaluated_places: NodeMap::new(),
             uncoerced: None,
-            seen_through: HashMap::new(),
+            seen_through: NodeMap::new(),
             unopened: None,
-            or_choices: HashMap::new(),
+            or_choices: NodeMap::new(),
             give_backs: None,
         }
     }
@@ -2072,9 +2072,9 @@ impl<'a> Lowerer<'a> {
         for (index, arg) in args.iter().enumerate() {
             let slot_addr = thunk.offset_address(captures_param, ((captures.len() + index) as i64) * 8);
             let value_local = thunk.load_owned(None, slot_addr, self.type_of(arg));
-            thunk.evaluated.insert(std::ptr::from_ref(*arg), value_local);
+            thunk.evaluated.insert(*arg, value_local);
             // A slice receiver's `len` and the dimension intrinsics read their receiver as a place.
-            thunk.evaluated_places.insert(std::ptr::from_ref(*arg), Place::Local(value_local));
+            thunk.evaluated_places.insert(*arg, Place::Local(value_local));
         }
 
         let result_operand = match args {
@@ -2566,7 +2566,7 @@ impl<'a> Lowerer<'a> {
         if self.in_comptime {
             return self.lower_operand(inner);
         }
-        let key: ComptimeKey = (expr as *const Expr as usize, substitutions_key(self.substitutions));
+        let key: ComptimeKey = (expr.node(), substitutions_key(self.substitutions));
         let ty = self.type_of(expr);
         if let Some(value) = self.instantiations.comptime_value(&key) {
             return self.materialize(&value);
@@ -2832,7 +2832,7 @@ impl<'a> Lowerer<'a> {
     fn lower_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], ty: Type) -> Operand {
         let mut scrutinee_ty = self.type_of(scrutinee);
         let mut scrutinee_place = self.lower_place(scrutinee);
-        let mut borrowed = self.typed.borrowed_matches().get(&std::ptr::from_ref(scrutinee)).copied();
+        let mut borrowed = self.typed.borrowed_matches().get(scrutinee).copied();
         let on_self = self.borrowed_self(scrutinee);
         let is_self = on_self.is_some();
         if let Some(held) = on_self {
@@ -2840,7 +2840,7 @@ impl<'a> Lowerer<'a> {
             scrutinee_ty = held.ty;
         }
         if is_self
-            || self.typed.referent_matches().contains(&std::ptr::from_ref(scrutinee))
+            || self.typed.referent_matches().contains(scrutinee)
                 && arms.iter().all(|arm| self.inspects(&arm.pattern, &scrutinee_ty) || !pattern_binds(&arm.pattern))
         {
             (scrutinee_place, scrutinee_ty, borrowed) = follow_borrows(scrutinee_place, scrutinee_ty, borrowed);
@@ -3208,7 +3208,7 @@ impl<'a> Lowerer<'a> {
     ) {
         let matched = self.reserve_block();
         let choice = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.or_choices.insert(alternatives.as_ptr(), choice);
+        self.or_choices.insert(&alternatives[0], choice);
         for (index, alternative) in alternatives.iter().enumerate() {
             let next = self.reserve_block();
             self.lower_pattern_test(alternative, place, ty, borrowed, next);
@@ -3229,7 +3229,7 @@ impl<'a> Lowerer<'a> {
         if !alternatives.iter().any(pattern_binds) {
             return;
         }
-        let choice = self.or_choices[&alternatives.as_ptr()];
+        let choice = *self.or_choices.get(&alternatives[0]).expect("an or-pattern is tested before it binds");
         let (blocks, join) = self.switch_on_choice(choice, alternatives.len());
         let mut shared: Vec<(LocalId, Local)> = Vec::new();
         let mut returned = Vec::new();
@@ -3439,7 +3439,7 @@ impl<'a> Lowerer<'a> {
 
     /// Whether `expr` is used here as what its boxes hold.
     fn opens_box(&self, expr: &Expr) -> bool {
-        self.typed.see_through(expr).is_some() && self.unopened != Some(std::ptr::from_ref(expr))
+        self.typed.see_through(expr).is_some() && self.unopened != expr.node()
     }
 
     /// The place `expr`, a `Box` itself, is in, through a `self` taken by
@@ -3459,7 +3459,7 @@ impl<'a> Lowerer<'a> {
     fn lower_opened(&mut self, expr: &Expr) -> Place {
         let typed = self.typed;
         let boxes = typed.see_through(expr).map_or(0, |seen| seen.boxes);
-        let outer = self.unopened.replace(std::ptr::from_ref(expr));
+        let outer = std::mem::replace(&mut self.unopened, expr.node());
         let mut ty = self.type_of(expr);
         let mut place = self.lower_box_place(expr);
         self.unopened = outer;
@@ -3526,10 +3526,10 @@ impl<'a> Lowerer<'a> {
             self.evaluate_now(right);
         }
         let place = self.lower_place(target);
-        let key = left.as_ref() as *const Expr;
+        let key = left.as_ref();
         self.evaluated_places.insert(key, place.clone());
         let rvalue = self.lower_rvalue(value);
-        self.evaluated_places.remove(&key);
+        self.evaluated_places.remove(key);
         (place, rvalue)
     }
 
@@ -3543,7 +3543,7 @@ impl<'a> Lowerer<'a> {
         let operand = self.lower_operand(expr);
         let temp = self.declare_local(None, ty, false);
         self.push(Statement::Assign(Place::Local(temp), Rvalue::Use(operand)));
-        self.evaluated.insert(std::ptr::from_ref(expr), temp);
+        self.evaluated.insert(expr, temp);
     }
 
     /// Evaluates the operands of the place `expr` (each index, a call its
@@ -3572,16 +3572,16 @@ impl<'a> Lowerer<'a> {
             }
             _ => {
                 let place = self.lower_place(expr);
-                self.evaluated_places.insert(std::ptr::from_ref(expr), place);
+                self.evaluated_places.insert(expr, place);
             }
         }
     }
 
     fn lower_place_at(&mut self, expr: &Expr) -> Place {
-        if let Some(place) = self.evaluated_places.get(&(expr as *const Expr)) {
+        if let Some(place) = self.evaluated_places.get(expr) {
             return place.clone();
         }
-        if let Some(local) = self.evaluated.remove(&std::ptr::from_ref(expr)) {
+        if let Some(local) = self.evaluated.remove(expr) {
             return Place::Local(local);
         }
         if self.opens_box(expr) {
@@ -3789,7 +3789,7 @@ impl<'a> Lowerer<'a> {
     fn lower_operand(&mut self, expr: &Expr) -> Operand {
         let typed = self.typed;
         if let Some(coercion) = typed.coercion(expr)
-            && self.uncoerced != Some(expr as *const Expr)
+            && self.uncoerced != expr.node()
         {
             return self.lower_dyn_coercion(expr, coercion);
         }
@@ -3797,11 +3797,11 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_operand_at(&mut self, expr: &Expr) -> Operand {
-        if let Some(local) = self.evaluated.remove(&std::ptr::from_ref(expr)) {
+        if let Some(local) = self.evaluated.remove(expr) {
             let place = Place::Local(local);
             return if self.is_copy(&self.type_of(expr)) { Operand::Copy(place) } else { Operand::Move(place) };
         }
-        if let Some(place) = self.evaluated_places.get(&std::ptr::from_ref(expr)) {
+        if let Some(place) = self.evaluated_places.get(expr) {
             let place = place.clone();
             return if self.is_copy(&self.type_of(expr)) { Operand::Copy(place) } else { Operand::Move(place) };
         }
@@ -3953,7 +3953,7 @@ impl<'a> Lowerer<'a> {
     fn lower_rvalue(&mut self, expr: &Expr) -> Rvalue {
         let typed = self.typed;
         if let Some(coercion) = typed.coercion(expr)
-            && self.uncoerced != Some(expr as *const Expr)
+            && self.uncoerced != expr.node()
         {
             return Rvalue::Use(self.lower_dyn_coercion(expr, coercion));
         }
@@ -3964,7 +3964,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_rvalue_at(&mut self, expr: &Expr) -> Rvalue {
-        if self.evaluated.contains_key(&std::ptr::from_ref(expr)) {
+        if self.evaluated.contains_key(expr) {
             // `Sender::send` reads its value as an rvalue.
             return Rvalue::Use(self.lower_operand(expr));
         }
@@ -4495,7 +4495,7 @@ impl<'a> Lowerer<'a> {
             receiver_ty = strip_borrow(&receiver_ty).clone();
             let temp = self.declare_local(None, receiver_ty.clone(), false);
             self.push(Statement::Assign(Place::Local(temp), Rvalue::Use(value)));
-            self.evaluated.insert(std::ptr::from_ref(receiver), temp);
+            self.evaluated.insert(receiver, temp);
         }
         if let Type::Float(_) = receiver_ty
             && let Some(op) = MathOp::from_method(method)

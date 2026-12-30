@@ -8,7 +8,7 @@ use std::rc::Rc;
 use paco_resolve::{LocalId, Locals};
 
 use paco_diag::{Diagnostic, Reporter};
-use paco_span::Span;
+use paco_span::{Node, NodeId, NodeMap, NodeSet, Span};
 use paco_syntax::ast::{
     self, Block, ClosureParam, Expr, FnDecl, Item, LetStmt, Literal, MatchArm, Module, Pat, QuoteBody, SelectArm, Stmt,
     Ty, UnaryOp, Visit, walk_expr,
@@ -32,22 +32,13 @@ pub struct BorrowError;
 
 const TEMPORARY_BORROW_OWNER: &str = "<temporary>";
 
-/// A point in a function body where control leaves a scope: either falling
-/// off the end of a `Block`, or an explicit `return`/`break`/`continue`.
-/// Identified by address into the `Module` that produced the owning
-/// [`DropPlan`], matching [`paco_types::TypedModule`]'s node-identity scheme.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-enum ExitPoint {
-    BlockEnd(*const Block),
-    Control(*const Expr),
-}
-
 /// The result of [`analyze_module`]: for every scope-exit point in the
-/// program, the owned, droppable locals live at that point, in reverse
-/// declaration order (per design.md's "MIR lowering does not re-derive
+/// program, a `Block` whose end is reached or a `return`/`break`/`continue`,
+/// the owned, droppable locals live at that point, in reverse declaration
+/// order (per design.md's "MIR lowering does not re-derive
 /// analysis from scratch" decision).
 pub struct DropPlan<'a> {
-    points: HashMap<ExitPoint, Vec<LocalId>>,
+    points: NodeMap<Vec<LocalId>>,
     tasks: TaskSummary,
     _module: PhantomData<&'a Module>,
 }
@@ -60,13 +51,13 @@ impl<'a> DropPlan<'a> {
 
     /// Locals to drop when control falls off the end of `block` normally.
     pub fn drops_at_block_end(&self, block: &Block) -> &[LocalId] {
-        self.points.get(&ExitPoint::BlockEnd(block as *const Block)).map_or(&[], Vec::as_slice)
+        self.points.get(block).map_or(&[], Vec::as_slice)
     }
 
     /// Locals to drop at a `return`/`break`/`continue` expression, covering
     /// every scope the control transfer exits through.
     pub fn drops_at_control_transfer(&self, expr: &Expr) -> &[LocalId] {
-        self.points.get(&ExitPoint::Control(expr as *const Expr)).map_or(&[], Vec::as_slice)
+        self.points.get(expr).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -130,11 +121,11 @@ fn run_checks(
 ) -> Program {
     let mut program = Program::from_module_with_imports(module, imports);
     if let Some(typed) = typed {
-        program.expr_types = Rc::new(typed.expr_types().clone());
+        program.expr_types = Rc::clone(typed.expr_types());
         program.referent_matches = Rc::new(typed.referent_matches().clone());
         program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
         program.seen_through = Rc::new(typed.seen_through().clone());
-        let mut calls = TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new() };
+        let mut calls = TraitCalls { typed, resolved: NodeMap::new(), trait_paths: NodeSet::new() };
         calls.visit_module(module);
         program.trait_calls = Rc::new(calls.resolved);
         program.trait_paths = Rc::new(calls.trait_paths);
@@ -175,28 +166,30 @@ fn run_checks(
     program
 }
 
-/// What the type checker resolved each trait method call to, by the address
-/// of the call's receiver, or of its type when it has none.
+/// What the type checker resolved each trait method call to, by the
+/// call's receiver, or by its type when it has none.
 struct TraitCalls<'t> {
     typed: &'t paco_types::TypedModule<'t>,
-    resolved: HashMap<*const (), paco_types::TraitCall>,
-    trait_paths: HashSet<*const Ty>,
+    resolved: NodeMap<paco_types::TraitCall>,
+    trait_paths: NodeSet,
 }
 
 impl Visit for TraitCalls<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
         if let Some(call) = self.typed.trait_call(expr) {
-            let key: Option<*const ()> = match expr {
-                Expr::MethodCall { receiver, .. } => Some(std::ptr::from_ref(receiver.as_ref()).cast()),
-                Expr::Binary { left, .. } => Some(std::ptr::from_ref(left.as_ref()).cast()),
+            let key = match expr {
+                Expr::MethodCall { receiver, .. } => receiver.node(),
+                Expr::Binary { left, .. } => left.node(),
                 Expr::AssociatedCall { ty, args, .. } if call.receiver_is_argument => {
                     self.trait_paths.insert(ty);
-                    args.first().map(|receiver| std::ptr::from_ref(receiver).cast())
+                    args.first().and_then(Node::node)
                 }
-                Expr::AssociatedCall { ty, .. } => Some(std::ptr::from_ref(ty).cast()),
+                Expr::AssociatedCall { ty, .. } => ty.node(),
                 _ => None,
             };
-            self.resolved.extend(key.map(|key| (key, call.clone())));
+            if key.is_some() {
+                self.resolved.insert(key, call.clone());
+            }
         }
         walk_expr(self, expr);
     }
@@ -211,21 +204,21 @@ struct Program {
     /// and by the name a call writes.
     block_methods: HashMap<(String, String), Vec<String>>,
     /// See [`TraitCalls`].
-    trait_calls: Rc<HashMap<*const (), paco_types::TraitCall>>,
+    trait_calls: Rc<NodeMap<paco_types::TraitCall>>,
     /// The types of the calls written `Trait::method(receiver, ..)`.
     /// The expressions used as what their boxes hold, and so typed, with the
     /// type each has itself.
-    opened: Rc<HashMap<*const Expr, paco_types::SeeThrough>>,
+    opened: Rc<NodeMap<paco_types::SeeThrough>>,
     /// The module declares a `Box` of its own.
     own_box: bool,
-    trait_paths: Rc<HashSet<*const Ty>>,
+    trait_paths: Rc<NodeSet>,
     fields: HashMap<(String, String), Ty>,
     /// The field names of each variant that names its fields, in the order of
     /// `variants`.
     variant_names: HashMap<(String, String), Vec<String>>,
     variants: HashMap<(String, String), Vec<Ty>>,
     type_params: HashMap<String, Vec<String>>,
-    drops: RefCell<HashMap<ExitPoint, Vec<LocalId>>>,
+    drops: RefCell<NodeMap<Vec<LocalId>>>,
     locals: Rc<Locals>,
     /// The shape intrinsics of `Shaped` types (`x.dim(0)`, `x.as_dims()`),
     /// which borrow their receiver; the others consume it.
@@ -249,18 +242,18 @@ struct Program {
     /// The module's own trait shadows an imported one of the same name, as in
     /// `paco-types`.
     traits: HashMap<String, HashMap<String, FunctionSignature>>,
-    expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
-    referent_matches: Rc<HashSet<*const Expr>>,
-    borrowed_matches: Rc<HashMap<*const Expr, bool>>,
+    expr_types: Rc<NodeMap<paco_types::Type>>,
+    referent_matches: Rc<NodeSet>,
+    borrowed_matches: Rc<NodeMap<bool>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
-    seen_through: Rc<HashMap<*const Expr, usize>>,
+    seen_through: Rc<NodeMap<usize>>,
     /// How each closure captures the outer locals it names.
-    captures: Rc<HashMap<*const Expr, paco_types::Captures>>,
+    captures: Rc<NodeMap<paco_types::Captures>>,
     /// The hidden local that holds each closure's environment.
-    envs: RefCell<HashMap<*const Expr, LocalId>>,
+    envs: RefCell<NodeMap<LocalId>>,
     hidden_locals: Cell<u32>,
     /// Closures checked as code that another task runs.
-    crossed: RefCell<HashSet<*const Expr>>,
+    crossed: RefCell<NodeSet>,
     tasks: RefCell<TaskSummary>,
     /// The function being checked, as `tasks` names it.
     item: RefCell<String>,
@@ -297,9 +290,9 @@ impl Program {
 
     /// `method` of the type `name`; `site` is the receiver of the call, or the
     /// type an associated call names.
-    fn method(&self, name: &str, method: &str, site: *const ()) -> Option<&FunctionSignature> {
+    fn method(&self, name: &str, method: &str, site: Option<NodeId>) -> Option<&FunctionSignature> {
         let get = |method: &str| self.methods.get(&(name.to_string(), method.to_string()));
-        let resolved = self.trait_calls.get(&site).filter(|call| call.method == method);
+        let resolved = self.trait_calls.get(site).filter(|call| call.method == method);
         // The body a trait gives the method, which the type inherits.
         let inherited = || {
             self.traits
@@ -315,34 +308,32 @@ impl Program {
     /// call runs: a `&mut I` is an iterator, so `(&mut it).take(2)` moves the
     /// borrow and leaves `it` where it is.
     fn takes_borrow_as_self(&self, receiver: &Expr, method: &str) -> bool {
-        self.trait_calls.get(&std::ptr::from_ref(receiver).cast()).is_some_and(|call| {
+        self.trait_calls.get(receiver).is_some_and(|call| {
             call.method == method && matches!(call.inherits, Some(paco_types::Type::Borrow { mutable: true, .. }))
         })
     }
 
     /// `function` as `ty::function(..)` calls it.
     fn associated(&self, ty: &Ty, function: &str) -> Option<&FunctionSignature> {
-        self.method(&type_name(ty)?, function, std::ptr::from_ref(ty).cast())
+        self.method(&type_name(ty)?, function, ty.node())
     }
 
     /// The receiver and arguments of `Trait::method(receiver, ..)`, which is
     /// checked as `receiver.method(..)`.
     fn trait_path_receiver<'e>(&self, ty: &Ty, args: &'e [Expr]) -> Option<(&'e Expr, &'e [Expr])> {
-        self.trait_paths.contains(&std::ptr::from_ref(ty)).then(|| args.split_first())?
+        self.trait_paths.contains(ty).then(|| args.split_first())?
     }
 
     /// What `expr`, an owned `Box` that auto-dereference goes through, holds.
     /// Like a borrow, that lets nothing be moved out.
     fn opens_owned_box(&self, expr: &Expr) -> bool {
-        self.opened
-            .get(&std::ptr::from_ref(expr))
-            .is_some_and(|seen| !matches!(seen.raw, paco_types::Type::Borrow { .. }))
+        self.opened.get(expr).is_some_and(|seen| !matches!(seen.raw, paco_types::Type::Borrow { .. }))
     }
 
     /// Whether `expr` is a `Box` this expression can own, so that `*expr` may
     /// move the value out of it.
     fn is_box(&self, expr: &Expr) -> bool {
-        self.expr_types.get(&std::ptr::from_ref(expr)).is_some_and(|ty| self.boxes(ty))
+        self.expr_types.get(expr).is_some_and(|ty| self.boxes(ty))
     }
 
     fn boxes(&self, ty: &paco_types::Type) -> bool {
@@ -1016,7 +1007,7 @@ struct OwnershipState {
     /// parallel to `loop_boundaries`. Shared, so a branch's clone of the
     /// state records into the same loop.
     loop_exits: Vec<Rc<RefCell<LoopExits>>>,
-    return_body: Option<*const Block>,
+    return_body: Option<NodeId>,
     /// Type names that are `Copy` here beyond the built-in ones: derived
     /// user types and the function's `Copy`-bounded generic parameters.
     copy_names: Rc<HashSet<String>>,
@@ -1162,7 +1153,7 @@ fn check_function(
     }
     let reported = check_lifetime_signature(function, program, reporter);
     if function.return_ty.is_some() && !reported {
-        state.return_body = Some(&function.body as *const Block);
+        state.return_body = function.body.node();
     }
     if function.return_ty.is_some() {
         consume_block(&function.body, program, &mut state, reporter);
@@ -1287,9 +1278,7 @@ fn escape_expr_ty(expr: &Expr, scope: &EscapeScope, program: &Program) -> Option
             .or_else(|| Some(ty.clone())),
         Expr::MethodCall { receiver, method, .. } => {
             let receiver_ty = receiver_type_name_from_expr(receiver, scope, program)?;
-            program
-                .method(&receiver_ty, method, std::ptr::from_ref(receiver.as_ref()).cast())
-                .and_then(|signature| signature.return_ty.clone())
+            program.method(&receiver_ty, method, receiver.node()).and_then(|signature| signature.return_ty.clone())
         }
         Expr::Block(block) => block.tail.as_deref().and_then(|tail| escape_expr_ty(tail, scope, program)),
         _ => None,
@@ -1413,7 +1402,7 @@ fn local_method_signature<'a>(
         Some(ty) => paco_types::target_type_name(ty)?,
         None => receiver_type_name_for_escape(receiver, scope, program)?,
     };
-    program.method(&receiver_ty, method, std::ptr::from_ref(receiver).cast())
+    program.method(&receiver_ty, method, receiver.node())
 }
 
 fn receiver_type_name_for_escape(receiver: &Expr, scope: &EscapeScope, program: &Program) -> Option<String> {
@@ -1914,7 +1903,7 @@ fn check_block_with(
     {
         state.current_statement = expr_span(tail).start();
         declare_envs(tail, program, state);
-        if state.return_body == Some(block as *const Block) {
+        if state.return_body.is_some() && state.return_body == block.node() {
             check_return_borrow_escape(tail, program, state, reporter);
         }
         check_tail(tail, program, state, reporter);
@@ -1926,7 +1915,7 @@ fn check_block_with(
             state.scope_order.last().expect("check_block pushed this scope"),
         );
         if !drops.is_empty() {
-            program.drops.borrow_mut().insert(ExitPoint::BlockEnd(block as *const Block), drops);
+            program.drops.borrow_mut().insert(block, drops);
         }
     }
     state.last_uses.pop();
@@ -2336,7 +2325,7 @@ fn function_depth(state: &OwnershipState) -> usize {
 fn record_drops_at_control_transfer(expr: &Expr, program: &Program, state: &OwnershipState, boundary: usize) {
     let drops = droppable_locals_up_to(state, boundary);
     if !drops.is_empty() {
-        program.drops.borrow_mut().insert(ExitPoint::Control(expr as *const Expr), drops);
+        program.drops.borrow_mut().insert(expr, drops);
     }
 }
 
@@ -2663,10 +2652,7 @@ fn check_method_call(
 /// tuple, which only reads its receiver.
 fn is_native_method(receiver: &Expr, method: &str, program: &Program) -> bool {
     matches!(method, "hash" | "eq" | "cmp" | "clone" | "display")
-        && matches!(
-            program.expr_types.get(&std::ptr::from_ref(receiver)),
-            Some(paco_types::Type::String | paco_types::Type::Tuple(_))
-        )
+        && matches!(program.expr_types.get(receiver), Some(paco_types::Type::String | paco_types::Type::Tuple(_)))
 }
 
 /// A method call's arguments, after its receiver: each one a `Copy`
@@ -2844,7 +2830,7 @@ fn forever_span() -> Span {
 /// A zero-width span at the closing brace of `span`, where a local is dropped.
 fn end_of_span(span: Span) -> Span {
     let end = span.end();
-    Span::new(span.file_id(), end.saturating_sub(1), end)
+    span.with_range(end.saturating_sub(1), end)
 }
 
 fn check_match(
@@ -2867,7 +2853,7 @@ fn check_match_with(
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
-    let borrowed = program.borrowed_matches.get(&std::ptr::from_ref(scrutinee)).copied();
+    let borrowed = program.borrowed_matches.get(scrutinee).copied();
     let scrutinee_origins = match_origins(scrutinee, program, state);
     let (subject_ty, scrutinee_copy) = match_subject(scrutinee, program, state);
     if scrutinee_copy || borrowed.is_some() || matches_referent(scrutinee, program) {
@@ -2941,7 +2927,7 @@ fn report_bindings_moved_by_guard(
 
 /// What the names a `match` on `scrutinee` binds may borrow.
 fn match_origins(scrutinee: &Expr, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
-    let Some(&mutable) = program.borrowed_matches.get(&std::ptr::from_ref(scrutinee)) else {
+    let Some(&mutable) = program.borrowed_matches.get(scrutinee) else {
         return borrow_origins_from_expr(scrutinee, program, state);
     };
     borrow_owners_or_temporary(scrutinee, mutable, program, state)
@@ -2998,7 +2984,7 @@ fn check_quote_splices(body: &QuoteBody, program: &Program, state: &mut Ownershi
 
 /// Whether reading `expr` copies it, or its type was already reported.
 fn expr_is_copy_or_unknown(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
-    match program.expr_types.get(&std::ptr::from_ref(expr)) {
+    match program.expr_types.get(expr) {
         Some(paco_types::Type::Error | paco_types::Type::Unknown | paco_types::Type::Never) => true,
         _ => expr_is_copy(expr, program, state),
     }
@@ -3010,7 +2996,7 @@ fn expr_is_copy_or_unknown(expr: &Expr, program: &Program, state: &OwnershipStat
 fn moves_borrowed_self(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
     matches!(expr, Expr::Ident(name, _) if name == "self")
         && state.get(expr).is_some_and(|binding| matches!(binding.ty, Some(Ty::Borrow { .. })))
-        && program.expr_types.get(&std::ptr::from_ref(expr)).is_some_and(|ty| {
+        && program.expr_types.get(expr).is_some_and(|ty| {
             !matches!(
                 ty,
                 paco_types::Type::Borrow { .. }
@@ -3084,7 +3070,7 @@ fn check_receiver_is_owned(
 /// Whether `receiver` is a borrow of a value that is not `Copy`, which a method
 /// that takes `self` would move out of its owner.
 fn lends_owned_value(receiver: &Expr, program: &Program, state: &OwnershipState) -> bool {
-    let Some(mut ty) = program.expr_types.get(&std::ptr::from_ref(receiver)) else { return false };
+    let Some(mut ty) = program.expr_types.get(receiver) else { return false };
     if !matches!(ty, paco_types::Type::Borrow { .. }) {
         return false;
     }
@@ -3341,7 +3327,7 @@ fn check_argument(
 fn is_unique_borrow(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
     // The recorded type of a receiver may already be the referent's, as for
     // `self.len()` with `self: &mut []T`; its declared type says it is a borrow.
-    matches!(program.expr_types.get(&(expr as *const Expr)), Some(paco_types::Type::Borrow { mutable: true, .. }))
+    matches!(program.expr_types.get(expr), Some(paco_types::Type::Borrow { mutable: true, .. }))
         || matches!(expr_ty(expr, program, state), Some(Ty::Borrow { mutable: true, .. }))
 }
 
@@ -3358,7 +3344,7 @@ fn check_read_while_mutably_borrowed(expr: &Expr, state: &OwnershipState, report
     let reported = reporter.diagnostics().iter().any(|diagnostic| {
         let primary = diagnostic.primary().span;
         matches!(diagnostic.code(), "PACO-E0604" | "PACO-E0605" | "PACO-E0607")
-            && primary.file_id() == span.file_id()
+            && primary.anchor() == span.anchor()
             && primary.start() <= span.start()
             && span.end() <= primary.end()
     });
@@ -3670,7 +3656,7 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
                 matches!(binding.ty, Some(Ty::Borrow { .. }))
                     || program
                         .expr_types
-                        .get(&std::ptr::from_ref(expr))
+                        .get(expr)
                         .is_none_or(|ty| *ty == paco_types::Type::Unknown || program.type_may_hold(ty))
             })
             .map(|binding| {
@@ -3845,7 +3831,7 @@ fn held_borrow_origins(
     program: &Program,
     state: &OwnershipState,
 ) -> Vec<BorrowOrigin> {
-    let checked = program.expr_types.get(&std::ptr::from_ref(call));
+    let checked = program.expr_types.get(call);
     let may_hold = match expr_ty(call, program, state) {
         // A declared type may name a parameter (`collect` returns its `C`),
         // where the checked one says what it is.
@@ -4261,7 +4247,7 @@ fn check_borrow_conflict(span: Span, new_borrow: &BorrowBinding, state: &Ownersh
 
 fn with_borrow_labels(diagnostic: Diagnostic, borrow: &BorrowBinding) -> Diagnostic {
     let diagnostic = diagnostic.with_secondary(borrow.created_at, "first borrow is here");
-    if borrow.last_use.start() != 0 && borrow.last_use.start() != usize::MAX {
+    if borrow.last_use.start() != 0 && borrow.last_use != forever_span() {
         diagnostic.with_secondary(borrow.last_use, "borrow is still used here")
     } else {
         diagnostic
@@ -4335,7 +4321,7 @@ fn collect_statement_uses(statement: &Stmt, locals: &Locals, uses: &mut HashMap<
 /// A value of `expr`'s type crossing into another task: `Some(true)` when it
 /// is a borrow, `Some(false)` when it holds one, `None` when it holds none.
 fn bare_reference(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<bool> {
-    if let Some(ty) = program.expr_types.get(&(expr as *const Expr)) {
+    if let Some(ty) = program.expr_types.get(expr) {
         return type_holds_borrow(ty, program).then_some(matches!(ty, paco_types::Type::Borrow { .. }));
     }
     let ty = expr_ty(expr, program, state)?;
@@ -4533,7 +4519,7 @@ fn type_is_copy(ty: &paco_types::Type, copy_names: &HashSet<String>) -> Option<b
 }
 
 fn typed_copy(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<bool> {
-    type_is_copy(program.expr_types.get(&(expr as *const Expr))?, &state.copy_names)
+    type_is_copy(program.expr_types.get(expr)?, &state.copy_names)
 }
 
 fn expr_is_copy(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
@@ -4570,8 +4556,7 @@ fn expr_is_copy(expr: &Expr, program: &Program, state: &OwnershipState) -> bool 
 /// The value a method receiver or a field base holds in an `Rc` or `Arc`, when
 /// it is used through one.
 fn shared_value<'p>(expr: &Expr, program: &'p Program) -> Option<&'p paco_types::Type> {
-    let expr = std::ptr::from_ref(expr);
-    let mut ty = paco_types::see_through(program.expr_types.get(&expr)?, *program.seen_through.get(&expr)?);
+    let mut ty = paco_types::see_through(program.expr_types.get(expr)?, *program.seen_through.get(expr)?);
     while let paco_types::Type::Borrow { ty: inner, .. } = ty {
         ty = inner;
     }
@@ -4599,12 +4584,12 @@ fn used_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
 
 /// `used_ty` as the type checker has it, without that borrow.
 fn used_type<'p>(expr: &Expr, program: &'p Program) -> Option<&'p paco_types::Type> {
-    shared_value(expr, program).or_else(|| program.expr_types.get(&std::ptr::from_ref(expr)))
+    shared_value(expr, program).or_else(|| program.expr_types.get(expr))
 }
 
 fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty> {
-    let typed = || type_to_ty(program.expr_types.get(&std::ptr::from_ref(expr))?, expr_span(expr));
-    if program.opened.contains_key(&std::ptr::from_ref(expr)) {
+    let typed = || type_to_ty(program.expr_types.get(expr)?, expr_span(expr));
+    if program.opened.contains_key(expr) {
         return typed();
     }
     match expr {
@@ -4686,7 +4671,7 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
                 Some(item_ty)
             }
         }
-        Expr::Closure { span, .. } => type_to_ty(program.expr_types.get(&std::ptr::from_ref(expr))?, *span),
+        Expr::Closure { span, .. } => type_to_ty(program.expr_types.get(expr)?, *span),
         _ => None,
     }
 }
@@ -4787,7 +4772,7 @@ fn match_arm_body_ty(match_expr: &Expr, arm: &MatchArm, program: &Program, state
 /// of the scrutinee's own when the match goes through one (spec §5).
 fn match_subject(scrutinee: &Expr, program: &Program, state: &OwnershipState) -> (Option<Ty>, bool) {
     let ty = expr_ty(scrutinee, program, state);
-    match program.borrowed_matches.get(&std::ptr::from_ref(scrutinee)) {
+    match program.borrowed_matches.get(scrutinee) {
         Some(&mutable) => (ty.map(|ty| borrow_ty(ty, mutable)), !mutable),
         None => (ty, expr_is_copy(scrutinee, program, state)),
     }
@@ -4796,7 +4781,7 @@ fn match_subject(scrutinee: &Expr, program: &Program, state: &OwnershipState) ->
 /// A match with an arm that looks inside a borrow only reads the borrow, so
 /// it never moves the scrutinee.
 fn matches_referent(scrutinee: &Expr, program: &Program) -> bool {
-    program.referent_matches.contains(&(scrutinee as *const Expr))
+    program.referent_matches.contains(scrutinee)
 }
 
 fn borrow_ty(ty: Ty, mutable: bool) -> Ty {
@@ -5024,7 +5009,7 @@ fn method_signature<'a>(
     if let Some(name) = program.object_trait(receiver, method) {
         return program.traits.get(paco_types::trait_name(name))?.get(method);
     }
-    let site = std::ptr::from_ref(receiver).cast();
+    let site = receiver.node();
     let lookup = |name: String| program.method(&name, method, site);
     used_ty(receiver, program, state)
         .as_ref()
@@ -5049,11 +5034,11 @@ fn method_signature<'a>(
 fn bound_method<'a>(
     param: &str,
     method: &str,
-    site: *const (),
+    site: Option<NodeId>,
     program: &'a Program,
     state: &OwnershipState,
 ) -> Option<&'a FunctionSignature> {
-    let resolved = program.trait_calls.get(&site).filter(|call| call.method == method);
+    let resolved = program.trait_calls.get(site).filter(|call| call.method == method);
     if let Some(found) =
         resolved.and_then(|call| program.traits.get(paco_types::trait_name(&call.trait_id))?.get(method))
     {
@@ -5064,7 +5049,7 @@ fn bound_method<'a>(
 
 /// The method a desugared `for` calls on `iterated` (`paco_types::for_iter_method`).
 fn for_iter_method(iterated: &Expr, program: &Program, state: &OwnershipState) -> &'static str {
-    if let Some(ty) = program.expr_types.get(&std::ptr::from_ref(iterated)) {
+    if let Some(ty) = program.expr_types.get(iterated) {
         return paco_types::for_iter_method(ty);
     }
     match expr_ty(iterated, program, state) {

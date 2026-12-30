@@ -25,7 +25,8 @@ use paco_span::{SourceMap, Span};
 use paco_syntax::{
     ast::{AttributeArg, Expr, FnDecl, GenericParam, GenericParamKind, Item, Literal, Module, Ty, UsePathKind},
     lex::{Token, TokenKind, lex, lex_with_comments},
-    parse::{expr_span, parse_module},
+    parse::{expr_span, parse_unplaced},
+    place::{number_generated, place_module},
 };
 use serde_json::json;
 
@@ -280,7 +281,7 @@ mod link_request_tests {
     fn parse(source: &str) -> Module {
         let mut reporter = Reporter::new();
         let tokens = lex(source, paco_span::FileId::new(0), &mut reporter);
-        parse_module(&tokens, &mut reporter).expect("source should parse")
+        parse_unplaced(&tokens, &mut reporter).expect("source should parse")
     }
 
     fn library(name: &str, kind: Option<paco_link::LinkKind>) -> paco_link::LinkLibrary {
@@ -1168,7 +1169,7 @@ fn parse_source(
     if reporter.has_errors() {
         return Err(reporter.emit_to_string(sources));
     }
-    let mut module = parse_module(&tokens, reporter).map_err(|_| reporter.emit_to_string(sources))?;
+    let mut module = parse_unplaced(&tokens, reporter).map_err(|_| reporter.emit_to_string(sources))?;
     for span in paco_syntax::doc_comments::misplaced_doc_comments(&module, source_ref, &comments) {
         reporter.push(Diagnostic::error(
             "PACO-E0116",
@@ -1180,6 +1181,7 @@ fn parse_source(
         return Err(reporter.emit_to_string(sources));
     }
     let heads = qualified_heads(&tokens, &module);
+    sources.place(place_module(&mut module));
     if module.items.iter().any(|item| matches!(item, Item::Fn(function) if has_attribute(function, "bench"))) {
         let (bencher, _) =
             parse_source(std::path::Path::new(BENCHER_FILE), BENCHER_SOURCE.to_string(), sources, reporter)?;
@@ -1739,11 +1741,12 @@ fn compile(file: &std::path::Path, options: BuildOptions, output: &std::path::Pa
     if reporter.has_errors() {
         return Err(emit(&reporter, &sources));
     }
-    let module = parse_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
+    let mut module = parse_unplaced(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
     if reporter.has_errors() {
         return Err(emit(&reporter, &sources));
     }
     let heads = qualified_heads(&tokens, &module);
+    sources.place(place_module(&mut module));
     let (module, heads) = merge_project_siblings(&file, module, heads, &mut sources, &mut reporter)?;
 
     compile_parsed_module(module, heads, &file, sources, reporter, None, options, output)
@@ -2131,7 +2134,7 @@ fn format_file(file: PathBuf, write: bool) -> Result<DriverOutput, String> {
         return Err(emit(&reporter, &sources));
     }
 
-    let module = parse_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
+    let module = parse_unplaced(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
     for span in paco_syntax::doc_comments::misplaced_doc_comments(&module, source_ref, &comments) {
         reporter.push(Diagnostic::error(
             "PACO-E0116",
@@ -2149,7 +2152,7 @@ fn format_file(file: PathBuf, write: bool) -> Result<DriverOutput, String> {
     // the source, which parsed above, rather than writing broken code.
     let mut valid = Reporter::new();
     let (formatted_tokens, _) = lex_with_comments(&formatted, file_id, &mut valid);
-    if valid.has_errors() || parse_module(&formatted_tokens, &mut valid).is_err() {
+    if valid.has_errors() || parse_unplaced(&formatted_tokens, &mut valid).is_err() {
         formatted = source_ref.to_string();
     }
 
@@ -2248,7 +2251,7 @@ fn check_program_at(file: PathBuf, use_resolution_dir: Option<PathBuf>) -> Resul
         return Err(emit(&reporter, &sources));
     }
 
-    let module = parse_module(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
+    let mut module = parse_unplaced(&tokens, &mut reporter).map_err(|_| emit(&reporter, &sources))?;
     for span in paco_syntax::doc_comments::misplaced_doc_comments(&module, source, &comments) {
         reporter.push(Diagnostic::error(
             "PACO-E0116",
@@ -2260,6 +2263,7 @@ fn check_program_at(file: PathBuf, use_resolution_dir: Option<PathBuf>) -> Resul
         return Err(emit(&reporter, &sources));
     }
     let heads = qualified_heads(&tokens, &module);
+    sources.place(place_module(&mut module));
     let (module, heads) = merge_project_siblings(&file, module, heads, &mut sources, &mut reporter)?;
 
     check_parsed_module(module, heads, &file, sources, reporter, use_resolution_dir)
@@ -2418,6 +2422,8 @@ pub fn check_generated_item(
 ) -> Result<Module, GeneratedItemError> {
     let mut augmented = module.clone();
     augmented.items.push(generated);
+    let own = module.items.len();
+    number_generated(&mut augmented.items[own..], module.span.file_id());
     run_check_pipeline(&augmented, imports, reporter)?;
     Ok(augmented)
 }
@@ -2541,7 +2547,9 @@ fn expand_derives_with_output(
     }
     let mut expanded = module.clone();
     if !requests.is_empty() && !reporter.has_errors() {
-        expanded.items.extend(derive_items(module, imports, &requests, reporter, output)?);
+        let mut generated = derive_items(module, imports, &requests, reporter, output)?;
+        number_generated(&mut generated, module.span.file_id());
+        expanded.items.extend(generated);
     }
     if reporter.has_errors() {
         return Err(GeneratedItemError);
@@ -2884,7 +2892,7 @@ fn collect_domain_use_paths(dir: &std::path::Path, out: &mut Vec<(Vec<String>, S
         if reporter.has_errors() {
             continue;
         }
-        let Ok(module) = parse_module(&tokens, &mut reporter) else { continue };
+        let Ok(module) = parse_unplaced(&tokens, &mut reporter) else { continue };
         for item in &module.items {
             if let Item::Use(decl) = item
                 && decl.kind == UsePathKind::Domain
@@ -2991,7 +2999,7 @@ fn parse_file_quietly(file_path: &std::path::Path) -> Option<Module> {
     if reporter.has_errors() {
         return None;
     }
-    parse_module(&tokens, &mut reporter).ok()
+    parse_unplaced(&tokens, &mut reporter).ok()
 }
 
 /// Every `.paco` file under `dir`, scanned recursively (`collect_domain_use_paths`'s own walk).
@@ -3055,7 +3063,7 @@ fn fix_paco_file(
     if reporter.has_errors() {
         return Ok(false);
     }
-    let Ok(module) = parse_module(&tokens, &mut reporter) else { return Ok(false) };
+    let Ok(mut module) = parse_unplaced(&tokens, &mut reporter) else { return Ok(false) };
 
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut rewrites_numerics_qualifier = false;
@@ -3076,6 +3084,7 @@ fn fix_paco_file(
         }
     }
 
+    sources.place(place_module(&mut module));
     let prelude = load_prelude(&mut sources).ok().flatten();
     if let Some(loaded_project) = project
         && let Ok(discovered) =
@@ -3093,7 +3102,7 @@ fn fix_paco_file(
         if paco_resolve::resolve_module_with_imports(&module, &resolve_names, &mut scratch).is_ok()
             && let Ok(typed) = paco_types::infer_module_with_imports(&module, &imports, &mut scratch)
         {
-            collect_operator_rewrites(&module, &typed, &source, &mut edits);
+            collect_operator_rewrites(&module, &typed, &sources, &mut edits);
         }
     }
 
@@ -3119,13 +3128,13 @@ fn fix_paco_file(
 fn collect_operator_rewrites(
     module: &Module,
     typed: &paco_types::TypedModule<'_>,
-    source: &str,
+    sources: &SourceMap,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
     use paco_syntax::ast::Visit;
     struct Finder<'a> {
         typed: &'a paco_types::TypedModule<'a>,
-        source: &'a str,
+        sources: &'a SourceMap,
         edits: &'a mut Vec<(usize, usize, String)>,
     }
     impl Visit for Finder<'_> {
@@ -3137,13 +3146,12 @@ fn collect_operator_rewrites(
                     "mul" => Some("checked_mul"),
                     _ => None,
                 };
-                if new_method.is_some() {
-                    eprintln!("DEBUG method={method} receiver_type={:?}", self.typed.type_of(receiver));
-                }
                 if let Some(new_method) = new_method
                     && receiver_is_tensor(self.typed, receiver)
-                    && let Some((start, end)) =
-                        locate_method_name(self.source, expr_span(receiver).end(), span.end(), method)
+                    && let Some(call) = self.sources.in_file(*span)
+                    && let Some(receiver) = self.sources.in_file(expr_span(receiver))
+                    && let Some(source) = self.sources.source(call.file_id())
+                    && let Some((start, end)) = locate_method_name(source, receiver.end(), call.end(), method)
                 {
                     self.edits.push((start, end, new_method.to_string()));
                 }
@@ -3151,7 +3159,7 @@ fn collect_operator_rewrites(
             paco_syntax::ast::walk_expr(self, expr);
         }
     }
-    let mut finder = Finder { typed, source, edits };
+    let mut finder = Finder { typed, sources, edits };
     finder.visit_module(module);
 }
 

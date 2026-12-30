@@ -106,7 +106,7 @@ impl Lowerer<'_> {
     /// Where the environment of `closure` keeps each capture, and where the
     /// captures end.
     fn environment_slots(&self, closure: &Expr) -> (Vec<Slot>, i64) {
-        let captures = self.typed.captures().get(&std::ptr::from_ref(closure)).cloned().unwrap_or_default();
+        let captures = self.typed.captures().get(closure).cloned().unwrap_or_default();
         let mut offset = CAPTURES_OFFSET;
         let mut slots = Vec::with_capacity(captures.len());
         for (id, mode) in captures {

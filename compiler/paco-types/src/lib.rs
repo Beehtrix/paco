@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::marker::PhantomData;
+use std::rc::Rc;
 
 mod boxes;
 mod captures;
@@ -30,7 +31,7 @@ use traits::{Bound, Bounds, ImplInfo, Member, TraitHead, match_template, same_ty
 use paco_diag::{Diagnostic, Reporter};
 use paco_match::{Constructor, Shape, Signature, analyze_match, empty_range, missed_by};
 use paco_resolve::LocalId;
-use paco_span::Span;
+use paco_span::{Node, NodeId, NodeMap, NodeSet, Span};
 use paco_syntax::ast::{
     self, BinaryOp, Block, ConstDecl, EnumDecl, Expr, ExternBlock, FnDecl, FnSignature, Item, LetStmt, Literal,
     MatchArm, MethodsBlock, Module, Param, Pat, QuoteBody, Stmt, StructDecl, Ty, UnaryOp, VariantFields, Visit,
@@ -251,34 +252,31 @@ pub enum Type {
 pub struct TypeError;
 
 /// The result of [`infer_module`]: every `Expr` node checked, with its
-/// inferred [`Type`] attached. Nodes are identified by address into the
-/// `Module` that produced this `TypedModule`, which is why the lifetime is
-/// tied to that borrow — callers look types up with a `&Expr` borrowed from
-/// the same `Module`.
+/// inferred [`Type`] attached, by the number the node has in its definition.
 pub struct TypedModule<'a> {
-    types: HashMap<*const Expr, Type>,
-    param_types: HashMap<*const Param, Type>,
-    return_types: HashMap<*const FnDecl, Type>,
-    call_generics: HashMap<*const Expr, Vec<Type>>,
-    call_targets: HashMap<*const Expr, Type>,
-    self_types: HashMap<*const FnDecl, Type>,
-    coercions: HashMap<*const Expr, Coercion>,
-    see_through: HashMap<*const Expr, SeeThrough>,
+    types: Rc<NodeMap<Type>>,
+    param_types: NodeMap<Type>,
+    return_types: NodeMap<Type>,
+    call_generics: NodeMap<Vec<Type>>,
+    call_targets: NodeMap<Type>,
+    self_types: NodeMap<Type>,
+    coercions: NodeMap<Coercion>,
+    see_through: NodeMap<SeeThrough>,
     dyn_methods: HashMap<String, Vec<String>>,
-    referent_matches: HashSet<*const Expr>,
-    borrowed_matches: HashMap<*const Expr, bool>,
-    seen_through: HashMap<*const Expr, usize>,
-    captures: HashMap<*const Expr, Captures>,
+    referent_matches: NodeSet,
+    borrowed_matches: NodeMap<bool>,
+    seen_through: NodeMap<usize>,
+    captures: NodeMap<Captures>,
     locals: paco_resolve::Locals,
     atoms: HashMap<String, AtomInfo>,
     atoms_by_local: HashMap<LocalId, Vec<String>>,
     shapes: Vec<ShapeRow>,
-    trait_calls: HashMap<*const Expr, TraitCall>,
+    trait_calls: NodeMap<TraitCall>,
     own_types: HashSet<String>,
     impls: Vec<ImplBlock<'a>>,
     own_methods: Vec<(Type, String)>,
     assoc_types: Vec<AssocEntry>,
-    projections: HashMap<*const FnDecl, Vec<Projection>>,
+    projections: NodeMap<Vec<Projection>>,
     dyn_traits: HashMap<String, TraitId>,
     task_types: TaskTypes,
     generic_calls: Vec<GenericCall>,
@@ -287,10 +285,10 @@ pub struct TypedModule<'a> {
 
 impl<'a> TypedModule<'a> {
     pub fn type_of(&self, expr: &Expr) -> Option<&Type> {
-        self.types.get(&(expr as *const Expr))
+        self.types.get(expr)
     }
 
-    pub fn expr_types(&self) -> &HashMap<*const Expr, Type> {
+    pub fn expr_types(&self) -> &Rc<NodeMap<Type>> {
         &self.types
     }
 
@@ -298,47 +296,47 @@ impl<'a> TypedModule<'a> {
     /// `self`/`&self`/`&mut self`, or its declared type otherwise) — needed
     /// because `Param` carries only the unresolved syntactic `Ty`.
     pub fn type_of_param(&self, param: &Param) -> Option<&Type> {
-        self.param_types.get(&(param as *const Param))
+        self.param_types.get(param)
     }
 
     /// A function's resolved return type — needed because `FnDecl` carries
     /// only the unresolved syntactic `Ty`.
     pub fn type_of_fn_return(&self, function: &FnDecl) -> Option<&Type> {
-        self.return_types.get(&(function as *const FnDecl))
+        self.return_types.get(function)
     }
 
     /// The arguments a generic call bound to the callee's own generic
     /// parameters (not its receiver's), in declaration order.
     pub fn call_generics(&self, call: &Expr) -> Option<&[Type]> {
-        self.call_generics.get(&(call as *const Expr)).map(Vec::as_slice)
+        self.call_generics.get(call).map(Vec::as_slice)
     }
 
     /// The type an associated call written with explicit generic arguments
     /// (`Tensor<f32, 2, 3>::zeros()`) was made on.
     pub fn call_target(&self, call: &Expr) -> Option<&Type> {
-        self.call_targets.get(&(call as *const Expr))
+        self.call_targets.get(call)
     }
 
     /// The trait object `expr` coerces to where it is passed or bound as one.
     pub fn coercion(&self, expr: &Expr) -> Option<&Coercion> {
-        self.coercions.get(&(expr as *const Expr))
+        self.coercions.get(expr)
     }
 
     /// Every expression [`TypedModule::see_through`] has an answer for.
-    pub fn opened(&self) -> &HashMap<*const Expr, SeeThrough> {
+    pub fn opened(&self) -> &NodeMap<SeeThrough> {
         &self.see_through
     }
 
     /// The boxes the place `expr` is used in looks through. Its recorded type
     /// is what they hold.
     pub fn see_through(&self, expr: &Expr) -> Option<&SeeThrough> {
-        self.see_through.get(&(expr as *const Expr))
+        self.see_through.get(expr)
     }
 
     /// The trait a call, an operator, an index or a `?` reaches its method
     /// through, when that method is not an inherent one.
     pub fn trait_call(&self, expr: &Expr) -> Option<&TraitCall> {
-        self.trait_calls.get(&(expr as *const Expr))
+        self.trait_calls.get(expr)
     }
 
     /// The structs and enums this module declares.
@@ -365,7 +363,7 @@ impl<'a> TypedModule<'a> {
     /// The associated types of `function`'s type parameters its body can
     /// name, which an instance binds with the parameters themselves.
     pub fn projections(&self, function: &FnDecl) -> &[Projection] {
-        self.projections.get(&(function as *const FnDecl)).map_or(&[], Vec::as_slice)
+        self.projections.get(function).map_or(&[], Vec::as_slice)
     }
 
     /// The trait `dyn name` stands for.
@@ -381,29 +379,29 @@ impl<'a> TypedModule<'a> {
     /// The `Self` type a struct/enum/`methods` function was declared on,
     /// with the owner's generic parameters left as `Type::Generic`.
     pub fn self_type_of(&self, function: &FnDecl) -> Option<&Type> {
-        self.self_types.get(&(function as *const FnDecl))
+        self.self_types.get(function)
     }
 
     /// Each `match` scrutinee that is a place matched through a borrow of it,
     /// with that borrow's mutability.
     /// How each closure captures the outer locals its body names.
-    pub fn captures(&self) -> &HashMap<*const Expr, Captures> {
+    pub fn captures(&self) -> &NodeMap<Captures> {
         &self.captures
     }
 
     /// Each method receiver and field base that is used through the `Rc`s and
     /// `Arc`s around it, with how many there are (see [`see_through`]).
-    pub fn seen_through(&self) -> &HashMap<*const Expr, usize> {
+    pub fn seen_through(&self) -> &NodeMap<usize> {
         &self.seen_through
     }
 
-    pub fn borrowed_matches(&self) -> &HashMap<*const Expr, bool> {
+    pub fn borrowed_matches(&self) -> &NodeMap<bool> {
         &self.borrowed_matches
     }
 
     /// The scrutinees of `match`es on a borrow where an arm looks inside it,
     /// so the match reads the referent and moves nothing.
-    pub fn referent_matches(&self) -> &HashSet<*const Expr> {
+    pub fn referent_matches(&self) -> &NodeSet {
         &self.referent_matches
     }
 
@@ -551,9 +549,9 @@ pub fn infer_module_with_imports<'a>(
             }
         }
         let mut shapes = program.shapes.into_inner();
-        shapes.sort_by_key(|row| (row.span.file_id(), row.span.start()));
+        shapes.sort_by_key(|row| (row.span.anchor(), row.span.start()));
         let mut generic_calls: Vec<GenericCall> = program.generic_calls.into_inner().into_values().collect();
-        generic_calls.sort_by_key(|call| (call.span.file_id(), call.span.start(), call.span.end()));
+        generic_calls.sort_by_key(|call| (call.span.anchor(), call.span.start(), call.span.end()));
         Ok(TypedModule {
             impls,
             own_methods,
@@ -565,7 +563,7 @@ pub fn infer_module_with_imports<'a>(
             atoms,
             atoms_by_local,
             shapes,
-            types: program.types.into_inner(),
+            types: Rc::new(program.types.into_inner()),
             param_types: program.param_types.into_inner(),
             return_types: program.return_types.into_inner(),
             call_generics: program.call_generics.into_inner(),
@@ -738,7 +736,7 @@ fn record_call_generics(call: &Expr, generics: &[String], substitutions: &HashMa
     }
     let bound =
         generics.iter().map(|name| substitutions.get(name).cloned().unwrap_or(Type::Generic(name.clone()))).collect();
-    program.call_generics.borrow_mut().insert(call as *const Expr, bound);
+    program.call_generics.borrow_mut().insert(call, bound);
 }
 
 fn record_generic_call(
@@ -749,7 +747,7 @@ fn record_generic_call(
     program: &Program,
     context: &FunctionContext<'_>,
 ) {
-    let key = (call as *const Expr, matches!(callee, Callee::Methods { .. }));
+    let key = (call.node().expect("a checked call has a number"), matches!(callee, Callee::Methods { .. }));
     let call_site = GenericCall { caller: context.item.clone(), callee, substitutions, span };
     program.generic_calls.borrow_mut().insert(key, call_site);
 }
@@ -817,7 +815,7 @@ fn record_instantiation(
 struct Binding {
     ty: Type,
     mutable: bool,
-    closure: Option<*const Expr>,
+    closure: Option<NodeId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -964,8 +962,8 @@ struct Program {
     templates: HashMap<(String, String), Type>,
     /// The methods that never make their type satisfy a trait, and why.
     uncounted: HashMap<(String, String), &'static str>,
-    trait_calls: RefCell<HashMap<*const Expr, TraitCall>>,
-    fn_projections: RefCell<HashMap<*const FnDecl, Vec<Projection>>>,
+    trait_calls: RefCell<NodeMap<TraitCall>>,
+    fn_projections: RefCell<NodeMap<Vec<Projection>>>,
     /// Bounds met before every method is known, checked once they are.
     deferred_bounds: RefCell<DeferredBounds>,
     /// Whether the module being checked is the prelude itself.
@@ -983,26 +981,26 @@ struct Program {
     associated: HashMap<(String, String), FunctionSig>,
     consts: HashMap<String, ConstInfo>,
     assoc_consts: HashMap<(String, String), ConstInfo>,
-    types: RefCell<HashMap<*const Expr, Type>>,
-    param_types: RefCell<HashMap<*const Param, Type>>,
-    return_types: RefCell<HashMap<*const FnDecl, Type>>,
-    call_generics: RefCell<HashMap<*const Expr, Vec<Type>>>,
-    call_targets: RefCell<HashMap<*const Expr, Type>>,
+    types: RefCell<NodeMap<Type>>,
+    param_types: RefCell<NodeMap<Type>>,
+    return_types: RefCell<NodeMap<Type>>,
+    call_generics: RefCell<NodeMap<Vec<Type>>>,
+    call_targets: RefCell<NodeMap<Type>>,
     generic_calls: RefCell<task_safe::GenericCalls>,
     /// Each expression coerced to a trait object.
-    coercions: RefCell<HashMap<*const Expr, Coercion>>,
+    coercions: RefCell<NodeMap<Coercion>>,
     /// Each expression used as what its `Box`es hold.
-    see_through: RefCell<HashMap<*const Expr, SeeThrough>>,
-    self_types: RefCell<HashMap<*const FnDecl, Type>>,
+    see_through: RefCell<NodeMap<SeeThrough>>,
+    self_types: RefCell<NodeMap<Type>>,
     /// Scrutinees of `match`es on a borrow whose arms look inside it: they
     /// match the referent, as `match *e` would.
-    referent_matches: RefCell<HashSet<*const Expr>>,
-    borrowed_matches: RefCell<HashMap<*const Expr, bool>>,
+    referent_matches: RefCell<NodeSet>,
+    borrowed_matches: RefCell<NodeMap<bool>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
-    seen_through: RefCell<HashMap<*const Expr, usize>>,
-    captures: RefCell<HashMap<*const Expr, Captures>>,
+    seen_through: RefCell<NodeMap<usize>>,
+    captures: RefCell<NodeMap<Captures>>,
     /// Receivers whose method borrows the place itself, and whether by `&mut`.
-    receivers: RefCell<HashMap<*const Expr, bool>>,
+    receivers: RefCell<NodeMap<bool>>,
     task_types: TaskTypes,
     private_imports: HashSet<String>,
     /// Structs declared by the module being checked; their fields are all
@@ -2474,7 +2472,7 @@ impl Program {
             const_values: HashMap::new(),
             item: decl.name.clone(),
             bounds: HashMap::new(),
-            closure_params: HashMap::new(),
+            closure_params: NodeMap::new(),
             unresolved_closure_params: Vec::new(),
             open_lets: OpenLets::default(),
             dims: Default::default(),
@@ -3909,7 +3907,7 @@ struct FunctionContext<'a> {
     frozen_scopes: usize,
     item: String,
     bounds: HashMap<String, Vec<Bound>>,
-    closure_params: HashMap<*const Expr, Vec<Type>>,
+    closure_params: NodeMap<Vec<Type>>,
     unresolved_closure_params: Vec<Span>,
     open_lets: OpenLets,
     dims: named::DimState,
@@ -3922,9 +3920,9 @@ struct FunctionContext<'a> {
 #[derive(Default)]
 struct OpenLets {
     /// This pass's open `let`s: the binding's type over open variables.
-    open: Vec<(*const LetStmt, Type, Span)>,
+    open: Vec<(Option<NodeId>, Type, Span)>,
     /// The previous pass's solutions, read as annotations.
-    solved: HashMap<*const LetStmt, Type>,
+    solved: NodeMap<Type>,
 }
 
 fn check_attached_function(
@@ -3935,7 +3933,7 @@ fn check_attached_function(
     program: &Program,
     reporter: &mut Reporter,
 ) {
-    program.self_types.borrow_mut().insert(function as *const FnDecl, self_ty.clone());
+    program.self_types.borrow_mut().insert(function, self_ty.clone());
     let key = (type_name.to_string(), function.name.clone());
     let signature = program.methods.get(&key).or_else(|| program.associated.get(&key));
     if let Some(signature) = signature {
@@ -4296,7 +4294,7 @@ fn infer_grad_call(
         signature.requires_unsafe,
         false,
     );
-    program.types.borrow_mut().insert(function as *const Expr, function_ty);
+    program.types.borrow_mut().insert(function, function_ty);
     let expected_inputs = match signature.params.as_slice() {
         [single] => single.clone(),
         many => Type::Tuple(many.to_vec()),
@@ -4493,7 +4491,7 @@ fn check_function(
     program: &Program,
     reporter: &mut Reporter,
 ) {
-    program.return_types.borrow_mut().insert(function as *const FnDecl, signature.return_ty.clone());
+    program.return_types.borrow_mut().insert(function, signature.return_ty.clone());
     if is_differentiable(function) {
         check_differentiable_signature(function, signature, owner_params, program, reporter);
     }
@@ -4505,7 +4503,7 @@ fn check_function(
         generics.extend(program.projections(bounds, &generics, None));
         let open = program.open_projections(bounds);
         if !open.is_empty() {
-            program.fn_projections.borrow_mut().insert(function as *const FnDecl, open);
+            program.fn_projections.borrow_mut().insert(function, open);
         }
     }
     let previous_rigid = named::set_rigid(HashSet::new());
@@ -4521,8 +4519,8 @@ fn check_function(
         signature,
         &generics,
         &const_values,
-        HashMap::new(),
-        HashMap::new(),
+        NodeMap::new(),
+        NodeMap::new(),
         program,
         &mut first_pass,
     );
@@ -4556,11 +4554,11 @@ fn check_function_body(
     signature: &FunctionSig,
     generics: &HashMap<String, Type>,
     const_values: &HashMap<String, Type>,
-    closure_params: HashMap<*const Expr, Vec<Type>>,
-    solved_lets: HashMap<*const LetStmt, Type>,
+    closure_params: NodeMap<Vec<Type>>,
+    solved_lets: NodeMap<Type>,
     program: &Program,
     reporter: &mut Reporter,
-) -> (HashMap<*const Expr, Vec<Type>>, HashMap<*const LetStmt, Type>) {
+) -> (NodeMap<Vec<Type>>, NodeMap<Type>) {
     let second_pass = !closure_params.is_empty() || !solved_lets.is_empty();
     take_open_solutions();
     let placeholder = Type::Unit;
@@ -4596,7 +4594,7 @@ fn check_function_body(
     let mut context = FunctionContext { expected_return: &return_ty, ..context };
     for (param, param_ty) in function.params.iter().zip(&signature.body_params) {
         let param_ty = &named::rename(param_ty, &dim_params);
-        program.param_types.borrow_mut().insert(param as *const Param, param_ty.clone());
+        program.param_types.borrow_mut().insert(param, param_ty.clone());
         if let Some(id) = program.locals.pat(&param.pattern) {
             let ty = match &param.pattern {
                 Pat::Ident(name, span) if receiver_from_param(param).is_none() => {
@@ -4683,7 +4681,7 @@ fn open_let(statement: &LetStmt, ty: &Type, program: &Program, context: &mut Fun
         .map(|(index, name)| (name, Type::Generic(format!("${}_{index}", first))))
         .collect();
     let opened = substitute_generics(ty, &vars);
-    context.open_lets.open.push((statement as *const LetStmt, opened.clone(), statement.span));
+    context.open_lets.open.push((statement.node(), opened.clone(), statement.span));
     opened
 }
 
@@ -4723,7 +4721,7 @@ fn solve_open_lets(
     second_pass: bool,
     program: &Program,
     reporter: &mut Reporter,
-) -> HashMap<*const LetStmt, Type> {
+) -> NodeMap<Type> {
     let unbound = |ty: &Type, known: &HashMap<String, Type>| {
         let mut names = Vec::new();
         unbound_generics(ty, known, program, &mut names);
@@ -4741,7 +4739,7 @@ fn solve_open_lets(
             bound.entry(var).or_insert(ty);
         }
     }
-    let mut solved = HashMap::new();
+    let mut solved = NodeMap::new();
     for (statement, ty, span) in &context.open_lets.open {
         let ty = substitute_generics(ty, &bound);
         let unknown = unbound(&ty, &context.generics);
@@ -4862,7 +4860,7 @@ fn infer_tuple(
         if borrowed_self && !matches!(ty, Type::Borrow { .. } | Type::Error) && expected.get(index) != Some(&ty) {
             let mutable = lookup(program, &context.scopes, item).is_some_and(|binding| binding.mutable);
             ty = Type::Borrow { mutable, ty: Box::new(ty) };
-            program.types.borrow_mut().insert(std::ptr::from_ref(item), ty.clone());
+            program.types.borrow_mut().insert(item, ty.clone());
         }
         types.push(ty);
     }
@@ -4899,7 +4897,7 @@ fn is_numeric_primitive(ty: &Type) -> bool {
 fn check_let(statement: &LetStmt, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) {
     let declared_ty = match &statement.ty {
         Some(ty) => Some(program.ty_from_ast(ty, &context.generics, reporter)),
-        None => context.open_lets.solved.get(&(statement as *const LetStmt)).cloned(),
+        None => context.open_lets.solved.get(statement).cloned(),
     };
     let mut value_ty = statement.value.as_ref().map_or(Type::Unknown, |value| {
         seed_closure_params(value, declared_ty.as_ref(), context);
@@ -4944,7 +4942,7 @@ fn check_let(statement: &LetStmt, program: &Program, context: &mut FunctionConte
         && let Some(binding) =
             context.scopes.last_mut().expect("every construct that binds names pushes a scope first").get_mut(&id)
     {
-        binding.closure = Some(value as *const Expr);
+        binding.closure = value.node();
     }
 }
 
@@ -5014,16 +5012,16 @@ fn seed_closure_params(value: &Expr, expected: Option<&Type>, context: &mut Func
     if let (Expr::Closure { params, .. }, Some(Type::Fn(expected_params, ..))) = (value, expected)
         && params.len() == expected_params.len()
     {
-        context.closure_params.entry(value as *const Expr).or_insert_with(|| expected_params.clone());
-        context.dims.hints.insert(value as *const Expr, expected.expect("matched above").clone());
+        context.closure_params.get_or_insert_with(value, || expected_params.clone());
+        context.dims.hints.insert(value, expected.expect("matched above").clone());
     }
 }
 
 fn infer_expr(expr: &Expr, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
     let ty = infer_expr_uncached(expr, program, context, reporter);
-    program.see_through.borrow_mut().remove(&(expr as *const Expr));
-    program.seen_through.borrow_mut().remove(&(expr as *const Expr));
-    program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
+    program.see_through.borrow_mut().remove(expr);
+    program.seen_through.borrow_mut().remove(expr);
+    program.types.borrow_mut().insert(expr, ty.clone());
     ty
 }
 
@@ -5036,7 +5034,7 @@ fn check_takes_type_args(
     program: &Program,
     reporter: &mut Reporter,
 ) {
-    if !type_args.is_empty() && !program.call_generics.borrow().contains_key(&std::ptr::from_ref(call)) {
+    if !type_args.is_empty() && !program.call_generics.borrow().contains_key(call) {
         let found = type_args.len();
         let message = format!("generic arity mismatch for `{method}`: expected 0, found {found}");
         reporter.push(Diagnostic::error("PACO-E0316", span, message));
@@ -5395,7 +5393,7 @@ fn infer_borrow(
         Expr::Index { base, index, span } => {
             let trait_id = if mutable { "IndexMut" } else { "Index" };
             let ty = infer_index(expr, base, index, trait_id, *span, true, program, context, reporter);
-            program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
+            program.types.borrow_mut().insert(expr, ty.clone());
             ty
         }
         _ => infer_expr(expr, program, context, reporter),
@@ -5609,7 +5607,7 @@ fn match_subject(
     if matches!(scrutinee_ty, Type::Borrow { .. }) {
         let referent = strip_borrows(&scrutinee_ty);
         if arms.iter().any(|arm| inspects(&arm.pattern, referent, program)) {
-            program.referent_matches.borrow_mut().insert(scrutinee as *const Expr);
+            program.referent_matches.borrow_mut().insert(scrutinee);
         }
         return scrutinee_ty;
     }
@@ -5622,7 +5620,7 @@ fn match_subject(
         return scrutinee_ty;
     }
     let mutable = is_mutable_place(scrutinee, program, context) && !starts_from_capture(scrutinee, program, context);
-    program.borrowed_matches.borrow_mut().insert(scrutinee as *const Expr, mutable);
+    program.borrowed_matches.borrow_mut().insert(scrutinee, mutable);
     Type::Borrow { mutable, ty: Box::new(scrutinee_ty) }
 }
 
@@ -5632,7 +5630,7 @@ fn match_subject(
 fn is_movable_place(expr: &Expr, program: &Program, context: &FunctionContext<'_>) -> bool {
     match expr {
         Expr::Field { base, .. } => {
-            let base_ty = program.types.borrow().get(&std::ptr::from_ref(base.as_ref())).cloned();
+            let base_ty = program.types.borrow().get(base.as_ref()).cloned();
             let owned = base_ty.is_none_or(|ty| {
                 !matches!(ty, Type::Borrow { .. } | Type::RawPointer { .. })
                     && target_type_name(&ty).is_none_or(|name| !program.has_drop(&name))
@@ -5641,7 +5639,7 @@ fn is_movable_place(expr: &Expr, program: &Program, context: &FunctionContext<'_
             let through_borrow = matches!(base.as_ref(), Expr::Ident(..))
                 && lookup(program, &context.scopes, base)
                     .is_some_and(|binding| matches!(binding.ty, Type::Borrow { .. } | Type::RawPointer { .. }));
-            let through_box = program.see_through.borrow().contains_key(&std::ptr::from_ref(base.as_ref()));
+            let through_box = program.see_through.borrow().contains_key(base.as_ref());
             owned && !through_borrow && !through_box && is_movable_place(base, program, context)
         }
         Expr::Unary { op: UnaryOp::Deref, expr: pointer, .. } => {
@@ -5658,7 +5656,7 @@ fn is_movable_place(expr: &Expr, program: &Program, context: &FunctionContext<'_
 /// Whether `expr`, already checked, is a `Box` itself and not a borrow of one.
 fn boxed_place(expr: &Expr, program: &Program, context: &FunctionContext<'_>) -> bool {
     let borrowed = lookup(program, &context.scopes, expr).map(|binding| binding.ty);
-    let ty = borrowed.or_else(|| program.types.borrow().get(&std::ptr::from_ref(expr)).cloned());
+    let ty = borrowed.or_else(|| program.types.borrow().get(expr).cloned());
     ty.is_some_and(|ty| program.boxed(&ty).is_some())
 }
 
@@ -6508,7 +6506,7 @@ fn infer_closure(
         inner.scopes.iter_mut().flat_map(|scope| scope.values_mut()).for_each(|binding| binding.mutable = false);
     }
     inner.scopes.push(HashMap::new());
-    let inferred = inner.closure_params.get(&(expr as *const Expr)).cloned().unwrap_or_default();
+    let inferred = inner.closure_params.get(expr).cloned().unwrap_or_default();
     let param_types: Vec<Type> = params
         .iter()
         .enumerate()
@@ -6539,7 +6537,7 @@ fn infer_closure(
         ret = coerce(body, expected, ret, program, &inner, reporter);
     }
     let captures = captures::of_closure(body, is_move, program, &inner);
-    program.captures.borrow_mut().insert(expr as *const Expr, captures);
+    program.captures.borrow_mut().insert(expr, captures);
     context.closure_params = inner.closure_params;
     context.unresolved_closure_params = inner.unresolved_closure_params;
     context.open_lets = inner.open_lets;
@@ -6565,7 +6563,7 @@ fn infer_closure_call(
         && args.len() == params.len()
     {
         let arg_types = args.iter().map(|arg| infer_expr(arg, program, context, reporter)).collect();
-        context.closure_params.entry(closure).or_insert(arg_types);
+        context.closure_params.get_or_insert_with(closure, || arg_types);
         return (**ret).clone();
     }
     if args.len() != params.len() {
@@ -6624,7 +6622,7 @@ fn is_shared_place(expr: &Expr, program: &Program, context: &FunctionContext<'_>
     };
     let borrowed_self = captures::is_borrowed_self(base, context)
         && !lookup(program, &context.scopes, base).is_some_and(|binding| binding.mutable);
-    let shared = program.types.borrow().get(&std::ptr::from_ref(base.as_ref())).is_some_and(|ty| !borrows_mutably(ty));
+    let shared = program.types.borrow().get(base.as_ref()).is_some_and(|ty| !borrows_mutably(ty));
     borrowed_self || shared || is_shared_place(base, program, context)
 }
 
@@ -6658,7 +6656,7 @@ fn frozen_capture_note(
 fn record_receiver(receiver: &Expr, borrow: Option<bool>, signature: &FunctionSig, program: &Program) {
     let Some(by) = &signature.receiver else { return };
     if by.mutable || borrow.is_none() {
-        program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
+        program.receivers.borrow_mut().insert(receiver, by.mutable);
     }
 }
 
@@ -6730,7 +6728,7 @@ fn infer_call(
     if let Some(binding) = lookup(program, &context.scopes, callee) {
         if matches!(fn_behind(&binding.ty), Type::Fn(..)) {
             check_exclusive_call(callee, &binding.ty, program, context, reporter);
-            program.types.borrow_mut().insert(callee as *const Expr, binding.ty.clone());
+            program.types.borrow_mut().insert(callee, binding.ty.clone());
             return infer_closure_call(&binding, args, span, program, context, reporter);
         }
         if !matches!(binding.ty, Type::Unknown | Type::Error) {
@@ -6936,7 +6934,7 @@ fn infer_fn_clone(
         );
         return Type::Error;
     }
-    program.receivers.borrow_mut().insert(receiver as *const Expr, false);
+    program.receivers.borrow_mut().insert(receiver, false);
     ty
 }
 
@@ -7241,7 +7239,7 @@ fn infer_default_call(
     let absorbs = by_value && receiver_borrow == Some(true) && program.unmet(&borrowed, bound, Some(context)).is_ok();
     let (this, borrow) = if absorbs { (&borrowed, None) } else { (receiver_ty, receiver_borrow) };
     let (_, _, trait_call) = program.default_method(this, bound, method)?;
-    let is_argument = program.trait_calls.borrow().get(&(call as *const Expr)).is_some_and(|c| c.receiver_is_argument);
+    let is_argument = program.trait_calls.borrow().get(call).is_some_and(|c| c.receiver_is_argument);
     program.record_trait_call(call, TraitCall { receiver_is_argument: is_argument, ..trait_call });
     Some(infer_member_call(call, receiver, this, borrow, &owner, &key, args, span, program, context, reporter))
 }
@@ -7893,7 +7891,7 @@ fn infer_dyn_method_call(
         );
     }
     if let Some(by) = &signature.receiver {
-        program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
+        program.receivers.borrow_mut().insert(receiver, by.mutable);
     }
     let mut substitutions = HashMap::new();
     check_args(args, &signature.params, span, program, context, reporter, &mut substitutions, None);
@@ -8122,9 +8120,9 @@ fn infer_keyed_call(
     program.refine_trait_call(call, &substitutions);
     if key != function {
         let target_ty = substitute_generics(&target_ty, &substitutions);
-        program.call_targets.borrow_mut().insert(call as *const Expr, target_ty);
+        program.call_targets.borrow_mut().insert(call, target_ty);
     } else if matches!(ty, Ty::Generic { .. }) {
-        program.call_targets.borrow_mut().insert(call as *const Expr, target_ty.clone());
+        program.call_targets.borrow_mut().insert(call, target_ty.clone());
     }
     boxes::check_sized(&substitutions, &callee, span, reporter);
     check_bounds(bounds, &substitutions, &callee, span, program, Some(context), reporter);
@@ -8257,7 +8255,7 @@ fn infer_struct_literal(
         // `Vec`'s `T` share a name, and unifying with `actual_ty` would
         // rebind the struct's `T` to the callee's.
         let resolved_ty = resolve_against_expected(&expected_now, actual_ty, context);
-        if !program.coercions.borrow().contains_key(&std::ptr::from_ref(value)) {
+        if !program.coercions.borrow().contains_key(value) {
             recache(program, value, &resolved_ty);
         }
     }
@@ -8673,11 +8671,11 @@ fn infer_assign(
             // `infer_index` is called directly here rather than through
             // `infer_expr` (an assignment target isn't an ordinary
             // sub-expression), so it misses `infer_expr`'s own caching of
-            // the node's type by pointer identity -- which paco-mir's
+            // the node's type -- which paco-mir's
             // lowering needs for this same `Expr::Index` node when the
             // receiver isn't a native slice. Cache it the same way.
-            program.types.borrow_mut().insert(target as *const Expr, index_ty.clone());
-            let base_ty = program.types.borrow().get(&(base.as_ref() as *const Expr)).cloned();
+            program.types.borrow_mut().insert(target, index_ty.clone());
+            let base_ty = program.types.borrow().get(base.as_ref()).cloned();
             if matches!(index_ty, Type::Slice(_)) && !base_ty.is_some_and(|ty| is_slice_or_view(&ty)) {
                 reporter.push(replaces_view(span, "use a method that takes the new element, such as `Vec::set`"));
                 return Type::Unit;
@@ -8719,7 +8717,7 @@ fn infer_assign(
                     Type::Error
                 }
             };
-            program.types.borrow_mut().insert(std::ptr::from_ref(target), pointee.clone());
+            program.types.borrow_mut().insert(target, pointee.clone());
             pointee
         }
         _ => unsupported_expr(
@@ -9218,7 +9216,7 @@ fn infer_unary(
                 _ => IntWidth::I64,
             };
             check_int_literal_range(-*value, width, span, reporter);
-            program.types.borrow_mut().insert(expr as *const Expr, Type::Int(width));
+            program.types.borrow_mut().insert(expr, Type::Int(width));
             return Type::Int(width);
         }
         match hint {
@@ -9454,7 +9452,7 @@ fn infer_type_value_arg(
     if let Some(binding) = lookup(program, &context.scopes, arg)
         && matches!(&binding.ty, Type::TypeValue(_))
     {
-        program.types.borrow_mut().insert(arg as *const Expr, binding.ty.clone());
+        program.types.borrow_mut().insert(arg, binding.ty.clone());
         return binding.ty;
     }
     let resolved = if let Some(info) = program.structs.get(name) {
@@ -9483,7 +9481,7 @@ fn infer_type_value_arg(
         reporter.push(Diagnostic::error("PACO-E0319", span, format!("unresolved identifier `{name}`")));
         Type::Error
     };
-    program.types.borrow_mut().insert(arg as *const Expr, resolved.clone());
+    program.types.borrow_mut().insert(arg, resolved.clone());
     resolved
 }
 
@@ -9685,7 +9683,7 @@ fn with_explicit_param_fix(
         let insert = span.start() + name.rsplit("::").next().unwrap_or(name).len();
         diagnostic = diagnostic.with_fix(
             format!("pass `{param}` explicitly: `{name}<{args}>(..)`"),
-            vec![paco_diag::Edit::new(Span::new(span.file_id(), insert, insert), format!("<{args}>"))],
+            vec![paco_diag::Edit::new(span.with_range(insert, insert), format!("<{args}>"))],
         );
     } else {
         diagnostic = diagnostic.with_note(format!("pass `{param}` explicitly"));
@@ -10215,7 +10213,7 @@ fn is_mutable_place(expr: &Expr, program: &Program, context: &FunctionContext<'_
 }
 
 fn is_assignable_field_base(expr: &Expr, program: &Program, context: &FunctionContext<'_>) -> bool {
-    if program.seen_through.borrow().contains_key(&std::ptr::from_ref(expr)) {
+    if program.seen_through.borrow().contains_key(expr) {
         return false;
     }
     match expr {
@@ -10371,7 +10369,7 @@ fn coerce(
     context: &FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    program.coercions.borrow_mut().remove(&std::ptr::from_ref(expr));
+    program.coercions.borrow_mut().remove(expr);
     if expected.is_exclusive_fn()
         && let Type::Fn(params, ret, None, _, true) = actual
     {
@@ -10416,7 +10414,7 @@ fn coerce_to_dyn(
     let Some((kind, trait_name, pointee)) = dyn_coercion(expected, &actual) else { return actual };
     let coercion = Coercion { kind, trait_name: trait_name.to_string(), target: expected.clone() };
     if kind == CoercionKind::View {
-        program.coercions.borrow_mut().insert(expr as *const Expr, coercion);
+        program.coercions.borrow_mut().insert(expr, coercion);
         return expected.clone();
     }
     if matches!(pointee, Type::Dyn(_) | Type::Generic(_) | Type::Error | Type::Unknown) {
@@ -10471,7 +10469,7 @@ fn coerce_to_dyn(
         );
         return expected.clone();
     }
-    program.coercions.borrow_mut().insert(expr as *const Expr, coercion);
+    program.coercions.borrow_mut().insert(expr, coercion);
     let names = program.traits.get(trait_name).map(|info| info.method_order.clone()).unwrap_or_default();
     let callee = Callee::Methods { on: pointee.clone(), names };
     record_generic_call(expr, callee, Vec::new(), paco_syntax::parse::expr_span(expr), program, context);
@@ -10559,12 +10557,12 @@ fn join_branch_types(left: &Type, right: &Type, known: &HashMap<String, Type>) -
 }
 
 fn recache(program: &Program, expr: &Expr, ty: &Type) {
-    program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
+    program.types.borrow_mut().insert(expr, ty.clone());
     refine_children(program, expr, ty);
 }
 
 fn refine_branch(program: &Program, expr: &Expr, target: &Type) {
-    let cached = program.types.borrow().get(&(expr as *const Expr)).cloned();
+    let cached = program.types.borrow().get(expr).cloned();
     let Some(cached) = cached else { return };
     if !has_unbound_variant_param(&cached) {
         return;
@@ -10572,7 +10570,7 @@ fn refine_branch(program: &Program, expr: &Expr, target: &Type) {
     let mut substitutions = HashMap::new();
     if unify_type(&cached, target, &mut substitutions) {
         let refined = substitute_generics(&cached, &substitutions);
-        program.types.borrow_mut().insert(expr as *const Expr, refined.clone());
+        program.types.borrow_mut().insert(expr, refined.clone());
         refine_children(program, expr, &refined);
     }
 }

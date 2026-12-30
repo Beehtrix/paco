@@ -34,7 +34,7 @@ pub fn format_module_with_comments(module: &Module, source: &str, comments: &[Co
     let file_id = comments.first().map_or(paco_span::FileId::ROOT, |comment| comment.span.file_id());
     let (tokens, output_comments) = lex_with_comments(&first, file_id, &mut check);
     if !check.has_errors()
-        && let Ok(parsed) = crate::parse::parse_module(&tokens, &mut check)
+        && let Ok(parsed) = crate::parse::parse_unplaced(&tokens, &mut check)
     {
         let second = inject_comments(&first, &format_module(&parsed, Some(&first)), &output_comments);
         if second != first {
@@ -56,7 +56,7 @@ fn inject_comments(source: &str, formatted: &str, comments: &[Comment]) -> Strin
     }
     let (output_tokens, _) = lex_with_comments(formatted, file_id, &mut ignored);
     let mut parses = Reporter::new();
-    if crate::parse::parse_module(&output_tokens, &mut parses).is_err() || parses.has_errors() {
+    if crate::parse::parse_unplaced(&output_tokens, &mut parses).is_err() || parses.has_errors() {
         return source.to_string();
     }
     if comments.is_empty() {
@@ -121,7 +121,7 @@ fn inject_comments(source: &str, formatted: &str, comments: &[Comment]) -> Strin
 /// an argument's label.
 fn same_meaning(source: &[Token], output: &[Token]) -> bool {
     let tree = |tokens: &[Token]| {
-        let module = crate::parse::parse_module(tokens, &mut Reporter::new()).ok()?;
+        let module = crate::parse::parse_unplaced(tokens, &mut Reporter::new()).ok()?;
         Some(without_spans(&format!("{module:?}")))
     };
     let words = |tokens: &[Token]| -> Vec<String> {
