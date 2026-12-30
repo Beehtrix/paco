@@ -26,6 +26,11 @@ prints it.
   `PACO_TASK_STACK=<bytes>` sets the size, 1 MiB by default. On Linux 6.13 and later
   a program can have more than about 32 000 tasks at a time
   ([#276](https://github.com/pacolang/paco/issues/276)).
+- `value(args)` calls the `call` method of a value that is not a function, with
+  any parameters ([#477](https://github.com/pacolang/paco/issues/477)).
+- Integers have `wrapping_neg`, `saturating_neg`, `checked_neg` and
+  `overflowing_neg`, and the `wrapping_*`, `checked_*` and `overflowing_*` forms
+  of `shl` and `shr` ([#476](https://github.com/pacolang/paco/issues/476)).
 - Structs, enums and tuples can be `Map` keys and `Set` elements.
   `#[derive(Hash)]` hashes a type's fields, a tuple satisfies `Eq` and `Hash` when
   its elements do, `hash` can be called on every type that satisfies `Hash`,
@@ -338,6 +343,23 @@ prints it.
   not supported ([#434](https://github.com/pacolang/paco/issues/434)).
 - `paco fix` no longer prints a debug line for every call to a method named `add`,
   `sub` or `mul` ([#365](https://github.com/pacolang/paco/issues/365)).
+- A literal or a call of a type whose parameter has the same name as one of the
+  function around it no longer mixes the two up: with `Row<const N: i64>`, a
+  function returning `Row<N + 1>` was told it returned `Row<N + 2>`
+  ([#475](https://github.com/pacolang/paco/issues/475)).
+- A constant inside a `struct`, `enum` or `methods` block can be read, as
+  `Type::NAME` or `Self::NAME` ([#473](https://github.com/pacolang/paco/issues/473)).
+- A `pub const` can be read from another module, as `module::NAME` or
+  `module::Type::NAME`. An initialiser can call a `comptime fn` directly and name a
+  constant declared further down; one that depends on itself is the new
+  `PACO-E0383`, and one that panics, such as `1 / 0`, stops the build with
+  `PACO-E0350` instead of the program ([#502](https://github.com/pacolang/paco/issues/502)).
+- `Self` works in the body of a method: as a type, in a literal, in a path and in
+  a pattern ([#503](https://github.com/pacolang/paco/issues/503)).
+- The `comptime` block that initialises a `const` can declare locals with `let`,
+  `for` and `match`, and is checked for moves and borrows like a function body. A
+  `let` in one used to be a name error or crash the compiler
+  ([#474](https://github.com/pacolang/paco/issues/474)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

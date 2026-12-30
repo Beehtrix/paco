@@ -17,11 +17,12 @@ use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::UnaryOp as AstUnOp;
 use paco_syntax::ast::{
-    BinaryOp, Block, ClosureParam, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam, GenericParamKind, Item,
-    Literal, MatchArm, Module, Pat, SelectArm, SelectOperation, Stmt, StructDecl, Ty, Visit, generic_names, walk_expr,
+    BinaryOp, Block, CALL_METHOD, ClosureParam, ConstDecl, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam,
+    GenericParamKind, Item, Literal, MatchArm, Module, Pat, SelectArm, SelectOperation, Stmt, StructDecl, Ty, Visit,
+    generic_names, walk_expr,
 };
 use paco_syntax::parse::expr_span;
-use paco_types::{FloatWidth, IntWidth, Type, TypedModule};
+use paco_types::{ConstPath, FloatWidth, IntWidth, Type, TypedModule};
 
 use crate::body::{
     BasicBlock, BasicBlockId, BinOp, BlockSpans, Body, CallTarget, Constant, Local, LocalDecl, MathOp, Operand, Place,
@@ -215,13 +216,11 @@ impl<'a> TypeRegistry<'a> {
 
     fn collect_module(&mut self, module: &'a Module, qualifier: &str) {
         let key = |name: &str| if qualifier.is_empty() { name.to_string() } else { format!("{qualifier}::{name}") };
+        self.consts.extend(module_constants(module).map(|(name, decl)| (key(&name), &decl.value)));
         for item in &module.items {
             match item {
                 Item::Enum(decl) => {
                     self.enums.insert(key(&decl.name), decl);
-                }
-                Item::Const(decl) => {
-                    self.consts.insert(key(&decl.name), &decl.value);
                 }
                 Item::Struct(decl) => {
                     self.structs.insert(key(&decl.name), decl);
@@ -1175,12 +1174,39 @@ impl<'a> Lowerer<'a> {
             .unwrap_or_default()
     }
 
+    /// A constant of this module, by the name `module_constants` gives it.
     fn lower_const(&mut self, name: &str) -> Operand {
         let init = *self.registry.consts.get(name).unwrap_or_else(|| panic!("unresolved local `{name}`"));
-        match fold_const(init, &self.registry.consts, self.typed, &|expr| self.layout_query(expr)) {
-            Some(constant) => Operand::Constant(constant),
-            None => self.lower_operand(init),
+        if let Some(constant) = fold_const(init, &self.registry.consts, self.typed, &|expr| self.layout_query(expr)) {
+            return Operand::Constant(constant);
         }
+        let ty = self.typed.type_of_const(init).cloned().unwrap_or(Type::Unknown);
+        self.lower_evaluated_const(&const_symbol(&self.registry.own_qualifier, name), ty)
+    }
+
+    fn lower_const_path(&mut self, path: &ConstPath, expr: &Expr) -> Operand {
+        match path {
+            ConstPath::Own(name) => self.lower_const(name),
+            ConstPath::Imported(path) => self.lower_evaluated_const(&const_symbol("", path), self.type_of(expr)),
+        }
+    }
+
+    /// The value compile-time evaluation gives the initializer whose body is
+    /// `symbol`, lowered in the module that declares it (`lower_const_body`).
+    fn lower_evaluated_const(&mut self, symbol: &str, ty: Type) -> Operand {
+        let key: ComptimeKey = (0, symbol.to_string());
+        if !self.in_comptime {
+            if let Some(value) = self.instantiations.comptime_value(&key) {
+                return self.materialize(&value);
+            }
+            self.instantiations.record_comptime_site(ComptimeSite {
+                name: symbol.to_string(),
+                key,
+                span: self.span,
+                ty: ty.clone(),
+            });
+        }
+        self.emit_call(CallTarget(symbol.to_string()), Vec::new(), ty)
     }
 
     /// The value of a call of `size_of`, `align_of` or `offset_of`; `None` when
@@ -2026,6 +2052,10 @@ impl<'a> Lowerer<'a> {
     /// into the task, which owns what `m` borrows.
     fn lower_spawn(&mut self, operand: &Expr) -> Operand {
         match operand {
+            Expr::Call { callee, args, .. } if self.calls_value(operand) => {
+                let evaluated: Vec<&Expr> = std::iter::once(callee.as_ref()).chain(args).collect();
+                self.lower_spawn_via(operand, None, &evaluated, "paco_rt_spawn")
+            }
             Expr::Call { callee, args, .. } if self.lowers_arguments_as_operands(callee) => {
                 let args: Vec<&Expr> = args.iter().collect();
                 self.lower_spawn_via(operand, Some(callee), &args, "paco_rt_spawn")
@@ -2278,8 +2308,16 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether `call` is a `value(..)` that calls the value's `call` method.
+    fn calls_value(&self, call: &Expr) -> bool {
+        self.typed.value_calls().contains(&std::ptr::from_ref(call))
+    }
+
     fn lower_call(&mut self, expr: &Expr) -> Operand {
         let Expr::Call { callee, args, .. } = expr else { unreachable!() };
+        if self.calls_value(expr) {
+            return self.lower_method_call(callee, CALL_METHOD, args, expr);
+        }
         let Expr::Ident(name, _) = callee.as_ref() else {
             let place = self.lower_place(callee);
             let (place, ty) = self.function_place(place, self.type_of(callee));
@@ -2308,12 +2346,7 @@ impl<'a> Lowerer<'a> {
             return value;
         }
         if name == "panic" && self.registry.function(name).is_none() {
-            let message = match args.first() {
-                Some(arg) => self.panic_message(arg),
-                None => Operand::Constant(Constant::Str("explicit panic".to_string())),
-            };
-            self.lower_panic(message);
-            return Operand::Constant(Constant::Unit);
+            return self.lower_explicit_panic(args.first());
         }
         if name == "print"
             && let [arg] = args.as_slice()
@@ -2356,6 +2389,15 @@ impl<'a> Lowerer<'a> {
         args.extend(lowered.into_iter().map(|(operand, _)| operand));
         let ty = self.type_of(expr);
         self.emit_call(target, args, ty)
+    }
+
+    fn lower_explicit_panic(&mut self, message: Option<&Expr>) -> Operand {
+        let message = match message {
+            Some(message) => self.panic_message(message),
+            None => Operand::Constant(Constant::Str("explicit panic".to_string())),
+        };
+        self.lower_panic(message);
+        Operand::Constant(Constant::Unit)
     }
 
     /// `grad(f, inputs)` becomes a call to `GRAD_PREFIX` + `f`'s instance
@@ -4343,6 +4385,9 @@ impl<'a> Lowerer<'a> {
 
     fn lower_associated_call(&mut self, ty: &Ty, function: &str, args: &[Expr], call_expr: &Expr) -> Operand {
         let typed = self.typed;
+        if let Some(path) = typed.const_path(call_expr) {
+            return self.lower_const_path(path, call_expr);
+        }
         if let Some(call) = typed.trait_call(call_expr) {
             if call.receiver_is_argument {
                 let (receiver, args) = args.split_first().expect("the type checker requires the receiver");
@@ -4712,10 +4757,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Type::Int(width) = receiver_ty
             && let Some((family, operation)) = paco_types::int_overflow_method(method)
-            && let [arg] = args
         {
             let result_ty = self.type_of(call_expr);
-            return self.lower_overflow_method(receiver, family, operation, arg, width, result_ty);
+            return self.lower_overflow_method(receiver, family, operation, args.first(), width, result_ty);
         }
         if method == "len" && slice_elem_ty(&receiver_ty).is_some() {
             let place = self.lower_place(receiver);
@@ -5045,6 +5089,10 @@ fn fold_const(
             lower_literal(literal, &ty)
         }
         Expr::Ident(name, _) => fold(consts.get(name.as_str())?)?,
+        Expr::AssociatedCall { .. } => match typed.const_path(expr)? {
+            ConstPath::Own(name) => fold(consts.get(name.as_str())?)?,
+            ConstPath::Imported(_) => return None,
+        },
         Expr::Unary { op, expr, .. } => fold_unary(*op, fold(expr)?)?,
         Expr::Binary { op, left, right, .. } => fold_binary(*op, fold(left)?, fold(right)?)?,
         Expr::Call { .. } => query(expr)?,
@@ -5206,6 +5254,52 @@ pub fn lower_function(
         &HashMap::new(),
         &InstantiationRegistry::new(),
     )
+}
+
+/// Each constant `module` declares, a type's by `Type::NAME`.
+pub fn module_constants(module: &Module) -> impl Iterator<Item = (String, &ConstDecl)> {
+    module.items.iter().flat_map(|item| {
+        let (owner, consts) = match item {
+            Item::Const(decl) => (None, std::slice::from_ref(decl)),
+            Item::Struct(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+            Item::Enum(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+            Item::Methods(block) => (block_owner(&block.target), block.consts.as_slice()),
+            _ => (None, &[][..]),
+        };
+        consts.iter().map(move |decl| match &owner {
+            Some(owner) => (format!("{owner}::{}", decl.name), decl),
+            None => (decl.name.clone(), decl),
+        })
+    })
+}
+
+/// The symbol of a constant's initializer, which only compile-time evaluation
+/// runs. No function's symbol has a space.
+pub fn const_symbol(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() { format!("const {name}") } else { format!("const {prefix}::{name}") }
+}
+
+/// The initializer of `decl` as a function without parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_const_body(
+    decl: &ConstDecl,
+    typed: &TypedModule<'_>,
+    registry: &TypeRegistry<'_>,
+    drops: &DropPlan<'_>,
+    layouts: &TypeLayouts<'_>,
+    profile: Profile,
+    instantiations: &InstantiationRegistry,
+    source_text: &HashMap<Span, String>,
+) -> (Body, Vec<(String, Body)>) {
+    let ty = typed.type_of_const(&decl.value).cloned().unwrap_or(Type::Unknown);
+    let substitutions = HashMap::new();
+    let mut lowerer =
+        Lowerer::new(typed, registry, drops, ty.clone(), profile, &substitutions, instantiations, layouts, source_text);
+    lowerer.in_comptime = true;
+    lowerer.span = decl.span;
+    let value = lowerer.lower_operand(&decl.value);
+    lowerer.finish_current(Terminator::Return(value));
+    lowerer.into_body(profile, 0, ty, decl.span)
 }
 
 /// Same as [`lower_function`], but every type read from `typed` (the

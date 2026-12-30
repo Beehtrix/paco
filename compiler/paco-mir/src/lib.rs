@@ -29,7 +29,8 @@ pub use impls::ImplTable;
 pub use layout::{ALLOCATOR_ALIGN, FieldLayout, Layout, is_slice_view, scalar_layout, struct_layout};
 pub use lower::{
     BOX_NEW, ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, collect_symbols,
-    is_comptime_only, is_primitive_type_name, lower_function, lower_function_with_substitutions, lower_instance,
-    lower_iter_fn, lower_iter_fn_with_substitutions, mangled_name,
+    const_symbol, is_comptime_only, is_primitive_type_name, lower_const_body, lower_function,
+    lower_function_with_substitutions, lower_instance, lower_iter_fn, lower_iter_fn_with_substitutions, mangled_name,
+    module_constants,
 };
 pub use type_layout::TypeLayouts;

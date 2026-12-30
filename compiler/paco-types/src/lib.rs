@@ -263,11 +263,14 @@ pub struct TypedModule<'a> {
     return_types: HashMap<*const FnDecl, Type>,
     call_generics: HashMap<*const Expr, Vec<Type>>,
     call_targets: HashMap<*const Expr, Type>,
+    const_paths: HashMap<*const Expr, ConstPath>,
+    const_types: HashMap<*const Expr, Type>,
     self_types: HashMap<*const FnDecl, Type>,
     coercions: HashMap<*const Expr, Coercion>,
     see_through: HashMap<*const Expr, SeeThrough>,
     dyn_methods: HashMap<String, Vec<String>>,
     referent_matches: HashSet<*const Expr>,
+    value_calls: HashSet<*const Expr>,
     borrowed_matches: HashMap<*const Expr, bool>,
     seen_through: HashMap<*const Expr, usize>,
     captures: HashMap<*const Expr, Captures>,
@@ -320,6 +323,16 @@ impl<'a> TypedModule<'a> {
     /// (`Tensor<f32, 2, 3>::zeros()`) was made on.
     pub fn call_target(&self, call: &Expr) -> Option<&Type> {
         self.call_targets.get(&(call as *const Expr))
+    }
+
+    /// The constant `expr` reads, when it is a path to one.
+    pub fn const_path(&self, expr: &Expr) -> Option<&ConstPath> {
+        self.const_paths.get(&(expr as *const Expr))
+    }
+
+    /// The declared type of the constant that `initializer` belongs to.
+    pub fn type_of_const(&self, initializer: &Expr) -> Option<&Type> {
+        self.const_types.get(&(initializer as *const Expr))
     }
 
     /// The trait object `expr` coerces to where it is passed or bound as one.
@@ -419,6 +432,11 @@ impl<'a> TypedModule<'a> {
     /// so the match reads the referent and moves nothing.
     pub fn referent_matches(&self) -> &HashSet<*const Expr> {
         &self.referent_matches
+    }
+
+    /// The calls `value(..)` that call the value's `call` method.
+    pub fn value_calls(&self) -> &HashSet<*const Expr> {
+        &self.value_calls
     }
 
     /// Which types may cross into another task, by the names this module uses.
@@ -586,11 +604,14 @@ pub fn infer_module_with_imports<'a>(
             return_types: program.return_types.into_inner(),
             call_generics: program.call_generics.into_inner(),
             call_targets: program.call_targets.into_inner(),
+            const_paths: program.const_paths.into_inner(),
+            const_types: program.const_types.into_inner(),
             coercions: program.coercions.into_inner(),
             see_through: program.see_through.into_inner(),
             dyn_methods: program.traits.iter().map(|(name, info)| (name.clone(), info.method_order.clone())).collect(),
             self_types: program.self_types.into_inner(),
             referent_matches: program.referent_matches.into_inner(),
+            value_calls: program.value_calls.into_inner(),
             borrowed_matches: program.borrowed_matches.into_inner(),
             seen_through: program.seen_through.into_inner(),
             captures: program.captures.into_inner(),
@@ -914,6 +935,23 @@ struct ConstInfo {
 }
 
 #[derive(Clone, Debug)]
+struct ImportedConst {
+    ty: Type,
+    /// The constant's path from the root of its library or program.
+    path: String,
+    is_pub: bool,
+}
+
+/// The constant a path such as `Type::NAME` or `module::NAME` reads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConstPath {
+    /// One this module declares: `NAME` or `Type::NAME`.
+    Own(String),
+    /// One another module declares, with that module's name in front.
+    Imported(String),
+}
+
+#[derive(Clone, Debug)]
 struct TraitInfo {
     id: TraitId,
     generics: Vec<String>,
@@ -1001,6 +1039,15 @@ struct Program {
     added_by: HashMap<(String, String), Vec<String>>,
     consts: HashMap<String, ConstInfo>,
     assoc_consts: HashMap<(String, String), ConstInfo>,
+    /// Constants of other modules, by the path that names them: `m::NAME`,
+    /// `m::Type::NAME`, and `Type::NAME` for a type seen by its bare name.
+    imported_consts: HashMap<String, ImportedConst>,
+    /// The last name of every path in the two tables above.
+    const_names: HashSet<String>,
+    /// Each path that reads a constant, and the constant.
+    const_paths: RefCell<HashMap<*const Expr, ConstPath>>,
+    /// The type of each constant, by its initializer.
+    const_types: RefCell<HashMap<*const Expr, Type>>,
     types: RefCell<HashMap<*const Expr, Type>>,
     param_types: RefCell<HashMap<*const Param, Type>>,
     return_types: RefCell<HashMap<*const FnDecl, Type>>,
@@ -1015,6 +1062,8 @@ struct Program {
     /// Scrutinees of `match`es on a borrow whose arms look inside it: they
     /// match the referent, as `match *e` would.
     referent_matches: RefCell<HashSet<*const Expr>>,
+    /// Calls `value(..)` of a value that is not a function: `value.call(..)`.
+    value_calls: RefCell<HashSet<*const Expr>>,
     borrowed_matches: RefCell<HashMap<*const Expr, bool>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
     seen_through: RefCell<HashMap<*const Expr, usize>>,
@@ -1323,6 +1372,7 @@ impl Program {
         for (qualifier, imported_module) in imports {
             *program.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.clone());
             program.import_functions_and_methods(imported_module, qualifier, &imported_shapes, &mut Reporter::new());
+            program.import_consts(imported_module, qualifier);
         }
         *program.import_qualifier.borrow_mut() = None;
         program.collect_types(module, &imported_shapes, reporter);
@@ -1553,6 +1603,45 @@ impl Program {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn import_consts(&mut self, module: &Module, qualifier: &str) {
+        let home = match qualifier {
+            "" => module.name.as_ref().map_or("core", |name| name.name.as_str()),
+            _ => qualifier,
+        };
+        for item in &module.items {
+            let (owner, consts) = match item {
+                Item::Const(decl) => (None, std::slice::from_ref(decl)),
+                Item::Struct(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+                Item::Enum(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+                Item::Methods(block) if !block.consts.is_empty() => {
+                    let env = generic_substitutions(&ast::generic_names(&block.generics));
+                    let target = self.ty_from_ast(&block.target, &env, &mut Reporter::new());
+                    let Some(owner) = target_type_name(&target) else { continue };
+                    (Some(owner), block.consts.as_slice())
+                }
+                _ => continue,
+            };
+            for decl in consts {
+                self.const_names.insert(decl.name.clone());
+                let ty = self.ty_from_ast(&decl.ty, &HashMap::new(), &mut Reporter::new());
+                let local = match &owner {
+                    None => decl.name.clone(),
+                    Some(owner) => {
+                        let owner = owner.strip_prefix(&format!("{qualifier}::")).unwrap_or(owner);
+                        format!("{owner}::{}", decl.name)
+                    }
+                };
+                let constant = ImportedConst { ty, path: format!("{home}::{local}"), is_pub: decl.is_pub };
+                if !qualifier.is_empty() {
+                    self.imported_consts.entry(format!("{qualifier}::{local}")).or_insert_with(|| constant.clone());
+                }
+                if owner.is_some() {
+                    self.imported_consts.entry(local).or_insert(constant);
+                }
             }
         }
     }
@@ -2473,38 +2562,38 @@ impl Program {
         );
     }
 
+    /// Declares every constant, then checks the initializers: one may name a
+    /// constant declared further down.
     fn collect_consts(&mut self, module: &Module, reporter: &mut Reporter) {
+        let mut declared = Vec::new();
         for item in &module.items {
-            match item {
-                Item::Const(decl) => self.collect_one_const(decl, None, reporter),
-                Item::Struct(decl) => {
-                    for constant in &decl.consts {
-                        self.collect_one_const(constant, Some(&decl.name), reporter);
-                    }
+            let (owner, consts) = match item {
+                Item::Const(decl) => (None, std::slice::from_ref(decl)),
+                Item::Struct(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+                Item::Enum(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+                Item::Methods(block) if !block.consts.is_empty() => {
+                    let generics = generic_substitutions(&ast::generic_names(&block.generics));
+                    let target_ty = self.ty_from_ast(&block.target, &generics, reporter);
+                    let Some(type_name) = target_type_name(&target_ty) else { continue };
+                    (Some(type_name), block.consts.as_slice())
                 }
-                Item::Enum(decl) => {
-                    for constant in &decl.consts {
-                        self.collect_one_const(constant, Some(&decl.name), reporter);
-                    }
+                _ => continue,
+            };
+            for decl in consts {
+                if let Some(name) = self.declare_const(decl, owner.as_deref(), reporter) {
+                    declared.push((name, decl));
                 }
-                Item::Methods(block) => {
-                    let target_ty = self.ty_from_ast(
-                        &block.target,
-                        &generic_substitutions(&ast::generic_names(&block.generics)),
-                        reporter,
-                    );
-                    if let Some(type_name) = target_type_name(&target_ty) {
-                        for constant in &block.consts {
-                            self.collect_one_const(constant, Some(&type_name), reporter);
-                        }
-                    }
-                }
-                Item::Fn(_) | Item::Trait(_) | Item::Use(_) | Item::Extern(_) => {}
             }
         }
+        for (_, decl) in &declared {
+            self.check_const(decl, reporter);
+        }
+        self.check_const_cycles(&declared, reporter);
     }
 
-    fn collect_one_const(&mut self, decl: &ConstDecl, owner: Option<&str>, reporter: &mut Reporter) {
+    /// The name of the constant among the module's own: `NAME`, or
+    /// `Type::NAME` for a type's.
+    fn declare_const(&mut self, decl: &ConstDecl, owner: Option<&str>, reporter: &mut Reporter) -> Option<String> {
         let key = owner.map(|owner| (owner.to_string(), decl.name.clone()));
         let is_duplicate = match &key {
             None => self.consts.contains_key(&decl.name),
@@ -2512,34 +2601,37 @@ impl Program {
         };
         if is_duplicate {
             reporter.push(Diagnostic::error("PACO-E0317", decl.span, format!("duplicate constant `{}`", decl.name)));
-            return;
+            return None;
         }
+        let ty = self.ty_from_ast(&decl.ty, &HashMap::new(), reporter);
+        self.const_types.borrow_mut().insert(&decl.value as *const Expr, ty.clone());
+        Some(match key {
+            None => {
+                self.consts.insert(decl.name.clone(), ConstInfo { ty });
+                decl.name.clone()
+            }
+            Some(key) => {
+                let name = format!("{}::{}", key.0, key.1);
+                self.const_names.insert(decl.name.clone());
+                self.assoc_consts.insert(key, ConstInfo { ty });
+                name
+            }
+        })
+    }
 
-        let declared_ty = self.ty_from_ast(&decl.ty, &HashMap::new(), reporter);
-
-        let mut context = FunctionContext {
-            captured_scopes: 0,
-            frozen_scopes: 0,
-            borrows_self: false,
-            scopes: Vec::new(),
-            expected_return: &Type::Unit,
-            loop_depth: 0,
-            in_unsafe: false,
-            in_iter: false,
-            in_comptime: false,
-            generics: HashMap::new(),
-            const_values: HashMap::new(),
-            item: decl.name.clone(),
-            bounds: HashMap::new(),
-            closure_params: HashMap::new(),
-            unresolved_closure_params: Vec::new(),
-            open_lets: OpenLets::default(),
-            dims: Default::default(),
-        };
-        named::set_hint(&decl.value, declared_ty.clone(), &mut context);
-        let actual_ty = infer_expr(&decl.value, self, &mut context, reporter);
-        if !compatible(&actual_ty, &declared_ty) {
-            reporter.push(mismatch_diagnostic(decl.span, "", &declared_ty, &actual_ty));
+    fn check_const(&self, decl: &ConstDecl, reporter: &mut Reporter) {
+        let declared_ty = self.const_types.borrow()[&(&decl.value as *const Expr)].clone();
+        // Two passes, like a function body: the first solves the open `let`s
+        // and closure parameters that the second one checks.
+        let mut first_pass = Reporter::new();
+        let recorded = self.instantiations.borrow().len();
+        let (closure_params, solved_lets) =
+            self.check_initializer(decl, &declared_ty, HashMap::new(), HashMap::new(), &mut first_pass);
+        if closure_params.is_empty() && solved_lets.is_empty() {
+            first_pass.diagnostics().iter().for_each(|diagnostic| reporter.push(diagnostic.clone()));
+        } else {
+            self.instantiations.borrow_mut().truncate(recorded);
+            self.check_initializer(decl, &declared_ty, closure_params, solved_lets, reporter);
         }
         if !self.is_evaluable_at_compile_time(&decl.value) {
             reporter.push(Diagnostic::error(
@@ -2548,16 +2640,87 @@ impl Program {
                 "const initializer is not evaluable at compile time",
             ));
         }
+    }
 
-        let info = ConstInfo { ty: declared_ty };
-        match key {
-            None => {
-                self.consts.insert(decl.name.clone(), info);
-            }
-            Some(key) => {
-                self.assoc_consts.insert(key, info);
+    /// Reports each constant whose own value its initializer needs.
+    fn check_const_cycles(&self, declared: &[(String, &ConstDecl)], reporter: &mut Reporter) {
+        let uses: HashMap<&str, Vec<String>> =
+            declared.iter().map(|(name, decl)| (name.as_str(), self.consts_used(&decl.value))).collect();
+        for (name, decl) in declared {
+            let mut seen = HashSet::new();
+            let mut pending: Vec<&String> = uses[name.as_str()].iter().collect();
+            while let Some(used) = pending.pop() {
+                if used == name {
+                    let message = format!("the value of constant `{name}` depends on itself");
+                    reporter.push(Diagnostic::error("PACO-E0383", decl.span, message));
+                    break;
+                }
+                if seen.insert(used) {
+                    pending.extend(uses.get(used.as_str()).into_iter().flatten());
+                }
             }
         }
+    }
+
+    /// The constants of this module `initializer` names.
+    fn consts_used(&self, initializer: &Expr) -> Vec<String> {
+        struct Uses<'a>(&'a Program, Vec<String>);
+        impl ast::Visit for Uses<'_> {
+            fn visit_expr(&mut self, expr: &Expr) {
+                if let Expr::Ident(name, _) = expr
+                    && self.0.consts.contains_key(name)
+                    && self.0.locals.expr(expr).is_none()
+                {
+                    self.1.push(name.clone());
+                }
+                if let Some(ConstPath::Own(name)) = self.0.const_paths.borrow().get(&(expr as *const Expr)) {
+                    self.1.push(name.clone());
+                }
+                ast::walk_expr(self, expr);
+            }
+        }
+        let mut uses = Uses(self, Vec::new());
+        ast::Visit::visit_expr(&mut uses, initializer);
+        uses.1
+    }
+
+    fn check_initializer(
+        &self,
+        decl: &ConstDecl,
+        declared_ty: &Type,
+        closure_params: HashMap<*const Expr, Vec<Type>>,
+        solved_lets: HashMap<*const LetStmt, Type>,
+        reporter: &mut Reporter,
+    ) -> (HashMap<*const Expr, Vec<Type>>, HashMap<*const LetStmt, Type>) {
+        let second_pass = !closure_params.is_empty() || !solved_lets.is_empty();
+        take_open_solutions();
+        let mut context = FunctionContext {
+            captured_scopes: 0,
+            frozen_scopes: 0,
+            borrows_self: false,
+            scopes: vec![HashMap::new()],
+            expected_return: &Type::Unit,
+            loop_depth: 0,
+            in_unsafe: false,
+            in_iter: false,
+            in_comptime: true,
+            generics: HashMap::new(),
+            const_values: HashMap::new(),
+            item: decl.name.clone(),
+            bounds: HashMap::new(),
+            closure_params,
+            unresolved_closure_params: Vec::new(),
+            open_lets: OpenLets { open: Vec::new(), solved: solved_lets },
+            dims: Default::default(),
+        };
+        named::set_hint(&decl.value, declared_ty.clone(), &mut context);
+        let actual_ty = infer_expr(&decl.value, self, &mut context, reporter);
+        if !compatible(&actual_ty, declared_ty) {
+            reporter.push(mismatch_diagnostic(decl.span, "", declared_ty, &actual_ty));
+        }
+        report_unresolved_closure_params(&context, reporter);
+        let solved = solve_open_lets(&mut context, second_pass, self, reporter);
+        (context.closure_params, solved)
     }
 
     fn is_evaluable_at_compile_time(&self, expr: &Expr) -> bool {
@@ -2569,8 +2732,14 @@ impl Program {
             }
             Expr::Ident(name, _) => self.consts.contains_key(name),
             Expr::Comptime { .. } => true,
-            Expr::Call { callee, .. } => matches!(callee.as_ref(), Expr::Ident(name, _)
-                if layout_queries::is_layout_query(name) && !self.functions.contains_key(name)),
+            Expr::Call { callee, .. } => {
+                matches!(callee.as_ref(), Expr::Ident(name, _)
+                if self.functions.get(name).map_or_else(
+                    || layout_queries::is_layout_query(name),
+                    |signature| signature.requires_comptime,
+                ))
+            }
+            Expr::AssociatedCall { .. } => self.const_paths.borrow().contains_key(&(expr as *const Expr)),
             _ => false,
         }
     }
@@ -5157,7 +5326,7 @@ fn infer_expr_uncached(
             }
             ty
         }
-        Expr::AssociatedCall { ty, function, args, span } => {
+        Expr::AssociatedCall { ty, function, args, span, .. } => {
             infer_associated_call(expr, ty, function, args, *span, program, context, reporter)
         }
         Expr::StructLiteral { ty, fields, span } => {
@@ -5830,7 +5999,7 @@ fn find_zero_field_variant_enum(name: &str, program: &Program) -> Option<Type> {
     candidates.sort_by_key(|(enum_name, _)| enum_name.contains("::"));
     candidates.first().map(|(enum_name, info)| {
         let args = info.generics.iter().cloned().map(Type::Generic).collect();
-        fresh_enum_params(Type::Enum((*enum_name).clone(), args))
+        fresh_params(Type::Enum((*enum_name).clone(), args))
     })
 }
 
@@ -6853,6 +7022,32 @@ fn infer_spawn_blocking(
     }
 }
 
+/// `value(args)` where `value` is not a function: `value.call(args)`.
+fn infer_value_call(
+    call: &Expr,
+    callee: &Expr,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    program.value_calls.borrow_mut().insert(call as *const Expr);
+    infer_method_call(call, callee, ast::CALL_METHOD, args, span, program, context, reporter)
+}
+
+/// The error of calling a method that `receiver_ty` doesn't have, which for
+/// `value(..)` is that the value cannot be called.
+fn method_not_found(call: &Expr, receiver_ty: &Type, message: String, span: Span) -> Diagnostic {
+    let Expr::Call { callee, .. } = call else { return Diagnostic::error("PACO-E0314", span, message) };
+    let ty = receiver_ty.name();
+    let message = match callee.as_ref() {
+        Expr::Ident(name, _) => format!("`{name}` has type {ty} and cannot be called"),
+        _ => format!("a value of type {ty} cannot be called"),
+    };
+    Diagnostic::error("PACO-E0302", span, message)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_call(
     call: &Expr,
@@ -6872,14 +7067,7 @@ fn infer_call(
                 infer_closure_call(&binding, args, span, program, context, reporter)
             }
             Type::Error | Type::Unknown => Type::Error,
-            other => {
-                reporter.push(Diagnostic::error(
-                    "PACO-E0302",
-                    span,
-                    format!("a value of type {} cannot be called", other.name()),
-                ));
-                Type::Error
-            }
+            _ => infer_value_call(call, callee, args, span, program, context, reporter),
         };
     };
     if let Some(binding) = lookup(program, &context.scopes, callee) {
@@ -6889,12 +7077,7 @@ fn infer_call(
             return infer_closure_call(&binding, args, span, program, context, reporter);
         }
         if !matches!(binding.ty, Type::Unknown | Type::Error) {
-            reporter.push(Diagnostic::error(
-                "PACO-E0302",
-                span,
-                format!("`{name}` has type {} and cannot be called", binding.ty.name()),
-            ));
-            return Type::Error;
+            return infer_value_call(call, callee, args, span, program, context, reporter);
         }
     } else if name == "spawn_blocking" {
         return infer_spawn_blocking(args, span, program, context, reporter);
@@ -6968,7 +7151,7 @@ fn infer_bare_variant_construction(
     let Some((enum_name, generics, variant)) = candidates.into_iter().next() else {
         return Type::Unknown;
     };
-    let target_ty = fresh_enum_params(Type::Enum(enum_name, generics.into_iter().map(Type::Generic).collect()));
+    let target_ty = fresh_params(Type::Enum(enum_name, generics.into_iter().map(Type::Generic).collect()));
     let mut substitutions = HashMap::new();
     if let Some(hint) = named::peek_hint(call, context)
         && !type_has_foreign_generic(&hint, &context.generics)
@@ -7231,10 +7414,10 @@ fn infer_method_call(
                 reporter,
             );
         }
-        if let Some(ty) = infer_primitive_method(receiver_ty, method, args, span, program, context, reporter) {
+        if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        reporter.push(Diagnostic::error("PACO-E0314", span, format!("method `{method}` not found")));
+        reporter.push(method_not_found(call, &receiver_ty, format!("method `{method}` not found"), span));
         return Type::Error;
     };
     let mut arg_types = || scratch_types(args, program, context);
@@ -7260,10 +7443,11 @@ fn infer_method_call(
         if let Some(ty) = named::infer_intrinsic(call, &receiver_ty, method, args, span, program, context, reporter) {
             return ty;
         }
-        if let Some(ty) = infer_primitive_method(receiver_ty, method, args, span, program, context, reporter) {
+        if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        reporter.push(Diagnostic::error("PACO-E0314", span, format!("method `{method}` not found for `{type_name}`")));
+        let message = format!("method `{method}` not found for `{type_name}`");
+        reporter.push(method_not_found(call, &receiver_ty, message, span));
         return Type::Error;
     };
     if let Some(trait_call) = trait_call {
@@ -7601,18 +7785,9 @@ fn infer_primitive_method(
         });
     }
     if let Type::Int(_) = receiver_ty
-        && let Some((family, _)) = int_overflow_method(method)
+        && let Some((family, operation)) = int_overflow_method(method)
     {
-        check_args(
-            args,
-            std::slice::from_ref(&receiver_ty),
-            span,
-            program,
-            context,
-            reporter,
-            &mut HashMap::new(),
-            None,
-        );
+        check_overflow_args(operation, &receiver_ty, args, span, program, context, reporter);
         return Some(match family {
             "checked" => Type::Enum("Option".to_string(), vec![receiver_ty]),
             "overflowing" => Type::Tuple(vec![receiver_ty, Type::Bool]),
@@ -7634,6 +7809,30 @@ fn infer_primitive_method(
         return Some(receiver_ty);
     }
     None
+}
+
+/// The arguments of an integer's explicit overflow method: none for `neg`, an
+/// amount of any integer type for a shift, as `<<` takes, and otherwise a
+/// value of the receiver's type.
+fn check_overflow_args(
+    operation: &str,
+    receiver_ty: &Type,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    let params = if operation == "neg" { &[][..] } else { std::slice::from_ref(receiver_ty) };
+    if let (true, [amount]) = (is_shift(operation), args) {
+        let ty = infer_expr(amount, program, context, reporter);
+        if !matches!(ty, Type::Int(_) | Type::Error | Type::Unknown) {
+            let message = format!("a shift amount must be an integer, found {}", ty.name());
+            reporter.push(Diagnostic::error("PACO-E0302", expr_span(amount), message));
+        }
+        return;
+    }
+    check_args(args, params, span, program, context, reporter, &mut HashMap::new(), None);
 }
 
 /// `offset`/`add` (element-scaled pointer arithmetic), `is_null`, `read`
@@ -8065,6 +8264,46 @@ fn infer_dyn_method_call(
 }
 
 /// `module::function(args)`, or `None` when `ty` names no imported function's module.
+/// The type of the constant `ty::name` reads, `None` when there is none.
+fn infer_constant_path(
+    expr: &Expr,
+    ty: &Ty,
+    name: &str,
+    span: Span,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Option<Type> {
+    if !program.const_names.contains(name) {
+        return None;
+    }
+    let imported = |path: &str| program.imported_consts.get(path);
+    let module_constant = match ty {
+        Ty::Path(path, _) => imported(&format!("{}::{name}", path.join("::"))),
+        _ => None,
+    };
+    let constant = match module_constant {
+        Some(constant) => constant,
+        None => {
+            let target = program.ty_from_ast_omitted(ty, &context.generics, true, &mut Reporter::new());
+            let owner = target_type_name(&target)?;
+            if let Some(constant) = program.assoc_consts.get(&(owner.clone(), name.to_string())) {
+                let path = ConstPath::Own(format!("{owner}::{name}"));
+                program.const_paths.borrow_mut().insert(expr as *const Expr, path);
+                return Some(constant.ty.clone());
+            }
+            imported(&format!("{owner}::{name}"))?
+        }
+    };
+    if !constant.is_pub {
+        let owner = constant.path.rsplit_once("::").map_or("", |(owner, _)| owner);
+        reporter.push(Diagnostic::error("PACO-E0333", span, format!("`{name}` is private in `{owner}`")));
+        return Some(Type::Error);
+    }
+    program.const_paths.borrow_mut().insert(expr as *const Expr, ConstPath::Imported(constant.path.clone()));
+    Some(constant.ty.clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_module_function_call(
     call: &Expr,
@@ -8125,6 +8364,11 @@ fn infer_associated_call(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
+    if matches!(call, Expr::AssociatedCall { called: false, .. })
+        && let Some(constant) = infer_constant_path(call, ty, function, span, program, context, reporter)
+    {
+        return constant;
+    }
     if let Some(result) = infer_module_function_call(call, ty, function, args, span, program, context, reporter) {
         return result;
     }
@@ -8163,7 +8407,7 @@ fn infer_associated_call(
     if let Some(enum_info) = program.enums.get(&type_name)
         && let Some(variant) = enum_info.variants.iter().find(|variant| variant.name == function)
     {
-        let target_ty = if matches!(ty, Ty::Path(..)) { fresh_enum_params(target_ty) } else { target_ty };
+        let target_ty = if matches!(ty, Ty::Path(..)) { fresh_params(target_ty) } else { target_ty };
         return infer_variant_call(call, variant, &target_ty, args, span, program, context, reporter);
     }
 
@@ -8453,6 +8697,7 @@ fn literal_target(
         Some((enum_ty, variant.name.clone(), fields))
     } else {
         let struct_ty = program.ty_from_ast_omitted(ty, &context.generics, true, reporter);
+        let struct_ty = if matches!(ty, Ty::Path(..)) { fresh_params(struct_ty) } else { struct_ty };
         let Type::Struct(name, _) = &struct_ty else {
             reporter.push(Diagnostic::error("PACO-E0311", span, "struct literal target must be a struct type"));
             return None;
@@ -8517,7 +8762,7 @@ fn variant_literal_target<'a>(
         report_wrong_variant_form(variant, span, reporter);
         return Some(Err(()));
     }
-    Some(Ok((fresh_enum_params(enum_ty), variant)))
+    Some(Ok((fresh_params(enum_ty), variant)))
 }
 
 fn infer_field(
@@ -9403,9 +9648,20 @@ pub const SLICE_TYPE_NAME: &str = "[]";
 /// family (`wrapping`, `saturating`, `checked`, `overflowing`) and operation.
 pub fn int_overflow_method(method: &str) -> Option<(&str, &str)> {
     let (family, operation) = method.split_once('_')?;
-    (matches!(family, "wrapping" | "saturating" | "checked" | "overflowing")
-        && matches!(operation, "add" | "sub" | "mul" | "div" | "rem"))
-    .then_some((family, operation))
+    let known = match family {
+        "wrapping" | "checked" | "overflowing" => {
+            is_shift(operation) || matches!(operation, "add" | "sub" | "mul" | "div" | "rem" | "neg")
+        }
+        // What overflows in a shift is the amount, so there is no bound to
+        // clamp the result to.
+        "saturating" => matches!(operation, "add" | "sub" | "mul" | "div" | "rem" | "neg"),
+        _ => false,
+    };
+    known.then_some((family, operation))
+}
+
+fn is_shift(operation: &str) -> bool {
+    matches!(operation, "shl" | "shr")
 }
 
 /// Operand count after the receiver of each float math method.
@@ -9708,19 +9964,24 @@ fn infer_type_value_arg(
     resolved
 }
 
-/// Renames an enum's own still-unbound parameters so binding them to
-/// argument types cannot capture a same-named parameter of the caller.
-fn fresh_enum_params(ty: Type) -> Type {
+/// Renames a struct's or an enum's own still-unbound parameters so binding them
+/// to argument types cannot capture a same-named parameter of the caller.
+fn fresh_params(ty: Type) -> Type {
+    let fresh = |name: &str, args: Vec<Type>| {
+        let rename = |arg| match arg {
+            Type::Generic(param) => Type::Generic(format!("{param}#{name}")),
+            other => other,
+        };
+        args.into_iter().map(rename).collect()
+    };
     match ty {
         Type::Enum(name, args) => {
-            let args = args
-                .into_iter()
-                .map(|arg| match arg {
-                    Type::Generic(param) => Type::Generic(format!("{param}#{name}")),
-                    other => other,
-                })
-                .collect();
+            let args = fresh(&name, args);
             Type::Enum(name, args)
+        }
+        Type::Struct(name, args) => {
+            let args = fresh(&name, args);
+            Type::Struct(name, args)
         }
         other => other,
     }
@@ -10321,7 +10582,15 @@ pub fn substitute_generics(ty: &Type, substitutions: &HashMap<String, Type>) -> 
             *is_unsafe,
             *is_move,
         ),
-        Type::Dim(dim) => dims::substitute_dim(dim, substitutions),
+        Type::Dim(dim) => match SUBSTITUTING.with(|stack| stack.borrow().last().cloned()) {
+            // The same for a dimension (`N` ↦ `N + 1`).
+            Some(name) if substitutions.contains_key(&name) => {
+                let mut others = substitutions.clone();
+                others.remove(&name);
+                dims::substitute_dim(dim, &others)
+            }
+            _ => dims::substitute_dim(dim, substitutions),
+        },
         Type::Pack(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {

@@ -23,6 +23,15 @@ pub struct ParseError;
 pub type ParseResult<T> = Result<T, ParseError>;
 
 pub fn parse_module(tokens: &[Token], reporter: &mut Reporter) -> ParseResult<Module> {
+    parse_written_module(tokens, reporter).map(|mut module| {
+        crate::self_type::expand(&mut module);
+        module
+    })
+}
+
+/// The module as its source spells it, to print it again: `parse_module`
+/// replaces the `Self` of a method's body with the type it stands for.
+pub fn parse_written_module(tokens: &[Token], reporter: &mut Reporter) -> ParseResult<Module> {
     Parser {
         tokens,
         reporter,
@@ -1259,6 +1268,7 @@ impl Parser<'_, '_> {
             ty: Ty::Path(vec![ty.to_string()], span),
             function: "new".to_string(),
             args: vec![start, end],
+            called: true,
             span,
         })
     }
@@ -1571,11 +1581,12 @@ impl Parser<'_, '_> {
         }
         let mut args = Vec::new();
         let mut end = self.previous().span.end();
+        let called = self.check(TokenKind::LeftParen);
         if self.matches(TokenKind::LeftParen) {
             args = self.argument_list()?;
             end = self.consume(TokenKind::RightParen, "expected `)` after arguments")?.span.end();
         }
-        Ok(Expr::AssociatedCall { ty, function, args, span: Span::new(span.file_id(), span.start(), end) })
+        Ok(Expr::AssociatedCall { ty, function, args, called, span: Span::new(span.file_id(), span.start(), end) })
     }
 
     /// `ty::#(name)` or `ty::#(name)(args)`, after the `#`: the name's
@@ -1587,6 +1598,7 @@ impl Parser<'_, '_> {
         }
         let mut end = expr_span(&name).end();
         let mut args = vec![name];
+        let called = self.check(TokenKind::LeftParen);
         if self.matches(TokenKind::LeftParen) {
             args.extend(self.argument_list()?);
             end = self.consume(TokenKind::RightParen, "expected `)` after arguments")?.span.end();
@@ -1596,6 +1608,7 @@ impl Parser<'_, '_> {
             ty,
             function: SPLICED_NAME.to_string(),
             args,
+            called,
             span: Span::new(start.file_id(), start.start(), end),
         })
     }
@@ -1653,8 +1666,7 @@ impl Parser<'_, '_> {
                 return self.spliced_associated_call(ty);
             }
             let function = self.consume_identifier("expected associated item name")?;
-            if self.allow_struct_literals && self.check(TokenKind::LeftBrace) {
-                self.advance();
+            if self.allow_struct_literals && self.matches(TokenKind::LeftBrace) {
                 let end = self.previous().span.end();
                 let qualified = match ty {
                     Ty::Path(mut path, span) => {
@@ -1671,12 +1683,19 @@ impl Parser<'_, '_> {
             }
             let mut args = Vec::new();
             let mut end = self.previous().span.end();
-            if self.matches(TokenKind::LeftParen) {
+            let called = self.matches(TokenKind::LeftParen);
+            if called {
                 args = self.argument_list()?;
                 end = self.consume(TokenKind::RightParen, "expected `)` after arguments")?.span.end();
             }
             let start = ty_span(&ty).start();
-            return Ok(Expr::AssociatedCall { ty, function, args, span: Span::new(token.span.file_id(), start, end) });
+            return Ok(Expr::AssociatedCall {
+                ty,
+                function,
+                args,
+                called,
+                span: Span::new(token.span.file_id(), start, end),
+            });
         }
         if let Ty::Generic { path, args: type_args, span: generic_span } = ty {
             if path.len() == 1 && self.matches(TokenKind::LeftParen) {

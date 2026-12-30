@@ -9,6 +9,9 @@ use paco_span::Span;
 /// of source code.
 pub const FOR_ITER_METHOD: &str = "$iter";
 
+/// The method that `value(args)` calls when `value` is not a function.
+pub const CALL_METHOD: &str = "call";
+
 /// The prelude types `a..b` and `a..=b` build, through their `new`.
 pub const RANGE_TYPE: &str = "Range";
 pub const RANGE_INCLUSIVE_TYPE: &str = "RangeInclusive";
@@ -506,10 +509,13 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    /// `T::name(args)`, or the path `T::name` when `called` is false: a unit
+    /// variant or a constant.
     AssociatedCall {
         ty: Ty,
         function: String,
         args: Vec<Expr>,
+        called: bool,
         span: Span,
     },
     Binary {

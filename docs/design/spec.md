@@ -556,8 +556,10 @@ Representation:
     closure's is one heap block whose count is updated atomically. A `fn` item's is
     a static with a count of -1. Dropping or cloning a value whose count is -1 does
     nothing.
-18. A struct with `call(&self)` is called with `f(...)` through `&`. It is not a
-    function type and does not coerce to one.
+18. `value(args)` calls the value's `call` method when the value is not a
+    function: `value.call(args)`, whose parameters and receiver are the method's
+    own. The value is not a function type and does not coerce to one. The bound
+    `F: Call` asks for a `call(&self)` with no other parameters.
 19. An `extern "C" fn` value is a bare code address, and a closure is never one
     (`PACO-E0358`).
 
@@ -773,6 +775,10 @@ function call.
 `new` is an *associated function* (no receiver) defined inside the type's block,
 consistent with the method-placement convention in
 [RFC 0003, methods](https://github.com/pacolang/rfcs/blob/main/text/0003-methods.md).
+
+In the body of a method, `Self` names the type the method belongs to: as a type
+(`let next: Self`), in a literal (`Self { .. }`), in a path (`Self::new(..)`,
+`Self::NAME`) and in a pattern (`Self::Variant`).
 
 > See [RFC 0011, collections](https://github.com/pacolang/rfcs/blob/main/text/0011-collections.md), for the full rationale.
 
@@ -1806,9 +1812,11 @@ concurrent work the runtime schedules.
   Threefry, what JAX and PyTorch use for reproducible randomness — are built on
   it and collapse under saturating arithmetic. Every integer type also carries
   `wrapping_*`, `saturating_*`, `checked_*` and `overflowing_*` for `add`, `sub`,
-  `mul`, `div` and `rem` (`x.wrapping_add(y)`, `x.checked_mul(y) -> Option<T>`,
-  `x.overflowing_sub(y) -> (T, bool)`), which behave the same in every build mode,
-  so intent can be written down. See
+  `mul`, `div`, `rem` and `neg` (`x.wrapping_add(y)`, `x.checked_mul(y) -> Option<T>`,
+  `x.overflowing_sub(y) -> (T, bool)`, `x.wrapping_neg()`), which behave the same
+  in every build mode, so intent can be written down. `shl` and `shr` have all but
+  `saturating_*`: they take an amount of any integer type, which overflows when it
+  is negative or not less than the width, and then only its low bits count. See
   [RFC 0006, integer overflow](https://github.com/pacolang/rfcs/blob/main/text/0006-integer-overflow.md).
 - **Division and `as` are defined for every operand**, identically on both
   backends and at compile time: see "Division and remainder" and "Numeric
@@ -2823,11 +2831,19 @@ Rules:
 - **The type annotation is mandatory.** A constant is API surface; its type is
   part of the module's contract and must not depend on how it was computed.
 - **The initialiser must be evaluable at compile time** — a literal, an operation
-  over constants, or a `comptime` call (§7).
+  over constants, a call of a `comptime fn`, or a `comptime` block (§7). A block may declare
+  locals, and they follow the same type, ownership and borrowing rules as those
+  of a function body. An initialiser that panics, such as `1 / 0`, is
+  `PACO-E0350` in a program that uses the constant.
 - **A constant has no address and no runtime initialisation.** It is substituted
   at each use site, so using one costs exactly what writing the literal costs.
 - Constants may be declared at module level, or inside a `struct`, `enum`,
-  `trait`, or `methods` block.
+  `trait`, or `methods` block. One inside a type is read as `Type::NAME`, or
+  `Self::NAME` in the type's own methods.
+- **Visibility follows §12.** Another module reads a `pub` constant as
+  `module::NAME` or `module::Type::NAME`; a private one is `PACO-E0333`.
+- **The order of declarations does not matter.** A constant whose value depends
+  on itself is `PACO-E0383`.
 
 ### No mutable global state
 

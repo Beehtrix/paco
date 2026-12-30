@@ -6,8 +6,8 @@ use paco_span::Span;
 
 use paco_diag::{Diagnostic, Reporter};
 use paco_syntax::ast::{
-    Block, Expr, FnDecl, GenericParam, Item, LetStmt, Module, OFFSET_OF, Pat, QuoteBody, SelectOperation, Stmt, Visit,
-    walk_expr,
+    Block, ConstDecl, Expr, FnDecl, GenericParam, Item, LetStmt, Module, OFFSET_OF, Pat, QuoteBody, SelectOperation,
+    Stmt, Visit, walk_expr,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -344,22 +344,36 @@ impl Resolver<'_, '_> {
             match item {
                 Item::Fn(function) => self.function(function, &[]),
                 Item::Struct(decl) => {
+                    self.constants(&decl.consts);
                     for method in &decl.methods {
                         self.function(method, &decl.generics);
                     }
                 }
                 Item::Enum(decl) => {
+                    self.constants(&decl.consts);
                     for method in &decl.methods {
                         self.function(method, &decl.generics);
                     }
                 }
                 Item::Methods(block) => {
+                    self.constants(&block.consts);
                     for method in &block.methods {
                         self.function(method, &block.generics);
                     }
                 }
-                Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
+                Item::Const(decl) => self.constants(std::slice::from_ref(decl)),
+                Item::Trait(_) | Item::Use(_) | Item::Extern(_) => {}
             }
+        }
+    }
+
+    /// An initializer has no parameters; a `comptime` block in it can still
+    /// bind locals.
+    fn constants(&mut self, constants: &[ConstDecl]) {
+        for constant in constants {
+            self.scopes = vec![Scope::new()];
+            self.expr(&constant.value);
+            self.scopes.clear();
         }
     }
 
