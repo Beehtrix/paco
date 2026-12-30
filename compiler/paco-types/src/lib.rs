@@ -10219,6 +10219,14 @@ fn is_mutable_place(expr: &Expr, program: &Program, context: &FunctionContext<'_
     }
 }
 
+/// Whether `expr` was inferred to be a `&mut` (`Some(true)`) or a `&`.
+fn recorded_borrow(expr: &Expr, program: &Program) -> Option<bool> {
+    match program.types.borrow().get(&std::ptr::from_ref(expr)) {
+        Some(Type::Borrow { mutable, .. }) => Some(*mutable),
+        _ => None,
+    }
+}
+
 fn is_assignable_field_base(expr: &Expr, program: &Program, context: &FunctionContext<'_>) -> bool {
     if program.seen_through.borrow().contains_key(&std::ptr::from_ref(expr)) {
         return false;
@@ -10228,9 +10236,13 @@ fn is_assignable_field_base(expr: &Expr, program: &Program, context: &FunctionCo
             matches!(binding.ty, Type::Borrow { mutable: true, .. })
                 || (binding.mutable && !matches!(binding.ty, Type::Borrow { mutable: false, .. }))
         }),
-        Expr::Field { base, .. } | Expr::Index { base, .. } => is_assignable_field_base(base, program, context),
+        // A shared borrow read out of a place is as shared as one in a variable.
+        Expr::Field { base, .. } | Expr::Index { base, .. } => {
+            recorded_borrow(expr, program) != Some(false) && is_assignable_field_base(base, program, context)
+        }
         Expr::Unary { op: UnaryOp::Deref, .. } => is_mutable_place(expr, program, context),
-        _ => false,
+        // `self.inner_mut().items` is behind the `&mut` that the call returned.
+        _ => recorded_borrow(expr, program) == Some(true),
     }
 }
 

@@ -283,6 +283,14 @@ prints it.
   consumed. Its type showed no borrow, so a function could return one that reads
   a local, or change a variable that the generator still used
   ([#485](https://github.com/pacolang/paco/issues/485)).
+- A borrow through a borrowed local or a call's result is of what they point to:
+  `let inner = self.inner(); &inner.items` and `&self.inner().items` can be
+  returned, and `self.inner_mut().items.push(x)` works
+  ([#441](https://github.com/pacolang/paco/issues/441)).
+- A borrow read out of a field, an element or a call's result keeps what it points
+  to borrowed. It could be changed or freed while the copy was in use. A `mut`
+  variable no longer gives write access through a shared borrow it holds
+  (`PACO-E0307`) ([#526](https://github.com/pacolang/paco/issues/526)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

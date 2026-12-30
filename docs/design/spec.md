@@ -360,6 +360,13 @@ struct Lexer {
   ```
 
   A value whose drop runs no such method keeps its borrows only while it is used.
+- A borrow taken through another borrow is of what that one points to, not of the
+  variable or temporary that holds it. After `let inner = self.inner();`, both
+  `&inner.items` and `&self.inner().items` borrow `self` and may be returned.
+- A borrow read out of a field, an element or a call's result (`holder.r`,
+  `list[0]`, `*rr`) stays a borrow of what it points to, and not of the value it
+  was read from. A shared one can't be written through, even when the variable it
+  is reached from is `mut` (`PACO-E0307`).
 - A generator holds every borrow its `iter fn` was given, and dropping it uses
   them: the drop runs the `drop` methods of the locals its body still holds, and
   `Generator<T>` doesn't show them. The borrows are live until the generator is
