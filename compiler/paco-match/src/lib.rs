@@ -87,6 +87,13 @@ pub fn analyze_match<S: Signature>(arms: &[MatchArm], scrutinee: &S::Ty, signatu
     UsefulnessReport { unreachable_arms, missing_witness }
 }
 
+/// A value of type `ty` that `pattern` does not match, or `None` when it
+/// matches all of them.
+pub fn missed_by<S: Signature>(pattern: &Pat, ty: &S::Ty, signature: &S) -> Option<String> {
+    let rows: Vec<Row> = lower(pattern, ty, signature).map(|pattern| vec![pattern]).into_iter().collect();
+    Check { signature }.missing(&rows, std::slice::from_ref(ty)).and_then(|witness| witness.first().map(render))
+}
+
 impl<T> Constructor<T> {
     fn applied_to(&self, fields: Vec<Pt>) -> Pt {
         Pt::Con { name: self.name.clone(), fields, names: self.names.clone() }

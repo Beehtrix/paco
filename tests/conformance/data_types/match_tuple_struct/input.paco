@@ -1,0 +1,25 @@
+struct Point { x: Option<i64>, y: bool }
+
+fn pair(p: &(Option<i64>, bool)) -> i64 {
+    match p {
+        (Some(x), true) => *x,
+        (Some(_), false) => 1,
+        (None, _) => 0,
+    }
+}
+
+fn point(p: Point) -> i64 {
+    match p {
+        Point { x: Some(x), .. } => x,
+        Point { x: None, y: true } => 10,
+        Point { y: false, .. } => 20,
+    }
+}
+
+fn main() {
+    let nothing: Option<i64> = None;
+    print(pair(&(Some(5), true)) + pair(&(Some(5), false)) + pair(&(nothing, true)));
+    print(point(Point { x: Some(3), y: true }));
+    print(point(Point { x: None, y: true }));
+    print(point(Point { x: None, y: false }));
+}

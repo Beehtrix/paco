@@ -767,6 +767,11 @@ if let Some(u) = first_admin(&users) {
 }
 ```
 
+The pattern of a `let`, a `for` or a closure's parameter has nowhere to go when it
+doesn't match, so it must be **irrefutable**: a name, `_`, or a tuple, a struct or
+the only variant of an enum whose parts are irrefutable too. `let Some(x) = e;` is
+an error that names a value it misses, `Option::None`; write `if let` or `match`.
+
 When matching on something borrowed, the `&` goes **before** the expression
 (`match &value { ... }`, `for x in &list`).
 
