@@ -1,2 +1,2 @@
-kind = "check"
+kind = "fail"
 feature_min = 2
