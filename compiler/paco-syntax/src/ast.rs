@@ -13,6 +13,9 @@ pub const FOR_ITER_METHOD: &str = "$iter";
 pub const RANGE_TYPE: &str = "Range";
 pub const RANGE_INCLUSIVE_TYPE: &str = "RangeInclusive";
 
+/// Begins the name of the iterator that a `for` loop steps through.
+pub const FOR_CURSOR_PREFIX: &str = "$paco_for_iter_";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Module {
     pub name: Option<ModuleDecl>,

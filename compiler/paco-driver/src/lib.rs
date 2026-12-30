@@ -1510,9 +1510,14 @@ fn resolve_domain_use_path(
 
 /// Gives every module, then every type, of the program a name no other has,
 /// and returns each new name with the written one.
-fn unique_names(entry: &mut Module, uses: &[PathBuf], discovered: &mut [DiscoveredFile]) -> Vec<(String, String)> {
+fn unique_names(
+    entry: &mut Module,
+    uses: &[PathBuf],
+    discovered: &mut [DiscoveredFile],
+    prelude: Option<&Module>,
+) -> Vec<(String, String)> {
     let mut written = module_names::resolve_imports(entry, uses, discovered);
-    written.extend(type_names::make_unique(entry, discovered));
+    written.extend(type_names::make_unique(entry, discovered, prelude));
     written
 }
 
@@ -1862,7 +1867,7 @@ fn compile_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
-    reporter.write_names(unique_names(&mut module, &uses, &mut discovered));
+    reporter.write_names(unique_names(&mut module, &uses, &mut discovered, prelude.as_ref()));
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
         imports.push((String::new(), prelude_module));
@@ -2350,7 +2355,7 @@ fn check_parsed_module(
     let prelude = load_prelude(&mut sources)?;
     let (mut module, prelude) =
         if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
-    reporter.write_names(unique_names(&mut module, &uses, &mut discovered));
+    reporter.write_names(unique_names(&mut module, &uses, &mut discovered, prelude.as_ref()));
     let mut prelude_tasks = paco_borrow::TaskSummary::default();
     if !discovered.iter().any(|discovered_file| discovered_file.qualifier == "core")
         && let Some(prelude_module) = &prelude

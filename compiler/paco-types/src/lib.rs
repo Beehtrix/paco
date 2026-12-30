@@ -1191,6 +1191,18 @@ struct InstantiationEdge {
     span: Span,
 }
 
+/// The built-in types of one type parameter, with no declaration in Paco.
+const HANDLE_TYPES: [&str; 10] =
+    ["Sender", "Receiver", "JoinHandle", "Arc", "Generator", "Rc", "Cell", "RefCell", "Mutex", "RwLock"];
+
+/// The built-in types without parameters.
+const PLAIN_BUILTIN_TYPES: [&str; 5] = ["SendError", "RecvError", "TcpListener", "TcpStream", "TaskPanic"];
+
+/// The prelude types that no module declares.
+pub fn builtin_types() -> impl Iterator<Item = &'static str> {
+    HANDLE_TYPES.into_iter().chain(PLAIN_BUILTIN_TYPES).chain(["Code"])
+}
+
 pub const DEFAULT_INSTANTIATION_LIMIT: usize = 256;
 
 /// `stdlib::test`'s nine `#[builtin(name)]`-tagged assertion functions; each
@@ -1606,22 +1618,16 @@ impl Program {
     /// The prelude's built-in generic handle types and its field-less
     /// error/network types.
     fn register_prelude_structs(&mut self) {
-        for name in ["Sender", "Receiver", "JoinHandle", "Arc", "Generator", "Rc", "Cell", "RefCell", "Mutex", "RwLock"]
-        {
+        for name in HANDLE_TYPES {
             self.register_handle_struct(name);
         }
-        for name in ["SendError", "RecvError", "TcpListener", "TcpStream"] {
+        for name in PLAIN_BUILTIN_TYPES {
             self.prelude_types.insert(name.to_string());
             self.structs.insert(
                 name.to_string(),
                 StructInfo { generics: Vec::new(), kinds: Vec::new(), fields: Vec::new(), assoc: Vec::new() },
             );
         }
-        self.prelude_types.insert("TaskPanic".to_string());
-        self.structs.insert(
-            "TaskPanic".to_string(),
-            StructInfo { generics: Vec::new(), kinds: Vec::new(), fields: Vec::new(), assoc: Vec::new() },
-        );
     }
 
     fn register_prelude_generic_builtins(&mut self) {
