@@ -61,6 +61,9 @@ fn hex(value: u128) -> String {
     format!("{value:032x}")
 }
 
+/// The files next to the entry file that decide which sources a build reads.
+const PROJECT_FILES: [&str; 2] = ["paco.mod", "paco.lock"];
+
 /// A file a build read, or a directory whose listing it read.
 #[derive(Clone, Debug)]
 pub struct Input {
@@ -74,7 +77,7 @@ impl Input {
         Self { path, directory: false, hash: Hasher::oneshot(contents) }
     }
 
-    /// The `.paco` files directly in `path`, as the prelude loader lists them.
+    /// The names of the `.paco` and project files directly in `path`.
     pub fn directory(path: PathBuf) -> Self {
         let hash = listing_hash(&path).unwrap_or(0);
         Self { path, directory: true, hash }
@@ -89,12 +92,22 @@ impl Input {
     }
 }
 
+/// The project files that exist in `dir`.
+pub fn project_inputs(dir: &Path) -> Vec<Input> {
+    let input = |name| {
+        let path = fs::canonicalize(dir.join(name)).ok()?;
+        let contents = fs::read(&path).ok()?;
+        Some(Input::file(path, &contents))
+    };
+    PROJECT_FILES.into_iter().filter_map(input).collect()
+}
+
 fn listing_hash(path: &Path) -> Option<u128> {
     let mut names: Vec<String> = fs::read_dir(path)
         .ok()?
         .flatten()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".paco"))
+        .filter(|name| name.ends_with(".paco") || PROJECT_FILES.contains(&name.as_str()))
         .collect();
     names.sort();
     Some(Hasher::oneshot(names.join("\n").as_bytes()))
@@ -108,7 +121,7 @@ fn decode(text: &str) -> Option<Vec<u8>> {
     (0..text.len()).step_by(2).map(|index| u8::from_str_radix(text.get(index..index + 2)?, 16).ok()).collect()
 }
 
-/// The inputs a cached build depends on besides its source files.
+/// The inputs a cached build depends on besides the files it read.
 pub struct Key {
     pub compiler: String,
     pub settings: Vec<String>,
