@@ -1,0 +1,4 @@
+warning[PACO-L0006] input.paco:9:18: C reaches `Q` through this pointer, and `Q` is not `#[repr(C)]`
+  note: without `#[repr(C)]` the order and padding of its fields are the compiler's choice; that is harmless only if C hands the pointer back without reading it
+warning[PACO-L0006] input.paco:9:49: C reaches `Q` through this pointer, and `Q` is not `#[repr(C)]`
+  note: without `#[repr(C)]` the order and padding of its fields are the compiler's choice; that is harmless only if C hands the pointer back without reading it

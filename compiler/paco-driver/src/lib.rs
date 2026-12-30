@@ -439,7 +439,7 @@ pub fn explain_in(registry: &str, code: &str) -> Result<String, String> {
         field("cause"),
         field("fix")
     );
-    for (label, name) in [("Spec", "spec_ref"), ("ADR", "adr_ref")] {
+    for (label, name) in [("Spec", "spec_ref"), ("RFC", "adr_ref")] {
         let value = field(name);
         if !value.is_empty() {
             out.push_str(&format!("{label}: {value}\n"));
@@ -797,44 +797,35 @@ fn qualified_module_functions<'a>(module: &'a Module, qualifier: &str) -> Vec<(S
     functions
 }
 
-fn extern_signatures(module: &Module) -> Vec<(String, Vec<paco_types::Type>, paco_types::Type)> {
-    let mut signatures = Vec::new();
-    for item in &module.items {
-        let Item::Extern(block) = item else { continue };
-        for function in &block.functions {
-            let params = function.params.iter().map(|param| extern_scalar_type(&param.ty)).collect();
-            let return_ty = function.return_ty.as_ref().map_or(paco_types::Type::Unit, extern_scalar_type);
-            signatures.push((function.name.clone(), params, return_ty));
-        }
+type ExternSignature = (String, Vec<paco_types::Type>, paco_types::Type);
+
+/// The signatures of every foreign function `module` and its files declare.
+fn program_extern_signatures(
+    module: &Module,
+    discovered: &[DiscoveredFile],
+    layouts: &paco_mir::TypeLayouts<'_>,
+) -> Vec<ExternSignature> {
+    let mut externs = extern_signatures(module, "", layouts);
+    for file in discovered {
+        externs.extend(extern_signatures(&file.module, &file.qualifier, layouts));
     }
-    signatures
+    externs
 }
 
-fn extern_scalar_type(ty: &Ty) -> paco_types::Type {
-    if let Ty::RawPointer { mutable, ty: pointee, .. } = ty {
-        return paco_types::Type::RawPointer { mutable: *mutable, ty: Box::new(extern_scalar_type(pointee)) };
-    }
-    if let Ty::Fn { params, return_ty, extern_abi, is_unsafe, .. } = ty {
-        let params = params.iter().map(extern_scalar_type).collect();
-        let return_ty = return_ty.as_deref().map_or(paco_types::Type::Unit, extern_scalar_type);
-        return paco_types::Type::Fn(params, Box::new(return_ty), extern_abi.clone(), *is_unsafe);
-    }
-    let Ty::Path(path, _) = ty else {
-        panic!("extern function type `{ty:?}` is not supported by codegen yet");
-    };
-    match path.join("::").as_str() {
-        "i8" => paco_types::Type::Int(paco_types::IntWidth::I8),
-        "i16" => paco_types::Type::Int(paco_types::IntWidth::I16),
-        "i32" => paco_types::Type::Int(paco_types::IntWidth::I32),
-        "i64" => paco_types::Type::Int(paco_types::IntWidth::I64),
-        "u8" => paco_types::Type::Int(paco_types::IntWidth::U8),
-        "u16" => paco_types::Type::Int(paco_types::IntWidth::U16),
-        "u32" => paco_types::Type::Int(paco_types::IntWidth::U32),
-        "u64" => paco_types::Type::Int(paco_types::IntWidth::U64),
-        "float" | "f64" => paco_types::Type::Float(paco_types::FloatWidth::F64),
-        "bool" => paco_types::Type::Bool,
-        other => panic!("extern function type `{other}` is not supported by codegen yet"),
-    }
+fn extern_signatures(module: &Module, qualifier: &str, layouts: &paco_mir::TypeLayouts<'_>) -> Vec<ExternSignature> {
+    let blocks = module.items.iter().filter_map(|item| match item {
+        Item::Extern(block) => Some(block),
+        _ => None,
+    });
+    blocks
+        .flat_map(|block| &block.functions)
+        .map(|function| {
+            let params = function.params.iter().map(|param| layouts.resolve_in(qualifier, &param.ty)).collect();
+            let return_ty =
+                function.return_ty.as_ref().map_or(paco_types::Type::Unit, |ty| layouts.resolve_in(qualifier, ty));
+            (function.name.clone(), params, return_ty)
+        })
+        .collect()
 }
 
 struct DiscoveredFile {
@@ -1813,17 +1804,14 @@ fn compile_parsed_module(
     let mut layout_imports = imports.clone();
     layout_imports.extend(discovered.iter().map(|file| (file.qualifier.clone(), &file.module)));
     let layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
-    let mut externs = extern_signatures(&module);
-    for discovered_file in &discovered {
-        externs.extend(extern_signatures(&discovered_file.module));
-    }
+    let mut externs = program_extern_signatures(&module, &discovered, &layouts);
     let mut module_contexts = module_contexts(&module, &imports, &discovered, prelude.as_ref(), &mut reporter)
         .map_err(|_| emit_with_hints(&mut reporter, &sources))?;
     label_origins(&mut module_contexts, &sources);
     let mut modules: Vec<&Module> = vec![&module];
     modules.extend(discovered.iter().map(|file| &file.module));
     modules.extend(prelude.as_ref());
-    let lowering::Lowered { bodies, differentiated } = lowering::lower_evaluating_comptime(
+    let lowering::Lowered { mut bodies, differentiated } = lowering::lower_evaluating_comptime(
         &module_contexts,
         &layouts,
         &externs,
@@ -1837,6 +1825,7 @@ fn compile_parsed_module(
     if differentiated {
         externs.extend(paco_mir::autodiff::runtime_externs());
     }
+    paco_mir::lower_c_abi(&mut bodies, &mut externs, &layouts);
 
     let target = paco_mir::Target { triple: Some(triple.clone()), profile };
     let object_paths = write_object_files(backend, externs, &layouts, &sources, &bodies, &target, output)?;
@@ -2075,10 +2064,7 @@ fn check_file(file: PathBuf) -> Result<DriverOutput, String> {
         let mut layout_imports = imports.clone();
         layout_imports.extend(discovered.iter().map(|file| (file.qualifier.clone(), &file.module)));
         let layouts = paco_mir::TypeLayouts::from_module_with_imports(&module, &layout_imports);
-        let externs: Vec<_> = std::iter::once(&module)
-            .chain(discovered.iter().map(|file| &file.module))
-            .flat_map(extern_signatures)
-            .collect();
+        let externs = program_extern_signatures(&module, &discovered, &layouts);
         let mut contexts = module_contexts(&module, &imports, &discovered, prelude.as_ref(), &mut reporter)
             .map_err(|_| emit(&reporter, &sources))?;
         label_origins(&mut contexts, &sources);
@@ -2530,7 +2516,16 @@ fn derive_items(
     let mut modules: Vec<&Module> = vec![&slice];
     modules.extend(imports.iter().map(|(_, imported)| *imported));
     let (structs, enums) = lowering::type_decls(&modules);
-    let externs = modules.iter().flat_map(|module| extern_signatures(module)).map(|(name, ..)| name).collect();
+    let externs = modules
+        .iter()
+        .flat_map(|module| &module.items)
+        .filter_map(|item| match item {
+            Item::Extern(block) => Some(&block.functions),
+            _ => None,
+        })
+        .flatten()
+        .map(|function| function.name.clone())
+        .collect();
     let program = paco_comptime::Program { layouts: &layouts, externs, structs, enums };
     let session = lowering::Session::new(&contexts, &layouts, paco_mir::Profile::Debug);
     let mut provider = lowering::Provider::new(&session, Vec::new());

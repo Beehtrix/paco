@@ -20,6 +20,17 @@ prints it.
   are `Clone`, so a borrowed config field or a value used twice can be copied
   without a sentinel
   ([#257](https://github.com/pacolang/paco/issues/257)).
+- `#[repr(C)]` gives a struct the target's C layout, and `#[repr(C)]` or an
+  integer `#[repr]` makes an enum without payloads an integer that C can read,
+  receive and return. Its variants may have values (`Red = 4`), and `as`
+  converts it to its integer type. An invalid `#[repr]` is `PACO-E0375`; a
+  pointer to a struct without `#[repr(C)]` in an `extern` signature is the
+  warning `PACO-L0006`
+  ([#295](https://github.com/pacolang/paco/issues/295)).
+- In a struct literal, a bare field name is shorthand for the variable of the
+  same name: `Linear { w, b }` is `Linear { w: w, b: b }`. `paco fmt` writes the
+  shorthand wherever it applies
+  ([#256](https://github.com/pacolang/paco/issues/256)).
 
 - `mem::replace` (`stdlib::mem`) and `Option::take` move a value out of a place
   that cannot be moved from, such as a field reached through `&mut`, without
@@ -71,6 +82,9 @@ prints it.
   borrow keeps the borrows in its other arguments alive with it, so storing a
   borrow of a shorter-lived local is `PACO-E0602`
   ([#271](https://github.com/pacolang/paco/issues/271)).
+- `paco explain` links the governing RFC in `pacolang/rfcs` instead of a file
+  that no longer exists
+  ([#304](https://github.com/pacolang/paco/issues/304)).
 - One `Copy` predicate in `paco-types` now decides for the type checker, MIR
   and the borrow checker. An `extern "C"` function pointer is `Copy`.
   `Option<T>` and `Result<T, E>` derive `Copy` and are copied when their
@@ -108,6 +122,10 @@ prints it.
 - A generic function can pass `Option<T>` to another generic function whose own
   parameter is also named `T`
   ([#271](https://github.com/pacolang/paco/issues/271)).
+- A struct, tuple, string or other aggregate passed to C by value is
+  `PACO-E0371`. It used to compile in exported functions and callbacks with an
+  ABI C does not share, or to crash the compiler in an `extern` block
+  ([#295](https://github.com/pacolang/paco/issues/295)).
 - Evaluation is strictly left to right, and an operand's value is fixed before
   a later sibling runs: `x + bump(&mut x)` and `f(x, bump(&mut x))` use the old
   `x`, and an argument moved into a call no longer picks up a value assigned to

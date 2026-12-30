@@ -9,12 +9,11 @@ should be updated.
  
 Before generating, editing, or reviewing any `.paco` file:
  
-1. Read `docs/design/spec.md` (what the language is). Settled decisions are
-   recorded as numbered RFCs in `https://github.com/pacolang/rfcs` — do not
-   reopen one without justification.
-2. Read `context.md` — it indexes every settled decision (with a link to its
-   RFC) *and* the open questions. Something listed as open there is not yours
-   to settle silently.
+1. Read `docs/design/spec.md` (what the language is).
+2. Read `context.md`. It has two tables: "Settled" (each decision, the spec
+   section that states it, and the RFC or issue that records it) and "Open"
+   (each question and its issue). Do not reopen a settled decision without
+   justification, and do not settle an open one silently.
 3. Scan the module you'll modify for existing conventions, then match them.
    The compiler lives in `compiler/` (Rust), the runtime in `runtime/` (Rust),
    and the standard library in `stdlib/` (Paco). `tests/conformance/` holds
@@ -29,9 +28,7 @@ doesn't compile or that contradicts the design.
 - **What Paco is for**: general-purpose programming — services, CLIs, games,
   critical flows, compilers and AI systems on one foundation, in one binary.
   **No Python interop**: the boundary is the C ABI. When two designs conflict,
-  the one that serves building AI systems end to end wins
-  ([RFC 0013](https://github.com/pacolang/rfcs/blob/main/text/0013-ai-systems-north-star.md),
-  [RFC 0028](https://github.com/pacolang/rfcs/blob/main/text/0028-general-purpose-ai-tie-breaker.md)).
+  the one that serves building AI systems end to end wins (spec §0).
 - **Modules**: a directory is a module. Every file starts with `module <name>`
   matching the directory, then `use` imports, then items — in that order, always.
   Imports bind whole modules (`use stdlib::io` → `io::read_file(...)`); there is no
@@ -60,7 +57,10 @@ doesn't compile or that contradicts the design.
 - **FFI**: `extern "C" { fn ...; }` declares foreign functions, all implicitly
   `unsafe fn`. Call them inside `unsafe { }`, which is an expression block. Raw
   pointers `*const T` / `*mut T` are FFI-only — never an escape hatch for
-  ordinary code. `#[repr(C)]` for layout. Export with `pub extern "C" fn`.
+  ordinary code. Structs and
+  enums shared with C need `#[repr(C)]` (or an integer `#[repr]` on an enum
+  without payloads, whose variants may then have values: `Red = 4`); structs
+  cross by pointer, never by value. Export with `pub extern "C" fn`.
 - **Prelude**: `Option`/`Result` and their variants, `Range`/`RangeInclusive`,
   the operator traits (`Add`, `Display`, `Iter`, `Index`, `From`...),
   `Vec`/`Map`/`Set`/`StringBuf`,
@@ -68,9 +68,9 @@ doesn't compile or that contradicts the design.
   `spawn_blocking`/`TaskPanic`, and `print`/`panic` are in scope without import.
   Everything else is imported — including `Duration` (`stdlib::time`), `stdlib::io`
   and `stdlib::math`. Full table in spec §13
-  ([RFC 0022](https://github.com/pacolang/rfcs/blob/main/text/0022-prelude.md)).
+  ([RFC 0013, the prelude](https://github.com/pacolang/rfcs/blob/main/text/0013-prelude.md)).
 - **Integer overflow**: checked in debug, **wrapping** in release
-  ([RFC 0021](https://github.com/pacolang/rfcs/blob/main/text/0021-integer-overflow.md)).
+  ([RFC 0006, integer overflow](https://github.com/pacolang/rfcs/blob/main/text/0006-integer-overflow.md)).
   Write `wrapping_add`, `saturating_add`, `checked_add` or `overflowing_add`
   when the behaviour matters — the default is the hardware's, not a promise.
 - **Errors as values**: `Result<T, E>` and `Option<T>`. No exceptions, no `null`.
@@ -88,7 +88,7 @@ doesn't compile or that contradicts the design.
 - **Blocking calls**: a foreign call occupies its OS thread. Wrap it in
   `spawn_blocking(|| ...)`, which runs it off the worker pool and returns the
   same handle `spawn` does
-  ([RFC 0018](https://github.com/pacolang/rfcs/blob/main/text/0018-blocking-foreign-calls.md)).
+  ([RFC 0019, blocking calls](https://github.com/pacolang/rfcs/blob/main/text/0019-blocking-calls.md)).
 - **Concurrency**: lightweight M:N tasks via `spawn f(args)`. No `async`/`await` —
   the runtime suspends on I/O automatically. `spawn` returns a handle;
   `h.join() -> Result` recovers the value or the task's isolated panic (a panic
@@ -165,19 +165,21 @@ The manifest is `paco.mod`; a lock file pins exact resolved versions.
  
 ```
 paco mod init <module-path>   create paco.mod in the current directory
-paco get <url>[@version]      add and fetch a dependency by its source URL
+paco get [path]               fetch the dependencies listed in paco.mod
 paco mod tidy                 sync paco.mod with the imports used in code
 ```
  
 In code, external modules are imported by their module path (URL-like), e.g.
 `use example.com/team/json`. Standard-library modules use the short `stdlib::` path.
+To add a dependency, list its URL and tag under `[dependencies]` in `paco.mod`,
+then run `paco get`.
 
 **`stdlib` versus a library import.** `stdlib` (short path, no host) is the
 small, domain-neutral core: the prelude, `string`, `io`, `sync`, `collections`,
 `autodiff`, `dims`. It admits a module only for one of four checkable reasons
 (`#[builtin]`, a prelude entry, a `paco_rt_*`/`extern` symbol, or every official
 library's public signature needing it) — see `docs/ecosystem.md`, governed by
-[RFC 0030](https://github.com/pacolang/rfcs/blob/main/text/0030-repository-organization-and-stdlib-scope.md).
+[RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md).
 Domain libraries — `Tensor`, `Matrix`, `DataFrame`, BLAS — are imported by
 their full path (`use github.com/pacolang/tensor`), fetched with `paco get`,
 and versioned independently of the compiler. `stdlib/numerics.paco`,
@@ -245,6 +247,9 @@ Ownership and borrowing (`paco-borrow`):
 Type, pattern and module errors:
 
 - `PACO-E0339` — arithmetic or ordering on `f8e4m3`/`f8e5m2`; widen first.
+- `PACO-E0371` — a struct or another type C has no register for, passed to C by
+  value; pass a pointer.
+- `PACO-E0375` — a `#[repr]` the type cannot have.
 - `PACO-E0401` — a `match` that does not cover every case.
 - `PACO-E1005` — the `module` declaration does not match the directory name;
   `paco fmt` fixes it.
@@ -254,7 +259,9 @@ Warnings:
 - `PACO-L0003` — an `extern` function called directly from a task instead of
   inside `spawn_blocking`. The compiler cannot know which foreign functions
   block, so it warns rather than rejects
-  ([RFC 0018](https://github.com/pacolang/rfcs/blob/main/text/0018-blocking-foreign-calls.md)).
+  ([RFC 0019, blocking calls](https://github.com/pacolang/rfcs/blob/main/text/0019-blocking-calls.md)).
+- `PACO-L0006` — an `extern` signature with a raw pointer to a struct that is
+  not `#[repr(C)]`.
 
 `#[allow]` is not implemented yet (#310); these diagnostics cannot be
 suppressed.

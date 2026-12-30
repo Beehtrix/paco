@@ -99,7 +99,7 @@ pub struct ExternBlock {
     pub span: Span,
 }
 
-/// `const NAME: Type = Expr` (ADR 0016). `ty` is mandatory — unlike
+/// `const NAME: Type = Expr` (RFC 0008, constants). `ty` is mandatory — unlike
 /// `LetStmt.ty`, a `const`'s type is never inferred.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConstDecl {
@@ -260,6 +260,8 @@ pub struct EnumDecl {
 pub struct EnumVariant {
     pub name: String,
     pub fields: VariantFields,
+    /// `Red = 4`: the value C sees, on an enum with a `#[repr]`.
+    pub discriminant: Option<Expr>,
     pub attrs: Vec<Attribute>,
     pub span: Span,
 }
@@ -310,7 +312,7 @@ pub struct MethodsBlock {
     pub span: Span,
 }
 
-/// Which grammar form (ADR 0015) a `UseDecl.path` was parsed from: plain
+/// Which grammar form (RFC 0012, modules and visibility) a `UseDecl.path` was parsed from: plain
 /// `::`-separated (`use a::b::c`) or `DomainPath` (`use a.b/c`). Both
 /// flatten to the same `Vec<String>`, so this is the only way downstream
 /// code (e.g. `git-module-fetch`'s dependency resolution) can tell them

@@ -471,7 +471,7 @@ impl Program {
         }
     }
 
-    /// ADR 0022 prelude, mirroring `paco_types::Program::register_prelude` —
+    /// The prelude (RFC 0013, the prelude), mirroring `paco_types::Program::register_prelude` —
     /// paco-borrow keeps its own parallel signature tables (syntax `Ty`, not
     /// the type checker's `Type`), so these builtins need registering here
     /// too for `tx.send(value)`-style calls to resolve to a known,

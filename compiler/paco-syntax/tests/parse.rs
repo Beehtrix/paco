@@ -341,6 +341,17 @@ fn parser_parses_enum_with_tuple_and_unit_variants() {
 }
 
 #[test]
+fn parser_parses_enum_variant_values() {
+    let module = parse_source("#[repr(C)] enum Color { Red = 4, Green, Blue = -1 }");
+
+    let Item::Enum(color) = &module.items[0] else {
+        panic!("expected enum item");
+    };
+    let valued: Vec<bool> = color.variants.iter().map(|variant| variant.discriminant.is_some()).collect();
+    assert_eq!(valued, [true, false, true]);
+}
+
+#[test]
 fn parser_parses_struct_literal_and_field_access() {
     let module = parse_source("fn main() { let p = Point { x: 1, y: 2 }; p.x }");
     let Item::Fn(function) = &module.items[0] else {
@@ -1270,6 +1281,22 @@ fn parser_distinguishes_tuples_unit_and_grouping_by_element_count() {
     assert!(matches!(&items[1], Expr::Tuple(inner, _) if inner.len() == 2));
     assert!(matches!(tail("fn main() { () }"), Expr::Tuple(items, _) if items.is_empty()));
     assert!(matches!(tail("fn main() { (1 + 2) }"), Expr::Binary { .. }));
+}
+
+#[test]
+fn parser_parses_struct_literal_shorthand_as_a_variable_at_the_field_name() {
+    let source = "fn main() { Linear { w, b: 3, k } }";
+    let module = parse_source(source);
+    let Item::Fn(function) = &module.items[0] else {
+        panic!("expected function item");
+    };
+    let Some(Expr::StructLiteral { fields, .. }) = function.body.tail.as_deref() else {
+        panic!("expected struct literal");
+    };
+    assert!(matches!(&fields[0], (name, Expr::Ident(value, span))
+        if name == "w" && value == "w" && &source[span.start()..span.end()] == "w"));
+    assert!(matches!(&fields[1], (name, Expr::Literal(Literal::Int(3), _)) if name == "b"));
+    assert!(matches!(&fields[2], (name, Expr::Ident(value, _)) if name == "k" && value == "k"));
 }
 
 #[test]

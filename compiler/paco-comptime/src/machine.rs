@@ -953,8 +953,10 @@ impl<'p, 'b> Machine<'p, 'b> {
                 Ok(descriptor[8..16].to_vec())
             }
             Rvalue::Discriminant(place) => {
-                let (address, _) = self.place_address(place)?;
-                self.memory.read(address, 8)
+                let (address, ty) = self.place_address(place)?;
+                let width = self.layouts.enum_tag_width(strip_borrow(&ty));
+                let tag = self.memory.read(address, width.bytes() as usize)?;
+                Ok(cast(&tag, &Type::Int(width), &Type::Int(IntWidth::I64)))
             }
             Rvalue::Load { address, ty } => {
                 let address = self.pointer(address)?;
@@ -1038,8 +1040,9 @@ impl<'p, 'b> Machine<'p, 'b> {
                 }
             }
             (Type::Enum(name, args), Some(variant)) => {
-                let tag = self.layouts.enum_variant_index(name, args, variant);
-                bytes[..8].copy_from_slice(&tag.to_le_bytes());
+                let tag = self.layouts.enum_variant_index(name, args, variant).to_le_bytes();
+                let size = self.layouts.enum_tag_width(ty).bytes() as usize;
+                bytes[..size].copy_from_slice(&tag[..size]);
                 for (index, field) in fields.iter().enumerate() {
                     if self.operand_ty(field) == Type::Unit {
                         continue;
@@ -1887,7 +1890,9 @@ impl<'p, 'b> Machine<'p, 'b> {
                 ComptimeValue::Record(ty.clone(), fields)
             }
             Type::Enum(name, args) => {
-                let tag = u64::from_le_bytes(bytes[..8].try_into().expect("a tag"));
+                let width = self.layouts.enum_tag_width(ty);
+                let tag = cast(&bytes[..width.bytes() as usize], &Type::Int(width), &Type::Int(IntWidth::I64));
+                let tag = u64::from_le_bytes(tag.try_into().expect("a tag"));
                 let names = self.layouts.enum_variant_names(name);
                 let (_, layout) = self
                     .layouts

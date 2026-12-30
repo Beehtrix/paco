@@ -1,0 +1,8 @@
+struct Linear {
+    w: i64
+}
+
+fn main() {
+    let l = Linear { w };
+    print(l.w)
+}

@@ -2,9 +2,9 @@
 
 > Status: **living normative reference.** This file is the normative syntactic
 > reference; `docs/grammar/tokens.md` is the normative lexical reference. It
-> covers every decision recorded in `docs/design/decisions/` (ADR 0001–0017).
+> covers every syntax decision indexed in `context.md`.
 > It is not frozen: open questions are tracked in `context.md`, and a change
-> here requires an ADR first.
+> here comes from a design issue or an RFC.
 
 ## EBNF Notation
 
@@ -37,7 +37,7 @@ applies to the item that immediately follows it.
 Program = ModuleDecl { UseDecl } { AttributedItem } ;
 
 (* module nn — must match the name of the directory that holds the file.
-   Every .paco file in a directory belongs to the same module (ADR 0015). *)
+   Every .paco file in a directory belongs to the same module (RFC 0012, modules and visibility). *)
 ModuleDecl = "module" Identifier ";" ;
 
 AttributedItem = { OuterAttribute } [ "pub" ] Item ;
@@ -53,7 +53,7 @@ Item = FunctionDecl
 
 (* #[test]  #[derive(Display, Clone)]  #[allow(lint_code)]  #[repr(C)]
    `@` is not an attribute sigil; it means pattern binding only (`n @ 1..=9`).
-   See ADR 0020. *)
+   See RFC 0016, compile-time execution. *)
 OuterAttribute = "#" "[" Identifier [ "(" [ AttributeArgList ] ")" ] "]" ;
 
 AttributeArgList = AttributeArg { "," AttributeArg } [ "," ] ;
@@ -64,7 +64,7 @@ AttributeArg = Literal | Path | Identifier | OuterAttribute ;
    use example.com/team/json
    use example.com/team/json as json      — alias
    Imports bind the module as a whole; there is no selective import.
-   Every call site stays qualified: json::parse(text) (ADR 0015). *)
+   Every call site stays qualified: json::parse(text) (RFC 0012, modules and visibility). *)
 UseDecl = "use" ModulePath [ "as" Identifier ] ";" ;
 
 (* std::io          — standard library, "::" separated
@@ -101,7 +101,7 @@ A `const` has no address and no runtime initialisation: it is substituted at
 each use site. Paco has **no mutable global state** — there is no `static mut`
 and no module-level `var`. Shared mutable state lives behind `Arc<Mutex<T>>`
 like any other shared value, so the concurrency model's compile-time race
-freedom holds without exception (ADR 0016).
+freedom holds without exception (RFC 0008, constants).
 
 ### Foreign function interface
 
@@ -115,7 +115,7 @@ ExternFnDecl = "fn" Identifier Signature ";" ;
 Every function declared in an `extern` block is implicitly `unsafe fn`: the
 compiler cannot check a foreign signature, so calling one requires an `unsafe`
 block. Exporting in the other direction is a normal function definition carrying
-an ABI string: `pub extern "C" fn paco_kernel(...) { ... }` (ADR 0017).
+an ABI string: `pub extern "C" fn paco_kernel(...) { ... }` (RFC 0018, foreign functions and `unsafe`).
 
 ---
 
@@ -149,7 +149,7 @@ ParameterList = Receiver [ "," ]
    &mut self  → mutable borrow
 
    The borrow sigil goes BEFORE `self`, matching every other borrow position in
-   the language (BorrowType, UnaryExpr) and matching Rust. See ADR 0020. *)
+   the language (BorrowType, UnaryExpr) and matching Rust. See RFC 0003, methods. *)
 Receiver = [ "&" | "&mut" ] "self" ;
 
 Parameter = Identifier ":" Type ;
@@ -161,7 +161,7 @@ Parameter = Identifier ":" Type ;
 StructDecl = "struct" Identifier [ GenericParams ] [ WhereClause ]
              "{" { StructMember } "}" ;
 
-(* Methods and associated constants defined inside the struct block (ADR 0002).
+(* Methods and associated constants defined inside the struct block (RFC 0003, methods).
    Each member carries its own visibility. *)
 StructMember = { OuterAttribute } [ "pub" ] ( StructField | FunctionDecl | ConstDecl | TypeAliasDecl ) ;
 
@@ -172,10 +172,11 @@ EnumDecl = "enum" Identifier [ GenericParams ] [ WhereClause ]
            "{" { EnumMember } "}" ;
 
 (* Methods and associated constants may also be defined inside the enum block
-   (ADR 0002). Variants are exported with the enum; they take no `pub`. *)
+   (RFC 0003, methods). Variants are exported with the enum; they take no `pub`. *)
 EnumMember = { OuterAttribute } ( EnumVariant | [ "pub" ] ( FunctionDecl | ConstDecl | TypeAliasDecl ) ) ;
 
-EnumVariant = Identifier [ "(" [ VariantFieldList ] ")" ] [ "," ] ;
+(* The value needs a `#[repr]` on the enum and excludes a payload (spec §18). *)
+EnumVariant = Identifier [ "(" [ VariantFieldList ] ")" ] [ "=" Expr ] [ "," ] ;
 
 VariantFieldList = VariantField { "," VariantField } [ "," ] ;
 
@@ -201,7 +202,7 @@ AssocTypeDecl = "type" Identifier [ ":" TraitBoundList ] [ "=" Type ] ";" ;
 TraitFunctionDecl = "fn" Name [ GenericParams ] Signature
                     ( BlockExpr | ";" ) ;
 
-(* Extend a type defined in another module (ADR 0002).
+(* Extend a type defined in another module (RFC 0003, methods).
    Example:  methods string { fn trim(&self) -> &string { ... } } *)
 MethodsBlock = "methods" [ GenericParams ] Type [ WhereClause ]
                "{" { { OuterAttribute } [ "pub" ] ( FunctionDecl | ConstDecl | TypeAliasDecl ) } "}" ;
@@ -213,9 +214,9 @@ MethodsBlock = "methods" [ GenericParams ] Type [ WhereClause ]
 GenericParams = "<" GenericParam { "," GenericParam } [ "," ] ">" ;
 
 (* Type parameter with optional trait bound:  T  |  T: Display + Clone
-   Const parameter (ADR 0023):                const N: i64
+   Const parameter (RFC 0020, shape generics):                const N: i64
    Trailing const parameter pack:             const D: i64...
-   Symbolic dimension parameter (ADR 0029):   dim B
+   Symbolic dimension parameter (RFC 0020, shape generics):   dim B
    A pack is homogeneous, at most one per list, and must be the last
    parameter: struct Tensor<T, const D: i64...>. `dim` is contextual: it
    starts a dimension parameter only when an identifier follows it. *)
@@ -279,7 +280,7 @@ ArrayType = "[" Type ";" IntegerLiteral "]" ;
    collapses what would otherwise be a pointer to a pointer, so indexing through
    a borrow costs one indirection, not two.
 
-   Slicing a range yields a view: `&buf[0..n]` has type `&[]T` (ADR 0020). *)
+   Slicing a range yields a view: `&buf[0..n]` has type `&[]T` (RFC 0009, arrays and slices). *)
 SliceType = "[" "]" Type ;
 
 (* () — the unit type. The type of a function that returns nothing, and the
@@ -308,11 +309,11 @@ TypeList = TypeOrBinding { "," TypeOrBinding } [ "," ] ;
 
 TypeOrBinding = [ Identifier "=" ] Type | ConstArg ;
 
-(* A const generic argument (ADR 0023): an integer constant expression over
+(* A const generic argument (RFC 0020, shape generics): an integer constant expression over
    literals, const and `dim` parameters and dimension names, the `Dyn`
    marker for a dimension known only at run time, a whole const parameter
    pack passed on as `D...` (the only argument allowed in the pack's
-   position when used), or an existential `?b` (ADR 0029), allowed only in
+   position when used), or an existential `?b` (RFC 0020, shape generics), allowed only in
    a function's return type and in struct field types.
    Tensor<f32, Dyn, 768>   Tensor<f32, M * 2>   Tensor<T, D...>   Grid<f32, ?n> *)
 ConstArg = "Dyn" | ConstExpr | Identifier "..." | "?" Identifier ;
@@ -423,7 +424,7 @@ PostfixOp =
   | "." Name
     (* Index. One expression or several: a[i], a[i, j], a[i, j, k].
        Desugars to the Index trait: a[i] is Index<i64>, a[i, j] is
-       Index<(i64, i64)>. NOT valid on strings (ADR 0010). *)
+       Index<(i64, i64)>. NOT valid on strings (RFC 0010, strings). *)
   | "[" Expr { "," Expr } "]"
     (* Free call: f(x, y) *)
   | "(" [ ArgList ] ")"
@@ -548,7 +549,7 @@ SelectExpr = "select" "{" { SelectArm } "}" ;
 SelectArm = [ Identifier "=" ] Expr "=>" Expr [ "," ]
           | "default" "=>" Expr [ "," ] ;
 
-(* Only valid inside `iter fn` blocks — see ADR 0004 / spec §8 *)
+(* Only valid inside `iter fn` blocks — see RFC 0017, tasks and channels / spec §8 *)
 YieldExpr = "yield" Expr ;
 
 ReturnExpr = "return" [ Expr ] ;
@@ -577,7 +578,7 @@ SpliceExpr = Splice [ "::" ( Identifier | Splice ) [ "(" [ ArgList ] ")" ] ] ;
 (* unsafe { ... } — the only place where a raw pointer may be dereferenced or
    an extern function called. The block is an expression and yields its last
    value, so `let x = unsafe { *p }` is the idiomatic form: the unsafe region
-   stays as small as the operation that needs it (ADR 0017). *)
+   stays as small as the operation that needs it (RFC 0018, foreign functions and `unsafe`). *)
 UnsafeExpr = "unsafe" BlockExpr ;
 ```
 

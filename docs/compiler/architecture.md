@@ -24,7 +24,6 @@
   model, and the test harness.
 - **§20** maps each architectural piece to the phases of the roadmap.
 - **§21** notes the architectural consequences of two later decisions.
-- **§22** lists the architectural questions still open.
 
 Conventions: **MUST**, **SHOULD**, **MAY** follow RFC 2119, matching
 `requirements.md`. The text uses *HIR* and *MIR* as short names for the two
@@ -37,19 +36,21 @@ typed intermediate representations introduced in §10.
 The compiler is shaped by three constraints:
 
 1. **Two backends, one frontend.** Cranelift drives `paco build`, LLVM drives
-   `paco build --release` (RFC 0003). Frontend work cannot be duplicated. A
+   `paco build --release` (spec §9). Frontend work cannot be duplicated. A
    single typed IR feeds both.
-2. **Aggressive lifetime inference at the core** (RFC 0001). The borrow checker
+2. **Aggressive lifetime inference at the core**
+   ([RFC 0001, ownership and borrowing](https://github.com/pacolang/rfcs/blob/main/text/0001-ownership-and-borrowing.md)). The borrow checker
    is the highest-risk component (requirements §5). The architecture isolates
    it so that progress on the rest of the language is not blocked by it.
 3. **`comptime` reuses the compiler.** Compile-time evaluation must execute the
-   same language users write, on the same IR the backends see (RFC 0005). The
+   same language users write, on the same IR the backends see
+   ([RFC 0016, compile-time execution](https://github.com/pacolang/rfcs/blob/main/text/0016-comptime.md)). The
    `comptime` evaluator is a consumer of the MIR, not a separate language.
 
 Three secondary constraints shape the implementation:
 
 - **Always something that runs** (requirements §4). A tree-walking interpreter
-  was the only execution path until codegen existed. Since RFC 0027, programs
+  was the only execution path until codegen existed. Programs now
   always run compiled — `paco run` builds with Cranelift into a
   content-addressed cache and executes the binary (§18.1) — and the only
   interpreter is the `comptime` evaluator over MIR (§14).
@@ -317,11 +318,11 @@ data structures:
 **Path resolution.** A `Path` like `stdlib::io::read_file` resolves left-to-right
 through the item table, with `stdlib` reserved for the standard library and other
 URL-shaped roots (`example.com/team/json`) resolved via the dependency graph
-from `paco.mod`. During Phases 0–6 the dependency tooling is deferred (RFC
-0005); paths to external packages resolve through local relative directories
+from `paco.mod`. During Phases 0–6 the dependency tooling is deferred
+([RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md)); paths to external packages resolve through local relative directories
 configured in `paco.mod`.
 
-**Implicit trait satisfaction (RFC 0002, spec §6).** Name resolution does *not*
+**Implicit trait satisfaction ([RFC 0004, traits](https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md), spec §6).** Name resolution does *not*
 record which traits a type satisfies. That is a typing question, deferred to
 `paco-types`. Resolution only records which methods exist on which types.
 
@@ -361,7 +362,8 @@ type variables at the end of a function body are an error.
 
 ### 10.3 Trait resolution
 
-Traits are **implicitly satisfied, statically checked** (RFC 0002). For each
+Traits are **implicitly satisfied, statically checked**
+([RFC 0004, traits](https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md)). For each
 trait obligation `T: Trait`, the solver:
 
 1. Looks up `Trait`'s required signatures.
@@ -370,7 +372,8 @@ trait obligation `T: Trait`, the solver:
 3. Checks structural conformance: every required method exists with a
    compatible signature, where `self` parameters unify with `T`.
 
-Compatibility rules and ambiguity policy follow RFC 0002. When two in-scope
+Compatibility rules and ambiguity policy follow
+[RFC 0004, traits](https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md). When two in-scope
 `methods T` blocks both provide a method of the same name with overlapping
 signatures, the compiler errors (no silent winner) and lists the candidates.
 
@@ -390,7 +393,8 @@ mono-collector in `paco-mir` materializes them.
 
 A dimension argument is a `Type::Dim` holding a `ConstExpr` or `Dyn`, or, when
 it is a single name, a `Type::Generic`. Three mechanisms keep dimension
-equality cheap and decidable (RFC 0029):
+equality cheap and decidable
+([RFC 0020, shape generics](https://github.com/pacolang/rfcs/blob/main/text/0020-shape-generics.md)):
 
 - **Dimension atoms.** Every name a dimension can mention — a `const` or `dim`
   parameter, a witness, an opened `Dyn`, an opened existential, and each opaque
@@ -497,7 +501,8 @@ diagnostics listed in AGENTS.md §5 (`PACO-E0501`–`PACO-E0505`,
 
 ### 12.3 Lifetime inference
 
-The differentiator of Paco (RFC 0001, spec §16). The architecture commits to
+The differentiator of Paco
+([RFC 0001, ownership and borrowing](https://github.com/pacolang/rfcs/blob/main/text/0001-ownership-and-borrowing.md), spec §16). The architecture commits to
 two design rules:
 
 - **Inference is a *constraint-solving* pass, not a *guessing* pass.** The
@@ -513,7 +518,8 @@ two design rules:
 
 The first viable implementation should match Rust's NLL (non-lexical lifetimes)
 in expressive power, then layer additional heuristics on top (struct lifetime
-elision rules, deeper inference through trait objects). Per RFC 0001, the
+elision rules, deeper inference through trait objects). Per
+[RFC 0001, ownership and borrowing](https://github.com/pacolang/rfcs/blob/main/text/0001-ownership-and-borrowing.md), the
 escalation order is: explicit checking first, inference heuristics second.
 
 > Rationale for keeping borrow check on HIR rather than MIR. MIR is linearized
@@ -620,7 +626,8 @@ suite (§19) anchors.
 
 ### 13.5 Autodiff (`paco-mir::autodiff`)
 
-Gradients are a MIR-to-MIR transformation (RFC 0026), run by the driver after
+Gradients are a MIR-to-MIR transformation
+([RFC 0021, automatic differentiation](https://github.com/pacolang/rfcs/blob/main/text/0021-automatic-differentiation.md)), run by the driver after
 lowering and before code generation whenever a program calls
 `stdlib::autodiff::grad`; `paco check` runs it too for such programs, so every
 rejection is reported before code generation, on Paco source. Its output is
@@ -702,7 +709,8 @@ language users write, restricted to a deterministic, sandboxed subset:
 - **No I/O.** Reading files, opening sockets, spawning tasks, or accessing the
   clock raises a `ComptimeError`.
 - **No FFI.** Calls to `extern` functions are rejected *inside `comptime`*. The
-  language itself has an FFI (RFC 0017); this is a sandbox restriction, not an
+  language itself has an FFI
+  ([RFC 0018, foreign functions and `unsafe`](https://github.com/pacolang/rfcs/blob/main/text/0018-ffi-and-unsafe.md)); this is a sandbox restriction, not an
   absence. A foreign call at build time would make compilation depend on the
   host's shared libraries and would not be reproducible.
 - **Bounded loops by quota.** A configurable instruction budget aborts runaway
@@ -721,7 +729,7 @@ It evaluates `comptime` blocks, `comptime fn` calls and `#[derive]` expansion
 for every command (`check`, `run`, `build`), after borrow checking and before
 code generation; results are substituted as constants and `Code` values
 re-enter the pipeline. It is the only interpreter in the compiler: programs
-never run on it (RFC 0027), which keeps it small — it needs only what the
+never run on it, which keeps it small — it needs only what the
 sandbox allows.
 
 > The evaluator does *not* re-typecheck generated code. `Code` values returned
@@ -744,7 +752,7 @@ trait Backend {
 
 `Target` carries the target triple (`None` for the host) and the build
 profile. The driver picks `paco-codegen-cranelift` for `paco build` and
-`paco-codegen-llvm` for `paco build --release` (RFC 0003); `--backend
+`paco-codegen-llvm` for `paco build --release` (spec §9); `--backend
 cranelift|llvm` overrides that choice, and `--target <triple>` works with
 either. A paco built without the `llvm` feature (most CI rows)
 builds a plain `--release` with Cranelift and prints
@@ -779,7 +787,7 @@ collapsing `Result<T, !>` into `T`) may live.
 ### 15.3 Semantic parity
 
 The two backends MUST produce programs with identical observable semantics. The
-mitigation in RFC 0003 — a shared conformance suite — is operationalized in §19.
+mitigation — a shared conformance suite — is operationalized in §19.
 
 ---
 
@@ -1002,7 +1010,7 @@ revisions); only invalidated keys are recomputed.
 ### 18.1 Build cache and `paco run`
 
 `paco run` is `paco build` (Cranelift, debug) plus execution, with a
-content-addressed cache in front (RFC 0027), modelled on Go's `GOCACHE`. The
+content-addressed cache in front, modelled on Go's `GOCACHE`. The
 cache directory is `PACO_CACHE`, else `$XDG_CACHE_HOME/paco`, else
 `~/.cache/paco`. An *index key* hashes the non-file inputs (compiler version,
 entry path, profile, backend, target, link mode, sysroot, sanitizer, runtime
@@ -1096,7 +1104,7 @@ The compiler ships four test bucket kinds, all run by `cargo test`:
 4. **Differential tests.** Every conformance program runs through Cranelift
    and LLVM, debug and release, statically and dynamically linked, and every
    output must equal the others and the case's hand-reviewed expected output
-   (RFC 0003's parity mitigation). There is no interpreter leg (RFC 0027):
+   (the parity mitigation of §15.3). There is no interpreter leg:
    since a MIR lowering bug gives the same wrong answer on every backend, the
    review of expected output is what catches it. A second differential
    compares the `comptime` evaluator (§14) with compiled code over the
@@ -1116,20 +1124,20 @@ The phases of `requirements.md` §4 map onto the crates above as follows.
 | Phase | What ships                                                | Crates touched                                             |
 |-------|-----------------------------------------------------------|------------------------------------------------------------|
 | 0     | Workspace, CI, empty stubs.                               | All — but only skeletons.                                  |
-| 1     | "Hello world" and factorial via interpreter.              | `paco-syntax`, `paco-hir`, `paco-resolve`, `paco-types` (minimal), `paco-mir` (minimal), `paco-eval` (removed by RFC 0027), `paco-driver`, `paco-diag`. |
+| 1     | "Hello world" and factorial via interpreter.              | `paco-syntax`, `paco-hir`, `paco-resolve`, `paco-types` (minimal), `paco-mir` (minimal), `paco-eval` (since removed), `paco-driver`, `paco-diag`. |
 | 2     | Structs, enums, methods, static typing.                   | `paco-types`, `paco-hir` (full).                           |
 | 2b    | Modules, `pub`, `const`, reduced-precision floats, `extern` declarations. | `paco-syntax` (lexer/parser), `paco-resolve` (module graph, visibility), `paco-types` (float types). |
 | 3     | `match` with exhaustiveness, `if let`, `while let`.       | `paco-match`.                                              |
 | 4     | Ownership + move + RAII (no borrowing yet).               | `paco-borrow` (sub-phase §12.1), `paco-mir` (`Drop`).      |
 | 5     | Borrows + lifetime inference. **Highest risk.**           | `paco-borrow` (sub-phases §12.2, §12.3).                   |
 | 6     | Traits, implicit satisfaction, generics, `dyn`, operators.| `paco-types` (trait solver), `paco-mir` (monomorphization).|
-| 7     | Cranelift codegen; `paco run` compiles and executes (RFC 0027).| `paco-codegen-cranelift`, `paco-link`.                     |
+| 7     | Cranelift codegen; `paco run` compiles and executes.| `paco-codegen-cranelift`, `paco-link`.                     |
 | 8     | Runtime: scheduler, channels, `select`, `iter`.           | `runtime/`, plus MIR support for `spawn`/channels.         |
-| 9     | `comptime` (full), `#[derive]`.                             | `paco-comptime` (MIR interpreter, RFC 0027), `paco-hir` (attribute expansion). |
+| 9     | `comptime` (full), `#[derive]`.                             | `paco-comptime` (MIR interpreter), `paco-hir` (attribute expansion). |
 | 10    | LLVM backend for `--release`, cross-compilation.          | `paco-codegen-llvm`, `paco-link` (target selection).       |
 | 11    | `paco fmt`, `paco test`, `paco doc`, LSP, query system.   | `paco-driver` (subcommands), `paco-syntax` (trivia).       |
 | 12    | Standard library (`stdlib/`), including `stdlib::blas`.         | (in Paco, not Rust.)                                       |
-| 13    | Shapes; native reverse-mode autodiff in every build mode (tensors live in `github.com/pacolang/tensor`). | `paco-types` (const generic unification, `Differentiable`, `#[derivative]`), `paco-mir` (autodiff transform, RFC 0026), `runtime/` (tape). |
+| 13    | Shapes; native reverse-mode autodiff in every build mode (tensors live in `github.com/pacolang/tensor`). | `paco-types` (const generic unification, `Differentiable`, `#[derivative]`), `paco-mir` (autodiff transform, [RFC 0021, automatic differentiation](https://github.com/pacolang/rfcs/blob/main/text/0021-automatic-differentiation.md)), `runtime/` (tape). |
 | 14    | GPU: PTX/SPIR-V codegen. **Largest and riskiest.**        | a third `paco-codegen-*` crate; `paco-mir` (address spaces). |
 
 > The crate skeletons SHOULD be created up-front (Phase 0) even though most are
@@ -1142,45 +1150,29 @@ The phases of `requirements.md` §4 map onto the crates above as follows.
 
 The frictions this section once tracked as open — automatic error conversion,
 collection construction, `comptime` scope, struct mutability, string slicing and
-data-analysis depth — are all decided. They are recorded in RFCs 0006–0011, and
+data-analysis depth — are all decided. They are recorded in
+[RFC 0005, error handling](https://github.com/pacolang/rfcs/blob/main/text/0005-error-handling.md),
+[RFC 0011, collections](https://github.com/pacolang/rfcs/blob/main/text/0011-collections.md),
+[RFC 0016, compile-time execution](https://github.com/pacolang/rfcs/blob/main/text/0016-comptime.md),
+[RFC 0002, mutability](https://github.com/pacolang/rfcs/blob/main/text/0002-mutability.md),
+[RFC 0010, strings](https://github.com/pacolang/rfcs/blob/main/text/0010-strings.md) and
+[RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md), and
 their architectural consequences are folded into the relevant sections above
 (§10 for the trait solver, §14 for `comptime`).
 
 Two decisions taken later have architectural weight and no equivalent section
 here yet:
 
-- **RFC 0018 (blocking foreign calls).** The runtime needs a second thread pool,
+- **Blocking foreign calls** ([RFC 0019, blocking calls](https://github.com/pacolang/rfcs/blob/main/text/0019-blocking-calls.md)). The runtime needs a second thread pool,
   distinct from the M:N worker pool, plus a `spawn_blocking` entry point in the
   runtime ABI (§16). The `PACO-L0003` warning is a `paco-types` check,
   not a runtime concern.
-- **RFC 0019 (GPU strategy).** MIR must stay lowerable to a device target. It is
+- **GPU strategy** (spec §18). MIR must stay lowerable to a device target. It is
   already the shared input to two backends (§13); a third must remain possible.
   No MIR construct should assume a host-only execution model without that being
   a recorded decision.
 
-## 22. Open architectural questions
+---
 
-These are unresolved at the time of writing. Each is *internal* to the
-compiler — they do not change what users see, but they shape how the compiler
-is built. They should be settled before the corresponding phase begins.
-
-1. **HIR storage strategy.** Arena-allocated nodes with `&'hir` references
-   (zero overhead, lifetime gymnastics in Rust), or `Vec`-indexed IDs
-   (slightly less ergonomic, friendlier to incremental). *Decision needed
-   before Phase 2 lands.*
-2. **MIR ownership of types.** Does the MIR re-intern types in its own arena
-   or share `paco-types`'s arena? *Decision needed before Phase 4.*
-3. **Borrow check on HIR vs MIR.** This document recommends HIR (§12); Rust
-   moved to MIR for NLL. The recommendation hinges on diagnostic quality. If
-   the HIR analysis turns out to obscure flow-sensitive cases, the
-   architecture pivots. *Re-evaluated during Phase 5.*
-4. **Single-file vs multi-file parallelism.** The driver could compile files
-   in parallel from Phase 0, or stay single-threaded until the query system
-   lands. *Decision needed before Phase 7.*
-5. **Linker selection.** `lld` everywhere vs. the system linker on macOS /
-   Windows. Affects bootstrap friction. *Decision needed before Phase 7.*
-6. **`paco fmt` host.** Does the formatter live in `paco-syntax` (sharing the
-   lexer with trivia retained) or in a separate crate? *Decision needed
-   before Phase 2 — `paco fmt` is the earliest tool to ship per requirements
-   §4.*
-
+Settled decisions and open questions are indexed in [`context.md`](../../context.md); section 22 is
+retired.
