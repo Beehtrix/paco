@@ -7,9 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use paco_runtime::{JoinHandle, Receiver, Runtime, Sender, channel, spawn};
 use paco_runtime_ffi::{
-    PacoStr, paco_rt_generator_new, paco_rt_generator_next, paco_rt_generator_release, paco_rt_generator_yield,
-    paco_rt_panic,
+    PacoLocation, PacoStr, paco_rt_generator_new, paco_rt_generator_next, paco_rt_generator_release,
+    paco_rt_generator_yield, paco_rt_panic,
 };
+
+fn at(line: u32, column: u32) -> PacoLocation {
+    PacoLocation { file: c"input.paco".as_ptr(), line, column }
+}
 
 struct Captures {
     inbox: *const Receiver<i64>,
@@ -99,7 +103,7 @@ fn panic_with(message: &'static str) {
     let message = PacoStr { ptr: message.as_ptr(), len: message.len() as i64 };
     // SAFETY: `message` covers a live `&'static str`, and the file name is a
     // NUL-terminated literal.
-    unsafe { paco_rt_panic(&message, c"input.paco".as_ptr(), 1, 1, 0, 0) }
+    unsafe { paco_rt_panic(&message, &at(1, 1), 0, 0) }
 }
 
 fn panic_in_task(_: Option<i64>) -> Option<i64> {

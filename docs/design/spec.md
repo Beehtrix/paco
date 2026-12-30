@@ -334,6 +334,10 @@ struct Lexer {
 - A method call borrows its receiver. `self.tokens.push(x)` borrows
   `self.tokens`; `self.add(x)` borrows all of `self`, whatever `add` does.
 - What a call returns borrows the whole place the call was given.
+- A borrow made through a `&mut` variable or parameter borrows that variable,
+  also when a call makes it: after `let part = &mut buf[0..2]` and
+  `let r = first(part)`, neither `part` nor `buf` can be changed while `r` is
+  used. Once `r` is no longer used, `part` can be used again.
 - A closure captures whole variables, and moving a field out of a variable moves
   the variable (`PACO-E0606`).
 - A borrow that one iteration of a loop leaves in a variable from outside the

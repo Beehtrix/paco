@@ -4,12 +4,16 @@
 use std::sync::Once;
 
 use paco_runtime_ffi::{
-    PacoStr, paco_print_int, paco_rt_channel, paco_rt_generator_new, paco_rt_generator_next, paco_rt_generator_release,
-    paco_rt_generator_yield, paco_rt_init, paco_rt_join, paco_rt_join_handle_release, paco_rt_panic,
-    paco_rt_panic_bounds, paco_rt_panic_range, paco_rt_receiver_release, paco_rt_recv, paco_rt_send,
+    PacoLocation, PacoStr, paco_print_int, paco_rt_channel, paco_rt_generator_new, paco_rt_generator_next,
+    paco_rt_generator_release, paco_rt_generator_yield, paco_rt_init, paco_rt_join, paco_rt_join_handle_release,
+    paco_rt_panic, paco_rt_panic_bounds, paco_rt_panic_range, paco_rt_receiver_release, paco_rt_recv, paco_rt_send,
     paco_rt_sender_release, paco_rt_sender_retain, paco_rt_spawn, paco_rt_spawn_blocking, paco_rt_tcp_connect,
     paco_rt_tcp_read, paco_rt_tcp_stream_release, paco_rt_tcp_write,
 };
+
+fn at(line: u32, column: u32) -> PacoLocation {
+    PacoLocation { file: c"input.paco".as_ptr(), line, column }
+}
 
 fn make_channel(capacity: usize) -> (*mut paco_runtime_ffi::SenderOpaque, *mut paco_runtime_ffi::ReceiverOpaque) {
     let mut sender = std::ptr::null_mut();
@@ -283,7 +287,7 @@ fn panic_flushes_stdout_reports_the_location_and_records_the_panic() {
         let message = paco_str("boom");
         // SAFETY: `message` covers a live `&'static str`, and the file name is
         // a NUL-terminated literal.
-        unsafe { paco_rt_panic(&message, c"input.paco".as_ptr(), 3, 5, 0, 0) };
+        unsafe { paco_rt_panic(&message, &at(3, 5), 0, 0) };
         exit_unwinding("boom");
     }
     let output = run_child("panic_flushes_stdout_reports_the_location_and_records_the_panic");
@@ -297,7 +301,7 @@ fn panic_flushes_stdout_reports_the_location_and_records_the_panic() {
 fn bounds_panics_name_the_index_and_length() {
     if std::env::var_os("PACO_PANIC_CHILD").is_some() {
         // SAFETY: the file name is a NUL-terminated literal.
-        unsafe { paco_rt_panic_bounds(5, 3, c"input.paco".as_ptr(), 4, 7, 0, 0) };
+        unsafe { paco_rt_panic_bounds(5, 3, &at(4, 7), 0, 0) };
         exit_unwinding("index 5 out of bounds for length 3");
     }
     let output = run_child("bounds_panics_name_the_index_and_length");
@@ -310,7 +314,7 @@ fn bounds_panics_name_the_index_and_length() {
 fn range_panics_name_the_range_and_length() {
     if std::env::var_os("PACO_PANIC_CHILD").is_some() {
         // SAFETY: the file name is a NUL-terminated literal.
-        unsafe { paco_rt_panic_range(1, 9, 4, c"input.paco".as_ptr(), 4, 7, 0, 0) };
+        unsafe { paco_rt_panic_range(1, 9, 4, &at(4, 7), 0, 0) };
         exit_unwinding("range 1..9 out of bounds for length 4");
     }
     let output = run_child("range_panics_name_the_range_and_length");
@@ -323,7 +327,7 @@ unsafe extern "C-unwind" fn paco_panics(_captures: *const u8, _result_out: *mut 
     let message = paco_str("task failed");
     // SAFETY: `message` covers a live `&'static str`, and the file name is a
     // NUL-terminated literal.
-    unsafe { paco_rt_panic(&message, c"input.paco".as_ptr(), 1, 1, 0, 0) };
+    unsafe { paco_rt_panic(&message, &at(1, 1), 0, 0) };
 }
 
 /// # Safety

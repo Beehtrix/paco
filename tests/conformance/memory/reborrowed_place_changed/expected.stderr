@@ -1,0 +1,24 @@
+error[PACO-E0607] input.paco:27:5: cannot assign to `names` while it is borrowed
+  note at input.paco:26:22: first borrow is here
+  note at input.paco:28:12: borrow is still used here
+error[PACO-E0607] input.paco:33:5: cannot assign to `names` while it is borrowed
+  note at input.paco:32:22: first borrow is here
+  note at input.paco:34:33: borrow is still used here
+error[PACO-E0607] input.paco:42:5: cannot assign to `names` while it is borrowed
+  note at input.paco:41:16: first borrow is here
+  note at input.paco:43:12: borrow is still used here
+error[PACO-E0607] input.paco:48:5: cannot assign to `part` while it is borrowed
+  note at input.paco:47:16: first borrow is here
+  note at input.paco:49:12: borrow is still used here
+error[PACO-E0607] input.paco:51:5: cannot assign to `names` while it is borrowed
+  note at input.paco:45:16: first borrow is here
+  note at input.paco:52:12: borrow is still used here
+error[PACO-E0605] input.paco:55:16: cannot borrow `names` because another call argument already borrows it
+  note at input.paco:54:16: first borrow is here
+error[PACO-E0606] input.paco:57:17: cannot move `part` while it is borrowed
+  note at input.paco:56:16: first borrow is here
+  note at input.paco:59:11: borrow is still used here
+error[PACO-E0607] input.paco:64:5: cannot assign to `held.names` while it is borrowed
+  note at input.paco:63:15: first borrow is here
+  note at input.paco:65:11: borrow is still used here
+
