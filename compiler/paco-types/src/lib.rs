@@ -1384,6 +1384,24 @@ impl Program {
                 extern_abi: None,
             },
         );
+        // Puts `value` in `*dest` and returns what was there, dropping neither.
+        let replaced = vec![
+            Type::Borrow { mutable: true, ty: Box::new(Type::Generic("T".to_string())) },
+            Type::Generic("T".to_string()),
+        ];
+        self.functions.insert(
+            "value_replace".to_string(),
+            FunctionSig {
+                generics: vec!["T".to_string()],
+                params: replaced.clone(),
+                body_params: replaced,
+                return_ty: Type::Generic("T".to_string()),
+                receiver: None,
+                requires_unsafe: false,
+                requires_comptime: false,
+                extern_abi: None,
+            },
+        );
         self.functions.insert(
             "slice_of_zeros".to_string(),
             FunctionSig {
@@ -7832,7 +7850,11 @@ pub fn substitute_generics(ty: &Type, substitutions: &HashMap<String, Type>) -> 
                 return Type::Generic(name.clone());
             };
             // A binding may mention a same-named parameter of another item
-            // (`T` ↦ `Tensor<T, ..>`); it is resolved once, never re-entered.
+            // (`T` ↦ `Tensor<T, ..>`): that inner `T` is the other item's and
+            // stays; any other chain is resolved once, never re-entered.
+            if SUBSTITUTING.with(|stack| stack.borrow().last() == Some(name)) {
+                return ty.clone();
+            }
             if val == ty || SUBSTITUTING.with(|stack| stack.borrow().contains(name)) {
                 return val.clone();
             }
