@@ -15,7 +15,8 @@ Everything else is in a module that the file imports.
 
 ## Collections
 
-There is no literal for a `Vec` or a `Map`. Build one with `new`, or `collect` it.
+There is no literal for a `Vec` or a `Map`. Build one with `new`, or `collect` it:
+`[1, 2, 3].into_iter().collect<Vec<i64>>()`.
 
 ```paco
 module main;

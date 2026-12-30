@@ -363,7 +363,7 @@ fn borrowed(body: &Body, layouts: &TypeLayouts<'_>) -> Set {
 fn is_aggregate(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
     match ty {
         Type::Struct(name, _) => layouts.has_struct(name),
-        Type::Enum(..) | Type::Tuple(_) | Type::Slice(_) | Type::String => true,
+        Type::Enum(..) | Type::Tuple(_) | Type::Array(_) | Type::Slice(_) | Type::String => true,
         ty => is_slice_view(ty),
     }
 }

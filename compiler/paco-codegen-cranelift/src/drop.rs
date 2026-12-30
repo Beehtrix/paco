@@ -250,6 +250,20 @@ impl<M: Module> Emitter<'_, '_, M> {
         builder.switch_to_block(exit);
     }
 
+    fn each_array_element(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        array: &Type,
+        elem: &Type,
+        addr: Value,
+        is_drop: bool,
+    ) {
+        let Some(&(drop_id, clone_id)) = self.glue.fns.get(elem) else { return };
+        let len = builder.ins().iconst(types::I64, paco_mir::arrays::elements(array) as i64);
+        let size = self.element_size(elem);
+        self.each_element(builder, addr, len, size, if is_drop { drop_id } else { clone_id });
+    }
+
     fn element_size(&self, elem: &Type) -> u64 {
         paco_mir::glue::element_size(elem, self.layouts)
     }
@@ -288,6 +302,40 @@ impl<M: Module> Emitter<'_, '_, M> {
         builder.switch_to_block(done);
     }
 
+    fn release_closure(&mut self, builder: &mut FunctionBuilder, addr: Value) {
+        let env = builder.ins().load(types::I64, MEMORY, addr, 0);
+        let live = builder.create_block();
+        let release = builder.create_block();
+        let exit = builder.create_block();
+        builder.ins().brif(env, live, &[], exit, &[]);
+        builder.switch_to_block(live);
+        let header = builder.ins().iadd_imm_s(env, -CLOSURE_HEADER);
+        // A stack slot or a static, which no reference count frees.
+        let count = builder.ins().load(types::I64, MEMORY, header, 0);
+        let is_static = builder.ins().icmp_imm_s(IntCC::Equal, count, STATIC_ENV_COUNT);
+        let counted = builder.create_block();
+        builder.ins().brif(is_static, exit, &[], counted, &[]);
+        builder.switch_to_block(counted);
+        let one = builder.ins().iconst(types::I64, 1);
+        let previous = builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Sub, header, one);
+        let last = builder.ins().icmp_imm_s(IntCC::Equal, previous, 1);
+        builder.ins().brif(last, release, &[], exit, &[]);
+        builder.switch_to_block(release);
+        let drop_fn = builder.ins().load(types::I64, MEMORY, env, CLOSURE_DROP_FN);
+        let drop_captures = builder.create_block();
+        let free_env = builder.create_block();
+        builder.ins().brif(drop_fn, drop_captures, &[], free_env, &[]);
+        builder.switch_to_block(drop_captures);
+        let sig = builder.import_signature(glue_signature(self.module));
+        builder.ins().call_indirect(sig, drop_fn, &[env]);
+        self.enter_cleanup_if_unwinding(builder);
+        builder.ins().jump(free_env, &[]);
+        builder.switch_to_block(free_env);
+        self.call(builder, self.free, &[header]);
+        builder.ins().jump(exit, &[]);
+        builder.switch_to_block(exit);
+    }
+
     fn drop_contents(&mut self, builder: &mut FunctionBuilder, ty: &Type, addr: Value) {
         if let Some(&(_, release)) = self.handles.get(ty) {
             let handle = builder.ins().load(types::I64, MEMORY, addr, 0);
@@ -311,39 +359,7 @@ impl<M: Module> Emitter<'_, '_, M> {
                 glue.enter_cleanup_if_unwinding(builder);
                 glue.call(builder, glue.free, &[block]);
             }),
-            Type::Fn(..) => {
-                let env = builder.ins().load(types::I64, MEMORY, addr, 0);
-                let live = builder.create_block();
-                let release = builder.create_block();
-                let exit = builder.create_block();
-                builder.ins().brif(env, live, &[], exit, &[]);
-                builder.switch_to_block(live);
-                let header = builder.ins().iadd_imm_s(env, -CLOSURE_HEADER);
-                // A stack slot or a static, which no reference count frees.
-                let count = builder.ins().load(types::I64, MEMORY, header, 0);
-                let is_static = builder.ins().icmp_imm_s(IntCC::Equal, count, STATIC_ENV_COUNT);
-                let counted = builder.create_block();
-                builder.ins().brif(is_static, exit, &[], counted, &[]);
-                builder.switch_to_block(counted);
-                let one = builder.ins().iconst(types::I64, 1);
-                let previous = builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Sub, header, one);
-                let last = builder.ins().icmp_imm_s(IntCC::Equal, previous, 1);
-                builder.ins().brif(last, release, &[], exit, &[]);
-                builder.switch_to_block(release);
-                let drop_fn = builder.ins().load(types::I64, MEMORY, env, CLOSURE_DROP_FN);
-                let drop_captures = builder.create_block();
-                let free_env = builder.create_block();
-                builder.ins().brif(drop_fn, drop_captures, &[], free_env, &[]);
-                builder.switch_to_block(drop_captures);
-                let sig = builder.import_signature(glue_signature(self.module));
-                builder.ins().call_indirect(sig, drop_fn, &[env]);
-                self.enter_cleanup_if_unwinding(builder);
-                builder.ins().jump(free_env, &[]);
-                builder.switch_to_block(free_env);
-                self.call(builder, self.free, &[header]);
-                builder.ins().jump(exit, &[]);
-                builder.switch_to_block(exit);
-            }
+            Type::Fn(..) => self.release_closure(builder, addr),
             Type::String | Type::Slice(_) => {
                 let data = builder.ins().load(types::I64, MEMORY, addr, 0);
                 if let Type::Slice(elem) = ty
@@ -393,6 +409,7 @@ impl<M: Module> Emitter<'_, '_, M> {
                 builder.switch_to_block(exit);
             }
             Type::Enum(..) => self.each_variant(builder, ty, addr, true),
+            Type::Array(args) => self.each_array_element(builder, ty, &args[0], addr, true),
             _ => {
                 let fields = glue_fields(ty, self.layouts);
                 self.each_owned_field(builder, fields, addr, true);
@@ -484,6 +501,7 @@ impl<M: Module> Emitter<'_, '_, M> {
                 builder.switch_to_block(exit);
             }
             Type::Enum(..) => self.each_variant(builder, ty, addr, false),
+            Type::Array(args) => self.each_array_element(builder, ty, &args[0], addr, false),
             _ => {
                 let fields = glue_fields(ty, self.layouts);
                 self.each_owned_field(builder, fields, addr, false);

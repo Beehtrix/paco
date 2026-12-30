@@ -26,7 +26,7 @@ fn takes_self_by_value(concrete: &Type, function: &FnDecl) -> bool {
 }
 
 impl Lowerer<'_> {
-    /// `expr` as the trait object `coercion` makes of it.
+    /// `expr` as the trait object, or the view, `coercion` makes of it.
     pub(super) fn lower_dyn_coercion(&mut self, expr: &Expr, coercion: &Coercion) -> Operand {
         let outer = self.uncoerced.replace(std::ptr::from_ref(expr));
         let operand = self.lower_uncoerced(expr, coercion);
@@ -38,6 +38,9 @@ impl Lowerer<'_> {
         if coercion.kind == CoercionKind::View {
             let place = self.lower_place_through_borrows(expr);
             return Operand::Copy(self.lower_object_pair(place, paco_types::BOX));
+        }
+        if coercion.kind == CoercionKind::Array {
+            return self.lower_array_view(expr, &coercion.target);
         }
         let data = self.lower_operand(expr);
         let symbolic = match (coercion.kind, self.symbolic_type_of(expr)) {

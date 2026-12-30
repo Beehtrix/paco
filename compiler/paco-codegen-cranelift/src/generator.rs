@@ -74,7 +74,7 @@ pub(crate) fn compile_yield(builder: &mut FunctionBuilder, value: &Operand, resu
     if clif_type(&ty).is_some() {
         let value = compile_owned_operand(builder, value, cx);
         let item = read_place(builder, &Place::Local(Local(1)), cx);
-        store_field(builder, value, &ty, item, 0, cx.layouts);
+        store_field(builder, value, &ty, item, 0, cx);
     }
     generator.set_state(builder, generator.frame.state_of(resume));
     let has_item = builder.ins().iconst(types::I8, 1);
@@ -98,7 +98,7 @@ pub(crate) fn compile_new<M: Module>(
         let Some(offset) = frame.locals[local] else { continue };
         let ty = operand_ty(arg, cx);
         let value = compile_owned_operand(builder, arg, cx);
-        store_field(builder, value, &ty, block, offset as i32, cx.layouts);
+        store_field(builder, value, &ty, block, offset as i32, cx);
         if let Some(flag) = frame.flags[local] {
             let owned = builder.ins().iconst(types::I8, 1);
             builder.ins().store(MEMORY, owned, block, flag as i32);

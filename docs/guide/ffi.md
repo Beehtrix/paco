@@ -35,8 +35,9 @@ fn main() {
 
 ## unsafe
 
-An `unsafe { ... }` block is an expression, and allows three more things: reading or
-writing through a raw pointer, calling an `unsafe fn`, and calling a C function. The
+An `unsafe { ... }` block is an expression, and allows four more things: reading or
+writing through a raw pointer, calling an `unsafe fn`, calling a C function, and reading
+a field of a `union`. The
 borrow checker works in it as anywhere else. Outside one they are errors:
 
 ```paco,error=E0325
@@ -99,9 +100,14 @@ fn main() {
 ```
 
 - A struct passed by value is `PACO-E0371`.
+- A field `[T; N]` is C's `T name[N]`. An array isn't passed by value (`PACO-E0370`): take
+  `*const T` and pass `a.as_ptr()`, or `*mut T` and `a.as_mut_ptr()`.
 - `#[repr(align(N))]` raises the alignment and `#[repr(packed)]` removes the padding;
   both combine with `C`. `size_of<T>()`, `align_of<T>()` and `offset_of<T>(field)` are
   `i64` constants known at compile time: never write a size by hand.
+- `#[repr(C)] union Event { kind: u32, key: Key }` binds a C union. Build it with one field,
+  `Event { kind: 0 }`; writing a field is safe and reading one needs `unsafe`. For a value
+  that is one of several things in Paco itself, use an `enum`.
 - Paco frees its memory and C frees its own. Free what a library returns with that
   library's function, usually in a `drop` method.
 

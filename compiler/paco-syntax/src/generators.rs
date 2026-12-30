@@ -426,6 +426,8 @@ impl<'a, 'm> Body<'a, 'm> {
                 let types = items.into_iter().map(|item| item.ty.unwrap_or_else(unknown)).collect();
                 Value { lends, ty: Some(Ty::Tuple(types, no_span())) }
             }
+            Expr::Array(items, _) => Value::of(self.any(items)),
+            Expr::ArrayRepeat { value, .. } => Value::of(self.value(value).lends),
             Expr::Binary { left, right, .. } => Value::of(self.any([left.as_ref(), right.as_ref()])),
             Expr::Unary { expr, .. } => Value::of(self.value(expr).lends),
             Expr::Try { expr, .. } => {

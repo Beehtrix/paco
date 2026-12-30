@@ -22,6 +22,9 @@ yield
 after `.` it is a function, method or field name (`grammar.ebnf`'s `Name`), so a
 type can have an `iter` method, like the `Bencher` in `b.iter(|| work())`.
 
+`union` is a word only where an item may start (`union Name {`); elsewhere it is an
+ordinary name, as in `a.union(&b)`.
+
 ## Primitive types (reserved identifiers)
 
 ```

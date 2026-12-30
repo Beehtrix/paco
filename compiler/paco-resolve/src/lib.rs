@@ -23,6 +23,7 @@ const PRELUDE_VALUES: &[&str] = &[
     "channel",
     "spawn_blocking",
     "slice_of_zeros",
+    "array_of_zeros",
     "hash_of",
     "size_of",
     "align_of",
@@ -468,7 +469,9 @@ impl Resolver<'_, '_> {
                 self.expr(receiver);
                 args.iter().for_each(|arg| self.expr(arg));
             }
-            Expr::AssociatedCall { args, .. } | Expr::Tuple(args, _) => args.iter().for_each(|arg| self.expr(arg)),
+            Expr::AssociatedCall { args, .. } | Expr::Tuple(args, _) | Expr::Array(args, _) => {
+                args.iter().for_each(|arg| self.expr(arg));
+            }
             Expr::Binary { left, right, .. } => {
                 self.expr(left);
                 self.expr(right);
@@ -513,6 +516,7 @@ impl Resolver<'_, '_> {
             | Expr::Comptime { expr, .. }
             | Expr::Splice(expr, _)
             | Expr::Borrow { expr, .. }
+            | Expr::ArrayRepeat { value: expr, .. }
             | Expr::Try { expr, .. }
             | Expr::Cast { expr, .. }
             | Expr::Yield(expr, _) => self.expr(expr),

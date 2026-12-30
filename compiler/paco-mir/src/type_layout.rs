@@ -388,6 +388,7 @@ impl<'a> TypeLayouts<'a> {
             Type::Struct(name, args) => Type::Struct(name_of(name), all(args)),
             Type::Enum(name, args) => Type::Enum(name_of(name), all(args)),
             Type::Tuple(items) => Type::Tuple(all(items)),
+            Type::Array(args) => Type::Array(all(args)),
             Type::Pack(items) => Type::Pack(all(items)),
             Type::Slice(item) => Type::Slice(Box::new(self.canonical(item))),
             Type::Borrow { mutable, ty } => Type::Borrow { mutable: *mutable, ty: Box::new(self.canonical(ty)) },
@@ -421,9 +422,13 @@ impl<'a> TypeLayouts<'a> {
         })
     }
 
+    pub fn is_union(&self, name: &str) -> bool {
+        self.struct_decls.get(name).is_some_and(|decl| decl.is_union)
+    }
+
     /// Whether the struct `name` is `#[repr(packed)]`.
     pub fn is_packed(&self, name: &str) -> bool {
-        self.struct_decls.get(name).is_some_and(|decl| struct_repr(&decl.attrs).is_ok_and(|spec| spec.packed))
+        self.struct_decls.get(name).is_some_and(|decl| struct_repr(decl).is_ok_and(|spec| spec.packed))
     }
 
     pub fn struct_has_method(&self, name: &str, method: &str) -> bool {
@@ -496,7 +501,7 @@ impl<'a> TypeLayouts<'a> {
         if has_drop {
             layout_input.push((LIVE_FIELD.to_string(), scalar_layout(&Type::Bool).expect("bool has a layout")));
         }
-        let layout = struct_layout(&layout_input, struct_repr(&decl.attrs).unwrap_or_default());
+        let layout = struct_layout(&layout_input, struct_repr(decl).unwrap_or_default());
         let live_offset = layout.fields.iter().find(|field| field.name == LIVE_FIELD).map(|field| field.offset);
         let fields = layout
             .fields
@@ -703,6 +708,9 @@ impl<'a> TypeLayouts<'a> {
             Ty::RawPointer { mutable, ty, .. } => {
                 Type::RawPointer { mutable: *mutable, ty: Box::new(self.resolve_ty_template(ty, generics)) }
             }
+            Ty::Array(args, _) => {
+                Type::array(self.resolve_ty_template(&args[0], generics), paco_types::written_len(&args[1], generics))
+            }
             Ty::Tuple(items, _) if items.is_empty() => Type::Unit,
             Ty::Tuple(items, _) => {
                 Type::Tuple(items.iter().map(|item| self.resolve_ty_template(item, generics)).collect())
@@ -778,6 +786,12 @@ impl<'a> TypeLayouts<'a> {
             Type::Struct(name, args) => self.struct_layout(name, args),
             Type::Enum(name, args) => self.enum_layout(name, args),
             Type::Tuple(items) => self.tuple_layout(items),
+            Type::Array(args) => {
+                let elem = self.layout_of(&args[0]);
+                // Bounded, so that no sum of sizes overflows before `arrays::check`.
+                let size = elem.size.saturating_mul(crate::arrays::elements(ty)).min(1 << 40);
+                Layout { size, align: elem.align, fields: Vec::new() }
+            }
             Type::Generic(name) => {
                 panic!("unresolved generic type parameter `{name}` in aggregate layout (substitution bug)")
             }

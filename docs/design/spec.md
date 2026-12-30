@@ -301,6 +301,49 @@ too; `rows.set(0, other)` replaces the element.
 through a borrow costs one indirection, not two. See
 [RFC 0009, arrays and slices](https://github.com/pacolang/rfcs/blob/main/text/0009-arrays-and-slices.md).
 
+### Arrays: `[T; N]` is inline
+
+`[T; N]` is `N` elements side by side with no header and no allocation. The length
+is part of the type, so `[i64; 2]` and `[i64; 3]` are different types.
+
+```paco
+struct Mat4 { m: [[f32; 4]; 4] }              // 64 bytes, inline
+
+const SIZE: i64 = 64;
+
+let rgb = [255, 128, 0];                      // [i64; 3]
+let zeros: [f32; SIZE] = [0.0; SIZE];
+
+fn sum(xs: &[]f64) -> f64 { /* any contiguous storage */ }
+fn first<const N: i64>(a: &[i64; N]) -> i64 { a[0] }
+
+let total = sum(&[1.0, 2.0, 3.0]);            // `&[T; N]` coerces to `&[]T`
+```
+
+1. The length is an integer literal, a `const` of the module, a const generic
+   parameter, or arithmetic over them. Anything else, `Dyn`, a negative length and
+   an array over 2 GiB are `PACO-E0338`.
+2. `[a, b, c]` lists the elements. `[value; N]` evaluates `value` once, also when
+   `N` is 0, and copies it, so its type must be `Copy` (`PACO-E0340`). `[]` needs
+   an expected type (`PACO-E0360`).
+3. The size is `N * size_of<T>()` and the alignment that of `T`.
+4. An array is `Copy` when `T` is; otherwise it moves whole and drops its elements
+   in order. It satisfies `Clone`, `Eq`, `Ord`, `Hash` and `Display` when `T`
+   does, and prints as `[1, 2, 3]`.
+5. `a[i]` takes an `i64`. A constant outside `0..N` is `PACO-E0331`; any other one
+   panics in every profile, as on a slice. An element that is not `Copy` cannot
+   be moved out by index.
+6. `&[T; N]` coerces to `&[]T` and `&mut [T; N]` to `&mut []T`, and `&a[i..j]` is a
+   `&[]T`. An array never becomes an owned `[]T` by itself.
+7. `a.len()` is the constant `N`. `for` takes `a`, `&a` and `&mut a` as it does a
+   `Vec`, and `get`, `first`, `last`, `iter`, `iter_mut`, `into_iter`, `sort`,
+   `sort_by` and `contains` work as they do there.
+8. A gradient does not flow through an array (`PACO-E0811`); arrays of constants
+   may be read in a differentiated function.
+
+An array is moved and passed by value, so a large one belongs behind a borrow or a
+`Box`. Between functions on either side of the C boundary, see §18.
+
 ### Borrowing
 
 Two forms of borrow, **with no lifetime annotation in most cases**:
@@ -772,7 +815,8 @@ annotation (`let v: Vec<i64> = Vec::new();`); without one it is error
 `PACO-E0360`. The same holds for a variant that leaves a type out: `None`,
 `Ok(1)`, `Err("bad")`.
 
-There is no shorthand literal syntax for constructing collections. This keeps the
+There is no shorthand literal syntax for constructing collections: `[1, 2, 3]` is an
+array (§3), and becomes a `Vec` with `[1, 2, 3].into_iter().collect<Vec<i64>>()`. This keeps the
 grammar uniform: every type, whether from the standard library or user-defined,
 follows the same `Type::new(...)` pattern. Heap allocation is always a visible
 function call.
@@ -2190,6 +2234,10 @@ reduction over `[]bf16` does not implicitly accumulate in `bf16`; a standard
 library `sum` over `[]bf16` returning `f32` is the expected shape, not a special
 case.
 
+**`f16` and `bf16` arithmetic is emulated.** No backend uses native instructions for
+them yet, so each operation widens, computes and rounds. The lint `emulated_float`
+(§13) says so once per type.
+
 ### Printing floats
 
 `print`, `display` and `float_to_string` render every float type the same way,
@@ -2632,6 +2680,8 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
 - `--json` — every command except `paco run` prints JSON Lines for tools: a
   header, one object per diagnostic, test or other result, and a final `result`.
   The schema is versioned; `docs/compiler/architecture.md` §17.3 describes it.
+- `--deny-warnings` — `paco check`, `build`, `run` and `test` print the warnings and
+  fail when there is one, without making or running a program.
 - `paco --version` — the version the compiler, runtime and stdlib share.
 - `paco doc` — documentation from comments: planned, not yet implemented (the
   subcommand says so; `context.md` tracks it as an open question).
@@ -2641,6 +2691,36 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   imported by their URL-like module path (`use example.com/team/json`). A
   dependency that uses `extern` or `unsafe` must be listed in `ffi` (§18). See
   [RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md).
+
+### Lints
+
+A lint is a warning with a name. The compiler reports it in the project's own code,
+not in the standard library or a dependency.
+
+| Lint | Code | Reported for |
+|---|---|---|
+| `blocking_call_on_worker` | `PACO-L0003` | an `extern` function called directly in a task (§18) |
+| `opaque_struct_pointer` | `PACO-L0006` | an `extern` signature with a pointer to a struct that is not `#[repr(C)]` (§18) |
+| `unhandled_result` | `PACO-L0007` | a `Result` that is a statement's value; `let _ = f();` discards it on purpose |
+| `needless_move_self` | `PACO-L0008` | a method that takes `self` and only reads it |
+| `string_byte_boundary` | `PACO-L0009` | `s.get(a, b)` on a constant string with constant bounds, one of them out of range or inside a character |
+| `needless_unsafe` | `PACO-L0010` | an `unsafe` block with no operation that needs it |
+| `unused_allow` | `PACO-L0011` | a name in an `#[allow]` that silences nothing |
+| `emulated_float` | `PACO-L0012` | the first arithmetic operation on `f16`, and on `bf16`, in each build (§9) |
+
+`needless_move_self` is not reported for a method called `drop` or `into_..`, one
+that a trait declares with `self`, one of a `Copy` type, of an iterator or of a type
+with associated types, or one whose type has a `drop` or a field with one: taking
+`self` is then how the value ends.
+
+`#[allow(name, ...)]` goes on a function, a method, a `struct`, an `enum`, a `trait`,
+or a `methods` or `extern` block. It silences the lints it names inside that item. It
+takes names of lints only, so an error can't be silenced; anything else, or an
+`#[allow]` elsewhere, is `PACO-E0378`.
+
+A `pub` function, method or field whose type mentions a type of the module that is
+not `pub` is an error, `PACO-E0377`: no other module could write its type. An
+`extern "C" fn` may, since C has no use for the name.
 
 ---
 
@@ -2933,9 +3013,9 @@ pub fn sgemm(a: &[]f32, b: &[]f32, c: &mut []f32, m: i64, n: i64, k: i64) {
 and the unsafe region stays as small as the operation needing it. The idiom is a
 thin safe wrapper over a narrow unsafe core.
 
-Inside an `unsafe` block exactly three additional things become legal:
-dereferencing a raw pointer, calling an `unsafe fn`, and calling a foreign
-function. `unsafe` does **not** disable the borrow checker, permit use after
+Inside an `unsafe` block exactly four additional things become legal:
+dereferencing a raw pointer, calling an `unsafe fn`, calling a foreign
+function, and reading a field of a `union`. `unsafe` does **not** disable the borrow checker, permit use after
 move, or relax exhaustiveness.
 
 ### Raw pointers
@@ -3008,8 +3088,9 @@ enum Kind { Key = 1, Mouse }
 1. A `#[repr(C)]` struct has its fields in declaration order, with the size,
    alignment and padding the target's C compiler gives the same struct. Each
    field is an integer, a float, `bool`, a raw pointer, an `extern "C" fn`
-   pointer, another `#[repr(C)]` struct, or an enum with a `#[repr]`; any other
-   type is `PACO-E0375`. The struct cannot have a `drop` method (`PACO-E0375`):
+   pointer, another `#[repr(C)]` struct, a union, an enum with a `#[repr]`, or an array
+   `[T; N]` of one of these, which is C's `T name[N]`; any other type is
+   `PACO-E0375`. The struct cannot have a `drop` method (`PACO-E0375`):
    put it in a field of an ordinary struct and give that one the `drop`.
 2. `#[repr(C)]` on an enum makes it a C `int`: an `i32`. `#[repr(u8)]`, or any
    other integer type, makes it that integer. Values start at 0 and follow the
@@ -3062,13 +3143,51 @@ No function may be named `offset_of` (`PACO-E0379`).
 What crosses to C by value, in an `extern` block, an `extern "C" fn` item or an
 `extern "C" fn` pointer type, is an integer, `f32`, `f64`, `bool`, a raw
 pointer, an `extern "C" fn` pointer, or an enum with `C` or an integer type and
-no `align(N)`. Any other type is `PACO-E0371`; pass a pointer to it. C must return only values the enum
+no `align(N)`. Any other type is `PACO-E0371`; pass a pointer to it. An array is
+`PACO-E0370`, because C passes none by value: declare the parameter as `*const T`
+and pass `a.as_ptr()`, or `*mut T` and `a.as_mut_ptr()`. C must return only values the enum
 declares, as it must return only 0 or 1 for a `bool`: any other value breaks the
 exhaustiveness `match` relies on. When C may add values, declare the integer
 and `match` on that.
 
 An `extern` signature with a raw pointer to a struct that is not `#[repr(C)]` is
 the warning `PACO-L0006`.
+
+### Unions
+
+```paco
+#[repr(C)]
+struct Key { kind: u32, code: i32 }
+
+#[repr(C)]
+union Event { kind: u32, key: Key }
+
+let mut e = Event { kind: 0 };
+e.key.code = 9;                               // writing is safe
+let kind = unsafe { e.kind };                 // reading is not
+```
+
+A `union` binds a C union, and is for nothing else: a value that is one of several
+things is an `enum`.
+
+1. It needs `#[repr(C)]`, which `align(N)` may accompany. Its fields are integers,
+   floats, `bool`, raw pointers, `extern "C" fn` pointers, `#[repr(C)]` structs and
+   unions, and arrays of these. It has no type parameters, methods, associated
+   items or derives. Anything else is `PACO-E0376`.
+2. Every field is at offset 0. The size is that of the largest field, rounded up to
+   the alignment, which is the largest of its fields'.
+3. A literal names exactly one field (`PACO-E0311`); the other bytes are zero.
+4. Reading a field needs `unsafe` (`PACO-E0325`) and reinterprets the bytes. That
+   they are a value of the field's type is the program's responsibility. Borrowing a
+   field and `u.a += 1` read it. Assigning to a field, or to part of one, does not.
+5. A union is `Copy` and satisfies no other trait. It cannot be matched on or
+   destructured (`PACO-E0302`).
+6. All fields share one place, so a `&mut` to one conflicts with a borrow of another.
+7. It cannot be the value of a `comptime` expression, and a gradient does not flow
+   through it (`PACO-E0811`).
+
+`union` is a word only where a declaration may start; elsewhere it is an ordinary
+name, as in `Set::union`.
 
 ### Memory across the boundary
 
