@@ -6,6 +6,8 @@ mod c_struct;
 #[cfg(feature = "llvm")]
 mod codegen;
 #[cfg(feature = "llvm")]
+mod generator;
+#[cfg(feature = "llvm")]
 mod glue;
 
 #[cfg(feature = "llvm")]

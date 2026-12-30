@@ -29,12 +29,11 @@ pub use io::Interest;
 pub use io::{Signal, Source, Wake};
 pub use join::{JoinHandle, TaskPanic, spawn};
 pub use locals::{
-    Release, current_generator, enter_cleanup, enter_generator, innermost_recording, leave_cleanup, leave_generator,
-    paco_rt_unwinding_count, start_recording, start_unwinding, stop_recording, take_unwinding, unwinding,
+    Release, enter_cleanup, innermost_recording, leave_cleanup, paco_rt_unwinding_count, start_recording,
+    start_unwinding, stop_recording, take_unwinding, unwinding,
 };
-pub use overflow::ThreadGuard;
 pub use scheduler::Runtime;
 pub use sigpipe::without_sigpipe;
-pub use stack::{InvalidStackSize, Stack, StackFrame, new_stack, set_stack_size};
+pub use stack::{InvalidStackSize, set_stack_size};
 pub use stdout::{flush_stdout, try_flush_stdout, write_line, write_stdout};
 pub use task::yield_now;

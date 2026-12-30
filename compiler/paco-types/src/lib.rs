@@ -11,6 +11,7 @@ mod boxes;
 mod c_values;
 mod captures;
 mod cells;
+mod deprecated;
 mod dims;
 mod floats;
 mod layout_queries;
@@ -28,6 +29,7 @@ pub use cells::{cell_holds_borrow, is_mutable_cell, see_through};
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use layout_queries::is_layout_query;
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
+use paco_syntax::generators::{GENERATOR, LENDING_GENERATOR, Lending, lending_generators};
 use paco_syntax::parse::expr_span;
 pub use repr::{Consts, EnumRepr, Repr, ReprSpec, enum_repr, enum_repr_spec, module_consts, struct_repr};
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath, is_generator};
@@ -578,7 +580,7 @@ pub fn infer_module_with_imports<'a>(
     reporter: &mut Reporter,
 ) -> Result<TypedModule<'a>, TypeError> {
     let mut program = run_checks_with_imports(module, imports, reporter);
-    lints::check(module, &program, reporter);
+    lints::check(module, imports, &program, reporter);
 
     if reporter.has_errors() {
         Err(TypeError)
@@ -1053,6 +1055,8 @@ struct Program {
     /// they never block the calling thread, so `PACO-L0003` does not warn
     /// about calling them directly inside a spawned task.
     nonblocking_extern_functions: HashSet<String>,
+    /// The `iter fn`s that lend their items.
+    lending: Lending,
     iter_functions: HashSet<String>,
     methods: HashMap<(String, String), FunctionSig>,
     associated: HashMap<(String, String), FunctionSig>,
@@ -1299,8 +1303,19 @@ struct InstantiationEdge {
 }
 
 /// The built-in types of one type parameter, with no declaration in Paco.
-const HANDLE_TYPES: [&str; 10] =
-    ["Sender", "Receiver", "JoinHandle", "Arc", "Generator", "Rc", "Cell", "RefCell", "Mutex", "RwLock"];
+const HANDLE_TYPES: [&str; 11] = [
+    "Sender",
+    "Receiver",
+    "JoinHandle",
+    "Arc",
+    GENERATOR,
+    LENDING_GENERATOR,
+    "Rc",
+    "Cell",
+    "RefCell",
+    "Mutex",
+    "RwLock",
+];
 
 /// The built-in types without parameters.
 const PLAIN_BUILTIN_TYPES: [&str; 5] = ["SendError", "RecvError", "TcpListener", "TcpStream", "TaskPanic"];
@@ -1379,12 +1394,10 @@ impl Program {
         }
         program.collect_trait_heads(module, imports);
         *program.deferred_bounds.borrow_mut() = DeferredBounds::Imported;
-        program.detached = paco_syntax::iteration::detached_iterators(
-            std::iter::once(("", module))
-                .chain(imports.iter().map(|(qualifier, module)| (qualifier.as_str(), *module))),
-        );
-        // `Receiver` and `Generator` move each item out.
-        program.detached.extend(["Receiver", "Generator"].map(String::from));
+        let modules =
+            || std::iter::once(("", module)).chain(imports.iter().map(|(name, module)| (name.as_str(), *module)));
+        program.detached = paco_syntax::iteration::detached_iterators(modules());
+        program.lending = lending_generators(modules().map(|(_, module)| module), &program.detached);
         for (qualifier, declared) in
             imports.iter().map(|(qualifier, imported)| (qualifier.as_str(), *imported)).chain([("", module)])
         {
@@ -1623,6 +1636,9 @@ impl Program {
                         self.instantiation_limits.insert(qualified.clone(), limit);
                     }
                     self.register_function_attrs(qualified.clone(), function);
+                    if function.is_iter {
+                        self.iter_functions.insert(qualified.clone());
+                    }
                     self.functions.insert(qualified, signature);
                 }
                 Item::Methods(block) if block.trait_ref.is_some() => self.collect_impl(block, false, reporter),
@@ -2581,20 +2597,22 @@ impl Program {
                 extern_abi: None,
             },
         );
-        self.methods.insert(
-            ("Generator".to_string(), "next".to_string()),
-            FunctionSig {
-                param_names: Rc::from([]),
-                generics: Vec::new(),
-                params: Vec::new(),
-                body_params: vec![Type::Struct("Generator".to_string(), vec![Type::Generic("T".to_string())])],
-                return_ty: Type::Enum("Option".to_string(), vec![Type::Generic("T".to_string())]),
-                receiver: Some(Receiver { mutable: false, by_value: false }),
-                requires_unsafe: false,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
+        for (name, mutable) in [(GENERATOR, false), (LENDING_GENERATOR, true)] {
+            self.methods.insert(
+                (name.to_string(), "next".to_string()),
+                FunctionSig {
+                    param_names: Rc::from([]),
+                    generics: Vec::new(),
+                    params: Vec::new(),
+                    body_params: vec![Type::Struct(name.to_string(), vec![Type::Generic("T".to_string())])],
+                    return_ty: Type::Enum("Option".to_string(), vec![Type::Generic("T".to_string())]),
+                    receiver: Some(Receiver { mutable, by_value: false }),
+                    requires_unsafe: false,
+                    requires_comptime: false,
+                    extern_abi: None,
+                },
+            );
+        }
     }
 
     /// A `TaskPanic` is read through this method, never through its field.
@@ -2787,7 +2805,7 @@ impl Program {
             borrows_self: false,
             scopes: vec![HashMap::new()],
             expected_return: &Type::Unit,
-            loop_depth: 0,
+            loops: Vec::new(),
             in_unsafe: false,
             in_iter: false,
             in_comptime: true,
@@ -3679,7 +3697,8 @@ impl Program {
             .collect::<Vec<_>>();
         let params =
             if receiver.is_some() { body_params.iter().skip(1).cloned().collect() } else { body_params.clone() };
-        let return_ty = function.return_ty.as_ref().map_or(Type::Unit, |ty| self.ty_from_ast(ty, &env, reporter));
+        let return_ty = self.lending.result_ty(function);
+        let return_ty = return_ty.as_ref().map_or(Type::Unit, |ty| self.ty_from_ast(ty, &env, reporter));
         named::set_rigid(previous_rigid);
         if function.extern_abi.is_some() {
             self.check_c_signature(&function.params, &body_params, function.return_ty.as_ref(), &return_ty, reporter);
@@ -4256,10 +4275,20 @@ impl Program {
     }
 }
 
+/// A loop around the code being checked.
+#[derive(Default)]
+struct LoopFrame {
+    /// It is a `loop`, the only one whose `break` gives a value.
+    takes_value: bool,
+    expected: Option<Type>,
+    /// What the `break`s so far give, once there is one.
+    value: Option<Type>,
+}
+
 struct FunctionContext<'a> {
     scopes: Vec<HashMap<LocalId, Binding>>,
     expected_return: &'a Type,
-    loop_depth: usize,
+    loops: Vec<LoopFrame>,
     in_unsafe: bool,
     in_iter: bool,
     /// Whether type-checking is currently inside a `comptime { .. }`
@@ -4954,7 +4983,7 @@ fn check_function_body(
     let mut context = FunctionContext {
         scopes: vec![HashMap::new()],
         expected_return: &placeholder,
-        loop_depth: 0,
+        loops: Vec::new(),
         in_unsafe: false,
         captured_scopes: 0,
         frozen_scopes: 0,
@@ -4979,7 +5008,12 @@ fn check_function_body(
         dims: Default::default(),
     };
     let dim_params = named::open_dim_params(owner_params.iter().chain(&function.generics), program, &mut context);
-    let return_ty = named::rename(&signature.return_ty, &dim_params);
+    // An `iter fn` declares the type of its items, which each `yield` gives.
+    let declared = match &signature.return_ty {
+        Type::Struct(_, item) if function.is_iter && item.len() == 1 => &item[0],
+        ty => ty,
+    };
+    let return_ty = named::rename(declared, &dim_params);
     let mut context = FunctionContext { expected_return: &return_ty, ..context };
     for (param, param_ty) in function.params.iter().zip(&signature.body_params) {
         let param_ty = &named::rename(param_ty, &dim_params);
@@ -5374,23 +5408,6 @@ fn check_let(statement: &LetStmt, program: &Program, context: &mut FunctionConte
     }
 }
 
-/// Whether a `break` in `body` exits this loop (not a nested one).
-fn loop_breaks(body: &Block) -> bool {
-    struct Breaks(bool);
-    impl ast::Visit for Breaks {
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Break(..) => self.0 = true,
-                Expr::Loop { .. } | Expr::While { .. } | Expr::Closure { .. } => {}
-                _ => ast::walk_expr(self, expr),
-            }
-        }
-    }
-    let mut breaks = Breaks(false);
-    ast::walk_block(&mut breaks, body);
-    breaks.0
-}
-
 /// `name`'s bare-name value, when it names a foreign function or a Paco
 /// `extern "<abi>" fn` item — the only two things a C function pointer type
 /// coerces from. An ordinary Paco `fn` item has no such value form (its
@@ -5471,11 +5488,46 @@ fn check_takes_type_args(
     }
 }
 
-fn infer_loop(body: &Block, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
-    context.loop_depth += 1;
+fn infer_loop(
+    expr: &Expr,
+    body: &Block,
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    // The loop that `for` and `while let` become starts where its body does.
+    let takes_value = body.span.start() != span.start();
+    let expected = named::take_hint(expr, context);
+    context.loops.push(LoopFrame { takes_value, expected, value: None });
     infer_block(body, program, context, reporter);
-    context.loop_depth -= 1;
-    if loop_breaks(body) { Type::Unit } else { Type::Never }
+    let ty = context.loops.pop().and_then(|frame| frame.value).unwrap_or(Type::Never);
+    refine_breaks(program, body, &ty);
+    ty
+}
+
+fn infer_spawn(expr: &Expr, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
+    warn_blocking_calls_on_worker(expr, program, reporter);
+    // It runs in a task: no loop out here is its own.
+    let loops = std::mem::take(&mut context.loops);
+    let inner = infer_expr(expr, program, context, reporter);
+    context.loops = loops;
+    Type::Struct("JoinHandle".to_string(), vec![inner])
+}
+
+/// Gives the values that leave a `loop` through `break` the type of the loop.
+fn refine_breaks(program: &Program, body: &Block, target: &Type) {
+    struct Breaks<'a>(&'a Program, &'a Type);
+    impl ast::Visit for Breaks<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Break(Some(value), _) => refine_branch(self.0, value, self.1),
+                Expr::Loop { .. } | Expr::While { .. } | Expr::Closure { .. } => {}
+                _ => ast::walk_expr(self, expr),
+            }
+        }
+    }
+    ast::walk_block(&mut Breaks(program, target), body);
 }
 
 fn infer_expr_uncached(
@@ -5506,7 +5558,7 @@ fn infer_expr_uncached(
             forward_if_hints(expr, then_branch, else_branch.as_deref(), context);
             infer_if(condition, then_branch, else_branch.as_deref(), *span, program, context, reporter)
         }
-        Expr::Loop { body, .. } => infer_loop(body, program, context, reporter),
+        Expr::Loop { body, span } => infer_loop(expr, body, *span, program, context, reporter),
         Expr::While { condition, body, span, .. } => infer_while(condition, body, *span, program, context, reporter),
         Expr::Call { callee, type_args, args, span, .. } => {
             infer_call(expr, callee, type_args, args, *span, program, context, reporter)
@@ -5533,7 +5585,7 @@ fn infer_expr_uncached(
         Expr::Return(value, span) => infer_return(value.as_deref(), *span, program, context, reporter),
         Expr::Break(value, span) => infer_break(value.as_deref(), *span, program, context, reporter),
         Expr::Continue(span) => {
-            if context.loop_depth == 0 {
+            if context.loops.is_empty() {
                 reporter.push(Diagnostic::error("PACO-E0308", *span, "continue cannot be used outside of a loop"));
             }
             Type::Never
@@ -5561,17 +5613,15 @@ fn infer_expr_uncached(
         Expr::Closure { is_move, params, body, .. } => {
             infer_closure(expr, *is_move, params, body, program, context, reporter)
         }
-        Expr::Spawn { expr, .. } => {
-            warn_blocking_calls_on_worker(expr, program, reporter);
-            let inner = infer_expr(expr, program, context, reporter);
-            Type::Struct("JoinHandle".to_string(), vec![inner])
-        }
+        Expr::Spawn { expr, .. } => infer_spawn(expr, program, context, reporter),
         Expr::Select { arms, default, span } => infer_select(arms, default.as_ref(), *span, program, context, reporter),
         Expr::Comptime { expr, .. } => {
             let was_comptime = context.in_comptime;
             context.in_comptime = true;
+            let loops = std::mem::take(&mut context.loops);
             let ty = infer_expr(expr, program, context, reporter);
             context.in_comptime = was_comptime;
+            context.loops = loops;
             ty
         }
         Expr::Splice(expr, _) => infer_expr(expr, program, context, reporter),
@@ -5644,9 +5694,9 @@ fn infer_while(
             format!("while condition must be bool, found {}", condition_ty.name()),
         ));
     }
-    context.loop_depth += 1;
+    context.loops.push(LoopFrame::default());
     infer_block(body, program, context, reporter);
-    context.loop_depth -= 1;
+    context.loops.pop();
     Type::Unit
 }
 
@@ -5683,12 +5733,34 @@ fn infer_break(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    if context.loop_depth == 0 {
+    let expected = context.loops.last().and_then(|frame| frame.expected.clone());
+    let given = value.map_or(Type::Unit, |value| {
+        if let Some(expected) = expected {
+            named::set_hint(value, expected, context);
+        }
+        infer_expr(value, program, context, reporter)
+    });
+    let Some(frame) = context.loops.last_mut() else {
         reporter.push(Diagnostic::error("PACO-E0308", span, "break cannot be used outside of a loop"));
+        return Type::Never;
+    };
+    if !frame.takes_value && value.is_some() {
+        let message = "break with a value cannot be used outside of a `loop`";
+        reporter.push(
+            Diagnostic::error("PACO-E0308", span, message)
+                .with_note("a `while` or a `for` can end without a `break`, so it has no value to give"),
+        );
+        return Type::Never;
     }
-    if let Some(value) = value {
-        infer_expr(value, program, context, reporter);
-    }
+    let joined = match frame.value.take() {
+        None => given,
+        Some(first) => join_branch_types(&first, &given, &context.generics).unwrap_or_else(|| {
+            let message = format!("`break` values have incompatible types: {} and {}", first.name(), given.name());
+            reporter.push(Diagnostic::error("PACO-E0304", span, message));
+            Type::Error
+        }),
+    };
+    frame.value = Some(joined);
     Type::Never
 }
 
@@ -7018,7 +7090,7 @@ fn infer_closure(
         borrows_self: context.borrows_self,
         scopes: context.scopes.clone(),
         expected_return: &expected_return,
-        loop_depth: 0,
+        loops: Vec::new(),
         in_unsafe: context.in_unsafe,
         in_iter: false,
         in_comptime: context.in_comptime,
@@ -7295,7 +7367,7 @@ fn frozen_capture_note(
 /// already borrows.
 fn record_receiver(receiver: &Expr, borrow: Option<bool>, signature: &FunctionSig, program: &Program) {
     let Some(by) = &signature.receiver else { return };
-    if by.mutable || borrow.is_none() {
+    if !by.by_value && (by.mutable || borrow.is_none()) {
         program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
     }
 }
@@ -7352,6 +7424,23 @@ fn infer_value_call(
 
 /// The error of calling a method that `receiver_ty` doesn't have, which for
 /// `value(..)` is that the value cannot be called.
+/// A method of `Iter` called on a generator that lends its items.
+fn lending_generator_as_iter(receiver_ty: &Type, method: &str, span: Span, program: &Program) -> Option<Diagnostic> {
+    let is_lending = matches!(receiver_ty, Type::Struct(name, _) if name == LENDING_GENERATOR);
+    let iter = is_lending.then(|| program.trait_info(&Bound::plain("Iter").id)).flatten()?;
+    iter.method_sigs.contains_key(method).then(|| {
+        let message = format!("`{}` does not satisfy `Iter`", receiver_ty.name());
+        Diagnostic::error("PACO-E0340", span, message).with_note(
+            "it lends each item only until the next one: use `for` or `next`, or have the `iter fn` yield values",
+        )
+    })
+}
+
+fn no_method_of(owner: &str, call: &Expr, ty: &Type, method: &str, span: Span, program: &Program) -> Diagnostic {
+    lending_generator_as_iter(ty, method, span, program)
+        .unwrap_or_else(|| method_not_found(call, ty, format!("method `{method}` not found for `{owner}`"), span))
+}
+
 fn method_not_found(call: &Expr, receiver_ty: &Type, message: String, span: Span) -> Diagnostic {
     let Expr::Call { callee, .. } = call else { return Diagnostic::error("PACO-E0314", span, message) };
     let ty = receiver_ty.name();
@@ -7539,8 +7628,7 @@ fn infer_function_signature_call(
     boxes::check_sized(&substitutions, name, span, reporter);
     check_bounds(bounds, &substitutions, name, span, program, Some(context), reporter);
     let item_ty = substitute_generics(&signature.return_ty, &substitutions);
-    let item_ty = named::open_existentials(item_ty, name, span, program, context);
-    if program.iter_functions.contains(name) { Type::Struct("Generator".to_string(), vec![item_ty]) } else { item_ty }
+    named::open_existentials(item_ty, name, span, program, context)
 }
 
 /// A callback declared `fn(&A) -> R` is given a borrow that lasts only for its
@@ -7805,7 +7893,7 @@ fn infer_method_call(
         if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        reporter.push(method_not_found(call, &receiver_ty, format!("method `{method}` not found for `{owner}`"), span));
+        reporter.push(no_method_of(&owner, call, &receiver_ty, method, span, program));
         return Type::Error;
     };
     if let Some(trait_call) = trait_call {
@@ -8618,7 +8706,7 @@ fn infer_dyn_method_call(
                 .with_note(format!("`{method}` takes `&mut self`, so it needs {need}")),
         );
     }
-    if let Some(by) = &signature.receiver {
+    if let Some(by) = signature.receiver.as_ref().filter(|by| !by.by_value) {
         program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
     }
     let mut substitutions = HashMap::new();
@@ -10755,12 +10843,13 @@ fn instantiated_struct_fields(ty: &Type, program: &Program, reporter: &mut Repor
         ));
         return Some(HashMap::new());
     }
-    Some(
-        info.fields
-            .iter()
-            .map(|(name, field, _)| (name.clone(), instantiate_ty(field, ty, program, reporter)))
-            .collect(),
-    )
+    // A field that this module can't name may have a type that it doesn't know.
+    let mut hidden = Reporter::new();
+    let fields = info.fields.iter().map(|(field, declared, _)| {
+        let reporter = if field_is_visible(program, name, field) { &mut *reporter } else { &mut hidden };
+        (field.clone(), instantiate_ty(declared, ty, program, reporter))
+    });
+    Some(fields.collect())
 }
 
 fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Reporter) -> Type {
@@ -11726,6 +11815,7 @@ fn refine_children(program: &Program, expr: &Expr, target: &Type) {
                 refine_branch(program, &arm.body, target);
             }
         }
+        Expr::Loop { body, .. } => refine_breaks(program, body, target),
         Expr::Borrow { expr, .. } => {
             if let Type::Borrow { ty, .. } = target {
                 refine_branch(program, expr, ty);

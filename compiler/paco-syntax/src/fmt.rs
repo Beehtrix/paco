@@ -497,6 +497,7 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_const_decl(&mut self, const_decl: &ConstDecl) {
+        self.format_attributes(&const_decl.attrs);
         self.write_indent();
         self.format_pub(const_decl.is_pub);
         self.write("const ");

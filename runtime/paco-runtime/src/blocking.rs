@@ -71,8 +71,6 @@ impl BlockingPool {
 }
 
 fn worker_loop(pool: Arc<Pool>) {
-    // A job may drive a generator, which has a stack of its own.
-    let _overflow = crate::ThreadGuard::install();
     loop {
         let job = pool.jobs.lock().expect("blocking job queue lock is never held across a panic").pop_front();
         match job {

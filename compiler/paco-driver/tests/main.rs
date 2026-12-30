@@ -18,6 +18,7 @@ mod concurrency_codegen_differential;
 mod concurrency_front_end;
 mod conformance;
 mod cross_file_modules;
+mod dependency_files;
 mod deref_and_tuples;
 mod derive_deliverable;
 mod derive_display;
@@ -67,6 +68,7 @@ mod test_attribute_placement;
 mod test_file_exclusion;
 mod toolchain;
 mod unsafe_ffi_codegen;
+mod unstable_features;
 
 /// Whether this paco has the LLVM backend (`paco build --release`); built
 /// without the `llvm` feature, tests skip their LLVM legs.

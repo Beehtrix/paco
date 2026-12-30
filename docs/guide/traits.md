@@ -222,3 +222,28 @@ fn main() {
     }
 }
 ```
+
+Calling it returns a `Generator<T>`, which is an iterator, and runs nothing until the
+first `next`. An `iter fn` that yields a borrow of its own locals, or of something it was
+given by `&mut`, returns a `LendingGenerator<T>`. Use that one with `for` or `next`: each
+item lasts only until the next one, so it has no `collect`, `map` or `filter`.
+
+```paco,error=E0340
+module main;
+
+iter fn labels(count: i64) -> &string {
+    let mut i = 0;
+    while i < count {
+        let label = "item " + i.to_string();
+        yield &label;
+        i += 1;
+    }
+}
+
+fn main() {
+    for label in labels(3) {
+        print(label);
+    }
+    let all: Vec<&string> = labels(3).collect(); // yield `label` itself to keep them
+}
+```

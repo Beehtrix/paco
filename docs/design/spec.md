@@ -111,6 +111,11 @@ Decisions:
 - **`return`, `break`, `continue` and `panic(..)` are expressions that give no
   value**, so they go where a value of any type is expected: `None => return,` in a
   `match`, or `let n: i64 = panic("not yet");`.
+- **`break value` gives a `loop` its value.** Every `break` of the `loop` gives the
+  same type, and one without a value gives `()` (`PACO-E0304`). A `loop` that no
+  `break` leaves gives no value. A `while` or a `for` can end without a `break`, so a
+  value in one is `PACO-E0308`. The value leaves the loop's body: it can't borrow
+  what the body owns (`PACO-E0601`).
 - **The functions and constants of a module share one set of names.** Declaring a
   name twice is `PACO-E0317`, and assigning to one is `PACO-E0307`: only variables
   can be assigned to.
@@ -738,7 +743,7 @@ implement and no annotation, except for raw pointers (rule 2).
    - a `fn(..)` value, whatever it was made from. A `move fn(..)` value is
      task-safe, and so is an `extern "C" fn` value, which is a plain address;
    - `&dyn Trait`, `&mut dyn Trait` or `Rc<dyn Trait>`;
-   - `Generator<T>`;
+   - `Generator<T>` or `LendingGenerator<T>`;
    - a raw pointer, unless rule 2 applies.
 
    Every other type is task-safe, `Box<T>`, `Arc<T>`, `Mutex<T>`, `RwLock<T>`, the
@@ -1682,11 +1687,11 @@ borrows point into it.
 
 - Every task runs on its own stack: 1 MiB of address space by default, followed by
   a guard page. The system commits pages as the task touches them. An `iter fn`
-  generator has such a stack too.
+  generator has no stack of its own: its body runs on that of whoever calls `next`.
 - The environment variable `PACO_TASK_STACK=<bytes>` sets the size for the whole
   process, rounded up to the page size. With a value that is below 65536 or isn't a
   number, the program exits with status 2 before `main` runs.
-- A stack overflow in a task or a generator ends the process; it isn't a panic, so
+- A stack overflow in a task ends the process; it isn't a panic, so
   no drop runs, `join` doesn't return and output still in stdout's buffer is lost.
   The program prints `fatal: stack overflow in a task (stack size 1048576 bytes);
   raise it with PACO_TASK_STACK` on stderr and ends with `SIGABRT`, or with status
@@ -1855,6 +1860,51 @@ for n in fibonacci().take(10) {
 
 `iter` is a synchronous sequence the consumer pulls; `spawn` plus a channel is
 concurrent work the runtime schedules.
+
+**Decision: an `iter fn` compiles to a state machine.** A generator is one heap block
+that holds the arguments and the locals its body needs after a `yield`. It has no stack
+and calls nothing in the runtime.
+
+1. Calling an `iter fn` evaluates the arguments, moves them into a new generator and
+   returns it. The body starts at the first `next`. The compiler picks the generator's
+   type from the body, and nothing is written for it in the `iter fn`:
+   - `Generator<T>` when what it yields holds no borrow, or only borrows of things
+     outside the generator, reached through a `&` parameter;
+   - `LendingGenerator<T>` when it yields a borrow of a local, of a by-value parameter,
+     or of anything reached through a `&mut` parameter.
+
+   The two are different types wherever a type is written, so changing a body from one to
+   the other changes the function's public signature. A generic `iter fn` is one or the
+   other for every type argument: `iter fn each<T>(v: Vec<T>) -> T` is a `Generator<T>`,
+   even with a borrow for `T`, and `iter fn peek<T>(x: T) -> &T` that yields `&x` is a
+   `LendingGenerator<&T>`. Where the body doesn't show that a borrow comes from outside,
+   the generator is lending.
+2. `next(&mut self) -> Option<T>` runs the body to the next `yield v` and returns
+   `Some(v)`. It returns `None` when the body ends, and on every later call.
+3. `Generator<T>` satisfies `Iter`. `LendingGenerator<T>` doesn't (`PACO-E0340`): only
+   `for` and `next` drive it, and each item must be gone before the following `next`
+   (`PACO-E0604`). Both move, and neither has `clone`.
+4. A body may borrow its own locals across a `yield`. A local that was lent lives until
+   the body leaves its scope or the generator is dropped, even when the `yield` is the
+   last place that names it.
+5. A generator holds the borrows its `iter fn` was given (§3) and stays in one task
+   (`PACO-E0505`).
+6. Dropping a generator drops the locals that are live at its current `yield`, last
+   declared first. One that never started drops its arguments.
+7. A panic in the body drops its locals and goes on in the caller of `next`. The
+   generator has then ended.
+8. `yield` is only allowed directly in the body of an `iter fn`, not in a closure there.
+9. An `iter fn` may be generic or a method, and may call itself. Each call makes a
+   generator of its own.
+
+```paco
+iter fn drain_view(queue: &mut Vec<string>) -> &string {
+    while queue.len() > 0 {
+        yield &queue[0];        // lent until the next `next`
+        let _ = queue.remove(0);
+    }
+}
+```
 
 ---
 
@@ -2491,6 +2541,11 @@ files are not part of the module a build loads. A file built on its own, with no
 `paco.mod` beside it, is a module by itself, and its `use geo;` loads the
 sibling file `geo.paco`.
 
+The code of a dependency is in its `src/`. `use example.com/team/json;` loads
+`src/json.paco` and the files next to it that declare `module json`. One that
+declares another name is a module of its own: `use example.com/team/json/lines;`
+loads `src/lines.paco`.
+
 A file belongs to the project of the closest `paco.mod`, in its directory or
 above it. Its imports use the dependencies that `paco.mod` declares, and a `path`
 dependency starts from the directory of that `paco.mod`.
@@ -2745,6 +2800,46 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   dependency that uses `extern` or `unsafe` must be listed in `ffi` (§18). See
   [RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md).
 
+### What a release may change
+
+1. A version is `MAJOR.MINOR.PATCH`. The compiler, the runtime and the standard
+   library share one.
+2. A version comes out first as a release candidate, `v0.1.0-rc.1`, `-rc.2` and
+   so on. The version without a suffix comes out when no known bug is left.
+3. Before `1.0.0`, any release may break any program. `CHANGELOG.md` marks each
+   such change **Breaking** and says how to change old code.
+4. From `1.0.0`, these do not change within a major version: that a program which
+   compiles without warnings compiles; what it prints and returns; the public API
+   of the standard library; the meaning of a diagnostic code; the fields of the
+   `--json` output, though new ones may appear; and the formats of `paco.mod`,
+   the lock file and `api.pacoi`.
+5. Three exceptions, each announced in `CHANGELOG.md`: a fix to a soundness bug may
+   reject a program that could corrupt memory or race, and behavior this document
+   calls unspecified may change, as may an unstable feature.
+6. Never promised: compile time, binary size, the wording of diagnostics, the
+   layout of a type without `#[repr(C)]`, the iteration order of `Map` and `Set`,
+   and the output of a command meant for people.
+7. A feature that may change in any release, even after `1.0.0`, is unstable and
+   has a name. A project turns it on in `paco.mod`, above `[dependencies]`:
+
+   ```toml
+   unstable = ["name"]
+   ```
+
+   Using it without the entry is `PACO-E1008`, and so is a dependency that uses it:
+   each program states the unstable features it is built on. A name the compiler
+   doesn't know is `PACO-E1009`. A file outside a project can't turn one on. The
+   section of this document that describes an unstable feature begins with
+   "Unstable:" and its name. No feature is unstable today.
+8. `#[deprecated("why")]` marks a function, a method, a constant, a type or a trait
+   that is to be removed, and `#[deprecated(replace = "new_name")]` names what takes
+   its place; an attribute may have both. Each use is the lint `deprecated`, with the
+   new name as a fix. It is not reported in the deprecated item itself, in the
+   methods of a deprecated type, or in a `#[test]` or `#[bench]` function. A
+   `#[deprecated]` with neither, or anywhere else, is `PACO-E0385`. A deprecated
+   item of the standard library stays for at least two minor releases, and from
+   `1.0.0` only a major release removes one.
+
 ### Lints
 
 A lint is a warning with a name. The compiler reports it in the project's own code,
@@ -2753,6 +2848,7 @@ not in the standard library or a dependency.
 | Lint | Code | Reported for |
 |---|---|---|
 | `blocking_call_on_worker` | `PACO-L0003` | an `extern` function called directly in a task (§18) |
+| `deprecated` | `PACO-L0005` | a use of an item marked `#[deprecated]` |
 | `opaque_struct_pointer` | `PACO-L0006` | an `extern` signature with a pointer to a struct that is not `#[repr(C)]` (§18) |
 | `unhandled_result` | `PACO-L0007` | a `Result` that is a statement's value; `let _ = f();` discards it on purpose |
 | `needless_move_self` | `PACO-L0008` | a method that takes `self` and only reads it |

@@ -1,8 +1,7 @@
 //! State that belongs to the running task rather than to its worker. The
 //! scheduler swaps a task's [`Locals`] in for every resume and back out when
-//! the task suspends, so a task parked inside a generator, mid-gradient or
-//! while unwinding a panic takes them along and finds them again on whichever
-//! worker resumes it. A blocking-pool job gets its own too; the main thread
+//! the task suspends, so a task parked mid-gradient or while unwinding a
+//! panic takes them along and finds them again on whichever worker resumes it. A blocking-pool job gets its own too; the main thread
 //! uses the thread's.
 
 use std::cell::RefCell;
@@ -19,10 +18,7 @@ pub type Release = unsafe fn(*mut ());
 pub static paco_rt_unwinding_count: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) struct Locals {
-    /// Set by paco-runtime-ffi to the innermost generator it is resuming.
-    generator: *const (),
-    /// The innermost of the stacks the task runs on: its own, or that of the
-    /// generator it is resuming. Null on a thread that runs neither.
+    /// The task's stack, null on a thread that runs no task.
     pub(crate) stack: *const StackFrame,
     /// The autodiff tapes recording, innermost last.
     recording: Vec<(*mut (), Release)>,
@@ -34,13 +30,7 @@ pub(crate) struct Locals {
 
 impl Locals {
     pub(crate) const fn new() -> Self {
-        Self {
-            generator: std::ptr::null(),
-            stack: std::ptr::null(),
-            recording: Vec::new(),
-            unwinding: None,
-            cleaning: 0,
-        }
+        Self { stack: std::ptr::null(), recording: Vec::new(), unwinding: None, cleaning: 0 }
     }
 }
 
@@ -75,30 +65,9 @@ pub(crate) fn run_with<R>(locals: &mut Locals, resume: impl FnOnce() -> R) -> R 
 }
 
 /// This thread's locals, for the overflow handler: it may interrupt code that
-/// has them borrowed, so it reads the innermost stack through the pointer.
+/// has them borrowed, so it reads the stack through the pointer.
 pub(crate) fn address() -> *const Locals {
     LOCALS.with(|locals| locals.as_ptr().cast_const())
-}
-
-/// Makes `generator`, which runs on `stack`, the running task's (or thread's)
-/// innermost generator. Returns the one it replaces, for [`leave_generator`].
-pub fn enter_generator(generator: *const (), stack: &mut StackFrame) -> *const () {
-    with(|locals| {
-        stack.outer = std::mem::replace(&mut locals.stack, stack);
-        std::mem::replace(&mut locals.generator, generator)
-    })
-}
-
-/// Undoes the [`enter_generator`] that was given `stack` and returned `outer`.
-pub fn leave_generator(outer: *const (), stack: &StackFrame) {
-    with(|locals| {
-        locals.stack = stack.outer;
-        locals.generator = outer;
-    })
-}
-
-pub fn current_generator() -> *const () {
-    with(|locals| locals.generator)
 }
 
 /// Makes `tape` the running task's (or thread's) innermost recording tape.

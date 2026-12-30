@@ -39,8 +39,9 @@ fn main() {
   the binding: a struct is entirely mutable or entirely immutable.
 - Statements end in `;`. The last expression of a block, without `;`, is its value.
   `if`, `match` and `{ }` are expressions, and need no `;` as statements.
-- `while`, `loop`, `for x in xs`, `break` and `continue`. `break` carries no value. `a..b` leaves `b` out and
-  `a..=b` includes it.
+- `while`, `loop`, `for x in xs`, `break` and `continue`. `break value` ends
+  a `loop` and gives it that value: `let n = loop { break 5; };`. `a..b` leaves `b`
+  out and `a..=b` includes it.
 - `// comment`, `/* comment */`, and `/// doc` above an item, a field or a method.
 - An argument can carry the name of its parameter, `channel<i64>(capacity: 8)`, and
   stays in its place. There are no default values and no overloading.

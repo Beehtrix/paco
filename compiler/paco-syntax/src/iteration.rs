@@ -8,6 +8,7 @@ use paco_span::Span;
 use crate::ast::{
     Attribute, AttributeArg, Expr, FnDecl, GenericParam, Item, Module, Ty, Visit, base_method_name, walk_expr,
 };
+use crate::generators::GENERATOR;
 
 /// One struct or enum with a `next` method.
 struct Iterator<'m> {
@@ -23,7 +24,7 @@ struct Iterator<'m> {
 }
 
 /// The types each declared struct or enum stores, by plain name.
-type Stored<'m> = HashMap<&'m str, Vec<(&'m [GenericParam], &'m Ty)>>;
+pub(crate) type Stored<'m> = HashMap<&'m str, Vec<(&'m [GenericParam], &'m Ty)>>;
 
 /// The iterator types whose items are detached, by plain and qualified name:
 /// every borrow in an item comes from a shared borrow the iterator holds, so
@@ -45,7 +46,8 @@ pub fn detached_iterators<'m>(modules: impl IntoIterator<Item = (&'m str, &'m Mo
     }
     // A wrapper is detached when the iterator it drives is, so repeat until
     // no type changes.
-    let mut detached: HashSet<String> = HashSet::new();
+    // `Receiver` and `Generator` move each item out.
+    let mut detached = HashSet::from(["Receiver", GENERATOR].map(String::from));
     loop {
         let found: Vec<&Iterator> = iterators
             .iter()
@@ -66,7 +68,7 @@ pub fn detached_iterators<'m>(modules: impl IntoIterator<Item = (&'m str, &'m Mo
     detached
 }
 
-fn collect_stored<'m>(module: &'m Module, stored: &mut Stored<'m>) {
+pub(crate) fn collect_stored<'m>(module: &'m Module, stored: &mut Stored<'m>) {
     for item in &module.items {
         match item {
             Item::Struct(decl) => stored
@@ -129,7 +131,7 @@ fn collect<'m>(qualifier: &str, module: &'m Module, stored: &Stored<'m>, iterato
 /// doesn't count: its caller chose it, so it can't name a borrow of the iterator.
 /// Neither does the `I::Item` of one, unless the bound on `I` says what it is.
 /// `own` is whether `params` are the iterator's, and not those of a type it names.
-fn may_borrow<'t>(
+pub(crate) fn may_borrow<'t>(
     ty: &'t Ty,
     params: &[GenericParam],
     own: bool,
@@ -167,6 +169,26 @@ fn may_borrow<'t>(
         && stored
             .get(name.as_str())
             .is_some_and(|types| types.iter().any(|(params, ty)| may_borrow(ty, params, false, stored, seen)))
+}
+
+/// Whether a value of `ty` may give a `&mut` to use.
+pub(crate) fn holds_mutable_borrow(ty: &Ty, stored: &Stored<'_>) -> bool {
+    fn holds<'t>(ty: &'t Ty, stored: &Stored<'t>, seen: &mut HashSet<&'t str>) -> bool {
+        match ty {
+            Ty::Borrow { mutable, .. } => *mutable,
+            Ty::Tuple(items, _) => items.iter().any(|item| holds(item, stored, seen)),
+            Ty::Slice(item, _) => holds(item, stored, seen),
+            Ty::Fn { .. } | Ty::Dyn { .. } => true,
+            Ty::Path(path, _) | Ty::Generic { path, .. } => {
+                let args = if let Ty::Generic { args, .. } = ty { args.as_slice() } else { &[] };
+                let fields = path.last().and_then(|name| stored.get(name.as_str()).filter(|_| seen.insert(name)));
+                args.iter().any(|arg| holds(arg, stored, seen))
+                    || fields.is_some_and(|fields| fields.iter().any(|(_, ty)| holds(ty, stored, seen)))
+            }
+            _ => false,
+        }
+    }
+    holds(ty, stored, &mut HashSet::new())
 }
 
 /// Whether `param` is bounded by a plain `Iter`, with no `Item = T`.
@@ -262,11 +284,11 @@ impl Visit for Lending<'_> {
     }
 }
 
-fn names_iter(ty: &Ty) -> bool {
+pub(crate) fn names_iter(ty: &Ty) -> bool {
     type_path(ty).and_then(|path| path.last()).is_some_and(|name| name == "Iter")
 }
 
-fn type_path(ty: &Ty) -> Option<&[String]> {
+pub(crate) fn type_path(ty: &Ty) -> Option<&[String]> {
     match ty {
         Ty::Path(path, _) | Ty::Generic { path, .. } => Some(path),
         _ => None,

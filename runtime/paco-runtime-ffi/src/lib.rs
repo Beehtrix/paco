@@ -2,8 +2,8 @@
 //! natively compiled Paco code (`paco-codegen-cranelift`). `paco-runtime`'s
 //! own public API is generic over `T`; native codegen has no generics at
 //! the machine-code level, so every value crossing this boundary — a
-//! `spawn` thunk's captures, a task's result, a channel element, a
-//! generator's yielded value — is raw bytes. The caller (generated code,
+//! `spawn` thunk's captures, a task's result, a channel element —
+//! is raw bytes. The caller (generated code,
 //! which knows every Paco type's exact layout from `paco-mir::layout`)
 //! allocates and owns any buffer it passes in; these functions treat it as
 //! opaque.
@@ -11,10 +11,8 @@
 //! Every handle is an `Arc` raw pointer: `paco_rt_*_retain` adds an owner,
 //! `paco_rt_*_release` drops one, and the last release frees the handle.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-use corosensei::{Coroutine, CoroutineResult, Yielder};
 use paco_runtime::select::{Arm, Limit, select};
 
 mod autodiff;
@@ -62,8 +60,6 @@ pub extern "C" fn paco_rt_init() {
         eprintln!("PACO_TASK_STACK: {error}");
         std::process::exit(2);
     }
-    // `main` runs on this thread to the end of the process, and may drive generators.
-    std::mem::forget(paco_runtime::ThreadGuard::install());
     let worker_count = std::thread::available_parallelism().map_or(1, |count| count.get());
     RUNTIME
         .set(paco_runtime::Runtime::new(worker_count))
@@ -399,205 +395,6 @@ pub unsafe extern "C" fn paco_rt_cell_unlock(word: *mut u64, unlock: i64) {
 }
 
 // ---------------------------------------------------------------------
-// generators (`iter fn`)
-// ---------------------------------------------------------------------
-
-/// The resume input is `true` when the generator is being dropped.
-type GenCoroutine = Coroutine<bool, (), (), paco_runtime::Stack>;
-type GenThunk = unsafe extern "C-unwind" fn(*const u8, i64);
-
-pub struct GeneratorOpaque {
-    coroutine: Mutex<Option<GenCoroutine>>,
-    yielder: Box<AtomicUsize>,
-    stack: paco_runtime::StackFrame,
-    _captures: Bytes,
-}
-
-impl GeneratorOpaque {
-    /// A Paco panic in the body unwinds it to its end, which returns to the
-    /// caller, still unwinding.
-    fn resume(&self, coroutine: &mut GenCoroutine, cancel: bool) -> std::thread::Result<CoroutineResult<(), ()>> {
-        let slot: *const () = std::ptr::from_ref(self.yielder.as_ref()).cast();
-        let mut stack = self.stack;
-        let outer = paco_runtime::enter_generator(slot, &mut stack);
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| coroutine.resume(cancel)));
-        paco_runtime::leave_generator(outer, &stack);
-        outcome
-    }
-}
-
-impl Drop for GeneratorOpaque {
-    fn drop(&mut self) {
-        let Some(mut coroutine) = self.coroutine.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-        else {
-            return;
-        };
-        if coroutine.done() {
-            return;
-        }
-        // A cancelled thunk returns from its suspension point, dropping its
-        // live locals; one that yields anyway has its stack discarded.
-        if let Ok(CoroutineResult::Yield(())) = self.resume(&mut coroutine, true) {
-            // SAFETY: the generator is suspended inside
-            // `paco_rt_generator_yield`, whose frame owns nothing with a
-            // destructor (the yielded bytes went to `CURRENT_YIELD_BUF`), under
-            // Paco frames and the closure from `paco_rt_generator_new`, which
-            // hold no Rust value with a destructor: discarding the stack leaks
-            // the Paco values, and nothing on it is pinned or referenced by
-            // address from outside.
-            unsafe { coroutine.force_reset() };
-        }
-    }
-}
-
-// SAFETY: the coroutine and the `StackFrame` are the only fields that aren't
-// `Send`. The frame's one pointer is null: `resume` links a copy. The
-// coroutine's stack holds
-// the generator body's Paco locals, which may cross threads as a task's may
-// (see `TaskEntry` in paco-runtime). Every resume makes it the current generator of the resuming task
-// (or thread), whose locals travel with a task that suspends inside it, so it
-// may be resumed, and continue after such a suspension, on another thread
-// than the last one.
-unsafe impl Send for GeneratorOpaque {}
-// SAFETY: a shared `GeneratorOpaque` reaches its coroutine only through the
-// `coroutine` mutex, so at most one thread resumes it at a time.
-unsafe impl Sync for GeneratorOpaque {}
-
-thread_local! {
-    static CURRENT_YIELD_BUF: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Wraps `thunk` in a coroutine without running it — `.next()` drives it.
-///
-/// # Safety
-/// `thunk` must be a valid function pointer reading at most `captures_len`
-/// bytes from its argument; it must call [`paco_rt_generator_yield`] (not
-/// return normally with a value) to hand values back. `captures` must
-/// point to `captures_len` valid, readable bytes for the duration of this
-/// call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn paco_rt_generator_new(
-    thunk: GenThunk,
-    captures: *const u8,
-    captures_len: usize,
-) -> *mut GeneratorOpaque {
-    let mut captures_buf = Bytes::zeroed(captures_len);
-    if captures_len > 0 {
-        // SAFETY: the caller guarantees `captures` points to `captures_len`
-        // readable bytes; `captures_buf` is a fresh buffer at least that long.
-        unsafe { std::ptr::copy_nonoverlapping(captures, captures_buf.as_mut_ptr(), captures_len) };
-    }
-    let captures_addr = if captures_len == 0 { 0 } else { captures_buf.as_ptr() as usize };
-    let yielder = Box::new(AtomicUsize::new(0));
-    let slot = std::ptr::from_ref(yielder.as_ref()) as usize;
-    let stack = paco_runtime::new_stack();
-    let frame = paco_runtime::StackFrame::new(&stack);
-    let coroutine = GenCoroutine::with_stack(stack, move |yielder: &Yielder<bool, ()>, cancel: bool| {
-        // SAFETY: `slot` is the address of the boxed `AtomicUsize` the
-        // `GeneratorOpaque` below owns next to this coroutine, so it is alive
-        // whenever the coroutine runs.
-        unsafe { &*(slot as *const AtomicUsize) }.store(std::ptr::from_ref(yielder) as usize, Ordering::Release);
-        // SAFETY: the caller guarantees `thunk` reads at most `captures_len`
-        // bytes from its argument: `captures_addr` is null when that is 0,
-        // else the heap buffer of `captures_buf`, which the `GeneratorOpaque`
-        // owns (it doesn't move when the `Bytes` does) for as long as the
-        // coroutine can run.
-        unsafe { thunk(captures_addr as *const u8, i64::from(cancel)) };
-    });
-    Arc::into_raw(Arc::new(GeneratorOpaque {
-        coroutine: Mutex::new(Some(coroutine)),
-        yielder,
-        stack: frame,
-        _captures: captures_buf,
-    }))
-    .cast_mut()
-}
-
-/// Called from within a running generator thunk (`Expr::Yield`'s lowering)
-/// to suspend and hand a value back to the pending [`paco_rt_generator_next`]
-/// call. Returns `1` when the generator is resumed only to be dropped: the
-/// thunk must then return without yielding again.
-///
-/// # Safety
-/// Must be called only from a thunk currently running under
-/// [`paco_rt_generator_new`]'s coroutine. `elem` must point to `elem_len`
-/// valid, readable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn paco_rt_generator_yield(elem: *const u8, elem_len: usize) -> i32 {
-    let bytes = if elem_len == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: the caller guarantees `elem` points to `elem_len` readable
-        // bytes; they are copied before this call returns.
-        unsafe { std::slice::from_raw_parts(elem, elem_len) }.to_vec()
-    };
-    let slot = paco_runtime::current_generator();
-    assert!(!slot.is_null(), "paco_rt_generator_yield called outside a running generator");
-    // SAFETY: a non-null current generator is the boxed slot of the innermost
-    // generator whose resume is open on the running task (or thread), alive
-    // while that resume is: `GeneratorOpaque::resume` sets it on the locals of
-    // the task resuming it and restores the outer one when that resume
-    // returns, and the scheduler carries a task's locals across its
-    // suspensions to whichever worker resumes it. The caller runs on a
-    // generator's coroutine, so on that innermost one, which stored its
-    // `Yielder`'s address in the slot on its first run; the `Yielder` lives in
-    // its initial frame until it returns.
-    let yielder = unsafe { &*((*slot.cast::<AtomicUsize>()).load(Ordering::Acquire) as *const Yielder<bool, ()>) };
-    CURRENT_YIELD_BUF.with(|cell| *cell.borrow_mut() = Some(bytes));
-    i32::from(yielder.suspend(()))
-}
-
-/// Resumes `handle`. Returns `0` with `elem_out` filled (`elem_len` bytes)
-/// if the thunk yielded a value, `1` if the thunk ran to completion (no
-/// more values — every later call also returns `1`; a Paco panic ends it
-/// this way too, leaving the caller unwinding), `2` if a Rust panic ended the
-/// thunk (also terminal — every later call returns `1`, matching a finished
-/// generator, since there is nothing left to resume).
-///
-/// # Safety
-/// `handle` must be a live pointer from [`paco_rt_generator_new`], and
-/// `elem_out` must point to at least `elem_len` valid, writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn paco_rt_generator_next(
-    handle: *mut GeneratorOpaque,
-    elem_out: *mut u8,
-    elem_len: usize,
-) -> i32 {
-    // SAFETY: the caller guarantees `handle` is a live handle, whose `Arc`
-    // keeps the generator alive for this call.
-    let handle = unsafe { &*handle };
-    // A Rust panic in the body is caught inside `resume`, and a Paco panic
-    // returns through this frame like any other end of the body.
-    let mut guard = handle.coroutine.lock().expect("generator lock is never held across an unwinding panic");
-    let Some(coroutine) = guard.as_mut() else {
-        return 1;
-    };
-    match handle.resume(coroutine, false) {
-        Ok(CoroutineResult::Yield(())) => {
-            let bytes = CURRENT_YIELD_BUF
-                .with(|cell| cell.borrow_mut().take())
-                .expect("generator yielded without paco_rt_generator_yield setting a value");
-            if elem_len > 0 {
-                let len = elem_len.min(bytes.len());
-                // SAFETY: `len` is within both the yielded value and the
-                // `elem_len` writable bytes the caller guarantees at `elem_out`;
-                // the value is our own copy, so they don't overlap.
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), elem_out, len) };
-            }
-            0
-        }
-        Ok(CoroutineResult::Return(())) => {
-            *guard = None;
-            1
-        }
-        Err(_) => {
-            *guard = None;
-            2
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
 // ownership
 // ---------------------------------------------------------------------
 
@@ -632,6 +429,5 @@ macro_rules! refcounted {
 refcounted!(JoinHandleOpaque, paco_rt_join_handle_retain, paco_rt_join_handle_release);
 refcounted!(SenderOpaque, paco_rt_sender_retain, paco_rt_sender_release);
 refcounted!(ReceiverOpaque, paco_rt_receiver_retain, paco_rt_receiver_release);
-refcounted!(GeneratorOpaque, paco_rt_generator_retain, paco_rt_generator_release);
 refcounted!(ListenerOpaque, paco_rt_tcp_listener_retain, paco_rt_tcp_listener_release);
 refcounted!(StreamOpaque, paco_rt_tcp_stream_retain, paco_rt_tcp_stream_release);

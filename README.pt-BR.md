@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pacolang/paco/releases"><img alt="Versão mais recente, incluindo versões beta" src="https://img.shields.io/github/v/release/pacolang/paco?include_prereleases&amp;label=release&amp;color=476527&amp;labelColor=24292f"></a>
+  <a href="https://github.com/pacolang/paco/releases"><img alt="Versão mais recente, incluindo candidatas a lançamento" src="https://img.shields.io/github/v/release/pacolang/paco?include_prereleases&amp;label=release&amp;color=476527&amp;labelColor=24292f"></a>
   <a href="https://github.com/pacolang/paco/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI da branch main" src="https://img.shields.io/github/actions/workflow/status/pacolang/paco/ci.yml?branch=main&amp;label=CI&amp;labelColor=24292f"></a>
   <a href="#histórico-de-estrelas"><img alt="Estrelas no GitHub" src="https://img.shields.io/github/stars/pacolang/paco?style=flat&amp;color=9c6200&amp;labelColor=24292f"></a>
   <a href="LICENSE"><img alt="Licença" src="https://img.shields.io/github/license/pacolang/paco?color=38675b&amp;labelColor=24292f"></a>
@@ -33,7 +33,7 @@ https://github.com/user-attachments/assets/0223c01c-d31e-4775-989f-f757ada706f9
 - **Tarefas concorrentes.** Inicie uma tarefa com `spawn` e [envie uma mensagem](https://pacolang.org/#channels) por um canal tipado.
 - **Dimensões no tipo.** Paco pode [detectar matrizes com dimensões incompatíveis](https://pacolang.org/#shapes) antes de o programa rodar.
 
-> Paco está em beta. A linguagem e a biblioteca padrão ainda podem mudar.
+> A versão 0.1.0 da Paco é uma candidata a lançamento. Experimente e [conte o que quebrar](https://github.com/pacolang/paco/issues): a versão final sai quando não houver bug conhecido.
 
 ## Primeiros passos
 
@@ -154,9 +154,9 @@ Adicione `compiler/target/release` ao `PATH` e mantenha `paco` e `paco-compile` 
 
 ### Editores e agentes de IA
 
-Um editor ou agente pode usar o [código do diagnóstico](docs/diagnostics/README.md) e a posição no arquivo para localizar um problema mesmo que o texto da mensagem mude. Na versão `v0.1.0-beta.1`, use `paco check main.paco --format json`. Na `main`, use `paco check main.paco --json` para obter [JSON Lines](AGENTS.md#diagnostic-contract).
+Um editor ou agente pode usar o [código do diagnóstico](docs/diagnostics/README.md) e a posição no arquivo para localizar um problema mesmo que o texto da mensagem mude. Use `paco check main.paco --json` para obter [JSON Lines](AGENTS.md#diagnostic-contract).
 
-Na `main`, `paco guide` mostra [como escrever Paco](docs/guide/overview.md) na versão instalada, e `paco new` cria um `AGENTS.md` que leva o seu agente de programação até ele.
+`paco guide` mostra [como escrever Paco](docs/guide/overview.md) na versão instalada, e `paco new` cria um `AGENTS.md` que leva o seu agente de programação até ele.
 
 ## Explore o Paco
 
