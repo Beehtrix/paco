@@ -141,6 +141,10 @@ prints it.
 
 ### Fixed
 
+- A field of an imported struct or enum keeps its type's module, so
+  `geo::make().inner.ok()` works when `geo` declares both types. It crashed the
+  compiler, and passing the field where `&geo::Inner` is expected was
+  `PACO-E0302` ([#428](https://github.com/pacolang/paco/issues/428)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran

@@ -110,6 +110,9 @@ pub struct TypeLayouts<'a> {
     struct_in_progress: RefCell<HashSet<InstantiationKey>>,
     enum_in_progress: RefCell<HashSet<InstantiationKey>>,
     max_instantiations: usize,
+    /// The module of the declaration whose field types are being resolved:
+    /// it writes its own types without a qualifier.
+    declaring_module: RefCell<Option<String>>,
 }
 
 impl<'a> TypeLayouts<'a> {
@@ -156,6 +159,7 @@ impl<'a> TypeLayouts<'a> {
             struct_in_progress: RefCell::new(HashSet::new()),
             enum_in_progress: RefCell::new(HashSet::new()),
             max_instantiations: DEFAULT_MAX_INSTANTIATIONS_PER_ITEM,
+            declaring_module: RefCell::new(None),
         }
     }
 
@@ -363,7 +367,7 @@ impl<'a> TypeLayouts<'a> {
             .fields
             .iter()
             .map(|field| {
-                let template = self.resolve_ty_template(&field.ty, &generic_names(&decl.generics));
+                let template = self.field_template(name, &field.ty, &generic_names(&decl.generics));
                 let concrete = substitute_generics(&template, &substitutions);
                 let layout = self.layout_of(&concrete);
                 (field.name.clone(), concrete, layout)
@@ -439,7 +443,7 @@ impl<'a> TypeLayouts<'a> {
                 .types()
                 .into_iter()
                 .map(|ty| {
-                    let template = self.resolve_ty_template(ty, &generic_names(&decl.generics));
+                    let template = self.field_template(name, ty, &generic_names(&decl.generics));
                     let concrete = substitute_generics(&template, &substitutions);
                     let layout = self.layout_of(&concrete);
                     (concrete, layout)
@@ -471,6 +475,27 @@ impl<'a> TypeLayouts<'a> {
         info
     }
 
+    /// `ty`, the type of a field of `owner`, resolved in the module that
+    /// declares `owner`.
+    fn field_template(&self, owner: &str, ty: &Ty, generics: &[String]) -> Type {
+        let module = owner.rsplit_once("::").map(|(module, _)| module.to_string());
+        let previous = self.declaring_module.replace(module);
+        let template = self.resolve_ty_template(ty, generics);
+        self.declaring_module.replace(previous);
+        template
+    }
+
+    /// The name `path` has in the declaration tables.
+    fn decl_key(&self, path: &[String]) -> String {
+        if let ([name], Some(module)) = (path, self.declaring_module.borrow().as_deref()) {
+            let qualified = qualify(module, name);
+            if self.struct_decls.contains_key(&qualified) || self.enum_decls.contains_key(&qualified) {
+                return qualified;
+            }
+        }
+        path.join("::")
+    }
+
     /// Converts an AST field type into a layout `Type` *template*: the
     /// enclosing struct/enum's own generic parameter names become
     /// `Type::Generic`, everything else resolves to a concrete or
@@ -489,11 +514,12 @@ impl<'a> TypeLayouts<'a> {
                 if let Some(ty) = prelude_error_ty(&path[0]) {
                     return ty;
                 }
-                if self.struct_decls.contains_key(path[0].as_str()) {
-                    return Type::Struct(path[0].clone(), Vec::new());
+                let key = self.decl_key(path);
+                if self.struct_decls.contains_key(&key) {
+                    return Type::Struct(key, Vec::new());
                 }
-                if self.enum_decls.contains_key(path[0].as_str()) {
-                    return Type::Enum(path[0].clone(), Vec::new());
+                if self.enum_decls.contains_key(&key) {
+                    return Type::Enum(key, Vec::new());
                 }
                 if is_builtin_handle(&path[0]) {
                     return Type::Struct(path[0].clone(), Vec::new());
@@ -511,7 +537,7 @@ impl<'a> TypeLayouts<'a> {
                 panic!("unknown type `{key}` in aggregate layout");
             }
             Ty::Generic { path, args, .. } => {
-                let key = path.join("::");
+                let key = self.decl_key(path);
                 let params = match (self.struct_decls.get(key.as_str()), self.enum_decls.get(key.as_str())) {
                     (Some(decl), _) => decl.generics.as_slice(),
                     (_, Some(decl)) => decl.generics.as_slice(),

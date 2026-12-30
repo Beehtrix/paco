@@ -8538,8 +8538,12 @@ fn instantiated_struct_fields(ty: &Type, program: &Program, reporter: &mut Repor
         ));
         return Some(HashMap::new());
     }
-    let env = info.generics.iter().cloned().zip(args.iter().cloned()).collect::<HashMap<_, _>>();
-    Some(info.fields.iter().map(|(name, ty, _)| (name.clone(), program.ty_from_ast(ty, &env, reporter))).collect())
+    Some(
+        info.fields
+            .iter()
+            .map(|(name, field, _)| (name.clone(), instantiate_ty(field, ty, program, reporter)))
+            .collect(),
+    )
 }
 
 fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Reporter) -> Type {
