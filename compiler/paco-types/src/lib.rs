@@ -3191,6 +3191,7 @@ impl Program {
 
     fn collect_functions(&mut self, module: &Module, reporter: &mut Reporter) {
         check_repeated_names(module, reporter);
+        check_type_parameter_names(module, reporter);
         let declared = declared_types(module);
         for item in &module.items {
             match item {
@@ -7536,6 +7537,26 @@ fn infer_call(
     infer_function_signature_call(call, name, type_args, args, span, program, context, reporter)
 }
 
+/// The error of `name(..)` where `name` is a type or a constant.
+fn not_a_function(name: &str, span: Span, program: &Program) -> Option<Diagnostic> {
+    let error = |message: String| Diagnostic::error("PACO-E0302", span, message);
+    if let Some(constant) = program.consts.get(name) {
+        return Some(error(format!("`{name}` has type {} and cannot be called", constant.ty.name())));
+    }
+    if let Some(info) = program.structs.get(name) {
+        let written = if program.is_union(&Type::Struct(name.to_string(), Vec::new())) { 1 } else { info.fields.len() };
+        let fields = info.fields.iter().take(written).map(|(field, ..)| format!("{field}: .."));
+        let fields = fields.collect::<Vec<_>>().join(", ");
+        let written = if fields.is_empty() { format!("{name} {{}}") } else { format!("{name} {{ {fields} }}") };
+        return Some(error(format!("`{name}` is a type and cannot be called")).with_note(format!("write `{written}`")));
+    }
+    let is_enum = program.enums.contains_key(name);
+    is_enum.then(|| {
+        error(format!("`{name}` is a type and cannot be called"))
+            .with_note(format!("name the variant to build: `{name}::Variant`"))
+    })
+}
+
 fn infer_bare_variant_construction(
     call: &Expr,
     name: &str,
@@ -7557,7 +7578,12 @@ fn infer_bare_variant_construction(
         .collect();
     candidates.sort_by_key(|(enum_name, ..)| enum_name.contains("::"));
     let Some((enum_name, generics, variant)) = candidates.into_iter().next() else {
-        return Type::Unknown;
+        let Some(diagnostic) = not_a_function(name, span, program) else { return Type::Unknown };
+        for arg in args {
+            infer_expr(arg, program, context, reporter);
+        }
+        reporter.push(diagnostic);
+        return Type::Error;
     };
     let target_ty = fresh_params(Type::Enum(enum_name, generics.into_iter().map(Type::Generic).collect()));
     let mut substitutions = HashMap::new();
@@ -9610,6 +9636,46 @@ fn check_repeated_names(module: &Module, reporter: &mut Reporter) {
         reporter.push(
             Diagnostic::error("PACO-E0317", span, message).with_secondary(*first, "the first one is declared here"),
         );
+    }
+}
+
+/// Reports a type parameter with the name of a type of the module, which would
+/// hide that type in part of the declaration.
+fn check_type_parameter_names(module: &Module, reporter: &mut Reporter) {
+    let types: HashMap<&str, Span> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Struct(decl) => Some((decl.name.as_str(), decl.span)),
+            Item::Enum(decl) => Some((decl.name.as_str(), decl.span)),
+            _ => None,
+        })
+        .collect();
+    if types.is_empty() {
+        return;
+    }
+    let methods = |methods: &'_ [FnDecl]| -> Vec<ast::GenericParam> {
+        methods.iter().flat_map(|method| method.generics.iter().cloned()).collect()
+    };
+    let generics = module.items.iter().flat_map(|item| match item {
+        Item::Fn(function) => function.generics.clone(),
+        Item::Struct(decl) => [decl.generics.clone(), methods(&decl.methods)].concat(),
+        Item::Enum(decl) => [decl.generics.clone(), methods(&decl.methods)].concat(),
+        Item::Methods(block) => [block.generics.clone(), methods(&block.methods)].concat(),
+        Item::Trait(decl) => {
+            decl.generics.iter().chain(decl.methods.iter().flat_map(|method| &method.generics)).cloned().collect()
+        }
+        Item::Use(_) | Item::Const(_) | Item::Extern(_) => Vec::new(),
+    });
+    for param in generics.filter(|param| !matches!(param.kind, ast::GenericParamKind::Lifetime)) {
+        if let Some(declared) = types.get(param.name.as_str()) {
+            let message = format!("type parameter `{}` has the name of a type of this module", param.name);
+            reporter.push(
+                Diagnostic::error("PACO-E0317", param.span, message)
+                    .with_secondary(*declared, "the type is declared here")
+                    .with_note("give the parameter another name"),
+            );
+        }
     }
 }
 

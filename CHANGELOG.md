@@ -361,6 +361,13 @@ prints it.
 
 ### Fixed
 
+- A borrow is no longer lost when the program has a type with the name of a type
+  parameter of the standard library or of another module, such as `struct T`: the
+  program compiled and read freed memory. A type parameter with the name of a type of
+  its own module is `PACO-E0317`
+  ([#563](https://github.com/pacolang/paco/issues/563)).
+- Calling a struct, an enum or a constant is `PACO-E0302` at the call, and no longer
+  crashes the compiler ([#567](https://github.com/pacolang/paco/issues/567)).
 - `paco fmt` keeps the attributes of a constant, which it used to delete
   ([#292](https://github.com/pacolang/paco/issues/292)).
 - The borrow checker follows what an imported function (`text::first(&line)`), a

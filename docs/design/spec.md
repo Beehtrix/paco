@@ -119,6 +119,9 @@ Decisions:
 - **The functions and constants of a module share one set of names.** Declaring a
   name twice is `PACO-E0317`, and assigning to one is `PACO-E0307`: only variables
   can be assigned to.
+- **A type parameter can't have the name of a type of its module** (`PACO-E0317`). In
+  another module the same name is free: a program may have a `struct T` and use a
+  library whose functions call their parameter `T`.
 - **Every comma-separated list may end in a comma.** `paco fmt` prints a list on one
   line without it.
 - **Named arguments are optional at the call site.** `f(capacity: 8)` and

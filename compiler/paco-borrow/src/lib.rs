@@ -318,9 +318,15 @@ impl Program {
         program.detached = paco_syntax::iteration::detached_iterators(modules());
         program.lending = lending_generators(modules().map(|(_, module)| module), &program.detached);
         program.register_prelude();
+        let types = Rc::new(imports::type_names(modules().map(|(_, module)| module)));
+        program.separate_prelude_params(&ImportedNames::of(module, "", &types));
         program.collect_items(module, "");
         for (qualifier, imported_module) in imports {
-            program.collect_pub_items(imported_module, qualifier);
+            program.collect_pub_items(
+                imported_module,
+                &ImportedNames::of(imported_module, qualifier, &types),
+                qualifier,
+            );
         }
         for (ty, method) in program.methods.keys() {
             let base = ast::base_method_name(method);
@@ -455,7 +461,7 @@ impl Program {
     /// A public type can hold a borrow through a private one.
     fn note_private_struct(&mut self, name: &str, decl: &ast::StructDecl, imported: &ImportedNames) {
         let imported = imported.inside(&decl.generics);
-        self.type_params.entry(name.to_string()).or_insert_with(|| ast::generic_names(&decl.generics));
+        self.type_params.entry(name.to_string()).or_insert_with(|| imported.params(&decl.generics));
         for field in &decl.fields {
             self.fields.insert((name.to_string(), field.name.clone()), imported.qualified(&field.ty));
         }
@@ -467,8 +473,9 @@ impl Program {
             decl.methods
                 .iter()
                 .map(|method| {
+                    let imported = imported.inside(&method.generics);
                     let signature = FunctionSignature {
-                        generics: ast::generic_names(&method.generics),
+                        generics: imported.params(&method.generics),
                         params: method.params.iter().map(|param| imported.qualified(&param.ty)).collect(),
                         return_ty: method.return_ty.as_ref().map(|ty| imported.qualified(ty)),
                     };
@@ -614,9 +621,8 @@ impl Program {
         }
     }
 
-    fn collect_pub_items(&mut self, module: &Module, qualifier: &str) {
+    fn collect_pub_items(&mut self, module: &Module, names: &ImportedNames, qualifier: &str) {
         let key = |name: &str| if qualifier.is_empty() { name.to_string() } else { format!("{qualifier}::{name}") };
-        let names = ImportedNames::of(module, qualifier);
         for item in &module.items {
             match item {
                 Item::Fn(function) if function.is_pub => {
@@ -638,7 +644,7 @@ impl Program {
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.note_tangent(&name, decl);
                     self.note_tangent(&decl.name, decl);
-                    self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
+                    self.type_params.insert(name.clone(), names.params(&decl.generics));
                     for field in &decl.fields {
                         self.fields.insert((name.clone(), field.name.clone()), names.qualified(&field.ty));
                     }
@@ -661,7 +667,7 @@ impl Program {
                     let names = names.inside(&decl.generics);
                     self.note_copy(&name, &decl.name, ast::has_derive(&decl.attrs, "Copy"));
                     self.note_drop(&name, &decl.name, &decl.methods);
-                    self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
+                    self.type_params.insert(name.clone(), names.params(&decl.generics));
                     for variant in &decl.variants {
                         self.note_variant(&name, variant, &names);
                     }
@@ -696,15 +702,15 @@ impl Program {
                         }
                     }
                 }
-                Item::Struct(decl) => self.note_private_struct(&key(&decl.name), decl, &names),
+                Item::Struct(decl) => self.note_private_struct(&key(&decl.name), decl, names),
                 Item::Enum(decl) => {
                     let (name, names) = (key(&decl.name), names.inside(&decl.generics));
-                    self.type_params.entry(name.clone()).or_insert_with(|| ast::generic_names(&decl.generics));
+                    self.type_params.entry(name.clone()).or_insert_with(|| names.params(&decl.generics));
                     for variant in &decl.variants {
                         self.note_variant(&name, variant, &names);
                     }
                 }
-                Item::Trait(decl) if decl.is_pub => self.note_trait(decl, &names),
+                Item::Trait(decl) if decl.is_pub => self.note_trait(decl, names),
                 _ => {}
             }
         }
@@ -794,6 +800,15 @@ impl Program {
             self.register_box(root);
         }
         self.register_prelude_iteration_methods();
+    }
+
+    /// The prelude calls its type parameters `T` and `R`, which a program may
+    /// call a type of its own.
+    fn separate_prelude_params(&mut self, names: &ImportedNames) {
+        let names = names.with_params(&["T".to_string(), "R".to_string()]);
+        self.functions.values_mut().chain(self.methods.values_mut()).for_each(|signature| names.separate(signature));
+        self.type_params.values_mut().for_each(|params| names.rename(params));
+        self.fields.values_mut().for_each(|ty| names.qualify(ty));
     }
 
     fn register_box(&mut self, root: Span) {
