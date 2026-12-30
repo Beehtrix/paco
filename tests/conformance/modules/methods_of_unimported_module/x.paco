@@ -1,0 +1,13 @@
+module x;
+
+use t;
+
+pub methods t::Num {
+    pub fn next(&self) -> i64 {
+        self.n + 1
+    }
+}
+
+pub fn one() -> i64 {
+    1
+}

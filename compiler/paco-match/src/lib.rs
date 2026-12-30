@@ -111,9 +111,10 @@ enum Pt {
         /// The fields' names, empty when they have none.
         names: Vec<String>,
     },
-    /// A literal of an open type, by its key.
+    /// A literal of an open type that has no ranges, by its key.
     Value(String),
-    Range(IntRange),
+    /// Integers or characters; a literal is a range of one.
+    Range(ScalarRange),
     Or(Vec<Pt>),
 }
 
@@ -267,8 +268,7 @@ fn covers(row_head: &Pt, pattern: &Pt) -> bool {
     match (row_head, pattern) {
         (Pt::Wild, _) => true,
         (Pt::Value(covering), Pt::Value(covered)) => covering == covered,
-        (Pt::Range(range), Pt::Value(value)) => value.parse::<i128>().is_ok_and(|value| range.contains(value)),
-        (Pt::Range(range), Pt::Range(other)) => range.contains_range(other),
+        (Pt::Range(range), Pt::Range(other)) => range.contains(other),
         _ => false,
     }
 }
@@ -315,6 +315,9 @@ fn lower<S: Signature>(pattern: &Pat, ty: &S::Ty, signature: &S) -> Option<Pt> {
         }),
         Pat::Binding { pattern, .. } | Pat::Reference { pattern, .. } => lower(pattern, ty, signature),
         Pat::Literal(literal, _) => {
+            if let (Shape::Open, Some(value)) = (&shape, scalar(pattern)) {
+                return Some(Pt::Range(ScalarRange { start: value, end: value, inclusive: true }));
+            }
             let key = literal_key(literal);
             match shape {
                 Shape::Closed(constructors) => constructors
@@ -328,7 +331,10 @@ fn lower<S: Signature>(pattern: &Pat, ty: &S::Ty, signature: &S) -> Option<Pt> {
         // Only a `quote` template holds one, and substitution replaces it.
         Pat::Splice(..) => None,
         Pat::Range { start, end, inclusive, .. } => match shape {
-            Shape::Open => int_range(start, end, *inclusive).map(Pt::Range),
+            Shape::Open => {
+                let (start, end) = (scalar(start)?, scalar(end)?);
+                Some(Pt::Range(ScalarRange { start, end, inclusive: *inclusive }))
+            }
             _ => None,
         },
         Pat::Enum { path, fields, .. } => {
@@ -387,49 +393,79 @@ fn short_name(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
 
+/// A literal that has a place in an order: an integer, or a character by its
+/// code point.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct IntRange {
-    start: i128,
-    end: i128,
+enum Scalar {
+    Int(i128),
+    Char(char),
+}
+
+impl Scalar {
+    fn position(self) -> i128 {
+        match self {
+            Scalar::Int(value) => value,
+            Scalar::Char(value) => i128::from(u32::from(value)),
+        }
+    }
+}
+
+impl std::fmt::Display for Scalar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Scalar::Int(value) => write!(f, "{value}"),
+            Scalar::Char(value) => write!(f, "{value:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ScalarRange {
+    start: Scalar,
+    end: Scalar,
     inclusive: bool,
 }
 
-impl IntRange {
-    fn contains(self, value: i128) -> bool {
-        let Some(end) = self.inclusive_end() else {
-            return false;
-        };
-        self.start <= value && value <= end
+impl ScalarRange {
+    /// The positions of the first and the last value, or `None` when it is
+    /// empty.
+    fn ends(self) -> Option<(i128, i128)> {
+        let start = self.start.position();
+        let last = if self.inclusive { self.end.position() } else { self.end.position() - 1 };
+        (start <= last).then_some((start, last))
     }
 
-    fn contains_range(self, other: &Self) -> bool {
-        let Some(self_end) = self.inclusive_end() else {
-            return false;
-        };
-        let Some(other_end) = other.inclusive_end() else {
-            return true;
-        };
-        self.start <= other.start && other_end <= self_end
-    }
-
-    fn inclusive_end(self) -> Option<i128> {
-        if self.inclusive { Some(self.end) } else { self.end.checked_sub(1) }
+    fn contains(self, other: &Self) -> bool {
+        match (self.ends(), other.ends()) {
+            (Some((start, last)), Some((other_start, other_last))) => start <= other_start && other_last <= last,
+            _ => false,
+        }
     }
 
     fn display(&self) -> String {
-        if self.inclusive { format!("{}..={}", self.start, self.end) } else { format!("{}..{}", self.start, self.end) }
+        match self.inclusive {
+            true if self.start == self.end => self.start.to_string(),
+            true => format!("{}..={}", self.start, self.end),
+            false => format!("{}..{}", self.start, self.end),
+        }
     }
 }
 
-fn int_range(start: &Pat, end: &Pat, inclusive: bool) -> Option<IntRange> {
-    Some(IntRange { start: int_literal(start)?, end: int_literal(end)?, inclusive })
-}
-
-fn int_literal(pattern: &Pat) -> Option<i128> {
+fn scalar(pattern: &Pat) -> Option<Scalar> {
     match pattern {
-        Pat::Literal(Literal::Int(value), _) => Some(*value),
+        Pat::Literal(Literal::Int(value), _) => Some(Scalar::Int(*value)),
+        Pat::Literal(Literal::Char(value), _) => Some(Scalar::Char(*value)),
         _ => None,
     }
+}
+
+/// How a range pattern reads when no value matches it (`'z'..='a'`, `5..5`).
+pub fn empty_range(pattern: &Pat) -> Option<String> {
+    let Pat::Range { start, end, inclusive, .. } = pattern else { return None };
+    let range = ScalarRange { start: scalar(start)?, end: scalar(end)?, inclusive: *inclusive };
+    let comparable =
+        matches!((range.start, range.end), (Scalar::Int(_), Scalar::Int(_)) | (Scalar::Char(_), Scalar::Char(_)));
+    (comparable && range.ends().is_none()).then(|| range.display())
 }
 
 fn is_irrefutable_pattern(pattern: &Pat) -> bool {
@@ -448,6 +484,6 @@ fn literal_key(literal: &Literal) -> String {
         Literal::Int(value) => value.to_string(),
         Literal::Float(value) => value.to_string(),
         Literal::String(value) => format!("{value:?}"),
-        Literal::Char(value) => value.to_string(),
+        Literal::Char(value) => format!("{value:?}"),
     }
 }

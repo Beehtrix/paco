@@ -1,0 +1,21 @@
+fn covered(c: char) -> i64 {
+    match c {
+        'a'..='z' => 1,
+        'q' => 2,
+        'b'..'f' => 3,
+        '5' => 4,
+        '5' => 5,
+        _ => 0,
+    }
+}
+
+fn missing(c: char) -> i64 {
+    match c {
+        'a'..='z' => 1,
+        'A'..='Z' => 2,
+    }
+}
+
+fn main() {
+    print(covered('a') + missing('a'));
+}

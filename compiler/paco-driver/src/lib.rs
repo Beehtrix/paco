@@ -1502,16 +1502,24 @@ fn direct_imports<'a>(module: &Module, discovered: &'a [DiscoveredFile]) -> Vec<
     imports
 }
 
-/// Direct imports plus every other module the program pulled in, whose types
-/// can reach this module through the signatures it imports.
+/// Direct imports plus the modules those import in turn, whose types can
+/// reach this module through the signatures it imports.
 fn visible_imports<'a>(module: &Module, discovered: &'a [DiscoveredFile]) -> Vec<(String, &'a Module)> {
     let mut imports = direct_imports(module, discovered);
-    for file in discovered {
-        let already = imports.iter().any(|(_, imported)| std::ptr::eq(*imported, &file.module));
-        if !already && file.qualifier != "core" && !std::ptr::eq(&file.module, module) {
-            imports.push((file.qualifier.clone(), &file.module));
+    let mut reached: HashSet<*const Module> = HashSet::new();
+    let mut pending: Vec<&Module> = imports.iter().map(|(_, imported)| *imported).collect();
+    while let Some(imported) = pending.pop() {
+        if reached.insert(imported) {
+            pending.extend(direct_imports(imported, discovered).into_iter().map(|(_, module)| module));
         }
     }
+    for (_, direct) in &imports {
+        reached.remove(&std::ptr::from_ref(*direct));
+    }
+    let indirect = discovered
+        .iter()
+        .filter(|file| file.qualifier != "core" && reached.contains(&std::ptr::from_ref(&file.module)));
+    imports.extend(indirect.map(|file| (file.qualifier.clone(), &file.module)));
     imports
 }
 

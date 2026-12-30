@@ -1,0 +1,40 @@
+module x;
+
+pub trait Show {
+    fn show(&self) -> string;
+}
+
+pub struct Holder<T> {
+    pub value: T,
+
+    pub fn get(&self) -> &T {
+        &self.value
+    }
+}
+
+pub fn same<T: Eq>(a: &T, b: &T) -> bool {
+    *a == *b
+}
+
+pub fn twice<T: Clone>(value: &T) -> Vec<T> {
+    let mut out = Vec::new();
+    out.push(value.clone());
+    out.push(value.clone());
+    out
+}
+
+pub fn shown<T: Show>(value: &T) -> string {
+    value.show()
+}
+
+pub fn hold<T>(value: T) -> Holder<T> {
+    Holder { value }
+}
+
+pub fn some<T>(value: T) -> Option<T> {
+    Option::Some(value)
+}
+
+pub fn apply<T>(value: T, f: fn(T) -> i64) -> i64 {
+    f(value)
+}

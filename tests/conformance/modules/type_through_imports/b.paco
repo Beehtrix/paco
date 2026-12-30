@@ -1,0 +1,7 @@
+module b;
+
+use c;
+
+pub fn make(n: i64) -> c::Mid {
+    c::mid(n)
+}

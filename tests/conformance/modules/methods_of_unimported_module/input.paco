@@ -1,0 +1,8 @@
+use a;
+use t;
+use x;
+
+fn main() {
+    print(x::one());
+    print(a::call(&t::Num { n: 1 }));
+}
