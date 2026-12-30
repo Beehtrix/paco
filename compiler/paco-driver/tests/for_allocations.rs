@@ -30,7 +30,7 @@ fn on_each_backend(name: &str, source: &str, check: impl Fn(&str, &dyn Fn(&str) 
     let work = crate::scratch::dir(name);
     let wrapper = work.join("count.c");
     let library = work.join("count.so");
-    std::fs::write(&wrapper, COUNTING_MALLOC).unwrap();
+    std::fs::write(&wrapper, COUNTING_MALLOC).expect("the allocator source should be writable");
     let compiled = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&library).arg(&wrapper).status();
     assert!(compiled.is_ok_and(|status| status.success()), "the counting allocator should build");
 
@@ -38,17 +38,21 @@ fn on_each_backend(name: &str, source: &str, check: impl Fn(&str, &dyn Fn(&str) 
         if crate::llvm_backend() { &[("cranelift", &[]), ("llvm", &["--release"])] } else { &[("cranelift", &[])] };
     for &(leg, flags) in legs {
         let input = work.join(format!("{leg}.paco"));
-        std::fs::write(&input, source).unwrap();
+        std::fs::write(&input, source).expect("the test source should be writable");
         let build = Command::new(env!("CARGO_BIN_EXE_paco"))
             .args(["build", "--link", "dynamic"])
             .args(flags)
             .arg(&input)
             .env("PACO_SYSTEM_ALLOC", "1")
             .output()
-            .unwrap();
+            .expect("paco should start");
         assert!(build.status.success(), "{leg}: {}", String::from_utf8_lossy(&build.stderr));
         check(leg, &|rounds| {
-            let run = Command::new(input.with_extension("")).arg(rounds).env("LD_PRELOAD", &library).output().unwrap();
+            let run = Command::new(input.with_extension(""))
+                .arg(rounds)
+                .env("LD_PRELOAD", &library)
+                .output()
+                .expect("the program should start");
             assert!(run.status.success(), "{leg}: {}", String::from_utf8_lossy(&run.stderr));
             String::from_utf8_lossy(&run.stderr).trim().parse().expect("the allocation count")
         });
