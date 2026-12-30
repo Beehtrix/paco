@@ -1,0 +1,13 @@
+module one;
+
+use shapes;
+
+methods shapes::Sq {
+    pub fn twice(&self) -> i64 {
+        self.n * 2
+    }
+
+    pub fn from_one() -> shapes::Sq {
+        shapes::Sq { n: 1 }
+    }
+}

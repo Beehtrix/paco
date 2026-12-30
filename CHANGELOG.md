@@ -269,6 +269,17 @@ prints it.
 
 - `paco fix` no longer prints a `DEBUG` line for each `add`, `sub` or `mul` method
   call it finds ([#458](https://github.com/pacolang/paco/issues/458)).
+- A module bound to another name (`use n as q`) works everywhere its own name
+  does: a call through it crashed the compiler. Two modules with the same name in
+  different directories are different modules, where the second one used to be
+  taken for the first, and binding one name to two modules is `PACO-E1006`
+  ([#370](https://github.com/pacolang/paco/issues/370),
+  [#419](https://github.com/pacolang/paco/issues/419)).
+- A method that a module adds to another module's type (`methods shapes::Sq { .. }`)
+  or to one of the prelude's can be called from a third module. The call used to
+  crash the compiler ([#461](https://github.com/pacolang/paco/issues/461)). When
+  two imported modules add the same method to one type, calling it is
+  `PACO-E0369` ([#466](https://github.com/pacolang/paco/issues/466)).
 - A file in a subdirectory of a project, such as `src/main.paco`, can import the
   dependencies that `paco.mod` declares. `paco check`, `run` and `build` only
   looked for `paco.mod` next to the file
@@ -320,6 +331,11 @@ prints it.
   variable used after that borrow ends: with `let part = &mut buf`,
   `set(&mut part[0]); print(part[0]);` was rejected with `PACO-E0604`
   ([#369](https://github.com/pacolang/paco/issues/369)).
+- A `&mut` variable that a call keeps, in its result or in another argument, can't
+  be used until that is no longer used: with `r: &mut Vec<string>`, both
+  `let held = hold(r)` and `all.push(r)` let `r.push(x)` change the `Vec` that
+  `held` and `all` still pointed to. It is `PACO-E0604`
+  ([#459](https://github.com/pacolang/paco/issues/459)).
 - `paco test` compiles a test with its whole module instead of one file. A
   `main_test.paco` next to a `main.paco` works, a test sees what the other files
   of its directory declare, and a test in a subdirectory can use the project's

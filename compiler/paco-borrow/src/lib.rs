@@ -1665,6 +1665,11 @@ fn store_borrows(
         }
         let external = state.binding_by_id(holder.id).is_none_or(binding_is_reference);
         for origin in origins {
+            // The same `&mut` variable, which the root already keeps: using it
+            // again was reported.
+            if origin.owner.is_referent() && origin.owner == holder && holder.id != Some(root_id) {
+                continue;
+            }
             if external && origin.owner.id == holder.id && !behind_shared_borrow(&origin.owner, program, state) {
                 reporter.push(stored_in_itself(origin, &holder.name, span));
                 return;
@@ -1768,7 +1773,7 @@ fn store_argument_borrows(
             .iter()
             .enumerate()
             .filter(|(other, _)| *other != index)
-            .flat_map(|(_, arg)| borrow_origins_from_expr(arg, program, state))
+            .flat_map(|(_, arg)| kept_origins(arg, program, state))
             .collect();
         store_borrows(place, &origins, true, expr_span(holder), program, state, reporter);
     }
@@ -2607,11 +2612,10 @@ fn check_method_call(
                     Ty::Borrow { .. } | Ty::Fn { .. } => receiver_holds_borrows,
                     _ => ty_may_hold_borrow_or_generic(param, program),
                 })
-                .flat_map(|(_, arg)| borrow_origins_from_expr(arg, program, state))
+                .flat_map(|(_, arg)| kept_origins(arg, program, state))
                 .collect()
         })
         .unwrap_or_default();
-    store_borrows(receiver, &stored_origins, true, expr_span(receiver), program, state, reporter);
     // The `&mut` borrow of a receiver starts at the call, once the arguments
     // have run: it conflicts with a borrow one of them passes in, not with
     // what computing them borrows.
@@ -2646,6 +2650,8 @@ fn check_method_call(
     if borrow_starts_at_call && let Some(root) = receiver_root {
         check_ident_use(root, state, reporter);
     }
+    // The receiver holds the arguments once the call has read them.
+    store_borrows(receiver, &stored_origins, true, expr_span(receiver), program, state, reporter);
 }
 
 /// Whether the call is a method the compiler supplies on a `string` or a
@@ -3842,7 +3848,12 @@ fn held_borrow_origins(
         return Vec::new();
     }
     let mut origins = receiver.map_or_else(Vec::new, |(receiver, method)| {
-        let mut origins = borrow_origins_from_expr(receiver, program, state);
+        // A method that takes `self` keeps a `&mut` receiver as an argument is.
+        let mut origins = if program.takes_borrow_as_self(receiver, method) {
+            kept_origins(receiver, program, state)
+        } else {
+            borrow_origins_from_expr(receiver, program, state)
+        };
         origins.extend(lent_by_receiver(receiver, method, signature, program, state));
         origins
     });
@@ -3852,8 +3863,7 @@ fn held_borrow_origins(
         if receiver.is_some() && matches!(param, Ty::Borrow { .. }) {
             continue;
         }
-        origins.extend(borrow_origins_from_expr(arg, program, state));
-        origins.extend(lent_referent(arg, true, program, state));
+        origins.extend(kept_origins(arg, program, state));
     }
     origins
 }
@@ -4200,6 +4210,14 @@ fn reached_through(owner: &Owner, state: &OwnershipState) -> Vec<LocalId> {
         }
     }
     through
+}
+
+/// What a value holds once a call has kept `arg` in it: the borrows of `arg`
+/// and, when it is a `&mut` variable, the use of that variable.
+fn kept_origins(arg: &Expr, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
+    let mut origins = borrow_origins_from_expr(arg, program, state);
+    origins.extend(lent_referent(arg, true, program, state));
+    origins
 }
 
 /// What a call borrows of the referent when it is passed `arg`, a place that
