@@ -1,0 +1,53 @@
+fn kind(c: char) -> string {
+    match c {
+        'a'..='z' | 'A'..='Z' | '_' => "word",
+        '0'..'9' => "digit",
+        '9' => "nine",
+        'à'..='ÿ' => "latin",
+        '😀'..='😎' => "emoji",
+        _ => "other",
+    }
+}
+
+fn borrowed(c: &char) -> string {
+    match c {
+        'a'..='f' => "hex",
+        _ => "other",
+    }
+}
+
+fn nested(c: Option<char>, limit: char) -> string {
+    match c {
+        Some(d @ '0'..='9') if d <= limit => "small digit",
+        Some('0'..='9') => "digit",
+        Some(_) => "other",
+        None => "none",
+    }
+}
+
+fn starts_word(c: char) -> bool {
+    if let 'a'..='z' = c { true } else { false }
+}
+
+fn main() {
+    print(kind('a'));
+    print(kind('z'));
+    print(kind('Z'));
+    print(kind('_'));
+    print(kind('`'));
+    print(kind('{'));
+    print(kind('0'));
+    print(kind('8'));
+    print(kind('9'));
+    print(kind('é'));
+    print(kind('😃'));
+    print(kind('😐'));
+    print(borrowed(&'f'));
+    print(borrowed(&'g'));
+    print(nested(Some('3'), '5'));
+    print(nested(Some('7'), '5'));
+    print(nested(Some('x'), '5'));
+    print(nested(None, '5'));
+    print(starts_word('m'));
+    print(starts_word('M'));
+}
