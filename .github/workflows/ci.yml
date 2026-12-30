@@ -95,12 +95,13 @@ jobs:
             compiler -> target
             runtime -> target
 
+      # qemu-user-binfmt lets a program under qemu start another one of its architecture.
       - name: Install BLAS and qemu (Linux)
         if: runner.os == 'Linux'
         timeout-minutes: 8
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends libblas-dev qemu-user
+          sudo apt-get install -y -q --no-install-recommends libblas-dev qemu-user qemu-user-binfmt
 
       - name: Install LLVM 18
         if: matrix.llvm
@@ -134,6 +135,16 @@ jobs:
           rustup component add llvm-tools
           dist="$(scripts/dist.sh)"
           scripts/check-dist.sh "$dist"
+
+      # Lets the cross-compiled conformance leg run before a merge too, on one row.
+      - name: Build the other architecture's runtime (Linux, pull request)
+        if: matrix.os == 'ubuntu-latest' && !matrix.llvm && github.event_name == 'pull_request' && !cancelled()
+        working-directory: .
+        run: |
+          rustup component add llvm-tools
+          settings="$(scripts/runtime-env.sh aarch64-unknown-linux-musl)"
+          while IFS= read -r setting; do export "$setting"; done <<< "$settings"
+          cargo build --release --quiet --manifest-path runtime/Cargo.toml -p paco-runtime-ffi --target aarch64-unknown-linux-musl
 
       - name: Test
         if: ${{ !cancelled() }}
