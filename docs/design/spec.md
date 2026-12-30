@@ -738,8 +738,10 @@ let squares = (1..=5).map(|n| n * n).collect<Vec<i64>>();
 
 `Vec::new()` does not say what the vector holds: an unannotated binding takes
 its element type from the first use that determines it (`v.push(1)` above, an
-argument, a struct field). When nothing does, the binding needs an annotation
-(`let v: Vec<i64> = Vec::new();`); without one it is error `PACO-E0360`.
+argument, a struct field, an assignment). When nothing does, the binding needs an
+annotation (`let v: Vec<i64> = Vec::new();`); without one it is error
+`PACO-E0360`. The same holds for a variant that leaves a type out: `None`,
+`Ok(1)`, `Err("bad")`.
 
 There is no shorthand literal syntax for constructing collections. This keeps the
 grammar uniform: every type, whether from the standard library or user-defined,

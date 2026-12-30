@@ -278,6 +278,18 @@ prints it.
   crash the compiler ([#461](https://github.com/pacolang/paco/issues/461)). When
   two imported modules add the same method to one type, calling it is
   `PACO-E0369` ([#466](https://github.com/pacolang/paco/issues/466)).
+- `let x = None;` takes its type from a later use, an assignment included, as
+  `Vec::new()` does, and is `PACO-E0360` when nothing decides it. It crashed the
+  compiler, and `let mut x = None; x = Some(1);` was rejected
+  ([#394](https://github.com/pacolang/paco/issues/394)).
+- `TaskPanic`, `SendError` and `RecvError` can be printed, so `print(h.join())`
+  works. Printing an `Option`, a `Result` or a collection of something without
+  `display` is `PACO-E0340`; both crashed the compiler
+  ([#481](https://github.com/pacolang/paco/issues/481)).
+- A generic function can be called with a callback that never returns
+  ([#406](https://github.com/pacolang/paco/issues/406)).
+- A `match` whose first arm takes any value builds in release for every type
+  ([#493](https://github.com/pacolang/paco/issues/493)).
 - A file in a subdirectory of a project, such as `src/main.paco`, can import the
   dependencies that `paco.mod` declares. `paco check`, `run` and `build` only
   looked for `paco.mod` next to the file

@@ -94,3 +94,22 @@ pub methods<T: Display> Box<T> {
         (*self).display()
     }
 }
+
+pub methods TaskPanic {
+    /// The panic's message.
+    pub fn display(&self) -> string {
+        self.message()
+    }
+}
+
+pub methods SendError {
+    pub fn display(&self) -> string {
+        "sending on a closed channel"
+    }
+}
+
+pub methods RecvError {
+    pub fn display(&self) -> string {
+        "receiving from a closed channel"
+    }
+}
