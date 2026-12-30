@@ -1670,7 +1670,8 @@ fn ty_has_drop(ty: &Ty, program: &Program) -> bool {
 }
 
 /// Whether dropping a value of type `ty` runs a `drop` method that can reach a
-/// borrow the value holds.
+/// borrow the value holds. Dropping a generator may: it drops the locals of its
+/// body, which its type doesn't show.
 fn drop_uses_borrow(ty: &Ty, program: &Program) -> bool {
     match ty {
         Ty::Path(path, _) => program.tasks.borrow().types.drop_reaches_borrow(&path.join("::"), false),
@@ -1898,7 +1899,19 @@ fn store_argument_borrows(
 }
 
 fn ty_may_hold_borrow(ty: &Ty, program: &Program) -> bool {
-    ty_reaches(ty, program, &|ty| matches!(ty, Ty::Borrow { .. } | Ty::Fn { extern_abi: None, is_move: false, .. }))
+    ty_reaches(ty, program, &|ty| {
+        matches!(ty, Ty::Borrow { .. } | Ty::Fn { extern_abi: None, is_move: false, .. })
+            || ty_is_generator(ty, program)
+    })
+}
+
+fn ty_is_generator(ty: &Ty, program: &Program) -> bool {
+    matches!(ty, Ty::Path(path, _) | Ty::Generic { path, .. } if names_generator(&path.join("::"), program))
+}
+
+/// Whether `name` is the built-in generator, and not a type of the program.
+fn names_generator(name: &str, program: &Program) -> bool {
+    paco_types::is_generator(name) && !program.type_params.contains_key(name)
 }
 
 fn ty_may_hold_mutable_borrow(ty: &Ty, program: &Program) -> bool {
@@ -4049,7 +4062,10 @@ fn lent_by_receiver(
     {
         return Vec::new();
     }
-    let mutable = ty_may_hold_mutable_borrow(return_ty, program);
+    // A generator holds the receiver as its method took it.
+    let takes_mut = matches!(signature.params.first(), Some(Ty::Borrow { mutable: true, .. }));
+    let mutable = ty_may_hold_mutable_borrow(return_ty, program)
+        || takes_mut && ty_reaches(return_ty, program, &|ty| ty_is_generator(ty, program));
     let owners = match (place_root(receiver), receiver_ty) {
         (None, Some(Ty::Borrow { .. })) => Vec::new(),
         // `for x in &xs` is `(&xs).iter()`: a borrow even where the type of

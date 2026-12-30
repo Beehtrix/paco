@@ -21,7 +21,7 @@ pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, f
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::parse::expr_span;
 pub use repr::{Consts, EnumRepr, Repr, enum_repr, module_consts, struct_repr};
-pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
+pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath, is_generator};
 pub use traits::{
     AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_types, names_autodiff_trait, trait_name,
 };

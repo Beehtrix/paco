@@ -279,6 +279,10 @@ prints it.
 - `self` of a `#[derive(Copy)]` type, put in a tuple, a variant or a `Box` by a
   method that takes `&self`, is the value and not its address
   ([#390](https://github.com/pacolang/paco/issues/390)).
+- A generator keeps what its `iter fn` was given borrowed until it is dropped or
+  consumed. Its type showed no borrow, so a function could return one that reads
+  a local, or change a variable that the generator still used
+  ([#485](https://github.com/pacolang/paco/issues/485)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

@@ -360,6 +360,11 @@ struct Lexer {
   ```
 
   A value whose drop runs no such method keeps its borrows only while it is used.
+- A generator holds every borrow its `iter fn` was given, and dropping it uses
+  them: the drop runs the `drop` methods of the locals its body still holds, and
+  `Generator<T>` doesn't show them. The borrows are live until the generator is
+  dropped or moved, as into the `for` that consumes it (`PACO-E0604`). A cell or
+  an object that hides its type can't hold a generator (`PACO-E0602`).
 
 A function used as a value has one of two types, `fn(A) -> R` and
 `move fn(A) -> R`: see "Closures" below.
