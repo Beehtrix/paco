@@ -136,6 +136,10 @@ prints it.
 
 ### Changed
 
+- `paco build --release` drops the symbol table and the runtime's debug
+  information: a one-line program on x86-64 Linux goes from 5.2 MB to 0.9 MB.
+  `--symbols` keeps the symbol table, for profilers and debuggers
+  ([#437](https://github.com/pacolang/paco/issues/437)).
 - `paco test` keeps the binary of each test file in the build cache, so a file
   whose sources didn't change isn't compiled again. Its tests always run. A file
   with many tests also compiles faster: 200 tests went from 18.9 to 3.6 seconds

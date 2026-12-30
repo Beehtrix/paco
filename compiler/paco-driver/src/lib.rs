@@ -52,6 +52,9 @@ pub enum Commands {
         path: Option<PathBuf>,
         #[arg(long)]
         release: bool,
+        /// Keeps the symbol table in a release binary, for profilers and debuggers.
+        #[arg(long, requires = "release")]
+        symbols: bool,
         #[arg(long)]
         target: Option<String>,
         /// Overrides the backend `--release` implies.
@@ -183,6 +186,8 @@ pub enum LinkChoice {
 
 pub struct BuildOptions {
     pub release: bool,
+    /// Keeps the symbol table, which a release build drops.
+    pub symbols: bool,
     pub target: Option<String>,
     pub backend: BackendChoice,
     pub link: Option<LinkChoice>,
@@ -357,7 +362,7 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
                 )),
             }
         }
-        Commands::Build { path, release, target, backend, link, sysroot, search_dir, extra_objects } => {
+        Commands::Build { path, release, symbols, target, backend, link, sysroot, search_dir, extra_objects } => {
             // Without the LLVM backend a plain `--release` builds with Cranelift; an explicit `--backend llvm` fails.
             let cranelift_release = release && backend.is_none() && !cfg!(feature = "llvm");
             let backend = backend.unwrap_or(if release && !cranelift_release {
@@ -368,7 +373,16 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
             let sysroot = sysroot.or_else(|| std::env::var_os("PACO_SYSROOT").map(PathBuf::from));
             let mut output = build_file(
                 path.unwrap_or_else(|| PathBuf::from("main.paco")),
-                BuildOptions { release, target, backend, link, sysroot, search_dirs: search_dir, extra_objects },
+                BuildOptions {
+                    release,
+                    symbols,
+                    target,
+                    backend,
+                    link,
+                    sysroot,
+                    search_dirs: search_dir,
+                    extra_objects,
+                },
             )?;
             if cranelift_release {
                 output.stderr.insert_str(0, CRANELIFT_RELEASE_NOTE);
@@ -1673,6 +1687,7 @@ pub fn build_cached(file: &std::path::Path, cache: &cache::Cache, compiler: &str
 fn debug_options(backend: BackendChoice) -> BuildOptions {
     BuildOptions {
         release: false,
+        symbols: false,
         target: None,
         backend,
         link: None,
@@ -1792,7 +1807,7 @@ fn compile_parsed_module(
     options: BuildOptions,
     output: &std::path::Path,
 ) -> Result<Compilation, String> {
-    let BuildOptions { release, target: requested_target, backend, link, sysroot, search_dirs, extra_objects } =
+    let BuildOptions { release, symbols, target: requested_target, backend, link, sysroot, search_dirs, extra_objects } =
         options;
     let profile = if release { paco_mir::Profile::Release } else { paco_mir::Profile::Debug };
 
@@ -1877,6 +1892,11 @@ fn compile_parsed_module(
         target: &triple,
         sysroot: sysroot.as_deref(),
         debug: profile == paco_mir::Profile::Debug,
+        strip: match (release, symbols) {
+            (false, _) => paco_link::Strip::None,
+            (true, true) => paco_link::Strip::Debug,
+            (true, false) => paco_link::Strip::All,
+        },
     })
     .map_err(|error| if error.starts_with("error[") { error } else { format!("link error: {error}") });
     for path in &object_paths {

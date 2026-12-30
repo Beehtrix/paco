@@ -166,7 +166,7 @@ doesn't compile or that contradicts the design.
 paco new <name>             create <name>/ with paco.mod and main.paco
 paco run [file] [-- args]   build (cached) + run; same binary as `paco build`
 paco build                  build (dev backend) -> single binary
-paco build --release        build (optimizing backend)
+paco build --release        build (optimizing backend, no symbols; --symbols keeps them)
 paco build --target=<triple>  cross-compilation
 paco check <file>           parse + types + borrow check, no codegen
 paco test [path]            run #[test] functions

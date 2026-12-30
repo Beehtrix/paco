@@ -2193,6 +2193,11 @@ against the platform's own libraries (the macOS SDK through the Xcode command
 line tools; the MSVC runtime and Windows SDK), which cannot be shipped with
 Paco.
 
+A release build has no debug information and no symbol table. `paco build
+--release --symbols` keeps the symbol table, for profilers and debuggers;
+`--symbols` without `--release` is a usage error, since a debug build always has
+both. A release panic prints the same text either way.
+
 Cross-compilation is first-class: `paco build --target aarch64-unknown-linux`
 (or `x86_64-unknown-linux`) works from either Linux architecture with nothing
 installed, and from macOS. The link mode completes the target to `-musl` or `-gnu`; an
@@ -2499,7 +2504,8 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   rejects is left byte for byte unchanged by `--write`, and the formatter
   refuses to write output whose re-lexed comments differ from the input's.
 - `paco test` — built-in test runner; `paco test --bench` runs the benchmarks.
-- `paco build` — single binary.
+- `paco build` — single binary; `--release` optimizes it and drops its symbols,
+  which `--symbols` keeps (§11).
 - `paco run [file] [-- args]` — build (cached) and run; same binary as
   `paco build`. The cache is `PACO_CACHE`, else
   `$XDG_CACHE_HOME/paco`, else `~/.cache/paco`.
