@@ -386,6 +386,64 @@ program makes for ownership's sake is written in its source.
 Dropping the last `Rc`/`Arc` (or `Cell`, `RefCell`, `Mutex`, `RwLock`) handle
 drops the shared value.
 
+### What may cross into a task
+
+A value that is only safe inside one task cannot be handed to another
+(`PACO-E0505`). The compiler decides this from the type; there is no trait to
+implement and no annotation, except for raw pointers (rule 2).
+
+1. A type is not *task-safe* when it is, or contains in a field, a variant, a
+   tuple, a slice element, a generic argument, or behind a `&` or `&mut`, any of:
+   - `Rc<T>`, `Cell<T>` or `RefCell<T>`;
+   - a `fn(..)` value. A closure written in the `spawn` or `spawn_blocking`
+     itself is judged by what it captures instead. An `extern "C" fn` value is
+     a plain address and is task-safe;
+   - `&dyn Trait` or `&mut dyn Trait`;
+   - `Generator<T>`;
+   - a raw pointer, unless rule 2 applies.
+
+   Every other type is task-safe, `Arc<T>`, `Mutex<T>`, `RwLock<T>`, the
+   collections, `Sender<T>`, `Receiver<T>` and `JoinHandle<T>` of a task-safe
+   `T` included.
+2. A raw pointer says nothing about who else holds the address. A struct that
+   wraps one says it with `#[task_safe]`, which makes its raw-pointer fields
+   count as task-safe; its other fields are still checked. Like an `unsafe`
+   block, it is a promise by the author, about the foreign resource:
+   - it may be used and dropped from any thread;
+   - every method that takes `&self` may run from several tasks at once;
+   - an operation that needs to be alone takes `&mut self`.
+
+   `&mut self` proves exclusive use of one Paco value, not of the resource. The
+   promise also covers every other way to reach it: a `clone`, a handle the
+   library duplicates, state it shares between handles, an alias the C side
+   keeps. If two wrappers can name one resource, their operations are safe
+   together or synchronised inside the wrapper. The attribute on a type with no
+   raw-pointer field is `PACO-E0380`.
+3. A type parameter is judged by what it is instantiated with. A generic
+   function that sends a `T` to a task is accepted, and a call that gives it an
+   `Rc<i64>` or a borrow is reported at that call.
+4. These values pass into a task: the arguments of `spawn f(args)`, what a
+   `spawn { }` block or a `spawn_blocking` closure captures, and the element
+   type of a channel, checked where `channel<T>` is written.
+5. These pass out of one: the result of `spawn` and `spawn_blocking`, which
+   `join` returns, and the element type of a channel.
+6. Borrows have their own rule ("Borrows held inside values"): being task-safe
+   says nothing about how long a value lives.
+
+```paco
+#[task_safe]            // the library locks its handle
+struct Database {
+    raw: *mut u8,
+}
+```
+
+Task-safe is not thread affinity. A task moves between worker threads, so even
+a value that never leaves its task may be touched from two OS threads at
+different times. A foreign handle that must stay on one thread (a window, an
+OpenGL context) is not marked `#[task_safe]`; it lives inside one long
+`spawn_blocking` task that creates it, uses it, drops it, and takes requests
+over a channel.
+
 ### Drop
 
 A value that owns something is dropped exactly once, when its owner stops
@@ -659,24 +717,43 @@ match io::read_file("config.toml") {
 
 Enums carry data (sum types), and `match` is exhaustive.
 
-<!-- compiles after #299 -->
-```paco,fragment
+```paco
 const PI: f64 = 3.141592653589793;
 
 enum Shape {
-    Circle(radius: f64),
-    Rectangle(width: f64, height: f64),
+    Circle(f64),
+    Rectangle { width: f64, height: f64 },
     Point,
 }
 
 fn area(s: Shape) -> f64 {
     match s {
-        Shape::Circle(r)                => PI * r * r,
-        Shape::Rectangle(width, height) => width * height,
-        Shape::Point                    => 0.0,
+        Shape::Circle(r)                    => PI * r * r,
+        Shape::Rectangle { width, height } => width * height,
+        Shape::Point                        => 0.0,
     }
 }
 ```
+
+A variant has positional fields (`V(A, B)`), named fields (`V { a: A, b: B }`) or
+none:
+
+- The names are unique within the variant. They take no `pub`: a variant's fields
+  are as visible as its enum.
+- `Shape::Rectangle { height: 2.0, width }` builds one, with the rules of a struct
+  literal: every field exactly once, in any order, a bare name being shorthand
+  for the variable of that name. The values are evaluated in the order written.
+- `Shape::Rectangle { width, height }` as a pattern binds the fields by name,
+  `{ width: w, height: _ }` renames one and ignores the other, and
+  `{ width, .. }` leaves the rest out. Without `..` a pattern names every field.
+- Only a pattern reads the fields: `shape.width` is an error, since the value may
+  be another variant.
+- The payload is laid out like that of a positional variant with the same types
+  in declaration order.
+
+`#[derive(Display)]` shows a value by its variant: `Rectangle { width: 1, height: 2 }`,
+`Circle(1)` or `Point`. `print(e)` of a struct or an enum prints what its
+`display` returns, and is an error when the type has none.
 
 A variant without a payload may have an integer value when the enum has a
 `#[repr]` (§18). The value is a constant integer expression; a variant without
@@ -915,8 +992,8 @@ same way under `paco run`, `paco build` and `paco build --release`.
 A `comptime` function reads a type through builtins: `type_name(t)`,
 `fields_of(t)` (a struct's fields, each a `FieldInfo { name, ty }`),
 `is_enum(t)`, and `variants_of(t)` (an enum's variants, each a
-`VariantInfo { name, fields }`, a tuple variant's fields named `0`, `1`, ...).
-Struct-like variants (`V { x: i64 }`) are not covered yet.
+`VariantInfo { name, fields, named }`; `named` tells whether the variant names its
+fields, and those of one that doesn't are called `0`, `1`, ...).
 
 It writes code with `quote { .. }`, a `Code` value with `#(e)` splice points.
 What a splice evaluates to depends on where it stands:
@@ -924,9 +1001,9 @@ What a splice evaluates to depends on where it stands:
 | Splice | Takes |
 |--------|-------|
 | `#(e)` as an expression | a `Code` expression, or a string, number, `bool` or `char` as a literal |
-| `methods #(t)`, `-> #(t)`, `#(t) { .. }`, `#(t)::name(..)` | a `type` |
-| `fn #(n)`, `base.#(n)`, `T::#(n)(..)`, `#(n): value` in a struct literal | a string, as a name |
-| `#(p)` as a `match` arm's pattern | a `Code` expression spelling a pattern: a name, `T::V(..)`, a tuple or a literal |
+| `methods #(t)`, `-> #(t)`, `#(t) { .. }`, `#(t)::name(..)`, `#(t)::name { .. }` | a `type` |
+| `fn #(n)`, `base.#(n)`, `T::#(n)(..)`, `#(t)::#(n) { .. }`, `#(n): value` in a struct literal | a string, as a name |
+| `#(p)` as a `match` arm's pattern | a `Code` expression spelling a pattern: a name, `T::V(..)`, `T::V { .. }`, a tuple or a literal |
 | `#(list)` among arguments, a struct literal's fields or a `match`'s arms | a `Vec<Code>`, expanded in place |
 
 A template holds an item (`methods T { .. }`), an expression, a match arm

@@ -161,18 +161,12 @@ fn spawning_with_owned_and_shared_ownership_values_is_accepted() {
     struct Point { x: i64, y: i64 }
     fn sum(p: Point) -> i64 { p.x + p.y }
     fn read(a: Arc<Mutex<i64>>) -> i64 { a.get().lock() }
-    fn bump(c: Rc<RefCell<i64>>) { }
-    fn tick(c: Rc<Cell<i64>>) { }
     fn main() {
         let p = Point { x: 1, y: 2 };
         let a = Arc::new(Mutex::new(0));
-        let c = Rc::new(RefCell::new(0));
-        let t = Rc::new(Cell::new(0));
         let h1 = spawn sum(p);
         let h2 = spawn read(a.clone());
-        let h3 = spawn bump(c.clone());
-        let h4 = spawn tick(t.clone());
-        let h5 = spawn_blocking(|| read(a));
+        let h3 = spawn_blocking(|| read(a));
     }
     "#;
     assert_eq!(check_source(source), None);

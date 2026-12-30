@@ -1,0 +1,13 @@
+struct Wrap {
+    id: i64,
+    inner: Option<Vec<Cell<i64>>>,
+}
+
+fn show(w: Wrap) {
+    print(w.id);
+}
+
+fn main() {
+    let w = Wrap { id: 1, inner: None };
+    spawn show(w);
+}

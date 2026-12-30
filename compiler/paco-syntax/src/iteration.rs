@@ -5,9 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use paco_span::Span;
 
-use crate::ast::{
-    Attribute, AttributeArg, Expr, FnDecl, GenericParam, Item, Module, Ty, VariantFields, Visit, walk_expr,
-};
+use crate::ast::{Attribute, AttributeArg, Expr, FnDecl, GenericParam, Item, Module, Ty, Visit, walk_expr};
 
 /// One struct or enum with a `next` method.
 struct Iterator<'m> {
@@ -74,11 +72,7 @@ fn collect_stored<'m>(module: &'m Module, stored: &mut Stored<'m>) {
                 .or_default()
                 .extend(decl.fields.iter().map(|field| (decl.generics.as_slice(), &field.ty))),
             Item::Enum(decl) => {
-                let types = decl.variants.iter().flat_map(|variant| match &variant.fields {
-                    VariantFields::Unit => Vec::new(),
-                    VariantFields::Tuple(types) => types.iter().collect(),
-                    VariantFields::Struct(fields) => fields.iter().map(|field| &field.ty).collect(),
-                });
+                let types = decl.variants.iter().flat_map(|variant| variant.fields.types());
                 stored.entry(&decl.name).or_default().extend(types.map(|ty| (decl.generics.as_slice(), ty)));
             }
             _ => {}

@@ -1,0 +1,5 @@
+error[PACO-E0314] input.paco:6:5: method `display` not found for `Point`; `print` requires one
+  note: `#[derive(Display)]` on `Point` generates it
+error[PACO-E0314] input.paco:7:5: method `display` not found for `Shape`; `print` requires one
+  note: `#[derive(Display)]` on `Shape` generates it
+

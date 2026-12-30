@@ -1,0 +1,30 @@
+trait Start {
+    fn start(&self);
+}
+
+struct Job<T> {
+    value: Arc<T>,
+
+    fn start(&self) {
+        spawn take(self.value.clone());
+    }
+}
+
+fn take<T>(v: T) {
+    print("taken");
+}
+
+fn launch<S: Start>(s: S) {
+    s.start();
+}
+
+fn launch_dyn(s: &dyn Start) {
+    s.start();
+}
+
+fn main() {
+    launch(Job { value: Arc::new(1) });
+    launch(Job { value: Arc::new(Cell::new(1)) });
+    let job = Job { value: Arc::new(Cell::new(2)) };
+    launch_dyn(&job);
+}

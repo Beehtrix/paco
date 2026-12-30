@@ -1,0 +1,13 @@
+struct Handler {
+    run: fn(i64) -> i64,
+}
+
+fn call(h: Handler) {
+    print(1);
+}
+
+fn main() {
+    let f = |n: i64| n + 1;
+    spawn f(1);
+    spawn call(Handler { run: |n: i64| n + 1 });
+}

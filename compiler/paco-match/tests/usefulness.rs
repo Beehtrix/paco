@@ -17,6 +17,11 @@ impl Signature for Types {
             "E" => closed(&[("E::A", &[]), ("E::B", &["int"])]),
             "Outcome" => closed(&[("Outcome::Ok", &["int"]), ("Outcome::Err", &["E"])]),
             "Wrapper" => closed(&[("Wrapper::One", &["Outcome"]), ("Wrapper::Two", &[])]),
+            "Named" => Shape::Closed(vec![Constructor {
+                name: "Named::Rect".to_string(),
+                fields: vec!["bool", "int"],
+                names: vec!["w".to_string(), "h".to_string()],
+            }]),
             "List" => closed(&[("List::Cons", &["int", "List"]), ("List::Nil", &[])]),
             "Boxed" => closed(&[("Boxed::Of", &["(bool, bool)"])]),
             "(bool, bool)" => closed(&[("", &["bool", "bool"])]),
@@ -29,7 +34,7 @@ fn closed(constructors: &[(&str, &[&'static str])]) -> Shape<&'static str> {
     Shape::Closed(
         constructors
             .iter()
-            .map(|(name, fields)| Constructor { name: (*name).to_string(), fields: fields.to_vec() })
+            .map(|(name, fields)| Constructor { name: (*name).to_string(), fields: fields.to_vec(), names: Vec::new() })
             .collect(),
     )
 }
@@ -54,6 +59,22 @@ fn reports_missing_enum_constructor_witness() {
 
     assert!(report.unreachable_arms.is_empty());
     assert_eq!(report.missing_witness.as_deref(), Some("Maybe::None"));
+}
+
+#[test]
+fn a_named_payload_is_matched_by_field_name() {
+    let rect = |w| Pat::Struct {
+        path: vec!["Named".to_string(), "Rect".to_string()],
+        fields: vec![("w".to_string(), Pat::Literal(Literal::Bool(w), span()))],
+        rest: true,
+        span: span(),
+    };
+
+    let partial = analyze_match(&[arm(rect(true))], &"Named", &Types);
+    let full = analyze_match(&[arm(rect(true)), arm(rect(false))], &"Named", &Types);
+
+    assert_eq!(partial.missing_witness.as_deref(), Some("Named::Rect { w: false, .. }"));
+    assert_eq!(full.missing_witness, None);
 }
 
 #[test]

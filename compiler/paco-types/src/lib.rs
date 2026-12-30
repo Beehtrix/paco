@@ -8,11 +8,13 @@ mod dims;
 mod floats;
 mod named;
 mod repr;
+mod task_safe;
 
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::parse::expr_span;
 pub use repr::{Consts, EnumRepr, Repr, enum_repr, module_consts, struct_repr};
+pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
 
 use paco_diag::{Diagnostic, Reporter};
 use paco_match::{Constructor, Shape, Signature, analyze_match};
@@ -255,6 +257,8 @@ pub struct TypedModule<'a> {
     atoms: HashMap<String, AtomInfo>,
     atoms_by_local: HashMap<LocalId, Vec<String>>,
     shapes: Vec<ShapeRow>,
+    task_types: TaskTypes,
+    generic_calls: Vec<GenericCall>,
     _module: PhantomData<&'a Module>,
 }
 
@@ -319,6 +323,16 @@ impl<'a> TypedModule<'a> {
     /// so the match reads the referent and moves nothing.
     pub fn referent_matches(&self) -> &HashSet<*const Expr> {
         &self.referent_matches
+    }
+
+    /// Which types may cross into another task, by the names this module uses.
+    pub fn task_types(&self) -> &TaskTypes {
+        &self.task_types
+    }
+
+    /// Every call that fixes a type parameter of what it calls.
+    pub fn generic_calls(&self) -> &[GenericCall] {
+        &self.generic_calls
     }
 
     pub fn locals(&self) -> &paco_resolve::Locals {
@@ -437,6 +451,8 @@ pub fn infer_module_with_imports<'a>(
         }
         let mut shapes = program.shapes.into_inner();
         shapes.sort_by_key(|row| (row.span.file_id(), row.span.start()));
+        let mut generic_calls: Vec<GenericCall> = program.generic_calls.into_inner().into_values().collect();
+        generic_calls.sort_by_key(|call| (call.span.file_id(), call.span.start(), call.span.end()));
         Ok(TypedModule {
             atoms,
             atoms_by_local,
@@ -452,6 +468,8 @@ pub fn infer_module_with_imports<'a>(
             referent_matches: program.referent_matches.into_inner(),
             borrowed_matches: program.borrowed_matches.into_inner(),
             locals: program.locals,
+            task_types: TaskTypes::new(module, imports),
+            generic_calls,
             _module: PhantomData,
         })
     }
@@ -612,13 +630,32 @@ fn record_call_generics(call: &Expr, generics: &[String], substitutions: &HashMa
     program.call_generics.borrow_mut().insert(call as *const Expr, bound);
 }
 
+fn record_generic_call(
+    call: &Expr,
+    callee: Callee,
+    substitutions: Vec<(String, Type)>,
+    span: Span,
+    program: &Program,
+    context: &FunctionContext<'_>,
+) {
+    let key = (call as *const Expr, matches!(callee, Callee::Methods { .. }));
+    let call_site = GenericCall { caller: context.item.clone(), callee, substitutions, span };
+    program.generic_calls.borrow_mut().insert(key, call_site);
+}
+
 fn record_instantiation(
+    call: &Expr,
     callee: &str,
     substitutions: &HashMap<String, Type>,
     span: Span,
     program: &Program,
     context: &FunctionContext<'_>,
 ) {
+    let bound = substitutions.iter().filter(|(name, _)| name.as_str() != "Self");
+    let bound: Vec<_> = bound.map(|(name, ty)| (name.clone(), ty.clone())).collect();
+    if !bound.is_empty() {
+        record_generic_call(call, Callee::Item(callee.to_string()), bound, span, program, context);
+    }
     let owner = callee.rsplit_once("::").and_then(|(owner, _)| program.structs.get(owner));
     let is_dim = |name: &str| {
         owner.is_some_and(|info| {
@@ -778,6 +815,7 @@ struct Program {
     return_types: RefCell<HashMap<*const FnDecl, Type>>,
     call_generics: RefCell<HashMap<*const Expr, Vec<Type>>>,
     call_targets: RefCell<HashMap<*const Expr, Type>>,
+    generic_calls: RefCell<task_safe::GenericCalls>,
     /// Each `&T` expression coerced to `&dyn Trait`, with the trait.
     coercions: RefCell<HashMap<*const Expr, String>>,
     self_types: RefCell<HashMap<*const FnDecl, Type>>,
@@ -957,6 +995,20 @@ fn compares_by_value(ty: &Type, type_name: &str, trait_name: &str, program: &Pro
         .and_then(|signature| signature.params.first())
         .is_some_and(|other| !matches!(other, Type::Borrow { .. }));
     by_value && !is_copy(ty, &program.copy_types)
+}
+
+/// `#[task_safe]` where it vouches for nothing.
+fn report_idle_task_safe(name: &str, attrs: &[ast::Attribute], reporter: &mut Reporter) {
+    if let Some(attr) = attrs.iter().find(|attr| attr.name == "task_safe") {
+        reporter.push(
+            Diagnostic::error(
+                "PACO-E0380",
+                attr.span,
+                format!("`#[task_safe]` on `{name}` has no effect: only a struct with a raw-pointer field needs it"),
+            )
+            .with_note("the compiler works out by itself which other types may cross into a task"),
+        );
+    }
 }
 
 fn mutable_witness(name: &str, span: Span) -> Diagnostic {
@@ -2343,6 +2395,16 @@ impl Program {
                                 format!("duplicate enum variant `{}`", variant.name),
                             ));
                         }
+                        if let VariantFields::Struct(fields) = &variant.fields {
+                            let mut seen = HashSet::new();
+                            for field in fields.iter().filter(|field| !seen.insert(&field.name)) {
+                                reporter.push(Diagnostic::error(
+                                    "PACO-E0311",
+                                    field.span,
+                                    format!("duplicate field `{}`", field.name),
+                                ));
+                            }
+                        }
                         variants.push(VariantInfo {
                             name: variant.name.clone(),
                             fields: variant.fields.clone(),
@@ -2753,6 +2815,9 @@ impl Program {
                         .map(|field| (field.name.clone(), self.ty_from_ast(&field.ty, &env, reporter), field.span))
                         .collect();
                     self.check_derived_copy(&decl.attrs, &decl.generics, &fields, reporter);
+                    if !decl.fields.iter().any(|field| task_safe::names_raw_pointer(&field.ty)) {
+                        report_idle_task_safe(&decl.name, &decl.attrs, reporter);
+                    }
                     self.check_struct_repr(decl, &fields, reporter);
                     self.check_repr_has_no_drop(&decl.name, &decl.methods, reporter);
                 }
@@ -2777,6 +2842,7 @@ impl Program {
                         }
                     }
                     self.check_derived_copy(&decl.attrs, &decl.generics, &payloads, reporter);
+                    report_idle_task_safe(&decl.name, &decl.attrs, reporter);
                     if let Err(diagnostic) = enum_repr(decl, &consts) {
                         reporter.push(*diagnostic);
                     }
@@ -4198,7 +4264,7 @@ fn check_function_body(
         let mut actual = resolve_against_expected(&return_ty, actual, &context);
         if let Some(tail) = &function.body.tail {
             recache(program, tail, &actual);
-            actual = coerce_to_dyn(tail, &return_ty, actual, program, reporter);
+            actual = coerce_to_dyn(tail, &return_ty, actual, program, &context, reporter);
         }
         named::check_return(
             function.span,
@@ -4449,7 +4515,7 @@ fn check_let(statement: &LetStmt, program: &Program, context: &mut FunctionConte
         value_ty = resolve_against_expected(declared_ty, value_ty, context);
         if let Some(value) = &statement.value {
             recache(program, value, &value_ty);
-            value_ty = coerce_to_dyn(value, declared_ty, value_ty, program, reporter);
+            value_ty = coerce_to_dyn(value, declared_ty, value_ty, program, context, reporter);
         }
     }
 
@@ -4707,7 +4773,7 @@ fn infer_return(
     let mut actual = resolve_against_expected(context.expected_return, actual, context);
     if let Some(value) = value {
         recache(program, value, &actual);
-        actual = coerce_to_dyn(value, context.expected_return, actual, program, reporter);
+        actual = coerce_to_dyn(value, context.expected_return, actual, program, context, reporter);
     }
     named::check_return(span, value, context.expected_return, &actual, program, context, reporter);
     Type::Never
@@ -5244,6 +5310,18 @@ fn bind_struct_pattern_types(
     let (rest, span) = (*rest, *span);
     let struct_name = path.join("::");
     let expected_fields = match expected {
+        Type::Enum(..) => {
+            let Some(variant) = pattern_variant(path, span, expected, program, reporter) else { return };
+            if !matches!(variant.fields, VariantFields::Struct(_)) {
+                report_wrong_variant_form(variant, span, reporter);
+                for (_, pattern) in fields {
+                    bind_pattern_types(pattern, &Type::Error, program, context, reporter);
+                }
+                return;
+            }
+            let types = variant_field_types(variant, expected, program, reporter);
+            Some(variant.fields.names().into_iter().map(str::to_string).zip(types).collect())
+        }
         Type::Struct(name, _) if name.rsplit("::").next() == path.last().map(String::as_str) => {
             instantiated_struct_fields(expected, program, reporter)
         }
@@ -5274,7 +5352,8 @@ fn bind_struct_pattern_types(
             reporter.push(Diagnostic::error("PACO-E0311", pattern_span(pattern), format!("unknown field `{field}`")));
             continue;
         };
-        if !field_is_visible(program, expected_name, field) {
+        // A variant's fields are as visible as its enum.
+        if matches!(expected, Type::Struct(..)) && !field_is_visible(program, expected_name, field) {
             report_private_field(expected_name, field, pattern_span(pattern), reporter);
             bind_pattern_types(pattern, &Type::Error, program, context, reporter);
             continue;
@@ -5289,7 +5368,10 @@ fn bind_struct_pattern_types(
             reporter.push(Diagnostic::error(
                 "PACO-E0305",
                 span,
-                format!("struct pattern `{struct_name}` does not mention field `{first}`; list it or add `..`"),
+                format!(
+                    "{} pattern `{struct_name}` does not mention field `{first}`; list it or add `..`",
+                    if matches!(expected, Type::Enum(..)) { "variant" } else { "struct" }
+                ),
             ));
         }
     }
@@ -5306,52 +5388,70 @@ fn bind_enum_pattern_types(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) {
-    let Type::Enum(enum_name, _) = expected else {
-        if *expected == Type::Error {
-            // The scrutinee's own error is reported; bind the fields so their uses add none.
-            for field in fields {
-                bind_pattern_types(field, &Type::Error, program, context, reporter);
-            }
-            return;
+    if *expected == Type::Error {
+        // The scrutinee's own error is reported; bind the fields so their uses add none.
+        for field in fields {
+            bind_pattern_types(field, &Type::Error, program, context, reporter);
         }
+        return;
+    }
+    let Some(variant) = pattern_variant(path, span, expected, program, reporter) else { return };
+    if matches!(variant.fields, VariantFields::Struct(_)) {
+        report_wrong_variant_form(variant, span, reporter);
+        for field in fields {
+            bind_pattern_types(field, &Type::Error, program, context, reporter);
+        }
+        return;
+    }
+    let expected_fields = variant_field_types(variant, expected, program, reporter);
+    if fields.len() != expected_fields.len() {
+        reporter.push(Diagnostic::error(
+            "PACO-E0305",
+            span,
+            format!("variant `{}` expects {} fields, found {}", variant.name, expected_fields.len(), fields.len()),
+        ));
+    }
+    for (field, field_ty) in fields.iter().zip(expected_fields) {
+        bind_pattern_types(field, &bound_part(field_ty, borrowed), program, context, reporter);
+    }
+}
+
+/// The variant of `expected` that a pattern's `path` names.
+fn pattern_variant<'a>(
+    path: &[String],
+    span: Span,
+    expected: &Type,
+    program: &'a Program,
+    reporter: &mut Reporter,
+) -> Option<&'a VariantInfo> {
+    let Type::Enum(enum_name, _) = expected else {
         reporter.push(Diagnostic::error(
             "PACO-E0302",
             span,
             format!("enum pattern requires enum value, found {}", expected.name()),
         ));
-        return;
+        return None;
     };
     // The segment before the variant names the enum; any before it name its
     // module, as in `io::ErrorKind::AddrInUse`.
     let short_name = enum_name.rsplit("::").next().unwrap_or(enum_name);
     if path.len() >= 2 && path[path.len() - 2] != short_name {
         reporter.push(Diagnostic::error("PACO-E0302", span, format!("enum pattern does not match `{enum_name}`")));
-        return;
+        return None;
     }
     let variant_name = path.last().expect("the parser never builds an enum pattern with an empty path");
-    let Some(variant) = program
+    let variant = program
         .enums
         .get(enum_name)
-        .and_then(|info| info.variants.iter().find(|variant| &variant.name == variant_name))
-    else {
+        .and_then(|info| info.variants.iter().find(|variant| &variant.name == variant_name));
+    if variant.is_none() {
         reporter.push(Diagnostic::error(
             "PACO-E0314",
             span,
             format!("variant `{variant_name}` not found for `{enum_name}`"),
         ));
-        return;
-    };
-    let expected_fields = variant_field_types(variant, expected, program, reporter);
-    if fields.len() != expected_fields.len() {
-        reporter.push(Diagnostic::error(
-            "PACO-E0305",
-            span,
-            format!("variant `{variant_name}` expects {} fields, found {}", expected_fields.len(), fields.len()),
-        ));
     }
-    for (field, field_ty) in fields.iter().zip(expected_fields) {
-        bind_pattern_types(field, &bound_part(field_ty, borrowed), program, context, reporter);
-    }
+    variant
 }
 
 fn bind_tuple_pattern(
@@ -5558,7 +5658,9 @@ impl Signature for TypeShapes<'_> {
     fn shape(&self, ty: &Type) -> Shape<Type> {
         match ty {
             Type::Bool => Shape::Closed(
-                ["true", "false"].map(|name| Constructor { name: name.to_string(), fields: Vec::new() }).to_vec(),
+                ["true", "false"]
+                    .map(|name| Constructor { name: name.to_string(), fields: Vec::new(), names: Vec::new() })
+                    .to_vec(),
             ),
             Type::Enum(name, _) => self.program.enums.get(name).map_or(Shape::Unknown, |info| {
                 // The enum's own diagnostics come from binding its patterns.
@@ -5569,12 +5671,17 @@ impl Signature for TypeShapes<'_> {
                         .map(|variant| Constructor {
                             name: format!("{name}::{}", variant.name),
                             fields: variant_field_types(variant, ty, self.program, &mut ignored),
+                            names: variant.fields.names().into_iter().map(str::to_string).collect(),
                         })
                         .collect(),
                 )
             }),
-            Type::Tuple(items) => Shape::Closed(vec![Constructor { name: String::new(), fields: items.clone() }]),
-            Type::Unit => Shape::Closed(vec![Constructor { name: String::new(), fields: Vec::new() }]),
+            Type::Tuple(items) => {
+                Shape::Closed(vec![Constructor { name: String::new(), fields: items.clone(), names: Vec::new() }])
+            }
+            Type::Unit => {
+                Shape::Closed(vec![Constructor { name: String::new(), fields: Vec::new(), names: Vec::new() }])
+            }
             // `&pat` matches what the borrow points to, so a borrow has its referent's constructors.
             Type::Borrow { ty, .. } => self.shape(ty),
             Type::Int(_) | Type::Float(_) | Type::String | Type::Char => Shape::Open,
@@ -5588,18 +5695,22 @@ fn is_int_literal_pattern(pattern: &Pat) -> bool {
 }
 
 fn variant_field_types(variant: &VariantInfo, enum_ty: &Type, program: &Program, reporter: &mut Reporter) -> Vec<Type> {
-    match &variant.fields {
-        VariantFields::Unit => Vec::new(),
-        VariantFields::Tuple(types) => types.iter().map(|ty| instantiate_ty(ty, enum_ty, program, reporter)).collect(),
-        VariantFields::Struct(_) => {
-            reporter.push(Diagnostic::error(
-                "PACO-E0306",
-                variant.span,
-                "named enum variant patterns are not supported yet",
-            ));
-            Vec::new()
+    variant.fields.types().into_iter().map(|ty| instantiate_ty(ty, enum_ty, program, reporter)).collect()
+}
+
+/// Reports a variant written with the fields of the other kind: `V(..)` for one
+/// that names its fields, `V { .. }` for one that doesn't.
+fn report_wrong_variant_form(variant: &VariantInfo, span: Span, reporter: &mut Reporter) {
+    let name = &variant.name;
+    let message = match &variant.fields {
+        VariantFields::Struct(fields) => {
+            let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+            format!("variant `{name}` names its fields: write `{name} {{ {} }}`", names.join(", "))
         }
-    }
+        VariantFields::Tuple(_) => format!("variant `{name}` has no field names: write `{name}(..)`"),
+        VariantFields::Unit => format!("variant `{name}` has no fields: write `{name}`"),
+    };
+    reporter.push(Diagnostic::error("PACO-E0311", span, message));
 }
 
 fn require_unsafe(reporter: &mut Reporter, span: Span, in_unsafe: bool, what: &str) {
@@ -5930,6 +6041,7 @@ fn infer_call(
     };
     if let Some(binding) = lookup(program, &context.scopes, callee) {
         if matches!(binding.ty, Type::Fn(..)) {
+            program.types.borrow_mut().insert(callee as *const Expr, binding.ty.clone());
             return infer_closure_call(&binding, args, span, program, context, reporter);
         }
         if !matches!(binding.ty, Type::Unknown | Type::Error) {
@@ -5958,7 +6070,18 @@ fn infer_call(
             ));
         }
         for arg in args {
-            infer_expr(arg, program, context, reporter);
+            let ty = infer_expr(arg, program, context, reporter);
+            // `print` shows a struct or an enum through its `display`.
+            let ty = strip_borrows(&ty);
+            if let Type::Struct(name, _) | Type::Enum(name, _) = ty
+                && !program.methods.contains_key(&(name.clone(), "display".to_string()))
+            {
+                let message = format!("method `display` not found for `{name}`; `print` requires one");
+                reporter.push(
+                    Diagnostic::error("PACO-E0314", span, message)
+                        .with_note(format!("`#[derive(Display)]` on `{name}` generates it")),
+                );
+            }
         }
         return Type::Unit;
     }
@@ -6066,7 +6189,7 @@ fn infer_function_signature_call(
     );
     named::solve_from_hint(call, name, &signature.return_ty, &mut substitutions, program, context);
     named::check_const_params(name, &substitutions, span, program, reporter);
-    record_instantiation(name, &substitutions, span, program, context);
+    record_instantiation(call, name, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
     if let Some(bounds) = program.bounds.get(name) {
         check_bounds(bounds, &substitutions, name, span, program, Some(context), reporter);
@@ -6124,6 +6247,9 @@ fn infer_method_call(
     }
     let Some(type_name) = target_type_name(&receiver_ty) else {
         if let Type::Generic(name) = &receiver_ty {
+            let on = Type::Generic(name.clone());
+            let callee = Callee::Methods { on, names: vec![method.to_string()] };
+            record_generic_call(call, callee, Vec::new(), span, program, context);
             return infer_bound_method_call(
                 name,
                 method,
@@ -6169,7 +6295,7 @@ fn infer_method_call(
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
     named::check_const_params(&callee, &substitutions, span, program, reporter);
     named::check_broadcast(&callee, receiver, &substitutions, span, method, program, reporter);
-    record_instantiation(&callee, &substitutions, span, program, context);
+    record_instantiation(call, &callee, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
     if let Some(bounds) = program.bounds.get(&callee) {
         check_bounds(bounds, &substitutions, &callee, span, program, Some(context), reporter);
@@ -6543,7 +6669,7 @@ fn infer_associated_call(
     check_args(args, &signature.params, span, program, context, reporter, &mut substitutions, None);
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
     named::check_const_params(&callee, &substitutions, span, program, reporter);
-    record_instantiation(&callee, &substitutions, span, program, context);
+    record_instantiation(call, &callee, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
     if matches!(ty, Ty::Generic { .. }) {
         program.call_targets.borrow_mut().insert(call as *const Expr, target_ty.clone());
@@ -6595,14 +6721,34 @@ fn infer_struct_literal(
         ));
         return Type::Error;
     }
-    let struct_ty = program.ty_from_ast_omitted(ty, &context.generics, true, reporter);
-    let Type::Struct(name, _) = &struct_ty else {
-        reporter.push(Diagnostic::error("PACO-E0311", span, "struct literal target must be a struct type"));
-        return Type::Error;
+    let variant = match variant_literal_target(ty, span, program, context, reporter) {
+        Some(Err(())) => {
+            for (_, value) in fields {
+                infer_expr(value, program, context, reporter);
+            }
+            return Type::Error;
+        }
+        Some(Ok(target)) => Some(target),
+        None => None,
     };
-    let Some(expected_fields) = instantiated_struct_fields(&struct_ty, program, reporter) else {
-        return Type::Error;
+    let (struct_ty, name, expected_fields) = if let Some((enum_ty, variant)) = variant {
+        let types = variant_field_types(variant, &enum_ty, program, reporter);
+        let fields = variant.fields.names().into_iter().map(str::to_string).zip(types).collect();
+        (enum_ty, variant.name.clone(), fields)
+    } else {
+        let struct_ty = program.ty_from_ast_omitted(ty, &context.generics, true, reporter);
+        let Type::Struct(name, _) = &struct_ty else {
+            reporter.push(Diagnostic::error("PACO-E0311", span, "struct literal target must be a struct type"));
+            return Type::Error;
+        };
+        let name = name.clone();
+        let Some(fields) = instantiated_struct_fields(&struct_ty, program, reporter) else {
+            return Type::Error;
+        };
+        (struct_ty, name, fields)
     };
+    let name = name.as_str();
+    let is_struct = matches!(struct_ty, Type::Struct(..));
     let mut substitutions = HashMap::new();
     // The type the context expects fixes what no field value does
     // (`let b: Box2<i64> = Box2 { items: Vec::new() }`).
@@ -6616,7 +6762,7 @@ fn infer_struct_literal(
         if !provided.insert(field_name.clone()) {
             reporter.push(Diagnostic::error("PACO-E0311", span, format!("duplicate field `{field_name}`")));
         }
-        if expected_fields.contains_key(field_name) && !field_is_visible(program, name, field_name) {
+        if is_struct && expected_fields.contains_key(field_name) && !field_is_visible(program, name, field_name) {
             report_private_field(name, field_name, paco_syntax::parse::expr_span(value), reporter);
             infer_expr(value, program, context, reporter);
             continue;
@@ -6661,12 +6807,41 @@ fn infer_struct_literal(
         let resolved_ty = resolve_against_expected(&expected_now, actual_ty, context);
         recache(program, value, &resolved_ty);
     }
-    for field_name in expected_fields.keys() {
-        if !provided.contains(field_name) {
-            reporter.push(Diagnostic::error("PACO-E0311", span, format!("missing field `{field_name}` for `{name}`")));
-        }
+    let mut missing: Vec<&String> = expected_fields.keys().filter(|field| !provided.contains(*field)).collect();
+    missing.sort();
+    for field_name in missing {
+        reporter.push(Diagnostic::error("PACO-E0311", span, format!("missing field `{field_name}` for `{name}`")));
     }
     substitute_generics(&struct_ty, &substitutions)
+}
+
+/// The enum and the variant that a literal `Enum::Variant { .. }` builds, `None`
+/// when `ty` names no enum's variant, and an error already reported when it
+/// names one that has no named fields or doesn't exist.
+fn variant_literal_target<'a>(
+    ty: &Ty,
+    span: Span,
+    program: &'a Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Option<Result<(Type, &'a VariantInfo), ()>> {
+    let (Ty::Path(path, _) | Ty::Generic { path, .. }) = ty else { return None };
+    let (variant_name, owner) = path.split_last().filter(|(_, owner)| !owner.is_empty())?;
+    let owner = ty.with_path(owner.to_vec());
+    // Most paths of several segments name a struct in a module, so a prefix that is no type is no error here.
+    let enum_ty = program.ty_from_ast_omitted(&owner, &context.generics, true, &mut Reporter::new());
+    let Type::Enum(enum_name, _) = &enum_ty else { return None };
+    let info = program.enums.get(enum_name)?;
+    let Some(variant) = info.variants.iter().find(|variant| variant.name == *variant_name) else {
+        let message = format!("variant `{variant_name}` not found for `{enum_name}`");
+        reporter.push(Diagnostic::error("PACO-E0314", span, message));
+        return Some(Err(()));
+    };
+    if !matches!(variant.fields, VariantFields::Struct(_)) {
+        report_wrong_variant_form(variant, span, reporter);
+        return Some(Err(()));
+    }
+    Some(Ok((fresh_enum_params(enum_ty), variant)))
 }
 
 fn infer_field(
@@ -7021,7 +7196,7 @@ fn infer_operator_method(
     }
 
     let callee = format!("{type_name}::{method_name}");
-    record_instantiation(&callee, &substitutions, span, program, context);
+    record_instantiation(call, &callee, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
     if let Some(bounds) = program.bounds.get(&callee) {
         let mut bound_errors = Reporter::new();
@@ -7645,7 +7820,8 @@ fn check_args_with_secondary(
             infer_expr(arg, program, context, reporter)
         };
         let actual = named::subsume_dyn(expected, actual, program);
-        let actual = coerce_to_dyn(arg, &substitute_generics(expected, substitutions), actual, program, reporter);
+        let actual =
+            coerce_to_dyn(arg, &substitute_generics(expected, substitutions), actual, program, context, reporter);
         take_unproved();
         if !unify_type(expected, &actual, substitutions) {
             if matches!(arg, Expr::Closure { .. }) && matches!(expected, Type::Fn(_, _, Some(_), _)) {
@@ -7805,18 +7981,14 @@ fn check_variant_args(
     reporter: &mut Reporter,
     substitutions: &mut HashMap<String, Type>,
 ) {
-    let expected = match &variant.fields {
-        VariantFields::Unit => Vec::new(),
-        VariantFields::Tuple(tys) => tys.iter().map(|ty| instantiate_ty(ty, enum_ty, program, reporter)).collect(),
-        VariantFields::Struct(_) => {
-            reporter.push(Diagnostic::error(
-                "PACO-E0306",
-                call_span,
-                "named enum variant construction is not supported yet",
-            ));
-            Vec::new()
+    if matches!(variant.fields, VariantFields::Struct(_)) {
+        report_wrong_variant_form(variant, call_span, reporter);
+        for arg in args {
+            infer_expr(arg, program, context, reporter);
         }
-    };
+        return;
+    }
+    let expected = variant_field_types(variant, enum_ty, program, reporter);
     check_args_with_secondary(
         args,
         &expected,
@@ -8585,7 +8757,14 @@ fn bind_local(pattern: &Pat, ty: Type, mutable: bool, program: &Program, context
 /// borrow of a type that satisfies the trait coerces to it, and `expr` is
 /// recorded for code generation to attach the vtable. Anything else comes
 /// back unchanged, for the caller's own mismatch check.
-fn coerce_to_dyn(expr: &Expr, expected: &Type, actual: Type, program: &Program, reporter: &mut Reporter) -> Type {
+fn coerce_to_dyn(
+    expr: &Expr,
+    expected: &Type,
+    actual: Type,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
     let (Type::Borrow { mutable, ty: target }, Type::Borrow { mutable: actual_mutable, ty: pointee }) =
         (expected, &actual)
     else {
@@ -8630,6 +8809,9 @@ fn coerce_to_dyn(expr: &Expr, expected: &Type, actual: Type, program: &Program, 
         return expected.clone();
     }
     program.coercions.borrow_mut().insert(expr as *const Expr, trait_name.clone());
+    let names = program.traits.get(trait_name).map(|info| info.method_order.clone()).unwrap_or_default();
+    let callee = Callee::Methods { on: pointee.as_ref().clone(), names };
+    record_generic_call(expr, callee, Vec::new(), paco_syntax::parse::expr_span(expr), program, context);
     expected.clone()
 }
 

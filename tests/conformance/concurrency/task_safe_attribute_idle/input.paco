@@ -1,0 +1,8 @@
+#[task_safe]
+struct Plain {
+    n: i64,
+}
+
+fn main() {
+    print(Plain { n: 1 }.n);
+}

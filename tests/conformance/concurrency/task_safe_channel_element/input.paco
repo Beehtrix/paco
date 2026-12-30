@@ -1,0 +1,5 @@
+fn main() {
+    let (tx, rx) = channel<Rc<i64>>(capacity: 1);
+    let rc = Rc::new(1);
+    let _ = tx.send(rc);
+}

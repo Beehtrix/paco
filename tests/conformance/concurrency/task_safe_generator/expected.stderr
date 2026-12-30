@@ -1,0 +1,3 @@
+error[PACO-E0505] input.paco:10:17: `numbers()` cannot cross into another task: it holds a generator, which runs in the task that made it
+  note at input.paco:10:5: crosses into this task
+  note: send the items through a channel, or create the generator in the task
