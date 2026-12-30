@@ -4089,8 +4089,8 @@ fn infer_test_assert_call(
             }
         }
         "assert_eq" | "assert_ne" => {
-            let left = infer_expr(&main_args[0], program, context, reporter);
-            let right = infer_expr(&main_args[1], program, context, reporter);
+            let (left, right) =
+                infer_operands(call, BinaryOp::Eq, &main_args[0], &main_args[1], program, context, reporter);
             let mut substitutions = HashMap::new();
             if matches!(&left, Type::Struct(..) | Type::Enum(..)) {
                 infer_equality(call, left, right, span, program, context, reporter);
@@ -7744,11 +7744,59 @@ fn infer_operands(
             if right_untyped {
                 hint(right, numeric(left_ty.clone()).or(expected), context);
             }
+            if result_is_operand || !matches!(left_ty, Type::Struct(..) | Type::Enum(..)) {
+                return (left_ty, infer_expr(right, program, context, reporter));
+            }
+            if !type_has_foreign_generic(&left_ty, &context.generics) {
+                hint(right, Some(left_ty.clone()), context);
+            }
             let right_ty = infer_expr(right, program, context, reporter);
+            let left_ty = settle_operand(left, left_ty, &right_ty, program, context, reporter);
+            let right_ty = settle_operand(right, right_ty, &left_ty, program, context, reporter);
             return (left_ty, right_ty);
         }
     }
     (infer_expr(left, program, context, reporter), infer_expr(right, program, context, reporter))
+}
+
+/// The type of a compared operand that says only part of it, like
+/// `Option::None` or `Result::Ok(1)`, completed from the other operand's.
+fn settle_operand(
+    operand: &Expr,
+    ty: Type,
+    other: &Type,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    if !type_has_foreign_generic(&ty, &context.generics) || !unify_type(other, &ty, &mut HashMap::new()) {
+        return ty;
+    }
+    let settled = resolve_against_expected(other, ty, context);
+    if !type_has_foreign_generic(&settled, &context.generics) {
+        // Inferred again so that what is inside it, such as the `None` of
+        // `Some(None)`, is typed too. Its errors are already reported.
+        named::set_hint(operand, settled.clone(), context);
+        infer_expr(operand, program, context, &mut Reporter::new());
+        recache(program, operand, &settled);
+        return settled;
+    }
+    let mut unknown = Vec::new();
+    foreign_generics(&settled, &context.generics, &mut unknown);
+    // An open `let` is solved, or reported, once the whole function is read.
+    if unknown.iter().any(|name| is_open_var(name)) {
+        return settled;
+    }
+    let blanks = unknown.into_iter().map(|name| (name, Type::Generic("_".to_string()))).collect();
+    reporter.push(Diagnostic::error(
+        "PACO-E0360",
+        paco_syntax::parse::expr_span(operand),
+        format!(
+            "cannot infer the type of this operand (`{}`); bind it with a type annotation first",
+            substitute_generics(&settled, &blanks).name()
+        ),
+    ));
+    Type::Error
 }
 
 fn infer_bitwise(op: BinaryOp, left_ty: Type, right_ty: Type, span: Span, reporter: &mut Reporter) -> Type {
@@ -8554,6 +8602,18 @@ fn type_has_foreign_generic(ty: &Type, known: &HashMap<String, Type>) -> bool {
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => type_has_foreign_generic(ty, known),
         Type::Tuple(items) => items.iter().any(|item| type_has_foreign_generic(item, known)),
         _ => false,
+    }
+}
+
+/// The type parameters that make `type_has_foreign_generic` true of `ty`.
+fn foreign_generics(ty: &Type, known: &HashMap<String, Type>, out: &mut Vec<String>) {
+    match ty {
+        Type::Generic(name) if type_has_foreign_generic(ty, known) => out.push(name.clone()),
+        Type::Struct(_, items) | Type::Enum(_, items) | Type::Tuple(items) => {
+            items.iter().for_each(|item| foreign_generics(item, known, out));
+        }
+        Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => foreign_generics(ty, known, out),
+        _ => {}
     }
 }
 
