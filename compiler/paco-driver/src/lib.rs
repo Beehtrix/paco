@@ -1702,8 +1702,8 @@ pub fn build_cached(file: &std::path::Path, cache: &cache::Cache, compiler: &str
     entry
 }
 
-/// What a successful build printed at compile time and every source file
-/// it read.
+/// What a successful build printed at compile time and every source and
+/// project file it read.
 pub(crate) struct Compilation {
     pub(crate) stdout: String,
     pub(crate) stderr: String,
@@ -1778,6 +1778,8 @@ fn compile_parsed_module(
 
     let entry_dir =
         use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
+    // Hashed before they are read, so an edit during the build makes the entry stale.
+    let mut inputs = cache::project_inputs(&entry_dir);
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
     let discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
@@ -1861,7 +1863,7 @@ fn compile_parsed_module(
     link_result?;
     LINKS.with(|links| links.set(links.get() + 1));
 
-    let mut inputs: Vec<cache::Input> = vec![cache::Input::directory(stdlib_root().join("core"))];
+    inputs.push(cache::Input::directory(stdlib_root().join("core")));
     for index in 0.. {
         let id = paco_span::FileId::new(index);
         let (Some(name), Some(text)) = (sources.file_name(id), sources.source(id)) else { break };
