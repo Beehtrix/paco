@@ -1196,7 +1196,7 @@ fn place_is_unit(place: &Place, body: &Body) -> bool {
 
 /// The tag of the enum at `place`, widened to 64 bits.
 fn compile_discriminant(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
-    let (addr, ty) = place_address(builder, place, cx);
+    let (addr, ty) = held_address(builder, place, cx);
     let width = cx.layouts.enum_tag_width(strip_borrow(&ty));
     let tag_ty = clif_type(&Type::Int(width)).expect("an integer has a type");
     let tag = builder.ins().load(tag_ty, MEMORY, addr, 0);
@@ -1697,6 +1697,15 @@ pub(crate) fn zeroed_block<M: Module>(
     call_runtime(module, builder, "paco_calloc_aligned", &[types::I64; 4], types::I64, &args)
 }
 
+/// The address of what `place` holds, for reaching a part of it: a local that
+/// is a borrow stands for what it points at, wherever the borrow itself is.
+fn held_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Value, Type) {
+    match place {
+        Place::Local(_) => (read_place(builder, place, cx), place_ty(place, cx)),
+        _ => place_address(builder, place, cx),
+    }
+}
+
 fn place_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Value, Type) {
     match place {
         Place::Local(local) => {
@@ -1712,18 +1721,18 @@ fn place_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Val
             (addr, ty)
         }
         Place::Field { base, field } => {
-            let (base_addr, base_ty) = place_address(builder, base, cx);
+            let (base_addr, base_ty) = held_address(builder, base, cx);
             let (field_ty, offset) = field_of(&base_ty, field, cx);
             (builder.ins().iadd_imm_s(base_addr, offset as i64), field_ty)
         }
         Place::VariantField { base, variant, index } => {
-            let (base_addr, base_ty) = place_address(builder, base, cx);
+            let (base_addr, base_ty) = held_address(builder, base, cx);
             let (enum_name, args) = enum_name_of(&base_ty);
             let (field_ty, offset) = cx.layouts.enum_variant_field(&enum_name, &args, variant, *index);
             (builder.ins().iadd_imm_s(base_addr, offset as i64), field_ty)
         }
         Place::Index { base, index } => {
-            let (base_addr, base_ty) = place_address(builder, base, cx);
+            let (base_addr, base_ty) = held_address(builder, base, cx);
             let elem_ty = slice_elem_of(&base_ty);
             let addr = compile_slice_element_address(builder, base_addr, index, &elem_ty, cx);
             (addr, elem_ty)

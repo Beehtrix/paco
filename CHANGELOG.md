@@ -360,6 +360,11 @@ prints it.
   `for` and `match`, and is checked for moves and borrows like a function body. A
   `let` in one used to be a name error or crash the compiler
   ([#474](https://github.com/pacolang/paco/issues/474)).
+- A closure that names `self` in a method taking `&self` or `&mut self` reads and
+  changes the value itself. It read unrelated memory and lost every change to a field.
+  A `&mut` variable that a closure captures can also be used outside the closure,
+  before or after it: those changes were lost too
+  ([#504](https://github.com/pacolang/paco/issues/504)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

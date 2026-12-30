@@ -1653,7 +1653,15 @@ impl<'a> Lowerer<'a> {
 
     fn lower_projection_base_at(&mut self, base: &Expr) -> Place {
         let ty = self.type_of(base);
-        let Type::Borrow { ty: referent, .. } = &ty else { return self.lower_place(base) };
+        let Type::Borrow { ty: referent, .. } = &ty else {
+            return match self.borrowed_self(base) {
+                // A closure's environment holds the borrow, so it is followed here too.
+                Some(Captured { place: place @ Place::Deref { .. }, .. }) => {
+                    Place::Deref { address: Box::new(Operand::Copy(place)), ty }
+                }
+                _ => self.lower_place(base),
+            };
+        };
         if matches!(referent.as_ref(), Type::Borrow { .. }) {
             return self.lower_place_through_borrows(base);
         }
