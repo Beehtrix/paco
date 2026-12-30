@@ -1372,12 +1372,37 @@ fn discover_uses(
         if bound.insert(name, path.clone()).is_some_and(|other| other != path) {
             reporter.push(
                 Diagnostic::error("PACO-E1006", decl.span, format!("`{name}` already names another imported module"))
-                    .with_note(format!("give one of them another name: `use {} as ..`", decl.path.join("::"))),
+                    .with_note(format!("give one of them another name: `use {} as ..`", suggested_use_path(decl, ctx))),
             );
         }
         uses.push(path);
     }
     Ok(uses)
+}
+
+/// The `use` path to print in a fix suggestion, written the way the user must
+/// write it: `::` for plain paths and `/` for domain-shaped paths such as a
+/// project's own subdirectory (`use dup/b/util as ..`), per spec §13.
+fn suggested_use_path(decl: &paco_syntax::ast::UseDecl, ctx: &DiscoveryContext<'_>) -> String {
+    if decl.kind == UsePathKind::Plain {
+        return decl.path.join("::");
+    }
+    if let Some(project) = ctx.project.and_then(|project| project.as_ref().ok()) {
+        let own = manifest::key_segments(&project.manifest.module);
+        if let Some(rest) = decl.path.strip_prefix(own.as_slice())
+            && !own.is_empty()
+        {
+            return if rest.is_empty() {
+                project.manifest.module.clone()
+            } else {
+                format!("{}/{}", project.manifest.module, rest.join("/"))
+            };
+        }
+        if let Some(((key, _), rest)) = manifest::longest_prefix_match(&project.manifest.dependencies, &decl.path) {
+            return if rest.is_empty() { key.clone() } else { format!("{key}/{}", rest.join("/")) };
+        }
+    }
+    decl.path.join("/")
 }
 
 fn discover_one(
