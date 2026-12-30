@@ -28,9 +28,9 @@ fn main() {
     let limit: i64 = 20000;
     let q = limit / 4;
     let (tx, rx) = channel<i64>(capacity: 4);
-    let h1 = spawn_blocking(|| { count_primes(0, q) });
-    let h2 = spawn_blocking(|| { count_primes(q, 2 * q) });
-    let h3 = spawn_blocking(|| { count_primes(2 * q, 3 * q) });
+    let h1 = spawn_blocking(move || { count_primes(0, q) });
+    let h2 = spawn_blocking(move || { count_primes(q, 2 * q) });
+    let h3 = spawn_blocking(move || { count_primes(2 * q, 3 * q) });
     let w = spawn worker(tx, 3 * q, limit);
     let mut total: i64 = 0;
     match h1.join() { Ok(v) => total = total + v, Err(e) => print(-1), }

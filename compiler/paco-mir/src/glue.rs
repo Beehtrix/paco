@@ -13,6 +13,9 @@ pub const CELL_VALUE_OFFSET: i32 = 16;
 /// A closure value points just past its environment's reference count, at
 /// `[thunk, drop_fn, captures...]`.
 pub const CLOSURE_HEADER: i64 = 8;
+/// The reference count of an environment that is never freed: a stack slot
+/// or a static.
+pub const STATIC_ENV_COUNT: i64 = -1;
 pub const CLOSURE_DROP_FN: i32 = 8;
 pub const SLICE_DATA_OFFSET: i32 = 0;
 pub const SLICE_LEN_OFFSET: i32 = 8;
@@ -91,7 +94,7 @@ impl<V> Analysis<'_, '_, V> {
             // function pointer (`extern_abi` set) is a bare code address
             // with nothing to own — see `is_copy` in `lower.rs`, which
             // draws the same line.
-            Type::Fn(_, _, extern_abi, _) => extern_abi.is_none(),
+            Type::Fn(_, _, extern_abi, ..) => extern_abi.is_none(),
             _ if is_cell(ty, self.layouts) || handle_fns(ty, self.layouts).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
@@ -153,7 +156,8 @@ fn body_types(body: &Body, out: &mut Vec<Type>) {
                     }
                 }
                 Statement::Store { ty, .. } => out.push(ty.clone()),
-                Statement::FreeBox { .. } | Statement::Drop(_) | Statement::Forget(_) | Statement::StorageDead(_) => {}
+                Statement::Drop(place) => place_types(place, out),
+                Statement::FreeBox { .. } | Statement::Forget(_) | Statement::StorageDead(_) => {}
             }
         }
     }

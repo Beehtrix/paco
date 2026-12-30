@@ -9,12 +9,12 @@ fn apply(f: fn(i64, i64) -> i64, a: i64, b: i64) -> i64 {
     f(a, b)
 }
 
-fn make_greeter(name: string) -> fn(string) -> string {
-    |greeting: string| string_concat(&greeting, &name)
+fn make_greeter(name: string) -> move fn(string) -> string {
+    move |greeting: string| string_concat(&greeting, &name)
 }
 
-fn make_adder(n: i64) -> fn(i64) -> i64 {
-    |x| x + n
+fn make_adder(n: i64) -> move fn(i64) -> i64 {
+    move |x| x + n
 }
 
 fn twice(f: fn(i64) -> i64, x: i64) -> i64 {
@@ -56,13 +56,13 @@ fn apply_to<T>(f: fn(T) -> T, x: T) -> T {
     f(x)
 }
 
-fn compose(f: fn(i64) -> i64, g: fn(i64) -> i64) -> fn(i64) -> i64 {
-    |x| g(f(x))
+fn compose(f: move fn(i64) -> i64, g: move fn(i64) -> i64) -> move fn(i64) -> i64 {
+    move |x| g(f(x))
 }
 
 fn generic_and_composed() {
     print(apply_to(|x| x + 1, 41));
     print(apply_to(|b: bool| !b, true));
-    let h = compose(|x| x * 3, make_adder(-1));
+    let h = compose(move |x| x * 3, make_adder(-1));
     print(h(5));
 }

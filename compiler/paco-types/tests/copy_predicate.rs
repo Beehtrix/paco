@@ -27,8 +27,11 @@ fn a_mutable_borrow_is_not_copy() {
 fn only_an_extern_function_pointer_is_copy() {
     let none = HashSet::new();
     let params = vec![Type::Int(IntWidth::I64)];
-    assert!(is_copy(&Type::Fn(params.clone(), Box::new(Type::Int(IntWidth::I64)), Some("C".to_string()), true), &none));
-    assert!(!is_copy(&Type::Fn(params, Box::new(Type::Int(IntWidth::I64)), None, false), &none));
+    assert!(is_copy(
+        &Type::Fn(params.clone(), Box::new(Type::Int(IntWidth::I64)), Some("C".to_string()), true, false),
+        &none
+    ));
+    assert!(!is_copy(&Type::Fn(params, Box::new(Type::Int(IntWidth::I64)), None, false, false), &none));
 }
 
 #[test]

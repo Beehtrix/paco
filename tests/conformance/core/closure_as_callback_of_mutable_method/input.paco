@@ -1,0 +1,21 @@
+struct Timer {
+    ticks: i64,
+
+    fn every(&mut self, f: fn(i64)) {
+        f(self.ticks);
+        self.ticks += 1;
+        f(self.ticks)
+    }
+}
+
+fn run(timer: &mut Timer) {
+    timer.every(|n| print(n))
+}
+
+fn main() {
+    let mut timer = Timer { ticks: 1 };
+    run(&mut timer);
+    let mut sum = 0;
+    timer.every(|n| sum += n);
+    print(sum);
+}

@@ -1,4 +1,4 @@
 error[PACO-E0505] input.paco:4:5: `count` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
   note at input.paco:5:9: the task captures `count` here
 error[PACO-E0505] input.paco:8:20: `total` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
-  note at input.paco:8:29: the task captures `total` here
+  note at input.paco:8:34: the task captures `total` here

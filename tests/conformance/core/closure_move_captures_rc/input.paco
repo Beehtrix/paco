@@ -1,0 +1,5 @@
+fn main() {
+    let rc = Rc::new(1);
+    let f = move || rc.get();
+    print(f());
+}

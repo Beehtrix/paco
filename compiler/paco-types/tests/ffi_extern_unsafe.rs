@@ -232,7 +232,7 @@ fn an_ordinary_fn_item_does_not_coerce_to_a_c_function_pointer_type() {
         fn main() { take(plain) }
     "#;
     let error = check_source(source).expect("expected an error");
-    assert!(error.contains("unresolved identifier"), "{error}");
+    assert!(error.contains("expected extern \"C\" fn(i64) -> i64, found move fn(i64) -> i64"), "{error}");
 }
 
 #[test]
