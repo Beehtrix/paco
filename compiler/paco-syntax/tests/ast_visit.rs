@@ -180,6 +180,7 @@ fn visit_walks_methods_block_functions() {
             target: Ty::Path(vec!["Point".to_string()], span),
             trait_ref: None,
             assoc_types: Vec::new(),
+            attrs: vec![],
             consts: Vec::new(),
             methods: vec![FnDecl {
                 name: "distance".to_string(),
