@@ -1534,6 +1534,10 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             (Type::Struct(name, args), None) => {
                 let layout = self.layouts.struct_layout(name, args);
                 let address = self.entry_alloca(frame.entry, layout.size, layout.align);
+                if fields.is_empty() && layout.size > 0 {
+                    let size = self.int(layout.size as i64);
+                    self.builder.build_memset(address, 1, self.i8().const_zero(), size).expect("memset");
+                }
                 for ((declared, offset), field) in self.layouts.struct_fields(name, args).into_iter().zip(fields) {
                     let mut field_ty = self.operand_ty(frame, field);
                     if matches!(field_ty, Type::Unit) {

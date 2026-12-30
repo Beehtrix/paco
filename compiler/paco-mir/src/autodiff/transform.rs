@@ -702,21 +702,22 @@ impl<'j, 'l, 'a> Job<'j, 'l, 'a> {
                 self.check_block(block);
             }
         }
-        self.check_arrays();
+        self.check_untracked();
         self.compute_needed();
     }
 
-    /// `PACO-E0811` for the first `[T; N]` that carries a derivative.
-    fn check_arrays(&mut self) {
+    /// `PACO-E0811` for the first `[T; N]` or union that carries a derivative.
+    fn check_untracked(&mut self) {
         let body = self.body;
-        let is_array =
-            |local: &Local| self.activity.is_active(*local) && self.types.has_array(&body.locals[local.0 as usize].ty);
-        if !(0..body.locals.len() as u32).map(Local).any(|local| is_array(&local)) {
+        let is_untracked = |local: &Local| {
+            self.activity.is_active(*local) && self.types.is_untracked(&body.locals[local.0 as usize].ty)
+        };
+        if !(0..body.locals.len() as u32).map(Local).any(|local| is_untracked(&local)) {
             return;
         }
         let assigned = (0..body.blocks.len()).filter(|block| self.reachable[*block]).find_map(|block| {
             let index = body.blocks[block].statements.iter().position(|statement| {
-                matches!(statement, Statement::Assign(place, _) if base_local(place).as_ref().is_some_and(is_array))
+                matches!(statement, Statement::Assign(place, _) if base_local(place).as_ref().is_some_and(is_untracked))
             })?;
             Some(body.statement_span(block, index))
         });
@@ -724,7 +725,7 @@ impl<'j, 'l, 'a> Job<'j, 'l, 'a> {
         self.error(
             "PACO-E0811",
             span,
-            "a value that carries a derivative is held in an array `[T; N]`; hold it in a `[]T` or a `Vec`, or give \
+            "a value that carries a derivative is held in an array `[T; N]` or a union; hold it in a `[]T` or a `Vec`, or give \
              the function a `#[derivative]`"
                 .to_string(),
         );

@@ -2076,6 +2076,9 @@ impl<'p, 'b> Machine<'p, 'b> {
                 }
                 ComptimeValue::Record(ty.clone(), items)
             }
+            Type::Struct(name, _) if self.layouts.is_union(name) => {
+                return self.fail(format!("the value of a `comptime` expression cannot hold the union `{name}`"));
+            }
             Type::Struct(name, args) if self.layouts.has_struct(name) => {
                 let mut fields = Vec::new();
                 for (field_ty, offset) in self.layouts.struct_fields(name, args) {

@@ -290,12 +290,13 @@ impl<'a> TypeRegistry<'a> {
 
     /// Whether `ty` is a user type that derives `Copy`, which `is_copy` leaves out.
     fn derives_copy(&self, ty: &Type) -> bool {
-        let attrs = match ty {
-            Type::Struct(name, _) => self.structs.get(name).map(|decl| &decl.attrs),
-            Type::Enum(name, _) => self.enums.get(name).map(|decl| &decl.attrs),
-            _ => None,
-        };
-        attrs.is_some_and(|attrs| paco_syntax::ast::has_derive(attrs, "Copy"))
+        match ty {
+            Type::Struct(name, _) => self.structs.get(name).is_some_and(|decl| decl.is_copy()),
+            Type::Enum(name, _) => {
+                self.enums.get(name).is_some_and(|decl| paco_syntax::ast::has_derive(&decl.attrs, "Copy"))
+            }
+            _ => false,
+        }
     }
 
     pub fn with_own_qualifier(mut self, qualifier: &str) -> Self {
@@ -4484,6 +4485,17 @@ impl<'a> Lowerer<'a> {
         if self.is_copy(&result_ty) { Operand::Copy(Place::Local(temp)) } else { Operand::Move(Place::Local(temp)) }
     }
 
+    /// `Name { field: value }` of the union `ty`, whose other bytes are zero.
+    fn lower_union_literal(&mut self, field: &str, value: &Expr, ty: Type) -> Operand {
+        let value = self.lower_operand(value);
+        let union = self.declare_local(None, ty.clone(), false);
+        let zeros = Rvalue::Aggregate { ty, variant: None, fields: Vec::new() };
+        self.push(Statement::Assign(Place::Local(union), zeros));
+        let field = Place::Field { base: Box::new(Place::Local(union)), field: field.to_string() };
+        self.push(Statement::Assign(field, Rvalue::Use(value)));
+        Operand::Move(Place::Local(union))
+    }
+
     fn lower_struct_literal(&mut self, ty: &Ty, fields: &[(String, Expr)], literal_expr: &Expr) -> Operand {
         let type_name = associated_call_type_name(ty);
         let result_ty = self.type_of(literal_expr);
@@ -4496,6 +4508,11 @@ impl<'a> Lowerer<'a> {
             _ => self.registry.struct_field_order(&type_name).unwrap_or_else(|| panic!("unknown struct `{type_name}`")),
         };
 
+        if let ([(field, value)], Type::Struct(name, _)) = (fields, &result_ty)
+            && self.layouts.is_union(name)
+        {
+            return self.lower_union_literal(field, value, result_ty.clone());
+        }
         let operands = self.lower_operand_values(fields.iter().map(|(_, value)| value));
         let mut values: HashMap<&str, Operand> =
             fields.iter().map(|(field_name, _)| field_name.as_str()).zip(operands).collect();

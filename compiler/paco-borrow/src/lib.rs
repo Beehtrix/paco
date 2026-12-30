@@ -136,6 +136,7 @@ fn run_checks(
         program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
         program.coerced = Rc::new(typed.coerced().collect());
         program.seen_through = Rc::new(typed.seen_through().clone());
+        program.union_bases = Rc::new(typed.union_bases().clone());
         let mut calls = TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new() };
         calls.visit_module(module);
         program.trait_calls = Rc::new(calls.resolved);
@@ -265,6 +266,8 @@ struct Program {
     coerced: Rc<HashSet<*const Expr>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
     seen_through: Rc<HashMap<*const Expr, usize>>,
+    /// Each union a field is taken from. Its fields share their memory.
+    union_bases: Rc<HashSet<*const Expr>>,
     /// How each closure captures the outer locals it names.
     captures: Rc<HashMap<*const Expr, paco_types::Captures>>,
     /// The hidden local that holds each closure's environment.
@@ -405,8 +408,8 @@ impl Program {
         }
     }
 
-    fn note_copy(&mut self, name: &str, plain: &str, attrs: &[ast::Attribute]) {
-        if ast::has_derive(attrs, "Copy") {
+    fn note_copy(&mut self, name: &str, plain: &str, is_copy: bool) {
+        if is_copy {
             self.copy_types.insert(name.to_string());
             self.copy_types.insert(plain.to_string());
         }
@@ -509,7 +512,7 @@ impl Program {
                 }
                 Item::Struct(decl) => {
                     let name = key(&decl.name);
-                    self.note_copy(&name, &decl.name, &decl.attrs);
+                    self.note_copy(&name, &decl.name, decl.is_copy());
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.note_tangent(&name, decl);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
@@ -522,7 +525,7 @@ impl Program {
                 }
                 Item::Enum(decl) => {
                     let name = key(&decl.name);
-                    self.note_copy(&name, &decl.name, &decl.attrs);
+                    self.note_copy(&name, &decl.name, ast::has_derive(&decl.attrs, "Copy"));
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
@@ -572,7 +575,7 @@ impl Program {
                     if self.type_params.contains_key(&name) {
                         continue;
                     }
-                    self.note_copy(&name, &decl.name, &decl.attrs);
+                    self.note_copy(&name, &decl.name, decl.is_copy());
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.note_tangent(&name, decl);
                     self.note_tangent(&decl.name, decl);
@@ -596,7 +599,7 @@ impl Program {
                     if self.type_params.contains_key(&name) {
                         continue;
                     }
-                    self.note_copy(&name, &decl.name, &decl.attrs);
+                    self.note_copy(&name, &decl.name, ast::has_derive(&decl.attrs, "Copy"));
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
@@ -1025,6 +1028,7 @@ struct LoopExits {
 #[derive(Clone, Debug)]
 struct OwnershipState {
     locals: Rc<Locals>,
+    union_bases: Rc<HashSet<*const Expr>>,
     scopes: Vec<HashMap<LocalId, BindingState>>,
     /// Bindings per scope, in declaration order — parallel to `scopes`,
     /// which is unordered. Needed to emit destructor calls in reverse
@@ -1058,11 +1062,12 @@ struct OwnershipState {
 }
 
 impl OwnershipState {
-    fn new(locals: Rc<Locals>, copy_names: Rc<HashSet<String>>, bounds: Rc<HashMap<String, Vec<String>>>) -> Self {
+    fn new(program: &Program, copy_names: Rc<HashSet<String>>, bounds: Rc<HashMap<String, Vec<String>>>) -> Self {
         Self {
+            locals: program.locals.clone(),
+            union_bases: program.union_bases.clone(),
             copy_names,
             bounds,
-            locals,
             scopes: Vec::new(),
             scope_order: Vec::new(),
             scope_spans: Vec::new(),
@@ -1155,7 +1160,7 @@ impl OwnershipState {
     /// The place `expr` is, when it starts from a local.
     fn place(&self, expr: &Expr) -> Option<Owner> {
         let mut owner = self.owner(place_root(expr)?);
-        extend_place_path(expr, &mut owner.path);
+        extend_place_path(expr, &self.union_bases, &mut owner.path);
         Some(owner)
     }
 
@@ -1203,7 +1208,7 @@ fn check_function(
     copy_names.extend(ast::copy_bounded(&function.generics));
     copy_names.extend(ast::copy_bounded(owner));
     let bounds = owner.iter().chain(&function.generics).map(|param| (param.name.clone(), ast::bound_names(param)));
-    let mut state = OwnershipState::new(program.locals.clone(), Rc::new(copy_names), Rc::new(bounds.collect()));
+    let mut state = OwnershipState::new(program, Rc::new(copy_names), Rc::new(bounds.collect()));
     state.push_scope(function.body.span);
     for param in &function.params {
         if let Pat::Ident(..) = &param.pattern {
@@ -1231,7 +1236,7 @@ fn check_function(
 fn check_constants(constants: &[ast::ConstDecl], program: &Program, reporter: &mut Reporter) {
     for constant in constants {
         let copy_names = Rc::new(program.copy_types.clone());
-        let mut state = OwnershipState::new(program.locals.clone(), copy_names, Rc::new(HashMap::new()));
+        let mut state = OwnershipState::new(program, copy_names, Rc::new(HashMap::new()));
         state.push_scope(constant.span);
         consume_expr(&constant.value, program, &mut state, reporter);
     }
@@ -1653,22 +1658,22 @@ fn place_root(expr: &Expr) -> Option<&Expr> {
 
 /// Appends the fields that lead from the local `expr` starts from to `expr`,
 /// up to the first index: which element an index names isn't known, so all
-/// that is reached through one counts as the whole collection. Returns whether
-/// `expr` has no index.
-fn extend_place_path(expr: &Expr, path: &mut Vec<String>) -> bool {
+/// that is reached through one counts as the whole collection, and so does a
+/// field of one of the `unions`. Returns whether the path leads to `expr`.
+fn extend_place_path(expr: &Expr, unions: &HashSet<*const Expr>, path: &mut Vec<String>) -> bool {
     match expr {
         Expr::Field { base, field, .. } => {
-            let exact = extend_place_path(base, path);
+            let exact = extend_place_path(base, unions, path) && !unions.contains(&std::ptr::from_ref(base.as_ref()));
             if exact {
                 path.push(field.clone());
             }
             exact
         }
         Expr::Index { base, .. } => {
-            extend_place_path(base, path);
+            extend_place_path(base, unions, path);
             false
         }
-        Expr::Unary { op: UnaryOp::Deref, expr, .. } => extend_place_path(expr, path),
+        Expr::Unary { op: UnaryOp::Deref, expr, .. } => extend_place_path(expr, unions, path),
         _ => true,
     }
 }

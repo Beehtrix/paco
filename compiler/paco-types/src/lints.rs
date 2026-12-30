@@ -272,6 +272,7 @@ fn named_types(ty: &Ty, found: &mut Vec<(String, Span)>) {
         Ty::Slice(ty, _) | Ty::Borrow { ty, .. } | Ty::RawPointer { ty, .. } | Ty::AssocBinding(_, ty, _) => {
             named_types(ty, found);
         }
+        Ty::Array(args, _) => named_types(&args[0], found),
         Ty::Fn { params, return_ty, .. } => {
             params.iter().chain(return_ty.as_deref()).for_each(|ty| named_types(ty, found));
         }

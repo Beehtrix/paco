@@ -168,28 +168,34 @@ impl Types<'_, '_> {
         }
     }
 
-    /// Whether `ty` holds an array whose elements can carry derivatives.
-    pub fn has_array(&self, ty: &Type) -> bool {
-        self.array(ty, 0)
+    /// Whether `ty` holds an array or a union whose elements or fields can
+    /// carry derivatives, which no adjoint follows.
+    pub fn is_untracked(&self, ty: &Type) -> bool {
+        self.untracked(ty, 0)
     }
 
-    fn array(&self, ty: &Type, depth: usize) -> bool {
+    fn untracked(&self, ty: &Type, depth: usize) -> bool {
         if depth > 16 {
             return false;
         }
         match ty {
             Type::Array(args) => self.carries(&args[0], depth + 1),
-            Type::Borrow { ty, .. } | Type::Slice(ty) => self.array(ty, depth + 1),
+            Type::Borrow { ty, .. } | Type::Slice(ty) => self.untracked(ty, depth + 1),
             Type::Struct(name, args) => {
-                self.layouts.has_struct(name)
-                    && self.layouts.struct_field_list(name, args).iter().any(|(_, field)| self.array(field, depth + 1))
+                self.layouts.is_union(name) && self.carries(ty, depth + 1)
+                    || self.layouts.has_struct(name)
+                        && self
+                            .layouts
+                            .struct_field_list(name, args)
+                            .iter()
+                            .any(|(_, field)| self.untracked(field, depth + 1))
             }
-            Type::Tuple(items) => items.iter().any(|item| self.array(item, depth + 1)),
+            Type::Tuple(items) => items.iter().any(|item| self.untracked(item, depth + 1)),
             Type::Enum(name, args) => self
                 .layouts
                 .enum_variants(name, args)
                 .iter()
-                .any(|(_, fields)| fields.iter().any(|(field, _)| self.array(field, depth + 1))),
+                .any(|(_, fields)| fields.iter().any(|(field, _)| self.untracked(field, depth + 1))),
             _ => false,
         }
     }

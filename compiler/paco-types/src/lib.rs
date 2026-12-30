@@ -17,6 +17,7 @@ mod named;
 mod repr;
 mod task_safe;
 mod traits;
+mod unions;
 mod unsettled;
 
 pub use boxes::{BOX, Coercion, CoercionKind, SeeThrough, dyn_owner};
@@ -280,6 +281,7 @@ pub struct TypedModule<'a> {
     value_calls: HashSet<*const Expr>,
     borrowed_matches: HashMap<*const Expr, bool>,
     seen_through: HashMap<*const Expr, usize>,
+    union_bases: HashSet<*const Expr>,
     captures: HashMap<*const Expr, Captures>,
     locals: paco_resolve::Locals,
     atoms: HashMap<String, AtomInfo>,
@@ -427,6 +429,10 @@ impl<'a> TypedModule<'a> {
 
     /// Each method receiver and field base that is used through the `Rc`s and
     /// `Arc`s around it, with how many there are (see [`see_through`]).
+    pub fn union_bases(&self) -> &HashSet<*const Expr> {
+        &self.union_bases
+    }
+
     pub fn seen_through(&self) -> &HashMap<*const Expr, usize> {
         &self.seen_through
     }
@@ -623,6 +629,7 @@ pub fn infer_module_with_imports<'a>(
             value_calls: program.value_calls.into_inner(),
             borrowed_matches: program.borrowed_matches.into_inner(),
             seen_through: program.seen_through.into_inner(),
+            union_bases: program.union_bases.into_inner(),
             captures: program.captures.into_inner(),
             locals: program.locals,
             task_types: program.task_types,
@@ -1079,6 +1086,10 @@ struct Program {
     borrowed_matches: RefCell<HashMap<*const Expr, bool>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
     seen_through: RefCell<HashMap<*const Expr, usize>>,
+    /// Each union a field is read from or written to.
+    union_bases: RefCell<HashSet<*const Expr>>,
+    /// The bases of the fields that an assignment writes.
+    union_writes: RefCell<HashSet<*const Expr>>,
     captures: RefCell<HashMap<*const Expr, Captures>>,
     /// Receivers whose method borrows the place itself, and whether by `&mut`.
     receivers: RefCell<HashMap<*const Expr, bool>>,
@@ -1358,12 +1369,12 @@ impl Program {
         {
             program.reprs.add_module(declared, qualifier);
             for item in &declared.items {
-                let (name, attrs) = match item {
-                    Item::Struct(decl) => (&decl.name, &decl.attrs),
-                    Item::Enum(decl) => (&decl.name, &decl.attrs),
+                let (name, is_copy) = match item {
+                    Item::Struct(decl) => (&decl.name, decl.is_copy()),
+                    Item::Enum(decl) => (&decl.name, ast::has_derive(&decl.attrs, "Copy")),
                     _ => continue,
                 };
-                if ast::has_derive(attrs, "Copy") {
+                if is_copy {
                     program.copy_types.insert(name.clone());
                     program.copy_types.insert(if qualifier.is_empty() {
                         name.clone()
@@ -3236,7 +3247,7 @@ impl Program {
 
     /// Reports every field C could not read in a `#[repr(C)]` struct.
     fn check_struct_repr(&self, decl: &StructDecl, fields: &[(String, Type, Span)], reporter: &mut Reporter) {
-        let spec = match struct_repr(&decl.attrs) {
+        let spec = match struct_repr(decl) {
             Err(diagnostic) => {
                 reporter.push(*diagnostic);
                 return;
@@ -3260,7 +3271,7 @@ impl Program {
                 }
             }
         }
-        if spec.repr == Repr::C {
+        if spec.repr == Repr::C && !spec.is_union {
             for (name, ty, span) in fields {
                 if !matches!(ty, Type::Error | Type::Unknown) && !self.reprs.readable_in_c(ty) {
                     reporter.push(
@@ -3365,6 +3376,10 @@ impl Program {
                         report_idle_task_safe(&decl.name, &decl.attrs, reporter);
                     }
                     self.check_struct_repr(decl, &fields, reporter);
+                    if decl.is_union {
+                        self.check_union(decl, &fields, reporter);
+                        continue;
+                    }
                     self.check_repr_has_no_drop(&decl.name, &decl.methods, reporter);
                 }
                 Item::Enum(decl) => {
@@ -3397,6 +3412,11 @@ impl Program {
                 }
                 Item::Methods(block) => {
                     let (Ty::Path(path, _) | Ty::Generic { path, .. }) = &block.target else { continue };
+                    if self.reprs.named(&path.join("::")).is_union {
+                        let message = format!("the union `{}` cannot have methods", path.join("::"));
+                        reporter.push(Diagnostic::error("PACO-E0376", block.span, message));
+                        continue;
+                    }
                     self.check_repr_has_no_drop(&path.join("::"), &block.methods, reporter);
                 }
                 Item::Fn(_) | Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
@@ -5853,7 +5873,10 @@ fn infer_match(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    let scrutinee_ty = infer_expr(scrutinee, program, context, reporter);
+    let mut scrutinee_ty = infer_expr(scrutinee, program, context, reporter);
+    if program.rejects_union(&scrutinee_ty, span, reporter) {
+        scrutinee_ty = Type::Error;
+    }
     let scrutinee_ty = match_subject(scrutinee, scrutinee_ty, arms, program, context);
 
     let mut result_ty = None;
@@ -6168,6 +6191,7 @@ fn bind_struct_pattern_types(
         return;
     };
     let (rest, span) = (*rest, *span);
+    let expected = if program.rejects_union(expected, span, reporter) { &Type::Error } else { expected };
     let struct_name = path.join("::");
     let expected_fields = match expected {
         Type::Enum(..) => {
@@ -7148,10 +7172,12 @@ fn infer_call(
                 && !program.methods.contains_key(&(name.clone(), "display".to_string()))
             {
                 let message = format!("method `display` not found for `{name}`; `print` requires one");
-                reporter.push(
-                    Diagnostic::error("PACO-E0314", span, message)
-                        .with_note(format!("`#[derive(Display)]` on `{name}` generates it")),
-                );
+                let note = if program.is_union(ty) {
+                    "read one field of a union, in an `unsafe` block, and print that".to_string()
+                } else {
+                    format!("`#[derive(Display)]` on `{name}` generates it")
+                };
+                reporter.push(Diagnostic::error("PACO-E0314", span, message).with_note(note));
             } else if matches!(ty, Type::Tuple(args) | Type::Struct(_, args) | Type::Enum(_, args) | Type::Array(args) if !args.is_empty())
                 && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
             {
@@ -8745,6 +8771,13 @@ fn infer_struct_literal(
     }
     let mut missing: Vec<&String> = expected_fields.keys().filter(|field| !provided.contains(*field)).collect();
     missing.sort();
+    if program.is_union(&struct_ty) {
+        missing.clear();
+        if fields.len() != 1 {
+            let message = format!("a literal of the union `{name}` names exactly one field, found {}", fields.len());
+            reporter.push(Diagnostic::error("PACO-E0311", span, message));
+        }
+    }
     for field_name in missing {
         reporter.push(Diagnostic::error("PACO-E0311", span, format!("missing field `{field_name}` for `{name}`")));
     }
@@ -8867,6 +8900,9 @@ fn infer_field(
         {
             report_private_field(name, field, span, reporter);
             return Type::Error;
+        }
+        if program.is_union(&base_ty) {
+            program.note_union_field(base, span, context.in_unsafe, reporter);
         }
         return named::field_type(base, ty.clone(), field, span, program, context);
     }
@@ -9206,6 +9242,7 @@ fn infer_assign(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
+    program.note_written(target);
     let target_ty = match target {
         Expr::Ident(name, _) => {
             let binding = lookup(program, &context.scopes, target);
