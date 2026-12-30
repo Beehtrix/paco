@@ -6,7 +6,7 @@ use paco_syntax::ast::{
     SPLICED_NAME, SPLICED_VARIANT, Stmt, Ty,
 };
 use paco_syntax::parse::expr_span;
-use paco_types::{FloatWidth, IntWidth, Type};
+use paco_types::{ConstExpr, Dim, FloatWidth, IntWidth, Type};
 
 /// A value a `quote` splice evaluated to.
 #[derive(Clone, Debug)]
@@ -545,6 +545,11 @@ pub(crate) fn type_to_ty(ty: &Type, span: Span) -> Ty {
         Type::Generic(name) => path(name),
         Type::TypeValue(_) => path("type"),
         Type::Unknown | Type::Error => Ty::Infer(span),
+        Type::Dyn(name) => Ty::Dyn { trait_path: name.split("::").map(str::to_string).collect(), span },
+        Type::Dim(Dim::Dyn) => Ty::DynDim(span),
+        Type::Dim(Dim::Const(value)) if let Some(value) = value.as_lit() => {
+            Ty::Const(Box::new(Expr::Literal(Literal::Int(value.into()), span)), span)
+        }
         other => path(&other.name()),
     }
 }
@@ -565,14 +570,37 @@ pub(crate) fn resolve_ty(ty: &Ty, enums: &crate::EnumVariants) -> Type {
             "bool" => Type::Bool,
             "char" => Type::Char,
             "string" => Type::String,
-            name if enums.contains_key(name) => Type::Enum(name.to_string(), Vec::new()),
-            name => Type::Struct(name.to_string(), Vec::new()),
+            name => nominal(name.to_string(), Vec::new(), enums),
         },
         Ty::Borrow { mutable, ty, .. } => Type::Borrow { mutable: *mutable, ty: Box::new(resolve_ty(ty, enums)) },
         Ty::RawPointer { mutable, ty, .. } => {
             Type::RawPointer { mutable: *mutable, ty: Box::new(resolve_ty(ty, enums)) }
         }
         Ty::Slice(ty, _) => Type::Slice(Box::new(resolve_ty(ty, enums))),
+        Ty::Path(path, _) => nominal(path.join("::"), Vec::new(), enums),
+        Ty::Generic { path, args, .. } => {
+            nominal(path.join("::"), args.iter().map(|arg| resolve_ty(arg, enums)).collect(), enums)
+        }
+        Ty::Tuple(items, _) if items.is_empty() => Type::Unit,
+        Ty::Tuple(items, _) => Type::Tuple(items.iter().map(|item| resolve_ty(item, enums)).collect()),
+        Ty::Fn { params, return_ty, extern_abi, is_unsafe, is_move, .. } => Type::Fn(
+            params.iter().map(|param| resolve_ty(param, enums)).collect(),
+            Box::new(return_ty.as_ref().map_or(Type::Unit, |ty| resolve_ty(ty, enums))),
+            extern_abi.clone(),
+            *is_unsafe,
+            *is_move,
+        ),
+        Ty::Dyn { trait_path, .. } => Type::Dyn(trait_path.join("::")),
+        Ty::Never(_) => Type::Never,
+        Ty::DynDim(_) => Type::Dim(Dim::Dyn),
+        Ty::Const(expr, _) => match expr.as_ref() {
+            Expr::Literal(Literal::Int(value), _) => Type::Dim(Dim::Const(ConstExpr::lit(*value as i64))),
+            _ => Type::Unknown,
+        },
         _ => Type::Unknown,
     }
+}
+
+fn nominal(name: String, args: Vec<Type>, enums: &crate::EnumVariants) -> Type {
+    if enums.contains_key(&name) { Type::Enum(name, args) } else { Type::Struct(name, args) }
 }

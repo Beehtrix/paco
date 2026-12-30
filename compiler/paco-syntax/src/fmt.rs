@@ -811,11 +811,9 @@ impl<'a> Formatter<'a> {
 
     fn format_methods_block(&mut self, methods_block: &MethodsBlock) {
         self.write_indent();
-        self.write("methods ");
+        self.write("methods");
         self.format_generics(&methods_block.generics);
-        if !methods_block.generics.is_empty() {
-            self.write(" ");
-        }
+        self.write(" ");
         self.format_ty(&methods_block.target);
         if let Some(trait_ref) = &methods_block.trait_ref {
             self.write(": ");

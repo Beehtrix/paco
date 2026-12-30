@@ -130,7 +130,8 @@ fn run_reports_assignment_to_immutable_binding_before_evaluation() {
 
 #[test]
 fn run_reports_unsupported_ordering_before_evaluation() {
-    let file = write_temp_paco("unsupported_ordering", "fn main() { print((1, 2) < (1, 3)) }");
+    let file =
+        write_temp_paco("unsupported_ordering", "fn main() { print(slice_of_zeros<i64>(1) < slice_of_zeros<i64>(1)) }");
     let cli = Cli::try_parse_from(["paco", "run", file.to_str().unwrap()]).unwrap();
 
     let error = run(cli).unwrap_err();

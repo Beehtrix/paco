@@ -2199,9 +2199,8 @@ impl<'a> Lowerer<'a> {
         }
         if name == "print"
             && let [arg] = args.as_slice()
-            && matches!(strip_borrow(&self.type_of(arg)), Type::Struct(..) | Type::Enum(..))
+            && let Some(text) = self.lower_displayed(arg, expr)
         {
-            let text = self.lower_method_call_with(arg, "display", &[], expr, false, Some(Type::String));
             return self.emit_call(CallTarget("print".to_string()), vec![text], Type::Unit);
         }
         if name == "spawn_blocking"
@@ -2525,7 +2524,7 @@ impl<'a> Lowerer<'a> {
     /// Concatenates `parts` (`string` operands) left to right, the same
     /// `Rvalue::BinaryOp(BinOp::Add, ..)` a hand-written `"a" + b` already
     /// lowers to for two strings (codegen's own `paco_string_concat`).
-    fn concat_strings(&mut self, parts: Vec<Operand>) -> Operand {
+    pub(super) fn concat_strings(&mut self, parts: Vec<Operand>) -> Operand {
         let mut iter = parts.into_iter();
         let Some(mut acc) = iter.next() else {
             return Operand::Constant(Constant::Str(String::new()));
@@ -2650,8 +2649,20 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The text `print` shows for a value that has no text of its own: what
+    /// its `display` returns. `None` for a primitive.
+    fn lower_displayed(&mut self, arg: &Expr, call: &Expr) -> Option<Operand> {
+        match strip_borrow(&self.type_of(arg)) {
+            Type::Struct(..) | Type::Enum(..) => {
+                Some(self.lower_method_call_with(arg, "display", &[], call, false, Some(Type::String)))
+            }
+            Type::Tuple(items) if !items.is_empty() => Some(self.lower_native_display(arg)),
+            _ => None,
+        }
+    }
+
     /// The text `print` shows for a primitive value.
-    fn primitive_to_string(&mut self, operand: Operand, ty: &Type) -> Operand {
+    pub(super) fn primitive_to_string(&mut self, operand: Operand, ty: &Type) -> Operand {
         let (builtin, operand) = match ty {
             Type::Int(IntWidth::I64) => ("int_to_string", operand),
             Type::Int(IntWidth::U64) => ("uint_to_string", operand),
@@ -4050,6 +4061,12 @@ impl<'a> Lowerer<'a> {
                 by_ref,
                 Some(Type::Int(IntWidth::I64)),
             );
+            return Rvalue::BinaryOp(lower_binary_op(*op), order, Operand::Constant(Constant::Int(0, IntWidth::I64)));
+        }
+        if matches!(op, BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
+            && matches!(strip_borrow(&self.type_of(left)), Type::Tuple(_))
+        {
+            let order = self.lower_native_cmp(left, right);
             return Rvalue::BinaryOp(lower_binary_op(*op), order, Operand::Constant(Constant::Int(0, IntWidth::I64)));
         }
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne)

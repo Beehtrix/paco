@@ -113,6 +113,19 @@ pub methods<T: Eq> Option<T> {
     }
 }
 
+pub methods<T: Ord> Option<T> {
+    /// `None` orders before any value; two values order as they do.
+    pub fn cmp(&self, other: &Option<T>) -> i64 {
+        match self {
+            Option::Some(a) => match other {
+                Option::Some(b) => a.cmp(b),
+                Option::None => 1,
+            },
+            Option::None => if other.is_none() { 0 } else { -1 },
+        }
+    }
+}
+
 pub methods<T: Hash> Option<T> {
     pub fn hash(&self) -> u64 {
         match self {

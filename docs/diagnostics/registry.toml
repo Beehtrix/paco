@@ -20,16 +20,20 @@ status = "active"
 lint = false
 
 [E0354]
-message_template = "cannot derive `Copy`: field `{field}` has type `{type}`, which is not `Copy`"
+message_template = "cannot derive `{trait}`: field `{field}` has type `{type}`, which does not satisfy `{trait}`"
 severity = "error"
 explanation = """
+A derive works field by field, so every field and variant payload has to satisfy the \
+derived trait: `#[derive(Ord)]` calls `cmp` on each one, and `#[derive(Default)]` calls \
+`default` of its type.
+
 `#[derive(Copy)]` makes a struct or enum duplicate bit for bit on assignment, \
 argument passing and reads instead of moving. That is only sound when \
 nothing in the value owns a resource, so every field and variant payload \
 must itself be `Copy`: numeric primitives, `bool`, `char`, shared borrows, \
 raw pointers, tuples of `Copy` types and other `Copy` user types."""
-cause = "A type marked `#[derive(Copy)]` has a field or payload whose type owns a resource or moves."
-fix = "Remove `Copy` from the derive, or change the field to a `Copy` type."
+cause = "A type derives a trait that the type of one of its fields or payloads does not satisfy."
+fix = "Derive or write the trait for the field's type, change the field, or write the trait by hand for the whole type."
 spec_ref = "docs/design/spec.md"
 introduced_in = "real-programs-gaps"
 status = "active"

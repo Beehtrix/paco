@@ -1,0 +1,2 @@
+error[PACO-E0350] input.paco:1:10: comptime evaluation failed: panicked: `Default` cannot be derived for an enum: write `fn default() -> Self` with the variant it gives
+

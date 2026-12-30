@@ -764,6 +764,21 @@ pub methods<T: Hash> Vec<T> {
     }
 }
 
+pub methods<T: Ord> Vec<T> {
+    /// The order of the first elements that differ; a `Vec` that is the start
+    /// of the other orders first.
+    pub fn cmp(&self, other: &Vec<T>) -> i64 {
+        let shared = if self.len < other.len { self.len } else { other.len };
+        for i in 0..shared {
+            let order = self.data[i].cmp(&other.data[i]);
+            if order != 0 {
+                return order;
+            }
+        }
+        self.len.cmp(&other.len)
+    }
+}
+
 pub methods<T: Clone> Vec<T> {
     /// A new `Vec` holding a clone of every element.
     pub fn clone(&self) -> Vec<T> {

@@ -1,0 +1,15 @@
+error[PACO-E0354] input.paco:8:5: cannot derive `Display`: field `plain` has type `Plain`, which does not satisfy `Display`
+  note: it has no method `display`
+error[PACO-E0354] input.paco:8:5: cannot derive `Clone`: field `plain` has type `Plain`, which does not satisfy `Clone`
+  note: it has no method `clone`
+error[PACO-E0354] input.paco:8:5: cannot derive `Eq`: field `plain` has type `Plain`, which does not satisfy `Eq`
+  note: it has no method `eq`
+error[PACO-E0354] input.paco:8:5: cannot derive `Ord`: field `plain` has type `Plain`, which does not satisfy `Ord`
+  note: it has no method `cmp`
+error[PACO-E0354] input.paco:8:5: cannot derive `Hash`: field `plain` has type `Plain`, which does not satisfy `Hash`
+  note: it has no method `hash`
+error[PACO-E0354] input.paco:8:5: cannot derive `Default`: field `plain` has type `Plain`, which does not satisfy `Default`
+  note: it has no method `default`
+error[PACO-E0354] input.paco:14:12: cannot derive `Ord`: field `B.1` has type `Vec<Plain>`, which does not satisfy `Ord`
+  note: that needs `Plain: Ord`
+
