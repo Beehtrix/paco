@@ -128,7 +128,8 @@ doesn't compile or that contradicts the design.
   scope: `#[bench] fn bench_parse(b: &mut Bencher) { b.iter(|| parse(input)) }`.
   A `#[test] #[should_panic]` function passes only if it panics. Assertions come
   from `use stdlib::test;`: `test::assert_eq(add(2, 3), 5)`.
-- **Strings**: always valid UTF-8. `s.len()` counts **bytes**; `s.chars()`
+- **Strings**: always valid UTF-8. The escapes are `\n \t \r \0 \\ \" \u{e9}` (`\'` in a
+  `char`); any other is `PACO-E0105`. `s.len()` counts **bytes**; `s.chars()`
   iterates characters; `s.bytes()` iterates bytes. Byte slicing validates
   character boundaries. `==` on strings compares by **value** (contents), not by
   pointer; `<`/`>` order them byte by byte. `a + b` on two strings is a new

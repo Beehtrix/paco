@@ -89,6 +89,8 @@ prints it.
   `Rc<dyn Trait>` and `Arc<dyn Trait>` own a value behind a trait, as in
   `Vec<Box<dyn Shape>>`, and the `Box` and `Arc` forms cross into tasks
   ([#272](https://github.com/pacolang/paco/issues/272)).
+- `\0` (NUL) and `\u{...}` (one to six hexadecimal digits) are escapes in string
+  and `char` literals ([#376](https://github.com/pacolang/paco/issues/376)).
 
 ### Changed
 
@@ -103,6 +105,9 @@ prints it.
   one as `PACO-E0324`. `v[i] = x` calls `index_mut`, where it used to call
   `index`. New codes: `PACO-E0367`, `PACO-E0368` and `PACO-E0369`
   ([#274](https://github.com/pacolang/paco/issues/274)).
+- An unknown escape in a string or `char` literal, such as `"\q"` or `"\'"`, is
+  `PACO-E0105`. It used to lose its backslash and compile
+  ([#376](https://github.com/pacolang/paco/issues/376)).
 - A module can call the methods another module adds to a type only when it
   imports that module, directly or through another import. It used to be enough
   for any module of the program to import it

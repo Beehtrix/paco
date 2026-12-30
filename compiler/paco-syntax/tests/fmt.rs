@@ -300,3 +300,23 @@ fn main() {
 
     assert_eq!(format_module(&parse_source(source), Some(source)), source);
 }
+
+#[test]
+fn escapes_keep_their_spelling_and_their_value() {
+    let source = "#[link(name = \"m\\u{41}\", id = 0x1F)]\nfn main() {\n    let s = \"a\\0b\\u{e9}é\\u{0}\\\\u{e9}\\\"'\";\n    let c = ('\\0', '\\u{200b}', '\\'', '\"');\n    match c {\n        '\\u{41}' => 1,\n        _ => 2,\n    }\n}\n";
+
+    let formatted = format_module(&parse_source(source), Some(source));
+
+    for literal in [
+        r#""m\u{41}", id = 0x1F"#,
+        r#""a\0b\u{e9}é\u{0}\\u{e9}\"'""#,
+        r"'\0'",
+        r"'\u{200b}'",
+        r"'\''",
+        "'\"'",
+        r"'\u{41}'",
+    ] {
+        assert!(formatted.contains(literal), "{literal}: {formatted}");
+    }
+    assert_eq!(format_module(&parse_source(&formatted), Some(&formatted)), formatted);
+}

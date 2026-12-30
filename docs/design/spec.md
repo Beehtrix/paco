@@ -1924,6 +1924,10 @@ at compile time (`comptime`) and at run time, on every backend:
 Strings are **always valid UTF-8**, not raw bytes. This eliminates a whole class
 of encoding bugs, at the cost of slicing needing to be char/byte aware.
 
+A literal's escapes are `\n`, `\t`, `\r`, `\0`, `\\`, the quote that delimits it and
+`\u{...}`, a Unicode scalar value in hexadecimal; any other is `PACO-E0105`
+([`tokens.md`](../grammar/tokens.md#escapes)).
+
 ```paco,body
 use stdlib::string;
 
