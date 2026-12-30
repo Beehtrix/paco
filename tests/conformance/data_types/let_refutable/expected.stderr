@@ -1,0 +1,23 @@
+error[PACO-E0403] input.paco:11:9: the pattern of `let` must match every value, and this one misses `Option::None`
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:12:9: the pattern of `let` must match every value, and this one misses `Shape::Rect { .. }`
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:13:9: the pattern of `let` must match every value, and this one misses `Shape::Circle(_)`
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:14:9: the pattern of `let` must match every value, and this one doesn't
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:15:9: the pattern of `let` must match every value, and this one doesn't
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:16:9: the pattern of `let` must match every value, and this one misses `(Option::None, _)`
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:17:9: the pattern of `let` must match every value, and this one misses `Point { x: Option::None, .. }`
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:19:9: the pattern of `let` must match every value, and this one misses `Option::None`
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:20:9: the pattern of `let` must match every value, and this one misses `Option::None`
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:22:9: the pattern of `let` must match every value, and this one misses `Result::Err(_)`
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+error[PACO-E0403] input.paco:23:14: the pattern of a closure's parameter must match every value, and this one misses `Option::None`
+  note: use `if let` to run code only when it matches, or `match` to handle the other cases
+
