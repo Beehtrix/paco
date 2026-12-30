@@ -111,6 +111,9 @@ impl Finder<'_, '_> {
     /// What using a part of the value `base` gives in this way does to `base`:
     /// behind a shared borrow or a raw pointer, only the pointer is read.
     fn through(&self, base: &Expr, used: Use) -> Use {
+        if self.program.seen_through.borrow().contains_key(&std::ptr::from_ref(base)) {
+            return Use::Shared;
+        }
         match self.type_of(base) {
             Some(Type::Borrow { mutable: false, .. } | Type::RawPointer { .. }) => Use::Value,
             _ => used,

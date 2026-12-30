@@ -320,3 +320,25 @@ fn escapes_keep_their_spelling_and_their_value() {
     }
     assert_eq!(format_module(&parse_source(&formatted), Some(&formatted)), formatted);
 }
+
+#[test]
+fn a_trait_keeps_its_default_methods_and_where_clause() {
+    let source = r#"trait Shape {
+    type Unit;
+
+    fn area(&self) -> i64;
+
+    fn twice(&self) -> i64 {
+        self.area() * 2
+    }
+
+    fn best(self) -> Self::Unit where Self::Unit: Ord;
+}
+
+fn main() {
+    let v = numbers().map(|n| n).collect<Vec<i64>>();
+}
+"#;
+
+    assert_eq!(format_module(&parse_source(source), Some(source)), source);
+}

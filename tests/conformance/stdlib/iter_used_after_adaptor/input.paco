@@ -1,0 +1,9 @@
+module main;
+
+fn main() {
+    let v = (1..4).collect<Vec<i64>>();
+    let it = v.iter();
+    let a = it.map(|x| *x);
+    let b = it.count();
+    print(a.count() + b);
+}

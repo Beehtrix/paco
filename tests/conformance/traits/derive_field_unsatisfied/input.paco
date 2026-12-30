@@ -1,0 +1,19 @@
+struct Plain {
+    id: i64,
+}
+
+#[derive(Display, Clone, Eq, Ord, Hash, Default)]
+struct Holder {
+    id: i64,
+    plain: Plain,
+}
+
+#[derive(Ord)]
+enum Choice {
+    A,
+    B(i64, Vec<Plain>),
+}
+
+fn main() {
+    print(1);
+}

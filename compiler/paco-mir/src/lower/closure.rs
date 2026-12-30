@@ -220,7 +220,7 @@ impl Lowerer<'_> {
         ));
         let mut lowered = vec![Operand::Copy(closure)];
         lowered.extend(args);
-        let destination = if matches!(ty, Type::Unit) {
+        let destination = if matches!(ty, Type::Unit | Type::Never) {
             None
         } else {
             Some(Place::Local(self.declare_local(None, ty.clone(), false)))
@@ -233,6 +233,9 @@ impl Lowerer<'_> {
             resume,
         });
         self.switch_to(resume);
+        if ty == Type::Never {
+            self.terminate_and_abandon(Terminator::Unreachable);
+        }
         match destination {
             Some(place) if self.is_copy(&ty) => Operand::Copy(place),
             Some(place) => Operand::Move(place),

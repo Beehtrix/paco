@@ -1,0 +1,5 @@
+All { int: 0, byte: 0, half: 0, single: 0, double: 0, flag: false, text: , list: [], map: {}, set: {}, maybe: None, inner: Inner { id: 0, label:  }, boxed: Inner { id: 0, label:  } }
+Wrap { value:  }
+Wrap { value: 0 }
+low
+0

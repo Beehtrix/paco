@@ -70,6 +70,13 @@ impl Program {
         let mut params = HashSet::new();
         tasks.types.holds_borrow(ty, &mut params) || !params.is_empty() || tasks.types.holds_borrow_or_fn(ty)
     }
+
+    /// `type_may_hold` for what `ty` says itself, whatever its parameters are
+    /// bound to.
+    pub(super) fn type_holds(&self, ty: &Type) -> bool {
+        let tasks = self.tasks.borrow();
+        tasks.types.holds_borrow(ty, &mut HashSet::new()) || tasks.types.holds_borrow_or_fn(ty)
+    }
 }
 
 /// Declares the hidden locals of the closures that `expr` writes, in the

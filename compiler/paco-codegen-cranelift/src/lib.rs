@@ -605,7 +605,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 61] = [
+const RUNTIME_INTRINSICS: [&str; 65] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -616,6 +616,10 @@ const RUNTIME_INTRINSICS: [&str; 61] = [
     "stdin_read_to_string",
     "stdin_read_line",
     "stderr_write",
+    "stdout_write_string",
+    "stdout_write_bytes",
+    "stdout_flush",
+    "stderr_write_string",
     "string_concat",
     "string_join",
     "int_to_string",
@@ -2560,7 +2564,15 @@ fn compile_builtin_call<M: Module>(
             let written = call_returning(module, builder, &runtime_name, types::I8, &values);
             write_place(builder, destination.expect("returns a value"), written, cx);
         }
-        "rt_wait_fd" | "fs_read_to_string" | "fs_write_string" | "stdin_read_to_string" | "stdin_read_line" => {
+        "rt_wait_fd"
+        | "fs_read_to_string"
+        | "fs_write_string"
+        | "stdin_read_to_string"
+        | "stdin_read_line"
+        | "stdout_write_string"
+        | "stdout_write_bytes"
+        | "stdout_flush"
+        | "stderr_write_string" => {
             let status = call_returning(module, builder, &runtime_name, types::I32, &values);
             write_place(builder, destination.expect("returns a value"), status, cx);
         }
@@ -2670,58 +2682,22 @@ fn compile_cell_call<M: Module>(
         write_place(builder, destination.expect("`new` returns a value"), cell, cx);
         return;
     }
+    if matches!(operand_ty(&args[0], cx), Type::Int(_)) {
+        compile_cell_access(builder, op, args, destination, cx);
+        return;
+    }
     let cell = cell_pointer(builder, &args[0], cx);
     match op {
-        "lock" => {
-            lock_cell(builder, cell);
+        "address" => write_place(builder, destination.expect("`address` returns a value"), cell, cx),
+        "value" => {
             let value = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
-            write_place(builder, destination.expect("`lock` returns the value's address"), value, cx);
+            write_place(builder, destination.expect("`value` returns the value's address"), value, cx);
         }
-        "unlock" => unlock_cell(builder, cell),
         "get" => {
-            lock_cell(builder, cell);
-            if let Some(place) = destination {
-                let ty = place_ty(place, cx);
-                let value = if is_real_aggregate(&ty, cx.layouts) {
-                    let (size, align) = aggregate_layout_size_align(&ty, cx);
-                    let copy = allocate_stack_slot(builder, size, align);
-                    let source = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
-                    copy_bytes(builder, source, copy, 0, size);
-                    copy
-                } else {
-                    let clif_ty = clif_type(&ty).expect("non-unit destinations have a clif type");
-                    builder.ins().load(clif_ty, MemFlagsData::trusted(), cell, CELL_VALUE_OFFSET)
-                };
-                let value = clone_value(builder, &ty, value, cx);
-                unlock_cell(builder, cell);
-                write_place(builder, place, value, cx);
-            } else {
-                unlock_cell(builder, cell);
-            }
-        }
-        "set" => {
-            let ty = operand_ty(&args[1], cx);
-            if ty != Type::Unit {
-                let value = compile_owned_operand(builder, &args[1], cx);
-                lock_cell(builder, cell);
-                let old = if cx.needs_drop(&ty) {
-                    let size = value_size(&ty, cx);
-                    let old = allocate_stack_slot(builder, size.max(8), 8);
-                    let source = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
-                    copy_words(builder, source, old, size);
-                    Some(old)
-                } else {
-                    None
-                };
-                store_field(builder, value, &ty, cell, CELL_VALUE_OFFSET, cx.layouts);
-                unlock_cell(builder, cell);
-                if let Some(old) = old
-                    && let Some(&(drop_ref, _)) = cx.glue_refs.get(&ty)
-                {
-                    builder.ins().call(drop_ref, &[old]);
-                    cx.panics.check_unwinding(builder);
-                }
-            }
+            let Some(place) = destination else { return };
+            let ty = place_ty(place, cx);
+            let value = copy_cell_value(builder, cell, &ty, cx);
+            write_place(builder, place, value, cx);
         }
         "clone" => {
             let one = builder.ins().iconst(types::I64, 1);
@@ -2731,6 +2707,48 @@ fn compile_cell_call<M: Module>(
         "strong_count" => {
             let count = builder.ins().atomic_load(types::I64, MemFlagsData::trusted(), cell);
             write_place(builder, destination.expect("`strong_count` returns a value"), count, cx);
+        }
+        other => panic!("unknown shared-cell operation `{other}`"),
+    }
+}
+
+/// The bytes of the value in `cell`, read out of it.
+fn copy_cell_value(builder: &mut FunctionBuilder, cell: Value, ty: &Type, cx: &Ctx) -> Value {
+    if !is_real_aggregate(ty, cx.layouts) {
+        let clif_ty = clif_type(ty).expect("non-unit values have a clif type");
+        return builder.ins().load(clif_ty, MemFlagsData::trusted(), cell, CELL_VALUE_OFFSET);
+    }
+    let (size, align) = aggregate_layout_size_align(ty, cx);
+    let copy = allocate_stack_slot(builder, size, align);
+    let source = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
+    copy_bytes(builder, source, copy, 0, size);
+    copy
+}
+
+/// The operations inside one method, on the address `address` gave.
+fn compile_cell_access(
+    builder: &mut FunctionBuilder,
+    op: &str,
+    args: &[Operand],
+    destination: Option<&Place>,
+    cx: &Ctx,
+) {
+    let cell = compile_operand(builder, &args[0], cx);
+    match op {
+        "lock" => lock_cell(builder, cell),
+        "unlock" => unlock_cell(builder, cell),
+        "guard" => write_place(builder, destination.expect("`guard` returns a value"), cell, cx),
+        "value" => {
+            let value = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
+            write_place(builder, destination.expect("`value` returns the value's address"), value, cx);
+        }
+        "replace" => {
+            let Some(place) = destination else { return };
+            let ty = place_ty(place, cx);
+            let value = compile_owned_operand(builder, &args[1], cx);
+            let old = copy_cell_value(builder, cell, &ty, cx);
+            store_field(builder, value, &ty, cell, CELL_VALUE_OFFSET, cx.layouts);
+            write_place(builder, place, old, cx);
         }
         other => panic!("unknown shared-cell operation `{other}`"),
     }

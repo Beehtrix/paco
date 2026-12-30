@@ -686,8 +686,7 @@ impl<'a> TypeLayouts<'a> {
     }
 
     fn generic_arg_templates(&self, params: &[GenericParam], args: &[Ty], generics: &[String]) -> Vec<Type> {
-        let params: Vec<&GenericParam> =
-            params.iter().filter(|param| param.kind != GenericParamKind::Lifetime).collect();
+        let params: Vec<&GenericParam> = params.iter().filter(|param| param.takes_argument()).collect();
         let mut out = Vec::with_capacity(params.len());
         for (index, param) in params.iter().enumerate() {
             match param.kind {
@@ -789,7 +788,7 @@ pub(crate) fn is_builtin_handle(name: &str) -> bool {
             | "Generator"
             | "TcpListener"
             | "TcpStream"
-    )
+    ) || crate::glue::CellGuard::named(name).is_some()
 }
 
 fn builtin_ty(name: &str) -> Option<Type> {

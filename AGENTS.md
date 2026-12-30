@@ -63,7 +63,7 @@ doesn't compile or that contradicts the design.
   without payloads, whose variants may then have values: `Red = 4`); structs
   cross by pointer, never by value. Export with `pub extern "C" fn`.
 - **Prelude**: `Option`/`Result` and their variants, `Range`/`RangeInclusive`,
-  the operator traits (`Add`, `Display`, `Iter`, `Index`, `From`...),
+  the operator traits (`Add`, `Display`, `Iter`, `FromIter`, `Index`, `From`...),
   `Vec`/`Map`/`Set`/`StringBuf`,
   `Box`/`Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`RwLock`, `channel`/`Sender`/`Receiver`/
   `spawn_blocking`/`TaskPanic`, and `print`/`panic` are in scope without import.
@@ -91,7 +91,10 @@ doesn't compile or that contradicts the design.
   borrow it or write `.clone()`. `Box<T>` owns one value on the heap: use it for a
   type that contains itself (`Add(Box<Expr>, Box<Expr>)`). `&b` is accepted where a
   `&T` is expected, and `*b` moves the value out. Escape hatch: `Rc<T>` / `Arc<T>`
-  using `Cell`, `RefCell`, `Mutex`, or `RwLock` for interior mutability.
+  using `Cell`, `RefCell`, `Mutex`, or `RwLock` for interior mutability. Methods
+  and fields see through `Rc`/`Arc` (`names.len()`, `user.name`). `Cell` holds a
+  `Copy` value; the others lend theirs to a closure, `c.read(|v| v.len())` and
+  `c.update(|v| v.push(x))`, and nothing borrowed leaves it.
   Deterministic cleanup (RAII) at scope exit.
 - **Blocking calls**: a foreign call occupies its OS thread. Wrap it in
   `spawn_blocking(move || ...)`, which runs it off the worker pool and returns the
@@ -102,12 +105,17 @@ doesn't compile or that contradicts the design.
   `h.join() -> Result` recovers the value or the task's isolated panic (a panic
   in a task does NOT bring down the process). Channels: `channel<T>(capacity: n)`,
   `tx.send(x)?`, `rx.recv()`, `tx.close()`, and `select { ... }` (with optional `default =>`).
-  A read-modify-write on shared state is `m.get().update(|v| *v += 1)`, which
-  holds the lock across the closure; `lock()` then `set()` is two critical
-  sections and loses updates. Don't panic or block inside `update`: the lock
-  stays held (spec §3).
+  A read-modify-write on shared state is `m.update(|v| *v += 1)`, which holds
+  the lock across the closure; `read` then `set` is two critical sections and
+  loses updates. Don't block inside `read` or `update`, and don't use the same
+  `Mutex` or `RwLock` in its own closure: the lock spins (spec §3).
 - **Synchronous generators**: `iter fn name() -> T { ... yield x ... }`. Pulled by
   the consumer (`for x in name()`), with no task cost. `yield` only appears here.
+- **Iterators**: every type with `next` has `map`, `filter`, `take`, `skip`,
+  `enumerate`, `zip`, `chain` (lazy, no allocation) and `collect<Vec<T>>()`, `fold`,
+  `count`, `last`, `nth`, `find`, `position`, `any`, `all`, `min`, `max`.
+  `v.iter()` yields `&T`, so `filter` and `find` see `&&T`: fields and methods work
+  (`|u| u.admin`), a comparison needs `**x`. Return an adaptor with a `move` closure.
 - **Methods**: defined **inside** the `struct`/`enum` block. Receivers:
   `&self` (reads — the common case), `&mut self` (mutates), `self` (consumes —
   rare). To extend a type defined in another module, use a separate
@@ -126,7 +134,8 @@ doesn't compile or that contradicts the design.
 - **Generics**: `fn f<T>(v: T)`, bounds via `T: Trait`. Monomorphized (zero cost).
 - **Metaprogramming**: `comptime` (compile-time execution, type introspection,
   code generation) + special traits (`Add`, `Index`, `Display`, `Iter`...).
-  Derives via attribute: `#[derive(Display, Clone, Eq, Hash)]`. On a generic
+  Derives via attribute: `#[derive(Display, Clone, Eq, Ord, Hash, Default)]`;
+  there is no `Debug`, `Display` shows the fields. On a generic
   type, each type parameter is bounded by the derived trait. A `Map` key or a
   `Set` element needs `Eq` and `Hash`; a tuple has both when its elements do.
 - **Tests**: `#[test]`, `#[bench]`, `#[should_panic]` above the function, in a

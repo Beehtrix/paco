@@ -23,7 +23,8 @@ use closures::{
 };
 pub use tasks::{TaskModule, TaskSummary, check_task_needs};
 use tasks::{
-    check_captures_crossing, check_channel_crossing, check_result_crossing, check_sent_value, check_value_crossing,
+    check_captures_crossing, check_cell_content, check_channel_crossing, check_result_crossing, check_sent_value,
+    check_value_crossing,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,6 +133,7 @@ fn run_checks(
         program.expr_types = Rc::new(typed.expr_types().clone());
         program.referent_matches = Rc::new(typed.referent_matches().clone());
         program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
+        program.seen_through = Rc::new(typed.seen_through().clone());
         let mut calls = TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new() };
         calls.visit_module(module);
         program.trait_calls = Rc::new(calls.resolved);
@@ -250,6 +252,8 @@ struct Program {
     expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
     referent_matches: Rc<HashSet<*const Expr>>,
     borrowed_matches: Rc<HashMap<*const Expr, bool>>,
+    /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
+    seen_through: Rc<HashMap<*const Expr, usize>>,
     /// How each closure captures the outer locals it names.
     captures: Rc<HashMap<*const Expr, paco_types::Captures>>,
     /// The hidden local that holds each closure's environment.
@@ -296,8 +300,23 @@ impl Program {
     fn method(&self, name: &str, method: &str, site: *const ()) -> Option<&FunctionSignature> {
         let get = |method: &str| self.methods.get(&(name.to_string(), method.to_string()));
         let resolved = self.trait_calls.get(&site).filter(|call| call.method == method);
-        resolved.and_then(|call| get(call.target.as_deref()?)).or_else(|| get(method)).or_else(|| {
-            self.block_methods.get(&(name.to_string(), method.to_string()))?.iter().find_map(|key| get(key))
+        // The body a trait gives the method, which the type inherits.
+        let inherited = || {
+            self.traits
+                .get(paco_types::trait_name(&resolved.filter(|call| call.inherits.is_some())?.trait_id))?
+                .get(method)
+        };
+        resolved.and_then(|call| get(call.target.as_deref()?)).or_else(inherited).or_else(|| get(method)).or_else(
+            || self.block_methods.get(&(name.to_string(), method.to_string()))?.iter().find_map(|key| get(key)),
+        )
+    }
+
+    /// Whether `Self` is the borrow `receiver` gives, in the default method the
+    /// call runs: a `&mut I` is an iterator, so `(&mut it).take(2)` moves the
+    /// borrow and leaves `it` where it is.
+    fn takes_borrow_as_self(&self, receiver: &Expr, method: &str) -> bool {
+        self.trait_calls.get(&std::ptr::from_ref(receiver).cast()).is_some_and(|call| {
+            call.method == method && matches!(call.inherits, Some(paco_types::Type::Borrow { mutable: true, .. }))
         })
     }
 
@@ -333,7 +352,7 @@ impl Program {
     /// The trait of `expr`, a `Box`, `Rc` or `Arc` of a `dyn Trait` or a
     /// borrow of one, when `method` is the trait's and not the pointer's.
     fn object_trait(&self, expr: &Expr, method: &str) -> Option<&str> {
-        let mut ty = self.expr_types.get(&std::ptr::from_ref(expr))?;
+        let mut ty = used_type(expr, self)?;
         while let paco_types::Type::Borrow { ty: referent, .. } = ty {
             ty = referent;
         }
@@ -709,32 +728,43 @@ impl Program {
         self.type_params.insert(name, vec!["T".to_string()]);
     }
 
+    /// The methods of `Rc`, `Arc` and the cells, as `paco-types` declares them.
     fn register_shared_cells(&mut self, root: Span, self_ref: &Ty) {
-        self.register_shared_cell("Rc", "get", None, true, root, self_ref);
-        self.register_shared_cell("Arc", "get", None, true, root, self_ref);
-        self.register_shared_cell("Cell", "get", Some("set"), false, root, self_ref);
-        self.register_shared_cell("RefCell", "get", Some("set"), false, root, self_ref);
-        self.register_shared_cell("Mutex", "lock", Some("set"), false, root, self_ref);
-        self.register_shared_cell("RwLock", "read", Some("write"), false, root, self_ref);
-        for name in ["Mutex", "RwLock"] {
-            let value = Ty::Borrow {
-                mutable: true,
-                lifetime: None,
-                ty: Box::new(Ty::Path(vec!["T".to_string()], root)),
-                span: root,
-            };
-            let f = Ty::Fn {
-                params: vec![value],
-                return_ty: None,
-                extern_abi: None,
-                is_unsafe: false,
-                is_move: false,
-                span: root,
-            };
-            self.methods.insert(
-                (name.to_string(), "update".to_string()),
-                FunctionSignature { generics: Vec::new(), params: vec![self_ref.clone(), f], return_ty: None },
-            );
+        let t = || Ty::Path(vec!["T".to_string()], root);
+        let r = || Ty::Path(vec!["R".to_string()], root);
+        let generic = |name: &str| Ty::Generic { path: vec![name.to_string()], args: vec![t()], span: root };
+        let borrow = |mutable| Ty::Borrow { mutable, lifetime: None, ty: Box::new(t()), span: root };
+        let mut method = |owner: &str, name: &str, generics: &[&str], params: Vec<Ty>, return_ty: Option<Ty>| {
+            let generics = generics.iter().map(|name| (*name).to_string()).collect();
+            self.methods
+                .insert((owner.to_string(), name.to_string()), FunctionSignature { generics, params, return_ty });
+        };
+        for name in ["Rc", "Arc", "Cell", "RefCell", "Mutex", "RwLock"] {
+            method(name, "new", &["T"], vec![t()], Some(generic(name)));
+        }
+        for name in ["Rc", "Arc"] {
+            method(name, "get", &[], vec![self_ref.clone()], Some(borrow(false)));
+            method(name, "clone", &[], vec![self_ref.clone()], Some(generic(name)));
+            let count = Ty::Path(vec!["i64".to_string()], root);
+            method(name, "strong_count", &[], vec![self_ref.clone()], Some(count));
+        }
+        method("Cell", "get", &[], vec![self_ref.clone()], Some(t()));
+        for name in ["RefCell", "Mutex", "RwLock"] {
+            for (callback, mutable) in [("read", false), ("update", true)] {
+                let f = Ty::Fn {
+                    params: vec![borrow(mutable)],
+                    return_ty: Some(Box::new(r())),
+                    extern_abi: None,
+                    is_unsafe: false,
+                    is_move: false,
+                    span: root,
+                };
+                method(name, callback, &["R"], vec![self_ref.clone(), f], Some(r()));
+            }
+        }
+        for name in ["Cell", "RefCell", "Mutex", "RwLock"] {
+            method(name, "set", &[], vec![self_ref.clone(), t()], None);
+            method(name, "replace", &[], vec![self_ref.clone(), t()], Some(t()));
         }
     }
 
@@ -842,55 +872,6 @@ impl Program {
                 return_ty: Some(Ty::Path(vec!["string".to_string()], root)),
             },
         );
-    }
-
-    fn register_shared_cell(
-        &mut self,
-        name: &str,
-        read_method: &str,
-        write_method: Option<&str>,
-        has_clone_and_count: bool,
-        root: Span,
-        self_ref: &Ty,
-    ) {
-        let t = Ty::Path(vec!["T".to_string()], root);
-        let self_generic = || Ty::Generic { path: vec![name.to_string()], args: vec![t.clone()], span: root };
-        self.methods.insert(
-            (name.to_string(), "new".to_string()),
-            FunctionSignature {
-                generics: vec!["T".to_string()],
-                params: vec![t.clone()],
-                return_ty: Some(self_generic()),
-            },
-        );
-        self.methods.insert(
-            (name.to_string(), read_method.to_string()),
-            FunctionSignature { generics: Vec::new(), params: vec![self_ref.clone()], return_ty: Some(t.clone()) },
-        );
-        if let Some(write_method) = write_method {
-            self.methods.insert(
-                (name.to_string(), write_method.to_string()),
-                FunctionSignature { generics: Vec::new(), params: vec![self_ref.clone(), t.clone()], return_ty: None },
-            );
-        }
-        if has_clone_and_count {
-            self.methods.insert(
-                (name.to_string(), "clone".to_string()),
-                FunctionSignature {
-                    generics: Vec::new(),
-                    params: vec![self_ref.clone()],
-                    return_ty: Some(self_generic()),
-                },
-            );
-            self.methods.insert(
-                (name.to_string(), "strong_count".to_string()),
-                FunctionSignature {
-                    generics: Vec::new(),
-                    params: vec![self_ref.clone()],
-                    return_ty: Some(Ty::Path(vec!["i64".to_string()], root)),
-                },
-            );
-        }
     }
 }
 
@@ -1428,7 +1409,10 @@ fn local_method_signature<'a>(
     scope: &EscapeScope,
     program: &'a Program,
 ) -> Option<&'a FunctionSignature> {
-    let receiver_ty = receiver_type_name_for_escape(receiver, scope, program)?;
+    let receiver_ty = match shared_value(receiver, program) {
+        Some(ty) => paco_types::target_type_name(ty)?,
+        None => receiver_type_name_for_escape(receiver, scope, program)?,
+    };
     program.method(&receiver_ty, method, std::ptr::from_ref(receiver).cast())
 }
 
@@ -2155,6 +2139,13 @@ fn check_associated_call(
     if let Some(params) = params {
         store_argument_borrows(args, params, program, state, reporter);
     }
+    if function == "new"
+        && let Some(cell) = type_name(ty).filter(|name| paco_types::is_mutable_cell(name))
+        && !program.fields.keys().any(|(owner, _)| *owner == cell)
+        && let [value] = args
+    {
+        check_cell_content(&cell, value, program, reporter);
+    }
 }
 
 fn check_assign(
@@ -2533,6 +2524,17 @@ fn collect_pattern_ids(pattern: &Pat, locals: &Locals, ids: &mut HashSet<LocalId
     }
 }
 
+/// Whether calling a method on `receiver` can copy it: a `dyn` reached through
+/// an `Rc` counts, as its methods only borrow.
+fn receiver_is_copy(receiver: &Expr, ty: Option<&Ty>, program: &Program, state: &OwnershipState) -> bool {
+    match shared_value(receiver, program) {
+        Some(paco_types::Type::Dyn(_)) => Some(true),
+        Some(shared) => type_is_copy(shared, &state.copy_names),
+        None => typed_copy(receiver, program, state),
+    }
+    .unwrap_or_else(|| ty.is_some_and(|ty| ty_is_copy(ty, &state.copy_names)))
+}
+
 /// Whether the call is the native `len` of a slice, which only reads it.
 fn is_slice_len(receiver: &Expr, method: &str, args: &[Expr], receiver_ty: Option<&Ty>, program: &Program) -> bool {
     let receiver_ty = receiver_ty.map(|ty| match ty {
@@ -2542,7 +2544,7 @@ fn is_slice_len(receiver: &Expr, method: &str, args: &[Expr], receiver_ty: Optio
     method == "len"
         && args.is_empty()
         && (matches!(receiver_ty, Some(Ty::Slice(..)))
-            || matches!(program.expr_types.get(&std::ptr::from_ref(receiver)), Some(paco_types::Type::Slice(_))))
+            || matches!(used_type(receiver, program), Some(paco_types::Type::Slice(_))))
 }
 
 fn check_method_call(
@@ -2553,7 +2555,8 @@ fn check_method_call(
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
-    let receiver_ty = expr_ty(receiver, program, state);
+    let receiver_ty = used_ty(receiver, program, state);
+    let shared = shared_value(receiver, program);
     if method == "send"
         && receiver_ty.as_ref().and_then(type_name).as_deref() == Some("Sender")
         && let Some(value) = args.first()
@@ -2561,8 +2564,7 @@ fn check_method_call(
         check_sent_value(value, program, state, reporter);
     }
     let signature = method_signature(receiver, method, program, state);
-    let receiver_is_copy = typed_copy(receiver, program, state)
-        .unwrap_or_else(|| receiver_ty.as_ref().is_some_and(|ty| ty_is_copy(ty, &state.copy_names)));
+    let receiver_is_copy = receiver_is_copy(receiver, receiver_ty.as_ref(), program, state);
     let clones_fn = method == "clone" && callee_type(receiver, program).is_some();
     let receiver_is_borrowed = is_slice_len(receiver, method, args, receiver_ty.as_ref(), program)
         || signature.is_none() && is_native_method(receiver, method, program)
@@ -2641,10 +2643,14 @@ fn check_method_call(
     let reborrowed = place_root(receiver).is_some() && is_unique_borrow(receiver, program, state);
     if receiver_is_copy || receiver_is_borrowed || reborrowed {
         check_expr_with_temporary_borrows(receiver, &temporaries, program, state, reporter);
+    } else if shared.is_some() {
+        check_expr_with_temporary_borrows(receiver, &temporaries, program, state, reporter);
+        report_move_out_of_shared(receiver, reporter);
     } else {
         consume_expr_with_temporary_borrows(receiver, &temporaries, program, state, reporter);
     }
-    if !receiver_is_borrowed && signature.is_some() {
+    let owned_receiver = !receiver_is_borrowed && shared.is_none() && !program.takes_borrow_as_self(receiver, method);
+    if owned_receiver && signature.is_some() {
         check_receiver_is_owned(receiver, method, program, state, reporter);
     }
     check_method_arguments(args, signature, &temporaries, program, state, reporter);
@@ -2656,7 +2662,7 @@ fn check_method_call(
 /// Whether the call is a method the compiler supplies on a `string` or a
 /// tuple, which only reads its receiver.
 fn is_native_method(receiver: &Expr, method: &str, program: &Program) -> bool {
-    matches!(method, "hash" | "eq" | "cmp" | "clone")
+    matches!(method, "hash" | "eq" | "cmp" | "clone" | "display")
         && matches!(
             program.expr_types.get(&std::ptr::from_ref(receiver)),
             Some(paco_types::Type::String | paco_types::Type::Tuple(_))
@@ -3019,6 +3025,7 @@ fn moves_borrowed_self(expr: &Expr, program: &Program, state: &OwnershipState) -
 fn unowned_reason(expr: &Expr, program: &Program, state: &OwnershipState) -> &'static str {
     match expr {
         _ if program.opens_owned_box(expr) => "inside a `Box`",
+        Expr::Field { base, .. } if shared_value(base, program).is_some() => "inside an `Rc` or `Arc`",
         Expr::Index { .. } => "an element of a collection",
         Expr::Unary { op: UnaryOp::Deref, expr, .. } if program.is_box(expr) => unowned_reason(expr, program, state),
         Expr::Unary { op: UnaryOp::Deref, .. } => "behind a borrow",
@@ -3041,6 +3048,17 @@ fn report_move_out_of_drop_type(base: &Expr, span: Span, reporter: &mut Reporter
             paco_syntax::fmt::format_expr(base)
         ),
     ));
+}
+
+/// A method that takes `self` by value, called on the value an `Rc` holds.
+fn report_move_out_of_shared(receiver: &Expr, reporter: &mut Reporter) {
+    let place = paco_syntax::fmt::format_expr(receiver);
+    let message =
+        format!("cannot move the value out of `{place}`: other owners may share it; borrow it or `clone()` it");
+    reporter.push(
+        Diagnostic::error("PACO-E0504", expr_span(receiver), message)
+            .with_note(format!("`{place}.get()` borrows it and `{place}.get().clone()` copies it")),
+    );
 }
 
 /// A method that takes `self` moves the receiver, so a borrow of a value that is
@@ -3159,6 +3177,7 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             let owned_root = matches!(root, Some(Expr::Ident(..)))
                 && !program.opens_owned_box(base)
                 && !root_ty.as_ref().is_some_and(|ty| matches!(ty, Ty::Borrow { .. } | Ty::RawPointer { .. }));
+            let owned_root = owned_root && !is_shared_place(expr, program);
             let has_index = place_has_index(base);
             // Moving a non-`Copy` field out of an owned local is an ordinary
             // partial move: this checker has no per-field state, so it
@@ -3176,6 +3195,10 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             }
             check_expr(base, program, state, reporter);
             if root.is_none() {
+                if is_shared_place(expr, program) {
+                    report_move_out_of_place(expr, unowned_reason(expr, program, state), reporter);
+                    return;
+                }
                 // The rest of a temporary is dropped, unless it has a `drop`.
                 let base_ty = expr_ty(base, program, state);
                 if base_ty.is_some_and(|ty| !matches!(ty, Ty::Borrow { .. }) && ty_has_drop(&ty, program)) {
@@ -3822,9 +3845,12 @@ fn held_borrow_origins(
     program: &Program,
     state: &OwnershipState,
 ) -> Vec<BorrowOrigin> {
+    let checked = program.expr_types.get(&std::ptr::from_ref(call));
     let may_hold = match expr_ty(call, program, state) {
-        Some(ty) => ty_may_hold_borrow(&ty, program),
-        None => program.expr_types.get(&std::ptr::from_ref(call)).is_some_and(|ty| program.type_may_hold(ty)),
+        // A declared type may name a parameter (`collect` returns its `C`),
+        // where the checked one says what it is.
+        Some(ty) => ty_may_hold_borrow(&ty, program) || checked.is_some_and(|ty| program.type_holds(ty)),
+        None => checked.is_some_and(|ty| program.type_may_hold(ty)),
     };
     if !may_hold {
         return Vec::new();
@@ -4541,6 +4567,41 @@ fn expr_is_copy(expr: &Expr, program: &Program, state: &OwnershipState) -> bool 
     }
 }
 
+/// The value a method receiver or a field base holds in an `Rc` or `Arc`, when
+/// it is used through one.
+fn shared_value<'p>(expr: &Expr, program: &'p Program) -> Option<&'p paco_types::Type> {
+    let expr = std::ptr::from_ref(expr);
+    let mut ty = paco_types::see_through(program.expr_types.get(&expr)?, *program.seen_through.get(&expr)?);
+    while let paco_types::Type::Borrow { ty: inner, .. } = ty {
+        ty = inner;
+    }
+    Some(ty)
+}
+
+/// Whether the place `expr` is a part of a value in an `Rc` or `Arc`.
+fn is_shared_place(expr: &Expr, program: &Program) -> bool {
+    match expr {
+        Expr::Field { base, .. } | Expr::Index { base, .. } => {
+            shared_value(base, program).is_some() || is_shared_place(base, program)
+        }
+        _ => false,
+    }
+}
+
+/// The type `expr` has as a method receiver or a field base: a shared borrow
+/// of the value, when it is used through an `Rc` or `Arc`.
+fn used_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty> {
+    match shared_value(expr, program) {
+        Some(ty) => type_to_ty(ty, expr_span(expr)).map(|ty| borrow_ty(ty, false)),
+        None => expr_ty(expr, program, state),
+    }
+}
+
+/// `used_ty` as the type checker has it, without that borrow.
+fn used_type<'p>(expr: &Expr, program: &'p Program) -> Option<&'p paco_types::Type> {
+    shared_value(expr, program).or_else(|| program.expr_types.get(&std::ptr::from_ref(expr)))
+}
+
 fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty> {
     let typed = || type_to_ty(program.expr_types.get(&std::ptr::from_ref(expr))?, expr_span(expr));
     if program.opened.contains_key(&std::ptr::from_ref(expr)) {
@@ -4640,9 +4701,9 @@ fn method_call_ty(
     method_signature(receiver, method, program, state).and_then(|signature| {
         signature.return_ty.clone().map(|ty| {
             let mut substitutions = method_call_substitutions(signature, args, program, state);
-            if let Some(receiver_ty) = expr_ty(receiver, program, state) {
+            if let Some(receiver_ty) = used_ty(receiver, program, state) {
                 let receiver_ty = match receiver_ty {
-                    Ty::Borrow { ty, .. } => *ty,
+                    Ty::Borrow { ty, .. } if !program.takes_borrow_as_self(receiver, method) => *ty,
                     other => other,
                 };
                 // The receiver's own type arguments: `T` is `i64` in `SliceIter<i64>`'s `next`.
@@ -4776,7 +4837,7 @@ fn literal_ty(literal: &Literal, span: Span) -> Ty {
 }
 
 fn field_ty(base: &Expr, field: &str, program: &Program, state: &OwnershipState) -> Option<Ty> {
-    let base_ty = expr_ty(base, program, state)?;
+    let base_ty = used_ty(base, program, state)?;
     field_ty_from_type(&base_ty, field, program)
 }
 
@@ -4965,14 +5026,14 @@ fn method_signature<'a>(
     }
     let site = std::ptr::from_ref(receiver).cast();
     let lookup = |name: String| program.method(&name, method, site);
-    expr_ty(receiver, program, state)
+    used_ty(receiver, program, state)
         .as_ref()
         .and_then(type_name)
         .and_then(lookup)
         // A local bound from `+`, a builtin, or a generic's `T` has no syntactic type here; the checker knows it.
         .or_else(|| typed_type_name(receiver, program).and_then(lookup))
         .or_else(|| program.intrinsics.get(method))
-        .or_else(|| match program.expr_types.get(&std::ptr::from_ref(receiver))? {
+        .or_else(|| match used_type(receiver, program)? {
             paco_types::Type::Generic(name) => bound_method(name, method, site, program, state),
             paco_types::Type::Borrow { ty, .. } => match ty.as_ref() {
                 paco_types::Type::Generic(name) => bound_method(name, method, site, program, state),
@@ -5019,10 +5080,11 @@ fn for_iter_method(iterated: &Expr, program: &Program, state: &OwnershipState) -
 }
 
 fn typed_type_name(expr: &Expr, program: &Program) -> Option<String> {
-    match program.expr_types.get(&(expr as *const Expr))? {
-        paco_types::Type::Borrow { ty, .. } => paco_types::target_type_name(ty),
-        ty => paco_types::target_type_name(ty),
+    let mut ty = used_type(expr, program)?;
+    while let paco_types::Type::Borrow { ty: referent, .. } = ty {
+        ty = referent;
     }
+    paco_types::target_type_name(ty)
 }
 
 fn associated_function_params<'a>(ty: &Ty, function: &str, program: &'a Program) -> Option<&'a [Ty]> {

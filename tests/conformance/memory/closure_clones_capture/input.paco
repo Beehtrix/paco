@@ -4,10 +4,10 @@ fn main() {
     let key = "k" + "1";
     let value = "v" + "1";
     m.update(|map| map.insert(key.clone(), value.clone()));
-    print(m.lock().len());
-    match m.lock().get(&"k1") {
+    print(m.read(|map| map.len()));
+    m.read(|map| match map.get(&"k1") {
         Some(v) => print(v),
         None => print("missing"),
-    }
+    });
     print("end");
 }

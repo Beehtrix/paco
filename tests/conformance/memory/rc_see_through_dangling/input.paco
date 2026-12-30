@@ -1,0 +1,17 @@
+module main;
+
+struct User { name: string }
+
+fn name_of() -> &string {
+    let user = Rc::new(User { name: "a" + "b" });
+    &user.name
+}
+
+fn keep(user: Rc<User>) {}
+
+fn main() {
+    let user = Rc::new(User { name: "a" + "b" });
+    let name = &user.name;
+    keep(user);
+    print(*name);
+}

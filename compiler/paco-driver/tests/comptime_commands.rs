@@ -17,3 +17,13 @@ fn check_evaluates_comptime_blocks_and_reports_their_failures() {
     let checked = run(Cli::try_parse_from(["paco", "check", file.to_str().unwrap()]).unwrap()).unwrap();
     assert_eq!(checked.stderr, "");
 }
+
+#[test]
+fn comptime_code_writes_without_a_line_break() {
+    let file = crate::scratch::write_temp_paco(
+        "comptime-write",
+        "use stdlib::io;\n\nfn main() {\n    print(comptime {\n        io::write(&\"building\").unwrap();\n        io::write(&\"...\").unwrap();\n        io::write_err(&\"warned\").unwrap();\n        io::flush().unwrap();\n        42\n    });\n}\n",
+    );
+    let built = run(Cli::try_parse_from(["paco", "build", file.to_str().unwrap()]).unwrap()).unwrap();
+    assert_eq!((built.stdout.as_str(), built.stderr.as_str()), ("building...", "warned"));
+}

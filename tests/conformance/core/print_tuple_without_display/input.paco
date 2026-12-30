@@ -1,0 +1,7 @@
+struct Plain {
+    id: i64,
+}
+
+fn main() {
+    print((1, Plain { id: 1 }));
+}

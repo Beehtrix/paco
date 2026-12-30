@@ -1,0 +1,6 @@
+module main;
+
+fn main() {
+    let c = RefCell::new(1);
+    c.read(|v| c.set(*v + 1));
+}

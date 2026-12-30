@@ -8,6 +8,7 @@ mod join;
 mod locals;
 pub mod raw_channel;
 mod scheduler;
+mod sigpipe;
 pub mod sort;
 mod stdout;
 mod sync;
@@ -27,5 +28,6 @@ pub use locals::{
     replace_current_generator, start_recording, start_unwinding, stop_recording, take_unwinding, unwinding,
 };
 pub use scheduler::Runtime;
-pub use stdout::{flush_stdout, write_line};
+pub use sigpipe::without_sigpipe;
+pub use stdout::{flush_stdout, try_flush_stdout, write_line, write_stdout};
 pub use task::yield_now;
