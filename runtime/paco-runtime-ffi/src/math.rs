@@ -1,5 +1,6 @@
-//! Float math the compiled code calls: `f64` in and out, from the pure-Rust
-//! `libm`, so every link mode and the compile-time evaluator agree to the bit.
+//! Float math the compiled code calls: `f64` in and out unless the name ends
+//! in `f`, from the pure-Rust `libm`, so every link mode and the compile-time
+//! evaluator agree to the bit.
 
 #[unsafe(no_mangle)]
 pub extern "C" fn paco_math_exp(x: f64) -> f64 {
@@ -29,4 +30,14 @@ pub extern "C" fn paco_math_tanh(x: f64) -> f64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn paco_math_powf(x: f64, y: f64) -> f64 {
     libm::pow(x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn paco_math_fmod(x: f64, y: f64) -> f64 {
+    libm::fmod(x, y)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn paco_math_fmodf(x: f32, y: f32) -> f32 {
+    libm::fmodf(x, y)
 }

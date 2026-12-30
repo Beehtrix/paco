@@ -1,0 +1,26 @@
+use stdlib::autodiff;
+
+#[differentiable]
+fn wrap(x: f64, y: f64) -> f64 {
+    (x % y) * 3.0
+}
+
+#[differentiable]
+fn phase(x: f64) -> f64 {
+    let r = x % 2.0;
+    r * r
+}
+
+fn main() {
+    let (value, (dx, dy)) = autodiff::grad(wrap, (7.5, 2.0));
+    print(value);
+    print(dx);
+    print(dy);
+    let (negative, (nx, ny)) = autodiff::grad(wrap, (-7.5, 2.0));
+    print(negative);
+    print(nx);
+    print(ny);
+    let (squared, slope) = autodiff::grad(phase, 5.5);
+    print(squared);
+    print(slope);
+}
