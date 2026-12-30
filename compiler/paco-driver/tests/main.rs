@@ -51,6 +51,8 @@ mod run_latency;
 mod run_pattern_matching;
 mod run_semantics;
 mod scratch;
+#[cfg(target_os = "linux")]
+mod selfhost;
 mod slice_bounds_check;
 mod slices_differential;
 mod std_test_assertions;
