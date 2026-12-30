@@ -1306,6 +1306,15 @@ fn check_return_borrow_escape(value: &Expr, program: &Program, state: &Ownership
     lenders::check_returned(&origins, value, state, reporter);
 }
 
+/// `result?` returns the error, which may hold a borrow of its own.
+fn check_returned_error(result: &Expr, program: &Program, state: &OwnershipState, reporter: &mut Reporter) {
+    if let Some(paco_types::Type::Enum(_, args)) = program.expr_types.get(&std::ptr::from_ref(result))
+        && args.get(1).is_some_and(|error| program.type_holds(error))
+    {
+        check_return_borrow_escape(result, program, state, reporter);
+    }
+}
+
 /// Whether `binding` is a reference to something that is not a local here. A
 /// borrow stored in a field of what it points to doesn't say where it points.
 fn binding_is_reference(binding: &BindingState) -> bool {
@@ -1915,12 +1924,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         }
         Expr::Yield(expr, _) => consume_expr(expr, program, state, reporter),
         Expr::Try { expr: inner_expr, .. } => {
-            // `?` returns the error, which may hold a borrow of its own.
-            if let Some(paco_types::Type::Enum(_, args)) = program.expr_types.get(&std::ptr::from_ref(&**inner_expr))
-                && args.get(1).is_some_and(|error| program.type_holds(error))
-            {
-                check_return_borrow_escape(inner_expr, program, state, reporter);
-            }
+            check_returned_error(inner_expr, program, state, reporter);
             consume_expr(inner_expr, program, state, reporter);
             if let Some(frame) = state.closure.clone() {
                 check_closure_stores(&frame, state, reporter);
@@ -3717,23 +3721,14 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
             method_call_borrow_origins(expr, receiver, method, args, program, state)
         }
         Expr::Block(block) | Expr::Unsafe(block, _) => borrow_origins_from_block(block, program, state),
-        // What `?` takes out holds what the `Result` or `Option` did.
-        Expr::Try { expr: inner, .. } => {
-            let holds = program.expr_types.get(&std::ptr::from_ref(expr)).is_none_or(|ty| program.type_may_hold(ty));
-            if holds { borrow_origins_from_expr(inner, program, state) } else { Vec::new() }
-        }
+        Expr::Try { expr: inner, .. } => try_origins(expr, inner, program, state),
         Expr::Select { arms, default, .. } => arms
             .iter()
             .map(|arm| &arm.body)
             .chain(default)
             .flat_map(|body| borrow_origins_from_block(body, program, state))
             .collect(),
-        Expr::Binary { op, left, right, .. } => operator_method(*op)
-            .map(|method| {
-                let args = std::slice::from_ref(right.as_ref());
-                method_call_borrow_origins(expr, left, method, args, program, state)
-            })
-            .unwrap_or_default(),
+        Expr::Binary { op, left, right, .. } => operator_origins(expr, *op, left, right, program, state),
         Expr::Field { .. } | Expr::Index { .. } | Expr::Unary { op: UnaryOp::Deref, .. } => {
             places::read_origins(expr, program, state)
         }
@@ -3790,6 +3785,25 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
         }
         _ => Vec::new(),
     }
+}
+
+/// What `inner?` takes out holds what the `Result` or `Option` did.
+fn try_origins(expr: &Expr, inner: &Expr, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
+    let holds = program.expr_types.get(&std::ptr::from_ref(expr)).is_none_or(|ty| program.type_may_hold(ty));
+    if holds { borrow_origins_from_expr(inner, program, state) } else { Vec::new() }
+}
+
+/// An overloaded operator gives what its method returns.
+fn operator_origins(
+    expr: &Expr,
+    op: paco_syntax::ast::BinaryOp,
+    left: &Expr,
+    right: &Expr,
+    program: &Program,
+    state: &OwnershipState,
+) -> Vec<BorrowOrigin> {
+    let Some(method) = operator_method(op) else { return Vec::new() };
+    method_call_borrow_origins(expr, left, method, std::slice::from_ref(right), program, state)
 }
 
 fn call_borrow_origins(
