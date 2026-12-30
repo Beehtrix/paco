@@ -156,7 +156,7 @@ Adicione `compiler/target/release` ao `PATH` e mantenha `paco` e `paco-compile` 
 
 Um editor ou agente pode usar o [código do diagnóstico](docs/diagnostics/README.md) e a posição no arquivo para localizar um problema mesmo que o texto da mensagem mude. Na versão `v0.1.0-beta.1`, use `paco check main.paco --format json`. Na `main`, use `paco check main.paco --json` para obter [JSON Lines](AGENTS.md#diagnostic-contract).
 
-[Consulte o guia rápido do Paco para agentes de programação](AGENTS.md)
+Na `main`, `paco guide` mostra [como escrever Paco](docs/guide/overview.md) na versão instalada, e `paco new` cria um `AGENTS.md` que leva o seu agente de programação até ele.
 
 ## Explore o Paco
 

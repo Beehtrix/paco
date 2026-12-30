@@ -87,6 +87,8 @@ before a repository is created. A library is official when:
   code, and never in a cycle with another official library.
 - Its `paco.mod` declares the range of core compiler versions it supports
   ([RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md)).
+- If it uses `extern` or `unsafe`, its README says so and shows the `ffi` line a
+  project needs in its `paco.mod` (`PACO-E1010`).
 - It has an owner who commits to the compatibility and versioning rules below.
 
 A library is retired by archiving its repository and removing its row from this

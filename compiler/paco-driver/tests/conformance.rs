@@ -462,6 +462,7 @@ fn build_native(
         command: Commands::Build {
             path: Some(work.join("input.paco")),
             release,
+            symbols: false,
             target: None,
             backend: Some(backend),
             link,

@@ -1509,9 +1509,9 @@ A template holds an item (`methods T { .. }`), an expression, a match arm
 (`quote { p => e }`) or a struct-literal field (`quote { name: e }`); the last
 two are what a `Vec<Code>` of arms or fields holds. `Code::ident(name)` is the
 expression naming `name`, to bind or read a name the generator makes up, and
-`Code::join(pieces, sep)` joins expressions. A spliced `Code` is a value, never
-source text that is parsed again: there is no way to turn an arbitrary string
-into code
+`Code::join(pieces, sep)` joins expressions with the text `sep` between them, which
+cannot bring in `unsafe` or `extern` (§18). A string spliced as a name must be a name.
+A spliced `Code` is a value, never source text that is parsed again
 ([RFC 0016, compile-time execution](https://github.com/pacolang/rfcs/blob/main/text/0016-comptime.md)).
 
 ```paco
@@ -2272,6 +2272,11 @@ against the platform's own libraries (the macOS SDK through the Xcode command
 line tools; the MSVC runtime and Windows SDK), which cannot be shipped with
 Paco.
 
+A release build has no debug information and no symbol table. `paco build
+--release --symbols` keeps the symbol table, for profilers and debuggers;
+`--symbols` without `--release` is a usage error, since a debug build always has
+both. A release panic prints the same text either way.
+
 Cross-compilation is first-class: `paco build --target aarch64-unknown-linux`
 (or `x86_64-unknown-linux`) works from either Linux architecture with nothing
 installed, and from macOS. The link mode completes the target to `-musl` or `-gnu`; an
@@ -2583,12 +2588,17 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   rejects is left byte for byte unchanged by `--write`, and the formatter
   refuses to write output whose re-lexed comments differ from the input's.
 - `paco test` — built-in test runner; `paco test --bench` runs the benchmarks.
-- `paco build` — single binary.
+- `paco build` — single binary; `--release` optimizes it and drops its symbols,
+  which `--symbols` keeps (§11).
 - `paco run [file] [-- args]` — build (cached) and run; same binary as
   `paco build`. The cache is `PACO_CACHE`, else
   `$XDG_CACHE_HOME/paco`, else `~/.cache/paco`.
 - `paco clean [file]` — remove build outputs; `paco clean --cache` empties the
   build cache.
+- `paco guide [topic]` — how to write Paco, for people and coding agents: an overview,
+  or one topic. The text (`docs/guide/`) is part of the compiler, so it always
+  describes the version that prints it. `paco new` writes an `AGENTS.md` that points
+  to it, and never replaces one.
 - `--json` — every command except `paco run` prints JSON Lines for tools: a
   header, one object per diagnostic, test or other result, and a final `result`.
   The schema is versioned; `docs/compiler/architecture.md` §17.3 describes it.
@@ -2598,7 +2608,8 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
 - **Decentralized dependencies**: a dependency is the URL of its source repository
   pinned to a version-control tag (semantic versioning). There is no central
   registry. The manifest is `paco.mod` with a lock file; external modules are
-  imported by their URL-like module path (`use example.com/team/json`). See
+  imported by their URL-like module path (`use example.com/team/json`). A
+  dependency that uses `extern` or `unsafe` must be listed in `ffi` (§18). See
   [RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md).
 
 ---
@@ -3031,6 +3042,36 @@ be freed by C.
 
 > With FFI, Paco can segfault: the safety claim is "safe outside `unsafe`".
 > See [RFC 0018, foreign functions and `unsafe`](https://github.com/pacolang/rfcs/blob/main/text/0018-ffi-and-unsafe.md).
+
+### Dependencies that run native code
+
+A project lists the dependencies allowed to contain `extern` or `unsafe` in the
+`ffi` field of its `paco.mod`:
+
+```toml
+module = "app"
+ffi = ["example.com/team/fastlib"]
+
+[dependencies]
+"example.com/team/fastlib" = "v1.2.0"
+```
+
+- `ffi` is optional. Each entry equals a key of `[dependencies]`; any other entry
+  makes the manifest malformed.
+- A program that imports, directly or through another module, a module with an
+  `extern` or `unsafe` token from a dependency that is not listed is an error
+  (`PACO-E1010`). A token in a `quote` template counts. The words in a comment or a
+  string don't.
+- Only the `ffi` of the project being built counts. The one of a dependency grants
+  nothing.
+- A `path` dependency follows the same rule. The project's own modules and `stdlib`
+  are not restricted.
+
+An entry is a statement of trust, not a sandbox: a listed dependency has every
+privilege of the program, and one that is not listed can still read files and open
+sockets through `stdlib`.
+
+### Blocking calls
 
 A foreign call blocks its OS thread, and the M:N scheduler (§8) cannot suspend
 opaque native code. Run it on the blocking pool:

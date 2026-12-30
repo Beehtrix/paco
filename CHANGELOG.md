@@ -149,9 +149,21 @@ prints it.
   ready, or until a `timeout(duration)` arm's time has passed; both crashed the
   compiler. `r = tx.send(value) => ..` is an arm too, and `value` moves only if it
   runs ([#298](https://github.com/pacolang/paco/issues/298)).
+- `paco guide` prints how to write Paco, and `paco guide <topic>` one of its twelve
+  topics. The text is part of the compiler, so it describes the version you have
+  and needs no network. `paco new` also writes an `AGENTS.md` that sends a coding
+  agent to it ([#434](https://github.com/pacolang/paco/issues/434)).
 
 ### Changed
 
+- `paco build --release` drops the symbol table and the runtime's debug
+  information: a one-line program on x86-64 Linux goes from 5.2 MB to 0.9 MB.
+  `--symbols` keeps the symbol table, for profilers and debuggers
+  ([#437](https://github.com/pacolang/paco/issues/437)).
+- A dependency that uses `extern` or `unsafe` is the error `PACO-E1010` until the
+  project lists it in the new `ffi` field of `paco.mod`. `paco fix` adds the entry
+  with the `blas` dependency
+  ([#367](https://github.com/pacolang/paco/issues/367)).
 - `paco test` keeps the binary of each test file in the build cache, so a file
   whose sources didn't change isn't compiled again. Its tests always run. A file
   with many tests also compiles faster: 200 tests went from 18.9 to 3.6 seconds
@@ -314,6 +326,10 @@ prints it.
 - `self` of a `#[derive(Copy)]` type, put in a tuple, a variant or a `Box` by a
   method that takes `&self`, is the value and not its address
   ([#390](https://github.com/pacolang/paco/issues/390)).
+- `paco check` on a file with a `#[bench]` function no longer says that `Bencher` is
+  not supported ([#434](https://github.com/pacolang/paco/issues/434)).
+- `paco fix` no longer prints a debug line for every call to a method named `add`,
+  `sub` or `mul` ([#365](https://github.com/pacolang/paco/issues/365)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

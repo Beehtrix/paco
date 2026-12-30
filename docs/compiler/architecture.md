@@ -824,6 +824,14 @@ distribution file `PACO-E0805`. The native libraries Rust's standard
 library needs on each target are checked against these lines by
 `paco-link/tests/native_static_libs.rs`.
 
+**Symbols.** `LinkRequest::strip` says what the linker leaves out. A release
+build passes `Strip::All` (`--strip-all` for ELF, `-S -x` for Mach-O), and with
+`--symbols` `Strip::Debug` (`--strip-debug`, `-S`), which still drops the runtime's
+debug information. Debug builds pass `Strip::None`, because panic traces read the
+tables, and `PACO_SANITIZE` builds ignore it, because the reports read them. PE has no names in the
+executable. Mach-O keeps the exported names, which `-x` doesn't cover. On x86-64
+Linux a one-line release program went from 5,253,864 to 878,872 bytes.
+
 **Targets.** `--target <arch>-unknown-linux` (and the default, the host's
 architecture) is completed to `-musl` or `-gnu` by the link mode; an
 explicit `-musl`/`-gnu` suffix selects the mode. Both code generators
@@ -1024,6 +1032,7 @@ program's.
 | `test --bench` | `test`: `name`, `status`, `ns_per_iter`, `iterations` | `passed`, `failed` |
 | `fmt` | `format`: `file`, `changed`, and `formatted` without `--write` | |
 | `explain` | `explain`: `code`, `message_template`, `severity`, `explanation`, `cause`, `fix`, `spec_ref`, `status` | |
+| `guide` | `guide`: `topic`, `text`, and for the overview `topics`, each with `name` and `summary` | |
 | `shapes` | `shape`: `file`, `line`, `name`, `ty`, `names` | |
 | `get`, `mod tidy` | `dependency`: `module`, `version`, `action` | |
 | `fix` | `fixed`: `file` | |
