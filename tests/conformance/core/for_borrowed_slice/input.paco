@@ -1,0 +1,19 @@
+//! `for` over `&slice` and `&mut slice`, where the slice's type is not written.
+
+use stdlib::string;
+
+fn main() {
+    let mut bytes = slice_of_zeros<u8>(3);
+    for b in &mut bytes {
+        *b += 7;
+    }
+    for b in &bytes {
+        print(*b);
+    }
+
+    let words = "one two".split(&" ");
+    for word in &words {
+        print(*word);
+    }
+    print(words.len());
+}
