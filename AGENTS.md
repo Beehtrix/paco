@@ -57,7 +57,10 @@ doesn't compile or that contradicts the design.
 - **FFI**: `extern "C" { fn ...; }` declares foreign functions, all implicitly
   `unsafe fn`. Call them inside `unsafe { }`, which is an expression block. Raw
   pointers `*const T` / `*mut T` are FFI-only — never an escape hatch for
-  ordinary code. `#[repr(C)]` for layout. Export with `pub extern "C" fn`.
+  ordinary code. Structs and
+  enums shared with C need `#[repr(C)]` (or an integer `#[repr]` on an enum
+  without payloads, whose variants may then have values: `Red = 4`); structs
+  cross by pointer, never by value. Export with `pub extern "C" fn`.
 - **Prelude**: `Option`/`Result` and their variants, `Range`/`RangeInclusive`,
   the operator traits (`Add`, `Display`, `Iter`, `Index`, `From`...),
   `Vec`/`Map`/`Set`/`StringBuf`,
@@ -242,6 +245,9 @@ Ownership and borrowing (`paco-borrow`):
 Type, pattern and module errors:
 
 - `PACO-E0339` — arithmetic or ordering on `f8e4m3`/`f8e5m2`; widen first.
+- `PACO-E0371` — a struct or another type C has no register for, passed to C by
+  value; pass a pointer.
+- `PACO-E0375` — a `#[repr]` the type cannot have.
 - `PACO-E0401` — a `match` that does not cover every case.
 - `PACO-E1005` — the `module` declaration does not match the directory name;
   `paco fmt` fixes it.
@@ -252,6 +258,8 @@ Warnings:
   inside `spawn_blocking`. The compiler cannot know which foreign functions
   block, so it warns rather than rejects
   ([RFC 0019, blocking calls](https://github.com/pacolang/rfcs/blob/main/text/0019-blocking-calls.md)).
+- `PACO-L0006` — an `extern` signature with a raw pointer to a struct that is
+  not `#[repr(C)]`.
 
 `#[allow]` is not implemented yet (#310); these diagnostics cannot be
 suppressed.

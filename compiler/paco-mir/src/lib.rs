@@ -3,6 +3,7 @@
 pub mod autodiff;
 pub mod backend;
 pub mod body;
+mod c_abi;
 pub mod comptime;
 pub mod dims;
 pub mod glue;
@@ -15,6 +16,7 @@ pub use body::{
     BasicBlock, BasicBlockId, BinOp, BlockSpans, Body, CallTarget, Constant, Local, LocalDecl, MathOp, Operand, Place,
     Profile, QuoteTemplate, Rvalue, Statement, Terminator, UnOp,
 };
+pub use c_abi::lower_c_abi;
 pub use comptime::{ComptimeKey, ComptimeValue, splice_sites};
 pub use layout::{FieldLayout, Layout, Repr, scalar_layout, struct_layout};
 pub use lower::{

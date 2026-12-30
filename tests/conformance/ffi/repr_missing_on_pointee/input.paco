@@ -1,0 +1,17 @@
+module main;
+
+struct Q { a: i64 }
+
+#[repr(C)]
+struct R { a: i64 }
+
+extern "C" {
+    fn memset(p: *mut Q, value: i32, n: u64) -> *mut Q;
+    fn memcmp(a: *const R, b: *const R, n: u64) -> i32;
+}
+
+fn main() {
+    let mut q = Q { a: 9 };
+    unsafe { memset(&mut q as *mut Q, 0, 8) };
+    print(q.a);
+}

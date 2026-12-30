@@ -19,6 +19,7 @@ fn body(params: &[Type], locals: &[Type], blocks: Vec<BasicBlock>, return_ty: Ty
         blocks,
         profile: Profile::Debug,
         param_count: params.len(),
+        extern_c: false,
         return_ty,
         span: Span::new_root(0, 0),
         spans: Vec::new(),

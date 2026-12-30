@@ -1,0 +1,26 @@
+module events;
+
+const FIRST: i64 = 3;
+
+#[repr(u8)]
+pub enum Kind { Key = FIRST, Mouse }
+
+#[repr(C)]
+pub struct Event { pub kind: Kind, pub at: i64 }
+
+extern "C" {
+    fn event_at(e: *const Event) -> i64;
+    fn event_kind(e: *const Event) -> Kind;
+}
+
+pub fn mouse(at: i64) -> Event {
+    Event { kind: Kind::Mouse, at: at }
+}
+
+pub fn at(e: &Event) -> i64 {
+    unsafe { event_at(e as *const Event) }
+}
+
+pub fn kind(e: &Event) -> Kind {
+    unsafe { event_kind(e as *const Event) }
+}

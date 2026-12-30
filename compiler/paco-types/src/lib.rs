@@ -7,10 +7,12 @@ use std::marker::PhantomData;
 mod dims;
 mod floats;
 mod named;
+mod repr;
 
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::parse::expr_span;
+pub use repr::{Consts, EnumRepr, Repr, enum_repr, module_consts, struct_repr};
 
 use paco_diag::{Diagnostic, Reporter};
 use paco_match::{Constructor, Shape, Signature, analyze_match};
@@ -46,6 +48,20 @@ impl IntWidth {
             IntWidth::U32 => "u32",
             IntWidth::U64 => "u64",
         }
+    }
+
+    fn from_name(name: &str) -> Option<IntWidth> {
+        Some(match name {
+            "i8" => IntWidth::I8,
+            "i16" => IntWidth::I16,
+            "i32" => IntWidth::I32,
+            "i64" => IntWidth::I64,
+            "u8" => IntWidth::U8,
+            "u16" => IntWidth::U16,
+            "u32" => IntWidth::U32,
+            "u64" => IntWidth::U64,
+            _ => return None,
+        })
     }
 
     pub fn is_signed(self) -> bool {
@@ -742,6 +758,7 @@ struct Program {
     /// Iterators whose items don't borrow the iterator, by plain and
     /// qualified name. Only these satisfy `Iter`.
     detached: HashSet<String>,
+    reprs: repr::Reprs,
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
     traits: HashMap<String, TraitInfo>,
@@ -1036,6 +1053,7 @@ impl Program {
         for (qualifier, declared) in
             imports.iter().map(|(qualifier, imported)| (qualifier.as_str(), *imported)).chain([("", module)])
         {
+            program.reprs.add_module(declared, qualifier);
             for item in &declared.items {
                 let (name, attrs) = match item {
                     Item::Struct(decl) => (&decl.name, &decl.attrs),
@@ -2592,6 +2610,7 @@ impl Program {
                 .collect::<Vec<_>>();
             let return_ty =
                 function.return_ty.as_ref().map_or(Type::Unit, |ty| self.ty_from_ast(ty, &HashMap::new(), reporter));
+            self.check_c_signature(&function.params, &params, function.return_ty.as_ref(), &return_ty, reporter);
             self.functions.insert(
                 function.name.clone(),
                 FunctionSig {
@@ -2605,6 +2624,95 @@ impl Program {
                     extern_abi: Some(block.abi.clone()),
                 },
             );
+        }
+    }
+
+    /// Checks a function C calls or that calls C: what it takes and returns
+    /// by value (`PACO-E0371`), and the structs its pointers reach
+    /// (`PACO-L0006`).
+    fn check_c_signature(
+        &self,
+        params: &[ast::Param],
+        param_types: &[Type],
+        return_ast: Option<&Ty>,
+        return_ty: &Type,
+        reporter: &mut Reporter,
+    ) {
+        let written = params.iter().map(|param| ty_span(&param.ty)).zip(param_types);
+        for (span, ty) in written.chain(return_ast.map(|ty| (ty_span(ty), return_ty))) {
+            self.check_by_value_in_c(ty, span, reporter);
+            let mut pointee = ty;
+            while let Type::RawPointer { ty, .. } = pointee {
+                pointee = ty;
+            }
+            if matches!(ty, Type::RawPointer { .. })
+                && matches!(pointee, Type::Struct(..))
+                && self.reprs.of(pointee) == Repr::Default
+            {
+                let name = pointee.name();
+                reporter.push(
+                    Diagnostic::new(
+                        "PACO-L0006",
+                        paco_diag::Severity::Warning,
+                        span,
+                        format!("C reaches `{name}` through this pointer, and `{name}` is not `#[repr(C)]`"),
+                    )
+                    .with_note(
+                        "without `#[repr(C)]` the order and padding of its fields are the compiler's choice; that is \
+                         harmless only if C hands the pointer back without reading it",
+                    ),
+                );
+            }
+        }
+    }
+
+    fn check_by_value_in_c(&self, ty: &Type, span: Span, reporter: &mut Reporter) {
+        if matches!(ty, Type::Unit | Type::Never | Type::Error | Type::Unknown) || self.reprs.passes_to_c(ty) {
+            return;
+        }
+        let name = ty.name();
+        let pointee = match ty {
+            Type::Borrow { ty, .. } => ty.name(),
+            _ => name.clone(),
+        };
+        let mut diagnostic = Diagnostic::error(
+            "PACO-E0371",
+            span,
+            format!("`{name}` cannot be passed to C by value; pass `*const {pointee}` or `*mut {pointee}`"),
+        );
+        if matches!(ty, Type::Enum(..)) {
+            diagnostic = diagnostic
+                .with_note("an enum without payloads passes by value once it has `#[repr(C)]` or an integer `#[repr]`");
+        }
+        reporter.push(diagnostic);
+    }
+
+    /// Reports every field C could not read in a `#[repr(C)]` struct.
+    fn check_struct_repr(&self, decl: &StructDecl, fields: &[(String, Type, Span)], reporter: &mut Reporter) {
+        match struct_repr(&decl.attrs) {
+            Err(diagnostic) => reporter.push(*diagnostic),
+            Ok(Repr::C) => {
+                for (name, ty, span) in fields {
+                    if !matches!(ty, Type::Error | Type::Unknown) && !self.reprs.readable_in_c(ty) {
+                        reporter.push(
+                            Diagnostic::error(
+                                "PACO-E0375",
+                                *span,
+                                format!(
+                                    "field `{name}` of the `#[repr(C)]` struct `{}` has type `{}`, which C cannot read",
+                                    decl.name,
+                                    ty.name()
+                                ),
+                            )
+                            .with_note(
+                                "a field may be an integer, a float, `bool`, a raw pointer, an `extern \"C\" fn` pointer, \
+                                 another `#[repr(C)]` struct, or an enum with a `#[repr]`",
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(_) => {}
         }
     }
 
@@ -2634,6 +2742,7 @@ impl Program {
     }
 
     fn validate_declared_types(&self, module: &Module, reporter: &mut Reporter) {
+        let consts = module_consts(module);
         for item in &module.items {
             match item {
                 Item::Struct(decl) => {
@@ -2644,6 +2753,8 @@ impl Program {
                         .map(|field| (field.name.clone(), self.ty_from_ast(&field.ty, &env, reporter), field.span))
                         .collect();
                     self.check_derived_copy(&decl.attrs, &decl.generics, &fields, reporter);
+                    self.check_struct_repr(decl, &fields, reporter);
+                    self.check_repr_has_no_drop(&decl.name, &decl.methods, reporter);
                 }
                 Item::Enum(decl) => {
                     let env = generic_substitutions(&ast::generic_names(&decl.generics));
@@ -2666,9 +2777,37 @@ impl Program {
                         }
                     }
                     self.check_derived_copy(&decl.attrs, &decl.generics, &payloads, reporter);
+                    if let Err(diagnostic) = enum_repr(decl, &consts) {
+                        reporter.push(*diagnostic);
+                    }
+                    self.check_repr_has_no_drop(&decl.name, &decl.methods, reporter);
                 }
-                Item::Fn(_) | Item::Methods(_) | Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
+                Item::Methods(block) => {
+                    let (Ty::Path(path, _) | Ty::Generic { path, .. }) = &block.target else { continue };
+                    self.check_repr_has_no_drop(&path.join("::"), &block.methods, reporter);
+                }
+                Item::Fn(_) | Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
             }
+        }
+    }
+
+    /// A type with `drop` keeps a hidden liveness byte beside its fields, and
+    /// a layout C also uses has no room for one.
+    fn check_repr_has_no_drop(&self, name: &str, methods: &[FnDecl], reporter: &mut Reporter) {
+        if self.reprs.named(name) == Repr::Default {
+            return;
+        }
+        if let Some(method) = methods.iter().find(|method| method.name == "drop") {
+            reporter.push(
+                Diagnostic::error(
+                    "PACO-E0375",
+                    method.span,
+                    format!("`{name}` has a `#[repr]` and cannot have a `drop` method"),
+                )
+                .with_note(format!(
+                    "put `{name}` in a field of a struct without `#[repr]` and give that struct the `drop` method"
+                )),
+            );
         }
     }
 
@@ -2820,6 +2959,9 @@ impl Program {
             if receiver.is_some() { body_params.iter().skip(1).cloned().collect() } else { body_params.clone() };
         let return_ty = function.return_ty.as_ref().map_or(Type::Unit, |ty| self.ty_from_ast(ty, &env, reporter));
         named::set_rigid(previous_rigid);
+        if function.extern_abi.is_some() {
+            self.check_c_signature(&function.params, &body_params, function.return_ty.as_ref(), &return_ty, reporter);
+        }
 
         FunctionSig {
             params,
@@ -2905,15 +3047,21 @@ impl Program {
                 mutable: *mutable,
                 ty: Box::new(self.ty_from_ast_omitted(ty, generics, allow_omitted, reporter)),
             },
-            Ty::Fn { params, return_ty, extern_abi, is_unsafe, .. } => Type::Fn(
-                params.iter().map(|param| self.ty_from_ast_omitted(param, generics, allow_omitted, reporter)).collect(),
-                Box::new(match return_ty {
-                    Some(ret) => self.ty_from_ast_omitted(ret, generics, allow_omitted, reporter),
-                    None => Type::Unit,
-                }),
-                extern_abi.clone(),
-                *is_unsafe,
-            ),
+            Ty::Fn { params, return_ty, extern_abi, is_unsafe, .. } => {
+                let mut resolve = |ty: &Ty| {
+                    let resolved = self.ty_from_ast_omitted(ty, generics, allow_omitted, reporter);
+                    if extern_abi.is_some() {
+                        self.check_by_value_in_c(&resolved, ty_span(ty), reporter);
+                    }
+                    resolved
+                };
+                Type::Fn(
+                    params.iter().map(&mut resolve).collect(),
+                    Box::new(return_ty.as_deref().map_or(Type::Unit, &mut resolve)),
+                    extern_abi.clone(),
+                    *is_unsafe,
+                )
+            }
             Ty::Path(path, span) => self.path_ty_from_ast(ty, path, *span, generics, allow_omitted, reporter),
             Ty::Generic { path, args, .. } => {
                 self.generic_ty_from_ast(ty, path, args, generics, allow_omitted, reporter)
@@ -4638,6 +4786,13 @@ fn infer_cast(
         return target_ty;
     }
 
+    // The reverse is a `match`: an integer need not name a variant.
+    if let (Some(width), Type::Int(target)) = (program.reprs.enum_width(&source_ty), &target_ty)
+        && width == *target
+    {
+        return target_ty;
+    }
+
     let castable = |ty: &Type| {
         is_numeric_primitive(ty) || (matches!(ty, Type::Generic(_)) && satisfies(ty, "Numeric", program, Some(context)))
     };
@@ -4646,7 +4801,7 @@ fn infer_cast(
             "PACO-E0330",
             span,
             format!(
-                "cannot cast {} to {}: `as` only converts between numeric primitive types, a borrow to a raw pointer of the same type, between raw pointer types, or between a raw pointer and `u64`",
+                "cannot cast {} to {}: `as` only converts between numeric primitive types, a borrow to a raw pointer of the same type, between raw pointer types, between a raw pointer and `u64`, or an enum with a `#[repr]` to its integer type",
                 source_ty.name(),
                 target_ty.name()
             ),

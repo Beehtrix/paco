@@ -1121,8 +1121,15 @@ fn compile_rvalue<M: Module>(
             builder.ins().load(types::I64, MemFlagsData::trusted(), descriptor, SLICE_LEN_OFFSET)
         }
         Rvalue::Discriminant(place) => {
-            let (addr, _ty) = place_address(builder, place, cx);
-            builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0)
+            let (addr, ty) = place_address(builder, place, cx);
+            let width = cx.layouts.enum_tag_width(strip_borrow(&ty));
+            let tag_ty = clif_type(&Type::Int(width)).expect("an integer has a type");
+            let tag = builder.ins().load(tag_ty, MemFlagsData::trusted(), addr, 0);
+            match (tag_ty, width.is_signed()) {
+                (types::I64, _) => tag,
+                (_, true) => builder.ins().sextend(types::I64, tag),
+                (_, false) => builder.ins().uextend(types::I64, tag),
+            }
         }
         Rvalue::Load { address, ty } => {
             let addr = compile_operand(builder, address, cx);
@@ -1216,7 +1223,9 @@ fn compile_aggregate(
             let layout = cx.layouts.enum_layout(name, args);
             let addr = allocate_stack_slot(builder, layout.size, layout.align);
             let discriminant = cx.layouts.enum_variant_index(name, args, variant_name);
+            let tag_ty = clif_type(&Type::Int(cx.layouts.enum_tag_width(ty))).expect("an integer has a type");
             let tag = builder.ins().iconst(types::I64, discriminant as i64);
+            let tag = if tag_ty == types::I64 { tag } else { builder.ins().ireduce(tag_ty, tag) };
             builder.ins().store(MemFlagsData::trusted(), tag, addr, 0);
             for (index, field) in fields.iter().enumerate() {
                 let (_, offset) = cx.layouts.enum_variant_field(name, args, variant_name, index);
@@ -2049,9 +2058,11 @@ fn compile_terminator<M: Module>(
         }
         Terminator::SwitchInt { discriminant, targets, otherwise } => {
             let value = compile_operand(builder, discriminant, cx);
+            // A case is compared as unsigned bits of the discriminant's width.
+            let mask = u128::MAX >> (128 - builder.func.dfg.value_type(value).bits());
             let mut switch = Switch::new();
             for (case, target) in targets {
-                switch.set_entry(*case as u128, clif_blocks[block_index(*target)]);
+                switch.set_entry(*case as u128 & mask, clif_blocks[block_index(*target)]);
             }
             switch.emit(builder, value, clif_blocks[block_index(*otherwise)]);
         }

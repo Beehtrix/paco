@@ -1,0 +1,2 @@
+error[PACO-E0330] input.paco:10:11: cannot cast Small to i32: `as` only converts between numeric primitive types, a borrow to a raw pointer of the same type, between raw pointer types, between a raw pointer and `u64`, or an enum with a `#[repr]` to its integer type
+error[PACO-E0330] input.paco:11:11: cannot cast Plain to i32: `as` only converts between numeric primitive types, a borrow to a raw pointer of the same type, between raw pointer types, between a raw pointer and `u64`, or an enum with a `#[repr]` to its integer type

@@ -47,6 +47,8 @@ fn compiled_conformance_programs_free_everything_exactly_once() {
         if !test.build
             || test.kind != TestKind::Run
             || test.signal.is_some()
+            // `paco build`, run here as a process for its own `PACO_SANITIZE`, takes no extra objects.
+            || !test.c_sources.is_empty()
             || matches!(test.status, GoldenStatus::Skipped { .. })
             || test.platform_skip().is_some()
         {

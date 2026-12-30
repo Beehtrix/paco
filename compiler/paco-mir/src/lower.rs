@@ -941,6 +941,13 @@ impl<'a> Lowerer<'a> {
         self.registry.is_copy(ty)
     }
 
+    /// What `Rvalue::Discriminant` gives for `variant` of the enum `ty`, or
+    /// of the enum `ty` borrows.
+    fn variant_tag(&self, ty: &Type, variant: &str) -> i64 {
+        let Type::Enum(name, args) = strip_borrow(ty) else { panic!("`{}` is not an enum", ty.name()) };
+        self.layouts.enum_variant_index(name, args, variant) as i64
+    }
+
     fn declare_local(&mut self, name: Option<String>, ty: Type, mutable: bool) -> Local {
         if let Some(param) = unresolved_generic(&ty, self.registry) {
             panic!(
@@ -1091,8 +1098,16 @@ impl<'a> Lowerer<'a> {
         return_ty: Type,
         span: Span,
     ) -> (Body, Vec<(String, Body)>) {
-        let body =
-            Body { locals: self.locals, blocks: self.blocks, profile, param_count, return_ty, span, spans: self.spans };
+        let body = Body {
+            locals: self.locals,
+            blocks: self.blocks,
+            profile,
+            param_count,
+            return_ty,
+            extern_c: false,
+            span,
+            spans: self.spans,
+        };
         (body, self.outlined)
     }
 
@@ -2181,6 +2196,20 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The integer an enum with a `#[repr]` is stored as; any other operand
+    /// unchanged.
+    fn enum_as_int(&mut self, operand: Operand, ty: &Type) -> Operand {
+        let (Some(width), Operand::Copy(place) | Operand::Move(place)) =
+            (self.layouts.enum_repr_width(strip_borrow(ty)), &operand)
+        else {
+            return operand;
+        };
+        let mut statements = Vec::new();
+        let int = crate::c_abi::enum_to_int(&mut self.locals, &mut statements, place.clone(), width);
+        statements.into_iter().for_each(|statement| self.push(statement));
+        int
+    }
+
     /// Calls a C function pointer value directly with the C calling
     /// convention: unlike a closure, `pointer` is the callee's address
     /// itself (no environment to load or thread through as a hidden first
@@ -2191,12 +2220,18 @@ impl<'a> Lowerer<'a> {
         if args.iter().any(has_effects) {
             callee = self.freeze(callee, &Type::Int(IntWidth::I64));
         }
-        let lowered = self.lower_operand_values(args);
+        let operands = self.lower_operand_values(args);
+        let lowered = operands
+            .into_iter()
+            .zip(args)
+            .map(|(operand, arg)| self.enum_as_int(operand, &self.type_of(arg)))
+            .collect();
         let ty = self.type_of(expr);
+        let returned = self.layouts.enum_repr_width(&ty).map_or(ty.clone(), Type::Int);
         let destination = if matches!(ty, Type::Unit) {
             None
         } else {
-            Some(Place::Local(self.declare_local(None, ty.clone(), false)))
+            Some(Place::Local(self.declare_local(None, returned.clone(), false)))
         };
         let resume = self.reserve_block();
         self.finish_current(Terminator::CallIndirect {
@@ -2206,6 +2241,17 @@ impl<'a> Lowerer<'a> {
             resume,
         });
         self.switch_to(resume);
+        if let (true, Some(Place::Local(int))) = (returned != ty, &destination) {
+            let value = self.declare_local(None, ty.clone(), false);
+            let mut statements = Vec::new();
+            crate::c_abi::int_to_enum(&mut self.locals, &mut statements, *int, &ty, Place::Local(value));
+            statements.into_iter().for_each(|statement| self.push(statement));
+            return if self.is_copy(&ty) {
+                Operand::Copy(Place::Local(value))
+            } else {
+                Operand::Move(Place::Local(value))
+            };
+        }
         match destination {
             Some(place) if self.is_copy(&ty) => Operand::Copy(place),
             Some(place) => Operand::Move(place),
@@ -2487,19 +2533,13 @@ impl<'a> Lowerer<'a> {
         call_expr: &Expr,
     ) -> Operand {
         let receiver_ty = self.type_of(receiver);
-        let Type::Enum(enum_name, type_args) = strip_borrow(&receiver_ty) else {
-            unreachable!("checked by the type checker")
-        };
-        let enum_name = enum_name.clone();
+        let Type::Enum(_, type_args) = strip_borrow(&receiver_ty) else { unreachable!("checked by the type checker") };
         let type_args = type_args.clone();
         let option_like = matches!(kind, "assert_some" | "assert_none");
         let expect_success = matches!(kind, "assert_some" | "assert_ok");
         let success = if option_like { "Some" } else { "Ok" };
         let failure = if option_like { "None" } else { "Err" };
-        let success_index = self
-            .registry
-            .variant_index(&enum_name, success)
-            .unwrap_or_else(|| panic!("unknown variant `{enum_name}::{success}`"));
+        let success_index = self.variant_tag(&receiver_ty, success);
         let receiver_operand = self.lower_operand(receiver);
         let scrutinee = self.declare_local(None, receiver_ty.clone(), false);
         self.push(Statement::Assign(Place::Local(scrutinee), Rvalue::Use(receiver_operand)));
@@ -2509,7 +2549,7 @@ impl<'a> Lowerer<'a> {
         let failure_block = self.reserve_block();
         self.finish_current(Terminator::SwitchInt {
             discriminant: Operand::Copy(Place::Local(discriminant)),
-            targets: vec![(success_index as i128, success_block)],
+            targets: vec![(i128::from(success_index), success_block)],
             otherwise: failure_block,
         });
         let (panic_block, pass_block, panic_variant) = if expect_success {
@@ -2909,15 +2949,8 @@ impl<'a> Lowerer<'a> {
                 Pat::Literal(Literal::Int(value), _) => targets.push((*value as i128, arm_id)),
                 Pat::Literal(Literal::Bool(value), _) => targets.push((if *value { 1 } else { 0 }, arm_id)),
                 Pat::Enum { path, .. } => {
-                    let Type::Enum(enum_name, _) = &scrutinee_ty else {
-                        panic!("enum pattern against a non-enum scrutinee")
-                    };
                     let variant_name = path.last().expect("enum pattern path is never empty");
-                    let index = self
-                        .registry
-                        .variant_index(enum_name, variant_name)
-                        .unwrap_or_else(|| panic!("unknown variant `{enum_name}::{variant_name}`"));
-                    targets.push((index as i128, arm_id));
+                    targets.push((i128::from(self.variant_tag(&scrutinee_ty, variant_name)), arm_id));
                 }
                 _ => otherwise = Some(arm_id),
             }
@@ -3207,17 +3240,11 @@ impl<'a> Lowerer<'a> {
                     panic!("enum pattern against a non-enum scrutinee")
                 };
                 let variant_name = path.last().expect("enum pattern path is never empty");
-                let index = self
-                    .registry
-                    .variant_index(enum_name, variant_name)
-                    .unwrap_or_else(|| panic!("unknown variant `{enum_name}::{variant_name}`"));
+                let tag = self.variant_tag(ty, variant_name);
                 let discriminant = self.declare_local(None, Type::Int(IntWidth::I64), false);
                 self.push(Statement::Assign(Place::Local(discriminant), Rvalue::Discriminant(place.clone())));
-                let test = self.compare_place(
-                    BinOp::Eq,
-                    &Place::Local(discriminant),
-                    Constant::Int(index as i64, IntWidth::I64),
-                );
+                let test =
+                    self.compare_place(BinOp::Eq, &Place::Local(discriminant), Constant::Int(tag, IntWidth::I64));
                 self.branch_unless(test, fail);
                 for (field_index, field_pattern) in fields.iter().enumerate() {
                     let field_place = Place::VariantField {
@@ -3920,6 +3947,7 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Cast { expr: source, .. } => {
                 let operand = self.lower_operand(source);
+                let operand = self.enum_as_int(operand, &self.type_of(source));
                 let target = self.type_of(expr);
                 Rvalue::Cast { operand, target }
             }
@@ -4475,12 +4503,8 @@ impl<'a> Lowerer<'a> {
         call_expr: &Expr,
     ) -> Operand {
         let receiver_ty = self.type_of(receiver);
-        let Type::Enum(enum_name, _) = &receiver_ty else { unreachable!("checked by the caller") };
         let success = if type_name == "Option" { "Some" } else { "Ok" };
-        let success_index = self
-            .registry
-            .variant_index(enum_name, success)
-            .unwrap_or_else(|| panic!("unknown variant `{enum_name}::{success}`"));
+        let success_index = self.variant_tag(&receiver_ty, success);
         let receiver_operand = self.lower_operand(receiver);
         let scrutinee = self.declare_local(None, receiver_ty.clone(), false);
         self.push(Statement::Assign(Place::Local(scrutinee), Rvalue::Use(receiver_operand)));
@@ -4490,7 +4514,7 @@ impl<'a> Lowerer<'a> {
         let failure_block = self.reserve_block();
         self.finish_current(Terminator::SwitchInt {
             discriminant: Operand::Copy(Place::Local(discriminant)),
-            targets: vec![(success_index as i128, success_block)],
+            targets: vec![(i128::from(success_index), success_block)],
             otherwise: failure_block,
         });
 
@@ -4575,15 +4599,14 @@ impl<'a> Lowerer<'a> {
 
     fn lower_try(&mut self, operand: &Expr) -> Operand {
         let operand_ty = self.type_of(operand);
-        let Type::Enum(enum_name, type_args) = &operand_ty else {
+        let Type::Enum(_, type_args) = &operand_ty else {
             panic!("`?` operand is not an enum-typed Result: {operand_ty:?}");
         };
         let ok_ty = type_args[0].clone();
         let src_err_ty = type_args[1].clone();
 
         let scrutinee_place = self.lower_place(operand);
-        let ok_index =
-            self.registry.variant_index(enum_name, "Ok").unwrap_or_else(|| panic!("unknown variant `{enum_name}::Ok`"));
+        let ok_index = self.variant_tag(&operand_ty, "Ok");
 
         let discriminant_temp = self.declare_local(None, Type::Int(IntWidth::I64), false);
         self.push(Statement::Assign(Place::Local(discriminant_temp), Rvalue::Discriminant(scrutinee_place.clone())));
@@ -4592,7 +4615,7 @@ impl<'a> Lowerer<'a> {
         let err_block = self.reserve_block();
         self.finish_current(Terminator::SwitchInt {
             discriminant: Operand::Copy(Place::Local(discriminant_temp)),
-            targets: vec![(ok_index as i128, ok_block)],
+            targets: vec![(i128::from(ok_index), ok_block)],
             otherwise: err_block,
         });
 
@@ -5068,7 +5091,10 @@ pub fn lower_instance(
     lowerer.finish_current(Terminator::Return(result));
 
     let return_ty = lowerer.expected_return.clone();
-    lowerer.into_body(profile, hidden.len() + function.params.len(), return_ty, function.span)
+    let (mut body, outlined) =
+        lowerer.into_body(profile, hidden.len() + function.params.len(), return_ty, function.span);
+    body.extern_c = function.extern_abi.is_some();
+    (body, outlined)
 }
 
 /// A `comptime fn`, or a function taking or returning a `type` or `Code`:
@@ -5183,6 +5209,7 @@ fn outline_env_drop(
         blocks: vec![BasicBlock { statements, terminator: Terminator::Return(Operand::Constant(Constant::Unit)) }],
         profile,
         param_count: 1,
+        extern_c: false,
         return_ty: Type::Unit,
         span,
         spans: Vec::new(),
