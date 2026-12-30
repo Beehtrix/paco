@@ -9494,6 +9494,21 @@ fn coerce(
         });
         return expected.clone();
     }
+    if matches!(pointee.as_ref(), Type::Slice(_)) {
+        reporter.push(
+            Diagnostic::error(
+                "PACO-E0364",
+                paco_syntax::parse::expr_span(expr),
+                format!(
+                    "`{}` cannot coerce to `{}`: a borrow of a slice carries its length",
+                    actual.name(),
+                    expected.name()
+                ),
+            )
+            .with_note("a call through `dyn` passes only the value's address and the trait's arguments"),
+        );
+        return expected.clone();
+    }
     if let Some(param) = hidden_extent(pointee, program) {
         reporter.push(
             Diagnostic::error(

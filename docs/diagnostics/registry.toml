@@ -218,8 +218,9 @@ severity = "error"
 explanation = """
 A method of a type with a `dim` parameter, or with a `const` parameter bound to `Dyn`, receives \
 that dimension's value as a hidden `i64` argument (spec §9). A call through `dyn Trait` passes only \
-the value's address and the arguments the trait declares, so the method would never receive it."""
-cause = "A `&T` is passed, bound, or returned where `&dyn Trait` is expected, and `T` has a `dim` parameter or a `const` parameter that is not a literal extent."
+the value's address and the arguments the trait declares, so the method would never receive it. \
+A slice is refused for the same reason: a `&[]T` is an address and a length."""
+cause = "A `&T` is passed, bound, or returned where `&dyn Trait` is expected, and `T` is a slice, or has a `dim` parameter or a `const` parameter that is not a literal extent."
 fix = "Give the `const` parameter a literal extent, or use a generic `T: Trait` instead of `dyn`."
 spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
 introduced_in = "dyn-trait"
