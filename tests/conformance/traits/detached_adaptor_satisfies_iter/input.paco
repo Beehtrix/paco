@@ -1,0 +1,39 @@
+// `next` changes what it owns, but an item without a borrow can't point at it.
+struct Drain {
+    type Item = string;
+    left: Vec<string>,
+
+    fn next(&mut self) -> Option<string> {
+        self.left.pop()
+    }
+}
+
+// Whatever `I` is, the bound says its items don't borrow it.
+struct EveryOther<I: Iter> {
+    type Item = I::Item;
+    inner: I,
+
+    fn next(&mut self) -> Option<I::Item> {
+        self.inner.next();
+        self.inner.next()
+    }
+}
+
+fn accept<I: Iter>(items: &I) -> string {
+    "accepted"
+}
+
+fn drain() -> Drain {
+    let mut left: Vec<string> = Vec::new();
+    left.push("a");
+    left.push("b");
+    Drain { left: left }
+}
+
+fn main() {
+    print(accept(&drain()));
+    print(accept(&EveryOther { inner: drain() }));
+    for item in drain() {
+        print(item);
+    }
+}

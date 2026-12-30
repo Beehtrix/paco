@@ -1,0 +1,29 @@
+// `next` reuses one buffer, so an item is gone once `next` runs again.
+struct Lines {
+    buffer: []i64,
+    count: i64,
+
+    fn next(&mut self) -> Option<&i64> {
+        if self.count == 3 {
+            return None;
+        }
+        self.count = self.count + 1;
+        self.buffer[0] = self.count;
+        Some(&self.buffer[0])
+    }
+}
+
+fn exhaust<I: Iter>(it: I) {}
+
+fn lines() -> Lines {
+    Lines { buffer: slice_of_zeros<i64>(1), count: 0 }
+}
+
+fn main() {
+    for line in lines() {
+        print(*line);
+    }
+    exhaust(lines());
+    let mut borrowed = lines();
+    exhaust(&mut borrowed);
+}

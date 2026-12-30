@@ -353,7 +353,10 @@ hold a borrow borrows from its reference arguments (from `self` for a
 method). The items an iterator's `next` returns are the exception: when each
 borrow in them comes from a shared borrow the iterator holds, they borrow what
 it borrows and may outlive it (*detached*). Any other item borrows the iterator
-and must be dead before the next `next` (*lending*, `PACO-E0604`). The compiler rejects every way such a value could outlive the owner
+and must be dead before the next `next` (*lending*, `PACO-E0604`). A lending
+iterator is driven by `for` and by calling `next`, and nothing else: generic code
+over `Iter` may keep an item across a `next`, so the type does not satisfy that
+bound, by value or as `&mut I` (`PACO-E0340`). The compiler rejects every way such a value could outlive the owner
 it borrows from:
 
 - returning it from the function that owns the borrowed local — as a tail

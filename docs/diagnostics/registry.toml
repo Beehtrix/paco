@@ -423,7 +423,9 @@ severity = "error"
 explanation = """
 A type parameter's trait bound is checked where the item is used. Primitives \
 satisfy the operator traits natively (FP8 has none); other types satisfy a \
-trait by having all of its methods."""
+trait by having all of its methods. Two cases need more: `Eq` and `Ord` need \
+`other: &Self` on a type that is not `Copy`, and an iterator whose items borrow \
+the iterator itself never satisfies `Iter`."""
 cause = "A generic item was used with a type argument that lacks a bound its parameter requires."
 fix = "Use a type that satisfies the bound, or convert the value first."
 spec_ref = "docs/design/spec.md"

@@ -740,6 +740,9 @@ struct TraitInfo {
 struct Program {
     /// User types marked `#[derive(Copy)]`, by plain and qualified name.
     copy_types: HashSet<String>,
+    /// Iterators whose items don't borrow the iterator, by plain and
+    /// qualified name. Only these satisfy `Iter`.
+    detached: HashSet<String>,
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
     traits: HashMap<String, TraitInfo>,
@@ -867,6 +870,9 @@ fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&Fu
         };
         return is_copy_type(ty, &program.copy_types, &bounded);
     }
+    if trait_name == "Iter" && is_lending(ty, program) {
+        return false;
+    }
     let arithmetic = |ty: &Type| match ty {
         Type::Int(_) => true,
         Type::Float(width) => width.has_arithmetic(),
@@ -914,6 +920,19 @@ fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&Fu
             }
         }
         _ => true,
+    }
+}
+
+/// Whether `ty`, or what it borrows, is an iterator whose items borrow the
+/// iterator itself. Generic code over `Iter` may keep an item across a `next`,
+/// so such a type is driven only by `for` and by calling `next`.
+fn is_lending(ty: &Type, program: &Program) -> bool {
+    match ty {
+        Type::Borrow { ty, .. } => is_lending(ty, program),
+        Type::Struct(name, _) | Type::Enum(name, _) => {
+            program.methods.contains_key(&(name.clone(), "next".to_string())) && !program.detached.contains(name)
+        }
+        _ => false,
     }
 }
 
@@ -965,7 +984,12 @@ fn check_bounds(
             );
             let by_value =
                 target_type_name(ty).is_some_and(|type_name| compares_by_value(ty, &type_name, trait_name, program));
-            reporter.push(if by_value {
+            reporter.push(if trait_name == "Iter" && is_lending(ty, program) {
+                diagnostic.with_note(
+                    "its items borrow the iterator itself, so one is gone once `next` runs again: \
+                     drive it with `for` or by calling `next`",
+                )
+            } else if by_value {
                 diagnostic.with_note(format!("its method takes `other` by value: write `other: &{}`", ty.name()))
             } else {
                 diagnostic
@@ -1014,6 +1038,12 @@ impl Program {
             ..Self::default()
         };
         program.register_prelude();
+        program.detached = paco_syntax::iteration::detached_iterators(
+            std::iter::once(("", module))
+                .chain(imports.iter().map(|(qualifier, module)| (qualifier.as_str(), *module))),
+        );
+        // `Receiver` and `Generator` move each item out.
+        program.detached.extend(["Receiver", "Generator"].map(String::from));
         for (qualifier, declared) in
             imports.iter().map(|(qualifier, imported)| (qualifier.as_str(), *imported)).chain([("", module)])
         {

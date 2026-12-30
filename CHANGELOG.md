@@ -47,6 +47,9 @@ prints it.
   out of a temporary whose type has a `drop` is `PACO-E0503`. A `match` arm with a
   guard or an or-pattern moves what it binds and gives it back when the guard is
   false ([#271](https://github.com/pacolang/paco/issues/271)).
+- An iterator whose items borrow the iterator itself no longer satisfies the
+  bound `Iter` (`PACO-E0340`); drive it with `for` or by calling `next`
+  ([#271](https://github.com/pacolang/paco/issues/271)).
 - `Eq::eq` and `Ord::cmp` take `other: &Self`. A non-`Copy` type whose method
   takes `other` by value no longer satisfies the bound (`PACO-E0340`). A
   parameter bounded by `Numeric` or `Float` is `Copy`
