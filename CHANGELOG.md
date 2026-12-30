@@ -344,6 +344,12 @@ prints it.
 
 ### Fixed
 
+- A dependency can have more than one file: those of its `src/` that declare the same
+  module as the main one were ignored ([#564](https://github.com/pacolang/paco/issues/564)).
+- A `()` argument, as in `result.unwrap_or(())`, no longer crashes the compiler
+  ([#565](https://github.com/pacolang/paco/issues/565)).
+- `needless_move_self` no longer warns about a method that passes `self` to another that
+  takes it by value ([#566](https://github.com/pacolang/paco/issues/566)).
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).

@@ -7295,7 +7295,7 @@ fn frozen_capture_note(
 /// already borrows.
 fn record_receiver(receiver: &Expr, borrow: Option<bool>, signature: &FunctionSig, program: &Program) {
     let Some(by) = &signature.receiver else { return };
-    if by.mutable || borrow.is_none() {
+    if !by.by_value && (by.mutable || borrow.is_none()) {
         program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
     }
 }
@@ -8618,7 +8618,7 @@ fn infer_dyn_method_call(
                 .with_note(format!("`{method}` takes `&mut self`, so it needs {need}")),
         );
     }
-    if let Some(by) = &signature.receiver {
+    if let Some(by) = signature.receiver.as_ref().filter(|by| !by.by_value) {
         program.receivers.borrow_mut().insert(receiver as *const Expr, by.mutable);
     }
     let mut substitutions = HashMap::new();

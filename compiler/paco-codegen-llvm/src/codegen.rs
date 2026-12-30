@@ -2073,7 +2073,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                     let (size, align) = self.size_align(result_ty);
                     values.push(self.entry_alloca(frame.entry, size, align).into());
                 }
-                for (index, arg) in args.iter().enumerate() {
+                for (index, arg) in self.passed(frame, args) {
                     values.push(if index == 0 { self.operand(frame, arg) } else { self.owned_operand(frame, arg) });
                 }
                 let param_tys: Vec<_> = values.iter().map(|value| value.get_type()).collect();
@@ -2115,6 +2115,11 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     }
 
     /// A call to a function this module declares, by name.
+    /// The arguments a call passes: a `()` has no place in a signature.
+    fn passed<'o>(&self, frame: &Frame<'ctx, '_>, args: &'o [Operand]) -> impl Iterator<Item = (usize, &'o Operand)> {
+        args.iter().enumerate().filter(|(_, arg)| self.llvm_ty(&self.operand_ty(frame, arg)).is_some())
+    }
+
     fn direct_call(&self, frame: &Frame<'ctx, '_>, name: &str, args: &[Operand], destination: Option<&Place>) {
         let function = self.module.get_function(name).unwrap_or_else(|| panic!("undeclared function `{name}`"));
         let mut values = Vec::with_capacity(args.len() + 1);
@@ -2127,7 +2132,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             }
         }
         let params = self.params.get(name);
-        for (index, arg) in args.iter().enumerate() {
+        for (index, arg) in self.passed(frame, args) {
             let param_ty = params.and_then(|params| params.get(index));
             let auto_ref = matches!(param_ty, Some(Type::Borrow { .. }))
                 && !matches!(self.operand_ty(frame, arg), Type::Borrow { .. });
