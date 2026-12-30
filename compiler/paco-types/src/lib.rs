@@ -7529,8 +7529,7 @@ fn infer_method_call(
         if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        let message = format!("method `{method}` not found for `{owner}`");
-        reporter.push(method_not_found(call, &receiver_ty, message, span));
+        reporter.push(method_not_found(call, &receiver_ty, format!("method `{method}` not found for `{owner}`"), span));
         return Type::Error;
     };
     if let Some(trait_call) = trait_call {
