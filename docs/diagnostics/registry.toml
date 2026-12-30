@@ -1398,9 +1398,10 @@ lint = false
 message_template = "invalid slice index"
 severity = "error"
 explanation = """
-A `[]T` is indexed with exactly one `i64` index."""
-cause = "A slice was indexed with several indices, or with a non-`i64` index."
-fix = "Index with a single `i64`, converting with `as` if needed."
+A `[]T` is indexed with exactly one `i64`, or borrowed over a `Range<i64>`:
+`&buf[a..b]` is a `&[]T`."""
+cause = "A slice was indexed with several indices or with an index of another type, or a range of it was used without `&` or borrowed with `&mut`."
+fix = "Index with a single `i64`, converting with `as` if needed, and write `&` before a range."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "phase-6"
 status = "active"

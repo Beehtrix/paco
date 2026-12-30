@@ -4806,7 +4806,9 @@ fn infer_expr_uncached(
             infer_try(expr, inner, *span, program, context, reporter)
         }
         Expr::Cast { expr, ty, span } => infer_cast(expr, ty, *span, program, context, reporter),
-        Expr::Index { base, index, span } => infer_index(expr, base, index, "Index", *span, program, context, reporter),
+        Expr::Index { base, index, span } => {
+            infer_index(expr, base, index, "Index", *span, None, program, context, reporter)
+        }
         Expr::Closure { is_move, params, body, .. } => {
             infer_closure(expr, *is_move, params, body, program, context, reporter)
         }
@@ -5065,7 +5067,24 @@ fn infer_borrow(
         let diagnostic = Diagnostic::error("PACO-E0307", span, message);
         reporter.push(frozen_capture_note(diagnostic, expr, program, context));
     }
-    Type::Borrow { mutable, ty: Box::new(infer_expr(expr, program, context, reporter)) }
+    let ty = match expr {
+        Expr::Index { base, index, span } => {
+            let trait_id = if mutable { "IndexMut" } else { "Index" };
+            let ty = infer_index(expr, base, index, trait_id, *span, Some(mutable), program, context, reporter);
+            program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
+            ty
+        }
+        _ => infer_expr(expr, program, context, reporter),
+    };
+    Type::Borrow { mutable, ty: Box::new(ty) }
+}
+
+/// The type of the bounds of a prelude `Range`, what `a..b` makes.
+pub fn range_bound(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Struct(name, args) if name == "Range" => args.first(),
+        _ => None,
+    }
 }
 
 fn infer_try(
@@ -5406,7 +5425,10 @@ fn bind_pattern_types(
         }
         Pat::Wildcard(_) => {}
         Pat::Literal(literal, span) => {
-            let actual = literal_type(literal);
+            let actual = match (literal, subject) {
+                (Literal::Int(_), Type::Int(width)) => Type::Int(*width),
+                _ => literal_type(literal),
+            };
             if !compatible(&actual, subject) {
                 reporter.push(mismatch_diagnostic(*span, "pattern ", subject, &actual));
             } else if let (Literal::Int(value), Type::Int(width)) = (literal, subject) {
@@ -7565,11 +7587,26 @@ fn report_private_field(struct_name: &str, field: &str, span: Span, reporter: &m
     reporter.push(Diagnostic::error("PACO-E0333", span, format!("field `{field}` is private in `{module}`")));
 }
 
+/// Why a slice can't be indexed by `range`, whose bounds are `bound`, under
+/// this `borrow`.
+fn range_problem(bound: &Type, range: &Type, borrow: Option<bool>) -> Option<String> {
+    match borrow {
+        Some(false) if compatible(bound, &Type::Int(IntWidth::I64)) => None,
+        Some(false) => Some(format!("a slice range must be `Range<i64>`, found {}", range.name())),
+        Some(true) => Some("a range of a slice can only be borrowed with `&`, not `&mut`".to_string()),
+        None => Some("a range of a slice must be borrowed: write `&` before it".to_string()),
+    }
+}
+
 /// Type-checks `base[index...]`, read through `trait_id` `Index` or assigned
 /// through `IndexMut`: a type may satisfy one without the other (a read-only
 /// view, or a write-only sink). `[]T`/`&[]T`/`&mut []T` index natively; any
 /// other type through its `methods T: Index<Idx>` block, the one whose `Idx`
 /// is the index's type (spec §6).
+///
+/// `borrow` is the mutability of the `&` written right before the index, if
+/// any: only there may a slice be indexed by a range, which gives a `[]T`
+/// place that exists only as the view.
 #[allow(clippy::too_many_arguments)]
 fn infer_index(
     expr: &Expr,
@@ -7577,6 +7614,7 @@ fn infer_index(
     index: &[Expr],
     trait_id: &str,
     span: Span,
+    borrow: Option<bool>,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
@@ -7596,6 +7634,11 @@ fn infer_index(
                 span,
                 format!("`[]T` indexing takes exactly one index, found {}", index_tys.len()),
             ));
+            return Type::Error;
+        }
+        if let Some(bound) = range_bound(&index_tys[0]) {
+            let Some(problem) = range_problem(bound, &index_tys[0], borrow) else { return receiver_ty };
+            reporter.push(Diagnostic::error("PACO-E0331", span, problem));
             return Type::Error;
         }
         if !compatible(&index_tys[0], &Type::Int(IntWidth::I64)) {
@@ -7870,7 +7913,7 @@ fn infer_assign(
                 let diagnostic = Diagnostic::error("PACO-E0307", span, message);
                 reporter.push(frozen_capture_note(diagnostic, target, program, context));
             }
-            let index_ty = infer_index(target, base, index, "IndexMut", span, program, context, reporter);
+            let index_ty = infer_index(target, base, index, "IndexMut", span, None, program, context, reporter);
             // `infer_index` is called directly here rather than through
             // `infer_expr` (an assignment target isn't an ordinary
             // sub-expression), so it misses `infer_expr`'s own caching of
