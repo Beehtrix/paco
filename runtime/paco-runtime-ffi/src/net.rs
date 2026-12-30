@@ -44,7 +44,7 @@ fn retry<T>(mut attempt: impl FnMut() -> io::Result<T>, wait: impl Fn() -> io::R
 
 /// # Safety
 /// `out` must point to the payload of a writable `Result<T, i64>`.
-unsafe fn finish<T>(result: Result<T, i64>, out: *mut c_void) -> i32 {
+pub(crate) unsafe fn finish<T>(result: Result<T, i64>, out: *mut c_void) -> i32 {
     match result {
         Ok(value) => {
             // SAFETY: the caller guarantees `out` is the payload of a
@@ -60,7 +60,7 @@ unsafe fn finish<T>(result: Result<T, i64>, out: *mut c_void) -> i32 {
     }
 }
 
-fn paco_bytes(bytes: &[u8]) -> PacoStr {
+pub(crate) fn paco_bytes(bytes: &[u8]) -> PacoStr {
     let mut out = PacoStr { ptr: std::ptr::null(), len: 0 };
     write_str(&mut out, bytes);
     out

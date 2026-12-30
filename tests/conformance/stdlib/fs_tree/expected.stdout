@@ -1,0 +1,19 @@
+Z 1
+a is a directory
+b is a directory
+new.txt 12
+old.txt 3
+true
+new contents
+false
+Z 1
+a is a directory
+old.txt 12
+c is a directory
+true
+true
+a is a directory
+old.txt 12
+false
+0
+done

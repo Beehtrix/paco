@@ -1,0 +1,13 @@
+error[PACO-E0601] input.paco:9:5: borrow of local `buf` cannot outlive its owner
+  note at input.paco:10:1: `buf` is dropped here
+error[PACO-E0604] input.paco:15:17: cannot borrow `buf` as shared because it is already borrowed by `part`
+  note at input.paco:14:16: first borrow is here
+  note at input.paco:16:5: borrow is still used here
+error[PACO-E0607] input.paco:18:5: cannot assign to `buf` while it is borrowed
+  note at input.paco:17:22: first borrow is here
+  note at input.paco:19:5: borrow is still used here
+error[PACO-E0607] input.paco:21:9: cannot assign to `buf` while it is borrowed
+  note at input.paco:20:14: first borrow is here
+  note at input.paco:23:5: borrow is still used here
+error[PACO-E0601] input.paco:24:9: borrow of temporary value cannot outlive its owner
+

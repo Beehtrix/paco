@@ -1,0 +1,15 @@
+use ops_a;
+use ops_b;
+
+struct Op {
+    z: bool,
+}
+
+fn want(o: &ops_a::Op) -> i64 { o.x }
+
+fn main() {
+    let o = ops_b::Op { y: "a" };
+    print(want(&o));
+    print(want(&Op { z: true }));
+    print(o.x);
+}

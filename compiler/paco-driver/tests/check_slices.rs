@@ -72,3 +72,26 @@ fn main() {
     assert!(error.contains("mutable"));
     assert!(error.contains("buf"));
 }
+
+#[test]
+fn check_rejects_mem_replace_of_a_slice_at_the_call() {
+    let source = r#"
+use stdlib::mem;
+
+fn main() {
+    let mut buf = slice_of_zeros<i64>(4);
+    let mut count = 1;
+    print(mem::replace(&mut count, 2));
+    let old = mem::replace(&mut buf, slice_of_zeros<i64>(1));
+    print(old.len());
+}
+"#;
+    let file = write_temp_paco("slice_mem_replace", source);
+    let cli = paco_driver::Cli::try_parse_from(["paco", "check", file.to_str().unwrap()]).unwrap();
+
+    let errors = run(cli).unwrap_err().to_string();
+
+    assert!(errors.contains("PACO-E0307"), "{errors}");
+    assert!(errors.contains(":8:15: this replaces a `[]T`"), "{errors}");
+    assert_eq!(errors.matches("error[").count(), 1, "{errors}");
+}

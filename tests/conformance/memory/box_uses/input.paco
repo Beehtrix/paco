@@ -1,0 +1,136 @@
+trait Shape {
+    fn area(&self) -> i64;
+
+    fn scale(&self, by: i64, tag: string) -> string;
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+
+    pub fn area(&self) -> i64 {
+        self.w * self.h
+    }
+
+    pub fn scale(&self, by: i64, tag: string) -> string {
+        tag + "!"
+    }
+}
+
+struct Node {
+    v: i64,
+    next: Option<Box<Node>>,
+}
+
+struct Holder {
+    held: Box<Rect>,
+    shape: Option<Box<dyn Shape>>,
+    pair: (Box<i64>, i64),
+
+    pub fn owned(self) -> Rect {
+        *self.held
+    }
+
+    pub fn area(&self) -> i64 {
+        self.held.area() + match &self.shape {
+            Option::Some(s) => s.area(),
+            Option::None => 0,
+        }
+    }
+}
+
+fn push(n: &mut Node, v: i64) {
+    match &mut n.next {
+        Option::Some(next) => push(next, v),
+        Option::None => {
+            n.next = Option::Some(Box::new(Node { v, next: Option::None }));
+        }
+    }
+}
+
+fn sum(n: &Node) -> i64 {
+    match &n.next {
+        Option::Some(x) => n.v + sum(x),
+        Option::None => n.v,
+    }
+}
+
+fn id<T>(b: Box<T>) -> T {
+    *b
+}
+
+fn wrap<T: Clone>(b: &Box<T>) -> T {
+    (*b).clone().into_inner()
+}
+
+fn pick(big: bool) -> Box<dyn Shape> {
+    if big {
+        return Box::new(Rect { w: 9, h: 9 });
+    }
+    Box::new(Rect { w: 1, h: 1 })
+}
+
+fn unlist(n: Node) -> i64 {
+    let v = n.v;
+    match n.next {
+        Option::Some(b) => v + unlist(*b),
+        Option::None => v,
+    }
+}
+
+enum Word {
+    A(i64),
+    B(string),
+}
+
+fn main() {
+    let h = Holder {
+        held: Box::new(Rect { w: 2, h: 2 }),
+        shape: Option::Some(Box::new(Rect { w: 3, h: 3 })),
+        pair: (Box::new(1), 2)
+    };
+    print(h.area());
+    print(h.owned().w);
+
+    let mut n = Node { v: 1, next: Option::None };
+    push(&mut n, 2);
+    push(&mut n, 3);
+    print(sum(&n));
+    print(unlist(n));
+
+    print(id(Box::new("x")));
+    print(wrap(&Box::new("y")));
+    print(pick(true).area());
+    print(pick(false).scale(1, "tag"));
+
+    let t = Box::new(Word::B("boxed"));
+    match *t {
+        Word::A(n) => print(n),
+        Word::B(s) => print(s),
+    }
+
+    let mut shapes: Vec<Box<dyn Shape>> = Vec::new();
+    shapes.push(pick(true));
+    for s in shapes {
+        print(s.area())
+    }
+
+    let f = Box::new(Rect { w: 5, h: 5 });
+    let owns = move || f.area();
+    print(owns());
+    let cap = Box::new(Rect { w: 6, h: 1 });
+    let borrows = || cap.area() + cap.w;
+    print(borrows());
+    let d: Rc<dyn Shape> = Rc::new(Rect { w: 6, h: 2 });
+    let object = || d.area();
+    print(object());
+
+    let tup = Box::new((4, "q"));
+    let (a, b) = *tup;
+    print(a);
+    print(b);
+
+    let mut o: Option<Box<dyn Shape>> = Option::None;
+    o = Option::Some(Box::new(Rect { w: 7, h: 1 }));
+    print(o.unwrap().area());
+}

@@ -2,6 +2,7 @@
 //! a 64-bit hash, and `slice_sort_native`, which sorts primitive slices in
 //! the runtime.
 
+use super::equality::tuple_field;
 use super::*;
 
 const U64: IntWidth = IntWidth::U64;
@@ -12,24 +13,37 @@ fn word(value: u64) -> Operand {
 
 impl Lowerer<'_> {
     pub(super) fn lower_hash_of(&mut self, arg: &Expr) -> Operand {
-        let arg_ty = self.type_of(arg);
-        let value_ty = strip_borrow(&arg_ty).clone();
-        let borrowed = self.lower_operand(arg);
-        let borrowed = self.innermost_borrow(borrowed, &arg_ty);
-        match &value_ty {
-            Type::String => self.emit_call(CallTarget("string_hash".to_string()), vec![borrowed], Type::Int(U64)),
+        let (place, ty) = self.lower_read_place(arg, false);
+        self.hash_place(place, &ty)
+    }
+
+    /// The hash of the value at `place`, read through its borrows. A tuple's
+    /// folds its elements' hashes in order, so `(a, b)` and `(b, a)` differ.
+    pub(super) fn hash_place(&mut self, place: Place, ty: &Type) -> Operand {
+        let (place, ty, _) = follow_borrows(place, ty.clone(), None);
+        match &ty {
+            Type::String => {
+                let (text, _) = self.borrow_of(place, &ty);
+                self.emit_call(CallTarget("string_hash".to_string()), vec![text], Type::Int(U64))
+            }
             Type::Struct(..) | Type::Enum(..) => {
-                let Some(type_name) = type_name_of(&value_ty) else { unreachable!("nominal types have a name") };
-                let callee = self.callee(&self.symbolic(&value_ty), &type_name, "hash", None);
-                let (target, _) = self.instance(&callee, &callee.args);
-                self.emit_call(target, vec![borrowed], Type::Int(U64))
+                let value = self.borrow_of(place, &ty);
+                self.call_operator_method(&ty, "hash", vec![value], Type::Int(U64))
+            }
+            Type::Tuple(items) => {
+                let mut hash = word(0);
+                for (index, item) in items.iter().enumerate() {
+                    let element = self.hash_place(tuple_field(&place, index), item);
+                    let folded = self.binary(BinOp::BitXor, hash, element, Type::Int(U64));
+                    hash = self.mix(folded);
+                }
+                hash
             }
             _ => {
-                let value = Operand::Copy(Place::Deref { address: Box::new(borrowed), ty: value_ty.clone() });
                 let bits = self.declare_local(None, Type::Int(U64), false);
                 self.push(Statement::Assign(
                     Place::Local(bits),
-                    Rvalue::Cast { operand: value, target: Type::Int(U64) },
+                    Rvalue::Cast { operand: Operand::Copy(place), target: Type::Int(U64) },
                 ));
                 self.mix(Operand::Copy(Place::Local(bits)))
             }

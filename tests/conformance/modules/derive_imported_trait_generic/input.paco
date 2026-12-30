@@ -1,0 +1,22 @@
+use ser;
+
+struct Name {
+    text: string,
+
+    fn label(&self) -> string {
+        self.text.clone()
+    }
+}
+
+#[derive(Label)]
+struct Wrap<T> {
+    value: T,
+}
+
+fn show<T: ser::Label>(value: &T) -> string {
+    value.label()
+}
+
+fn main() {
+    print(show(&Wrap { value: Wrap { value: Name { text: "n" } } }));
+}

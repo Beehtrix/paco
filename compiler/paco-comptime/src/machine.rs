@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
-    STATIC_ENV_COUNT, children, element_size, glue_fields, handle_fns, is_cell, unresolved,
+    CELL_COUNT_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, OBJECT_VTABLE_OFFSET, SLICE_DATA_OFFSET,
+    SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, children, dyn_owner, element_size, glue_fields,
+    handle_fns, is_cell, unresolved,
 };
 use paco_mir::{
-    BinOp, Body, ComptimeValue, Constant, Local, Operand, Place, Profile, Rvalue, Statement, Terminator, TypeLayouts,
-    UnOp,
+    BOX_NEW, BinOp, Body, ComptimeValue, Constant, Local, Operand, Place, Profile, Rvalue, Statement, Terminator,
+    TypeLayouts, UnOp,
 };
 use paco_span::Span;
 use paco_syntax::ast::QuoteBody;
@@ -108,6 +109,8 @@ pub struct Machine<'p, 'b> {
     types: Vec<Type>,
     pub(crate) codes: Vec<QuoteBody>,
     functions: Vec<String>,
+    /// The concrete type behind each vtable built so far, by its address.
+    vtable_types: HashMap<u64, Type>,
     function_ids: HashMap<String, u64>,
     statics: HashMap<String, u64>,
     pub output: String,
@@ -217,6 +220,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             types: Vec::new(),
             codes: Vec::new(),
             functions: Vec::new(),
+            vtable_types: HashMap::new(),
             function_ids: HashMap::new(),
             statics: HashMap::new(),
             output: String::new(),
@@ -355,6 +359,7 @@ impl<'p, 'b> Machine<'p, 'b> {
         let result = match ty {
             Type::String | Type::Slice(_) | Type::Fn(..) => true,
             _ if is_cell(ty, self.layouts) || handle_fns(ty, self.layouts).is_some() => true,
+            _ if boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
             Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) => {
@@ -602,22 +607,26 @@ impl<'p, 'b> Machine<'p, 'b> {
         }
     }
 
-    /// Whether `place` is a field or payload of a local this frame owns,
-    /// reached through aggregates without a `Drop` of their own.
+    /// Whether `place` is a field or payload of a local this frame owns, or
+    /// what a `Box` in one holds, reached through aggregates without a `Drop` of their own.
     fn owned_projection(&self, place: &Place) -> bool {
+        let owned = |place: &Place| match place {
+            Place::Local(local) => !self.frame().body.is_load_alias(*local),
+            place => self.owned_projection(place),
+        };
+        if let Place::Deref { address, .. } = place
+            && let Operand::Copy(pointer) = address.as_ref()
+        {
+            return boxed(&self.place_ty(pointer), self.layouts).is_some() && owned(pointer);
+        }
         let (Place::Field { base, .. } | Place::VariantField { base, .. }) = place else { return false };
         let base_ty = self.place_ty(base);
-        let owned = match &base_ty {
+        let aggregate = match &base_ty {
             Type::Struct(name, _) => self.layouts.has_struct(name),
             Type::Enum(..) | Type::Tuple(_) => true,
             _ => false,
         };
-        owned
-            && self.layouts.live_offset(&base_ty).is_none()
-            && match base.as_ref() {
-                Place::Local(local) => !self.frame().body.is_load_alias(*local),
-                base => self.owned_projection(base),
-            }
+        aggregate && self.layouts.live_offset(&base_ty).is_none() && owned(base)
     }
 
     fn write_place(&mut self, place: &Place, value: &[u8]) -> Result<(), Error> {
@@ -724,7 +733,21 @@ impl<'p, 'b> Machine<'p, 'b> {
                 }
                 self.memory.free(data)?;
             }
-            _ if is_cell(ty, self.layouts) => {
+            _ if let Some(inner) = boxed(ty, self.layouts) => {
+                let pointer = self.memory.read_u64(address)?;
+                if pointer != 0 {
+                    self.drop_at(inner, pointer)?;
+                    self.memory.free(pointer)?;
+                }
+            }
+            _ if dyn_owner(ty) == Some(paco_types::BOX) => {
+                let pointer = self.memory.read_u64(address)?;
+                if pointer != 0 {
+                    self.drop_object_value(address, pointer)?;
+                    self.memory.free(pointer)?;
+                }
+            }
+            _ if is_cell(ty, self.layouts) || dyn_owner(ty).is_some() => {
                 let cell = self.memory.read_u64(address)?;
                 if cell == 0 {
                     return Ok(());
@@ -732,7 +755,9 @@ impl<'p, 'b> Machine<'p, 'b> {
                 let count = self.memory.read_u64(cell + CELL_COUNT_OFFSET as u64)?;
                 self.memory.write_u64(cell + CELL_COUNT_OFFSET as u64, count.wrapping_sub(1))?;
                 if count == 1 {
-                    if let Type::Struct(_, args) = ty
+                    if dyn_owner(ty).is_some() {
+                        self.drop_object_value(address, cell + CELL_VALUE_OFFSET as u64)?;
+                    } else if let Type::Struct(_, args) = ty
                         && let Some(inner) = args.first()
                     {
                         self.drop_at(inner, cell + CELL_VALUE_OFFSET as u64)?;
@@ -757,6 +782,16 @@ impl<'p, 'b> Machine<'p, 'b> {
             }
         }
         Ok(())
+    }
+
+    /// Drops the value at `value` as the type whose vtable the trait object
+    /// at `address` carries.
+    fn drop_object_value(&mut self, address: u64, value: u64) -> Result<(), Error> {
+        let vtable = self.memory.read_u64(address + OBJECT_VTABLE_OFFSET as u64)?;
+        match self.vtable_types.get(&vtable).cloned() {
+            Some(ty) => self.drop_at(&ty, value),
+            None => self.fail("a trait object has no vtable".to_string()),
+        }
     }
 
     /// Makes the fresh bitwise copy of a `ty` value at `address` own its own
@@ -793,7 +828,17 @@ impl<'p, 'b> Machine<'p, 'b> {
                     }
                 }
             }
-            _ if is_cell(ty, self.layouts) => {
+            _ if let Some(inner) = boxed(ty, self.layouts) => {
+                let pointer = self.memory.read_u64(address)?;
+                if pointer != 0 {
+                    let bytes = self.memory.read(pointer, element_size(inner, self.layouts) as usize)?;
+                    let copy = self.memory.alloc(bytes.len(), false);
+                    self.memory.write(copy, &bytes)?;
+                    self.memory.write_u64(address, copy)?;
+                    self.clone_at(inner, copy)?;
+                }
+            }
+            _ if is_cell(ty, self.layouts) || dyn_owner(ty).is_some() => {
                 let cell = self.memory.read_u64(address)?;
                 if cell != 0 {
                     let count = self.memory.read_u64(cell + CELL_COUNT_OFFSET as u64)?;
@@ -903,6 +948,31 @@ impl<'p, 'b> Machine<'p, 'b> {
         }
     }
 
+    fn vtable(&mut self, ty: &Type, methods: &[String]) -> Result<Vec<u8>, Error> {
+        // Read-only and never freed, like the table compiled code gets.
+        // `vtable_types` stands in for the drop glue's address.
+        let table = self.memory.alloc(8 * (VTABLE_HEADER + methods.len()), true);
+        let (size, align) = self.layouts.size_align(ty);
+        self.memory.write(table + 8, &size.to_le_bytes())?;
+        self.memory.write(table + 16, &align.to_le_bytes())?;
+        for (index, name) in methods.iter().enumerate() {
+            let pointer = self.function_pointer(name);
+            self.memory.write(table + 8 * (VTABLE_HEADER + index) as u64, &pointer.to_le_bytes())?;
+        }
+        self.vtable_types.insert(table, ty.clone());
+        Ok(table.to_le_bytes().to_vec())
+    }
+
+    fn box_new(&mut self, value: &Operand) -> Result<Vec<u8>, Error> {
+        let ty = self.operand_ty(value);
+        let address = self.memory.alloc(self.size_of(&ty), false);
+        if ty != Type::Unit {
+            let bytes = self.owned_operand(value)?;
+            self.memory.write(address, &bytes)?;
+        }
+        Ok(address.to_le_bytes().to_vec())
+    }
+
     fn rvalue(&mut self, rvalue: &Rvalue) -> Result<Vec<u8>, Error> {
         match rvalue {
             Rvalue::Use(operand) => self.owned_operand(operand),
@@ -983,15 +1053,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                 self.memory.write_u64(header + CLOSURE_HEADER as u64, thunk)?;
                 Ok((header + CLOSURE_HEADER as u64).to_le_bytes().to_vec())
             }
-            Rvalue::Vtable(functions) => {
-                // Read-only and never freed, like the table compiled code gets.
-                let table = self.memory.alloc(8 * functions.len(), true);
-                for (index, name) in functions.iter().enumerate() {
-                    let pointer = self.function_pointer(name);
-                    self.memory.write(table + 8 * index as u64, &pointer.to_le_bytes())?;
-                }
-                Ok(table.to_le_bytes().to_vec())
-            }
+            Rvalue::Vtable { ty, methods } => self.vtable(ty, methods),
             Rvalue::Quote { template, splices } => {
                 let mut values = HashMap::new();
                 for (span, operand) in splices {
@@ -1361,6 +1423,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             "print" => self.print(args)?,
             "stderr_write" => self.stderr_write(args)?,
             "fs_read_to_string" | "fs_write_string" => return Err(not_allowed("file I/O")),
+            _ if name.starts_with("rt_fs_") => return Err(not_allowed("file I/O")),
             "stdin_read_to_string" | "stdin_read_line" => return Err(not_allowed("reading stdin")),
             "arg_count" | "arg_at" => return Err(not_allowed("reading the process arguments")),
             "rt_sleep_ns" | "rt_monotonic_ns" | "rt_wall_ns" => {
@@ -1393,6 +1456,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                 let (left, right) = (self.string(&args[0])?, self.string(&args[1])?);
                 Some(self.new_string(&[left, right].concat())?)
             }
+            "string_join" => Some(self.string_join(args)?),
             "string_next_char_boundary" => {
                 let text = self.string(&args[0])?;
                 let pos = self.int_operand(&args[1], &Type::Int(IntWidth::I64))? as i64;
@@ -1440,6 +1504,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             "fields_of" | "variants_of" | "is_enum" | "type_name" | "code_to_string" | "Code::join" | "Code::ident" => {
                 Some(self.reflection(name, args, dest_ty.as_ref())?)
             }
+            BOX_NEW => Some(self.box_new(&args[0])?),
             _ if name.starts_with("$cell::") => {
                 return self.cell(&name["$cell::".len()..], args, dest_ty.as_ref()).map(Some);
             }
@@ -1460,7 +1525,16 @@ impl<'p, 'b> Machine<'p, 'b> {
             "type_name" => {
                 let handle = self.pointer(&args[0])?;
                 let ty = self.type_of_handle(handle)?;
-                self.new_string(ty.name().as_bytes())?
+                // A derive sees a generic type before it has arguments.
+                let name = match &ty {
+                    Type::Struct(name, args) | Type::Enum(name, args)
+                        if args.iter().any(|arg| matches!(arg, Type::Generic(_))) =>
+                    {
+                        name.clone()
+                    }
+                    ty => ty.name(),
+                };
+                self.new_string(paco_syntax::ast::written_name(&name).as_bytes())?
             }
             "code_to_string" => {
                 let handle = self.pointer(&args[0])?;
@@ -1564,6 +1638,20 @@ impl<'p, 'b> Machine<'p, 'b> {
         paco_runtime::sort::sort_bytes(&mut bytes, kind);
         self.memory.write(data, &bytes)?;
         Ok(None)
+    }
+
+    fn string_join(&mut self, args: &[Operand]) -> Result<Vec<u8>, Error> {
+        let parts = self.operand_descriptor(&args[0])?;
+        let sep = self.string(&args[1])?;
+        let data = u64::from_le_bytes(parts[..8].try_into().expect("a pointer"));
+        let len = u64::from_le_bytes(parts[8..16].try_into().expect("a length"));
+        let size = self.size_of(&Type::String);
+        let mut pieces = Vec::new();
+        for i in 0..len {
+            let piece = self.memory.read(data + i * size as u64, size)?;
+            pieces.push(self.descriptor_bytes(&piece)?);
+        }
+        self.new_string(&pieces.join(&sep[..]))
     }
 
     fn string_hash(&mut self, args: &[Operand]) -> Result<Option<Vec<u8>>, Error> {
@@ -1704,7 +1792,8 @@ impl<'p, 'b> Machine<'p, 'b> {
             Type::Int(IntWidth::U64) => paco_runtime::text::uint_to_string(int_value(&value, IntWidth::U64) as u64),
             Type::Int(width) => paco_runtime::text::int_to_string(int_value(&value, *width) as i64),
             Type::TypeValue(_) => {
-                self.type_of_handle(u64::from_le_bytes(value[..8].try_into().expect("a handle")))?.name()
+                let ty = self.type_of_handle(u64::from_le_bytes(value[..8].try_into().expect("a handle")))?;
+                paco_syntax::ast::written_name(&ty.name())
             }
             Type::Code => {
                 crate::quote::render(self.code(u64::from_le_bytes(value[..8].try_into().expect("a handle")))?)

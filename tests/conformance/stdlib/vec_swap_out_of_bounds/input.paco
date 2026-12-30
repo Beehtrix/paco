@@ -1,0 +1,8 @@
+fn main() {
+    let mut v: Vec<string> = Vec::new();
+    v.push("a");
+    v.swap(0, 0);
+    print(v[0]);
+    v.swap(1, 1);
+    print("unreachable");
+}

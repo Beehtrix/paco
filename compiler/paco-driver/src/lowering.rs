@@ -412,11 +412,11 @@ pub(crate) fn lower_evaluating_comptime(
     let first = evaluation.lower_program();
     if !evaluation.instantiations.has_comptime_sites() {
         return if profile == Profile::Debug {
-            differentiate(&evaluation, first, layouts, externs, reporter)
+            finish(&evaluation, first, layouts, externs, reporter)
         } else {
             let session = Session::with_source_text(contexts, layouts, profile, source_text);
             let lowered = session.lower_program();
-            differentiate(&session, lowered, layouts, externs, reporter)
+            finish(&session, lowered, layouts, externs, reporter)
         };
     }
     let (structs, enums) = type_decls(modules);
@@ -426,18 +426,25 @@ pub(crate) fn lower_evaluating_comptime(
     let session = Session::with_source_text(contexts, layouts, profile, source_text);
     session.instantiations.set_comptime_values(values);
     let lowered = session.lower_program();
-    differentiate(&session, lowered, layouts, externs, reporter)
+    finish(&session, lowered, layouts, externs, reporter)
 }
 
-/// Expands every `grad` call in `lowered` (RFC 0021, automatic differentiation), reporting what cannot
+/// Checks the instantiated bodies, then expands every `grad` call in `lowered` (RFC 0021, automatic differentiation), reporting what cannot
 /// be differentiated.
-fn differentiate(
+fn finish(
     session: &Session<'_, '_>,
     mut lowered: Lowered,
     layouts: &paco_mir::TypeLayouts<'_>,
     externs: &[(String, Vec<Type>, Type)],
     reporter: &mut Reporter,
 ) -> Result<Lowered, ()> {
+    let replacements = paco_mir::views::check_replacements(&lowered.bodies, layouts);
+    if !replacements.is_empty() {
+        for error in replacements {
+            reporter.push(error);
+        }
+        return Err(());
+    }
     if !paco_mir::autodiff::has_grad_sites(&lowered.bodies) {
         return Ok(lowered);
     }
@@ -577,6 +584,32 @@ impl paco_mir::autodiff::Host for SessionHost<'_, '_, '_> {
         }
         std::mem::take(&mut self.pending)
     }
+}
+
+/// Whether an instance of a generic function may replace a `[]T` through a
+/// `&mut` borrow, which only its lowered body tells: the program assigns
+/// through a dereference or uses `mem::replace`.
+pub(crate) fn may_replace_view(modules: &[&Module]) -> bool {
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Assign { target, .. } => {
+                    self.0 |= matches!(target.as_ref(), Expr::Unary { op: paco_syntax::ast::UnaryOp::Deref, .. })
+                }
+                Expr::AssociatedCall { function, .. } => self.0 |= function == "replace",
+                _ => {}
+            }
+            if !self.0 {
+                paco_syntax::ast::walk_expr(self, expr);
+            }
+        }
+    }
+    modules.iter().any(|module| {
+        let mut finder = Finder(false);
+        module.items.iter().for_each(|item| finder.visit_item(item));
+        finder.0
+    })
 }
 
 /// Whether any of `modules` runs code at compile time: a `comptime { .. }`

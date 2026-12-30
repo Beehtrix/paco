@@ -229,6 +229,8 @@ pub fn match_types(template: &Type, ty: &Type, bound: &mut HashMap<String, Type>
         return true;
     }
     match (template, ty) {
+        // A parameter stands for a type of a known size.
+        (Type::Generic(_), Type::Dyn(_)) => false,
         (Type::Generic(name), _) if !super::is_atom(name) => match bound.get(name) {
             Some(existing) => equal_types(existing, ty, names),
             None => {
@@ -1214,6 +1216,21 @@ impl Program {
         {
             return items.iter().try_for_each(|item| self.satisfied(item, bound, scope, with_impls));
         }
+        if let Type::Tuple(items) = ty
+            && matches!(id, "Eq" | "Hash" | "Clone")
+        {
+            return items.iter().try_for_each(|item| {
+                self.holds(item, bound, scope, with_impls).map_err(|note| {
+                    let reason = note.map_or_else(String::new, |note| format!(": {note}"));
+                    Some(format!("its element `{}` does not{reason}", item.name()))
+                })
+            });
+        }
+        if let Type::Fn(_, _, abi, _, is_move) = ty
+            && id == "Clone"
+        {
+            return decided(abi.is_some() || *is_move);
+        }
         if id == "Iter" && self.is_lending(ty) {
             return unmet(LENDING_NOTE);
         }
@@ -1335,6 +1352,12 @@ impl Program {
                 .impls
                 .iter()
                 .any(|info| info.trait_id == "Drop" && target_type_name(&info.target).as_deref() == Some(type_name))
+    }
+
+    /// Whether `ty` itself has a method of this name.
+    pub(crate) fn has_member(&self, ty: &Type, method: &str) -> bool {
+        target_type_name(ty)
+            .is_some_and(|name| !matches!(self.member(ty, &name, method, true, &mut Vec::new), Member::Missing))
     }
 
     /// What `method` names on `ty`: an inherent method, or else the one
@@ -1531,6 +1554,20 @@ fn native_satisfies(id: &str, ty: &Type) -> bool {
         id if is_differentiable(id) => arithmetic && matches!(ty, Type::Float(_)),
         _ => false,
     }
+}
+
+/// The trait whose `method` the compiler supplies for `ty`, so it is called
+/// without a declaration: on a primitive that satisfies the trait, or on a
+/// tuple, whose elements then have to.
+pub(crate) fn native_trait(ty: &Type, method: &str) -> Option<&'static str> {
+    let id = match method {
+        "hash" => "Hash",
+        "eq" => "Eq",
+        "cmp" => "Ord",
+        "clone" if matches!(ty, Type::Tuple(_)) => "Clone",
+        _ => return None,
+    };
+    (native_satisfies(id, ty) || matches!(ty, Type::Tuple(_))).then_some(id)
 }
 
 /// The reference table of spec §6: whether `&T` (or `&mut T`) satisfies the

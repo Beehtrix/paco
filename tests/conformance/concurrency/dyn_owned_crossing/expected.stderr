@@ -1,0 +1,4 @@
+error[PACO-E0505] input.paco:27:33: `shape` cannot cross into another task: it is a bare reference; share it through `Arc`
+error[PACO-E0505] input.paco:34:32: `shape` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
+  note at input.paco:34:18: crosses into this task
+

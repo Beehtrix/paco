@@ -1,0 +1,21 @@
+use geo;
+
+// The fields of `geo::Outer` have types that `geo` writes without a qualifier.
+fn is_ok(inner: &geo::Inner) -> bool {
+    inner.ok()
+}
+
+fn main() {
+    let outer = geo::make();
+    print(outer.inner.ok());
+    print(is_ok(&outer.inner));
+    print(outer.unit.name());
+    print(outer.pair.right.ok());
+    print(is_ok(&outer.list[0]));
+    print(outer.maybe.unwrap().ok());
+    print(outer.pair.last().ok());
+    match geo::line() {
+        geo::Shape::Point(inner) => print(inner.ok()),
+        geo::Shape::Line { ends } => print(ends.right.ok()),
+    }
+}

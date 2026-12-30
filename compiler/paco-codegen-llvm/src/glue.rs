@@ -10,8 +10,8 @@ use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
 use paco_mir::Body;
 use paco_mir::glue::{
-    CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, STATIC_ENV_COUNT, element_size, glue_fields, handle_fns,
-    is_cell, owning_types, user_drop_fns,
+    CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, OBJECT_VTABLE_OFFSET, STATIC_ENV_COUNT, boxed, dyn_owner,
+    element_size, glue_fields, handle_fns, is_cell, owning_types, user_drop_fns,
 };
 use paco_types::Type;
 
@@ -223,6 +223,46 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
         g.builder.position_at_end(exit);
     }
 
+    /// Drops `value` with the glue whose address, null for none, is stored
+    /// at `slot`.
+    fn drop_through(&self, slot: PointerValue<'ctx>, value: PointerValue<'ctx>) {
+        let g = self.generator;
+        let drop_fn = g.as_ptr(g.load(g.ptr().into(), slot, 0));
+        let owns = g.block(self.function);
+        let done = g.block(self.function);
+        let has_drop = g.builder.build_is_not_null(drop_fn, "").expect("icmp");
+        g.builder.build_conditional_branch(has_drop, owns, done).expect("br");
+        g.builder.position_at_end(owns);
+        let glue_type = g.context.void_type().fn_type(&[g.ptr().into()], false);
+        g.builder.build_indirect_call(glue_type, drop_fn, &[value.into()], "").expect("call");
+        self.after_call();
+        g.builder.build_unconditional_branch(done).expect("br");
+        g.builder.position_at_end(done);
+    }
+
+    /// Drops the value at `value` with the glue in the vtable of the trait
+    /// object at `address`.
+    fn drop_object_value(&self, address: PointerValue<'ctx>, value: PointerValue<'ctx>) {
+        let g = self.generator;
+        let vtable = g.load(g.ptr().into(), address, i64::from(OBJECT_VTABLE_OFFSET));
+        self.drop_through(g.as_ptr(vtable), value);
+    }
+
+    /// Runs `then` on the owning pointer stored at `address`, unless it was
+    /// moved out.
+    fn if_live(&self, address: PointerValue<'ctx>, then: impl FnOnce(PointerValue<'ctx>)) {
+        let g = self.generator;
+        let pointer = g.as_ptr(g.load(g.ptr().into(), address, 0));
+        let live = g.block(self.function);
+        let exit = g.block(self.function);
+        let is_live = g.builder.build_is_not_null(pointer, "").expect("icmp");
+        g.builder.build_conditional_branch(is_live, live, exit).expect("br");
+        g.builder.position_at_end(live);
+        then(pointer);
+        g.builder.build_unconditional_branch(exit).expect("br");
+        g.builder.position_at_end(exit);
+    }
+
     fn drop_contents(&self, ty: &Type, address: PointerValue<'ctx>) {
         let g = self.generator;
         if let Some((_, release)) = handle_fns(ty, g.layouts) {
@@ -236,17 +276,7 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
                 let env = g.as_ptr(g.load(g.ptr().into(), address, 0));
                 self.unless_static(env, || {
                     self.refcounted(env, -CLOSURE_HEADER, true, |header| {
-                        let drop_fn = g.as_ptr(g.load(g.ptr().into(), env, i64::from(CLOSURE_DROP_FN)));
-                        let drop_captures = g.block(self.function);
-                        let free_env = g.block(self.function);
-                        let has_drop = g.builder.build_is_not_null(drop_fn, "").expect("icmp");
-                        g.builder.build_conditional_branch(has_drop, drop_captures, free_env).expect("br");
-                        g.builder.position_at_end(drop_captures);
-                        let glue_type = g.context.void_type().fn_type(&[g.ptr().into()], false);
-                        g.builder.build_indirect_call(glue_type, drop_fn, &[env.into()], "").expect("call");
-                        self.after_call();
-                        g.builder.build_unconditional_branch(free_env).expect("br");
-                        g.builder.position_at_end(free_env);
+                        self.drop_through(g.offset(env, i64::from(CLOSURE_DROP_FN)), env);
                         g.call_runtime("paco_free", &[header.into()], None);
                     })
                 });
@@ -261,10 +291,23 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
                 }
                 g.call_runtime("paco_free", &[data.into()], None);
             }
-            _ if is_cell(ty, g.layouts) => {
+            _ if let Some(inner) = boxed(ty, g.layouts) => self.if_live(address, |pointer| {
+                if let Some(inner_drop) = self.glue_fn(inner, true) {
+                    g.call(inner_drop, &[pointer.into()]);
+                    self.after_call();
+                }
+                g.call_runtime("paco_free", &[pointer.into()], None);
+            }),
+            _ if dyn_owner(ty) == Some(paco_types::BOX) => self.if_live(address, |pointer| {
+                self.drop_object_value(address, pointer);
+                g.call_runtime("paco_free", &[pointer.into()], None);
+            }),
+            _ if is_cell(ty, g.layouts) || dyn_owner(ty).is_some() => {
                 let cell = g.as_ptr(g.load(g.ptr().into(), address, 0));
                 self.refcounted(cell, 0, true, |cell| {
-                    if let Type::Struct(_, args) = ty
+                    if dyn_owner(ty).is_some() {
+                        self.drop_object_value(address, g.offset(cell, i64::from(CELL_VALUE_OFFSET)));
+                    } else if let Type::Struct(_, args) = ty
                         && let Some(inner_drop) = args.first().and_then(|inner| self.glue_fn(inner, true))
                     {
                         g.call(inner_drop, &[g.offset(cell, i64::from(CELL_VALUE_OFFSET)).into()]);
@@ -308,7 +351,20 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
                     self.each_element(copy, len, elem_size, elem_clone);
                 }
             }
-            _ if is_cell(ty, g.layouts) => {
+            _ if let Some(inner) = boxed(ty, g.layouts) => self.if_live(address, |pointer| {
+                let size = element_size(inner, g.layouts);
+                let copy = g.call_runtime("paco_alloc", &[g.int(size.max(1) as i64).into()], Some(g.ptr().into()));
+                let copy = g.as_ptr(copy.expect("paco_alloc"));
+                g.memcpy(copy, pointer, size);
+                g.store(address, 0, copy.into());
+                if let Some(inner_clone) = self.glue_fn(inner, false) {
+                    g.call(inner_clone, &[copy.into()]);
+                }
+            }),
+            // The type checker rejects every clone that would get here; a null
+            // pointer owns nothing.
+            _ if dyn_owner(ty) == Some(paco_types::BOX) => g.store(address, 0, g.ptr().const_null().into()),
+            _ if is_cell(ty, g.layouts) || dyn_owner(ty).is_some() => {
                 let cell = g.as_ptr(g.load(g.ptr().into(), address, 0));
                 self.refcounted(cell, 0, false, |_| {});
             }

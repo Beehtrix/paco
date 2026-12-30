@@ -19,6 +19,7 @@ use corosensei::{Coroutine, CoroutineResult, Yielder};
 mod autodiff;
 #[cfg(unix)]
 mod fd;
+mod fs;
 mod helpers;
 mod math;
 mod net;
@@ -29,6 +30,7 @@ mod time;
 mod trace;
 #[cfg(unix)]
 pub use fd::*;
+pub use fs::*;
 pub use helpers::*;
 pub use net::*;
 pub use panic::*;

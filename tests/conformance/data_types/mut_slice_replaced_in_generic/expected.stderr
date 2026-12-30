@@ -1,0 +1,5 @@
+error[PACO-E0307] input.paco:20:5: this replaces a `[]T` through a `&mut` borrow: a `&mut []T` only changes elements; assign to the owner instead
+  note at input.paco:13:10: the generic function replaces it here
+error[PACO-E0307] input.paco:22:5: this replaces a `[]T` through a `&mut` borrow: a `&mut []T` only changes elements; assign to the owner instead
+  note at input.paco:8:18: the generic function replaces it here
+

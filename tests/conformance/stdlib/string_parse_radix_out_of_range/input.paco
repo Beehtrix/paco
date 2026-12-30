@@ -1,0 +1,7 @@
+use stdlib::string;
+
+fn main() {
+    print("z".parse_uint_radix(36).unwrap());
+    let _ = "".parse_int_radix(37);
+    print("unreachable");
+}

@@ -1,0 +1,6 @@
+error[PACO-E0340] input.paco:16:13: `Plain` does not satisfy `Clone`, required by `T` in `Wrap::clone`
+  note: it has no method `clone`
+error[PACO-E0340] input.paco:17:13: `Wrap<Plain>` does not satisfy `Clone`, required by `T` in `copy_of`
+  note: that needs `Plain: Clone`
+error[PACO-E0340] input.paco:18:11: `Plain` does not satisfy `Eq`, required by `T` in `Wrap::eq`
+  note: it has no method `eq`

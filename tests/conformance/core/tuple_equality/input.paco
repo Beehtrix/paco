@@ -1,0 +1,59 @@
+struct Noisy {
+    name: string,
+
+    fn eq(&self, other: &Noisy) -> bool {
+        print("compare " + self.name);
+        self.name == other.name
+    }
+
+    fn drop(&mut self) {
+        print("drop " + self.name);
+    }
+}
+
+fn make(text: string) -> (i64, string) {
+    print("make " + text);
+    (1, text + "!")
+}
+
+fn bump(pair: &mut (i64, i64)) -> (i64, i64) {
+    *pair = (3, 4);
+    (1, 2)
+}
+
+fn same<T: Eq>(a: &T, b: &T) -> bool {
+    *a == *b
+}
+
+fn same_by_method<T: Eq>(a: &T, b: &T) -> bool {
+    a.eq(b)
+}
+
+fn main() {
+    print((1, "a") == (1, "a"));
+    print((1, "a") == (1, "b"));
+    print((1, "a") != (2, "a"));
+    print((1, 2.5, true, 'x') == (1, 2.5, true, 'x'));
+    print((1, (2, "deep")) == (1, (2, "deep")));
+    print((1, (2, "deep")) != (1, (2, "deeper")));
+
+    // Comparing reads both sides: neither moves.
+    let kept = (1, "kept");
+    let borrowed = &kept;
+    print(*borrowed == kept);
+    print(kept == kept);
+    print(make("left") == make("right"));
+
+    // The left operand is read before the right one runs.
+    let mut pair = (1, 2);
+    print(pair == bump(&mut pair));
+    print(pair == (3, 4));
+    print(same(&kept, &(1, "kept")));
+    print(same(&(&kept, 1), &(&kept, 1)));
+    print(same_by_method(&kept, &(2, "kept")));
+    print(same_by_method(&7, &7));
+
+    // The first difference ends the comparison.
+    print((1, Noisy { name: "a" }) == (2, Noisy { name: "b" }));
+    print((1, Noisy { name: "c" }) == (1, Noisy { name: "c" }));
+}

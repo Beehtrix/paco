@@ -1,0 +1,15 @@
+module core;
+
+/// Clones what the box holds into a box of its own.
+pub methods<T: Clone> Box<T> {
+    pub fn clone(&self) -> Box<T> {
+        Box::new((*self).clone())
+    }
+}
+
+pub methods<T> Box<T> {
+    /// Moves the value out and frees the box.
+    pub fn into_inner(self) -> T {
+        *self
+    }
+}

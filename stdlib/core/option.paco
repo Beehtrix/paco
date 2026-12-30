@@ -112,3 +112,12 @@ pub methods<T: Eq> Option<T> {
         }
     }
 }
+
+pub methods<T: Hash> Option<T> {
+    pub fn hash(&self) -> u64 {
+        match self {
+            Option::Some(value) => (1, value.hash()).hash(),
+            Option::None => 0.hash(),
+        }
+    }
+}

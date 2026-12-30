@@ -1,0 +1,12 @@
+.: is a directory
+.: is a directory
+ok
+file/child: not a directory
+file: not a directory
+ok
+ok
+from: is a directory
+full: directory not empty
+ok
+ok
+ok

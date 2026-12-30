@@ -1,0 +1,20 @@
+struct Node {
+    next: Node,
+}
+
+struct List {
+    value: i64,
+    next: Option<List>,
+}
+
+enum Tree {
+    Leaf,
+    Branch(Tree, Tree),
+}
+
+struct Boxed {
+    next: Option<Box<Boxed>>,
+    children: Vec<Boxed>,
+}
+
+fn main() {}

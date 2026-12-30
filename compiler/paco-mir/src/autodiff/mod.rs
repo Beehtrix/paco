@@ -109,6 +109,11 @@ pub(crate) fn display_function(symbol: &str) -> String {
     }
 }
 
+/// The type of `place` in `body`.
+pub(crate) fn place_type(body: &Body, place: &Place, layouts: &TypeLayouts<'_>) -> Type {
+    transform::place_type(body, place, &types::Types { layouts })
+}
+
 pub fn has_grad_sites(bodies: &[(String, Body)]) -> bool {
     bodies.iter().any(|(_, body)| grad_sites(body).next().is_some())
 }
@@ -182,7 +187,7 @@ fn map_rvalue(rvalue: &mut Rvalue, map: &dyn Fn(Local) -> Local) {
         Rvalue::Quote { splices, .. } => splices.iter_mut().for_each(|(_, operand)| map_operand(operand, map)),
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
-        | Rvalue::Vtable(_)
+        | Rvalue::Vtable { .. }
         | Rvalue::StaticEnv(_)
         | Rvalue::DropGlue(_) => {}
     }

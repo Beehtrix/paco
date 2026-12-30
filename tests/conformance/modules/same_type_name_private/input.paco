@@ -1,0 +1,19 @@
+use stdlib::io;
+
+// A private type may have the name of a type the program never names: here
+// the error of an imported module.
+#[derive(Display)]
+struct IoError {
+    code: i64,
+}
+
+fn main() {
+    print(IoError { code: 3 });
+    match io::read_file(&"/no/such/file") {
+        Ok(_) => print("read"),
+        Err(e) => match e.kind {
+            io::ErrorKind::NotFound => print("not found"),
+            _ => print("another error"),
+        },
+    }
+}

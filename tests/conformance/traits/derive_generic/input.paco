@@ -1,0 +1,60 @@
+#[derive(Clone, Eq, Display)]
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+#[derive(Clone, Eq, Display)]
+enum Tree<T> {
+    Leaf,
+    Node(T),
+    Tagged { name: string, value: T },
+}
+
+#[derive(Copy, Clone, Eq)]
+struct Point<T: Numeric> {
+    x: T,
+    y: T,
+}
+
+#[derive(Clone)]
+struct Bounded<T: Clone> {
+    items: Vec<T>,
+}
+
+#[derive(Clone, Eq)]
+struct Grid<T, const N: i64> {
+    cells: Vec<T>,
+}
+
+fn copy_of<T: Clone>(value: &T) -> T {
+    value.clone()
+}
+
+fn main() {
+    let pair = Pair { first: 1, second: "one" };
+    let copy = copy_of(&pair);
+    print(copy == pair);
+    print(copy == Pair { first: 1, second: "two" });
+    print(copy);
+
+    let nested = Pair { first: Tree::Node(2), second: Tree::Tagged { name: "n", value: "v" } };
+    print(nested.clone() == nested);
+    print(nested);
+    let leaf: Tree<i64> = Tree::Leaf;
+    print(leaf == Tree::Node(1));
+
+    let point = Point { x: 1.5, y: 2.5 };
+    let moved = point;
+    print(point.clone() == moved);
+
+    let mut items: Vec<string> = Vec::new();
+    items.push("item");
+    let bounded = Bounded { items: items };
+    print(bounded.clone().items[0]);
+
+    let mut cells: Vec<i64> = Vec::new();
+    cells.push(4);
+    let grid: Grid<i64, 3> = Grid { cells: cells };
+    print(grid.clone() == grid);
+}

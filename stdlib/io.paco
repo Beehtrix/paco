@@ -1,6 +1,7 @@
 module io;
 
-/// Why an I/O operation failed, shared by `stdlib::io` and `stdlib::net`.
+/// Why an I/O operation failed, shared by `stdlib::io`, `stdlib::fs`
+/// and `stdlib::net`.
 /// The order matches the runtime's `KINDS` in `paco-runtime-ffi`'s
 /// `os_error.rs`.
 #[derive(Copy)]
@@ -9,6 +10,8 @@ pub enum ErrorKind {
     PermissionDenied,
     AlreadyExists,
     IsADirectory,
+    NotADirectory,
+    DirectoryNotEmpty,
     AddrInUse,
     AddrNotAvailable,
     ConnectionRefused,
@@ -48,17 +51,19 @@ pub fn error_kind(code: i64) -> ErrorKind {
         1 => ErrorKind::PermissionDenied,
         2 => ErrorKind::AlreadyExists,
         3 => ErrorKind::IsADirectory,
-        4 => ErrorKind::AddrInUse,
-        5 => ErrorKind::AddrNotAvailable,
-        6 => ErrorKind::ConnectionRefused,
-        7 => ErrorKind::ConnectionReset,
-        8 => ErrorKind::ConnectionAborted,
-        9 => ErrorKind::NotConnected,
-        10 => ErrorKind::BrokenPipe,
-        11 => ErrorKind::TimedOut,
-        12 => ErrorKind::InvalidInput,
-        13 => ErrorKind::InvalidData,
-        14 => ErrorKind::UnexpectedEof,
+        4 => ErrorKind::NotADirectory,
+        5 => ErrorKind::DirectoryNotEmpty,
+        6 => ErrorKind::AddrInUse,
+        7 => ErrorKind::AddrNotAvailable,
+        8 => ErrorKind::ConnectionRefused,
+        9 => ErrorKind::ConnectionReset,
+        10 => ErrorKind::ConnectionAborted,
+        11 => ErrorKind::NotConnected,
+        12 => ErrorKind::BrokenPipe,
+        13 => ErrorKind::TimedOut,
+        14 => ErrorKind::InvalidInput,
+        15 => ErrorKind::InvalidData,
+        16 => ErrorKind::UnexpectedEof,
         _ => ErrorKind::Other,
     }
 }
@@ -68,16 +73,9 @@ pub fn error_message(code: i64) -> string {
     rt_os_error_message(code)
 }
 
-fn with_path(code: i32, path: &string) -> IoError {
-    IoError {
-        kind: error_kind(code as i64),
-        message: error_message(code as i64),
-        path: Option::Some(string_concat(path, &""))
-    }
-}
-
-fn without_path(code: i32) -> IoError {
-    IoError { kind: error_kind(code as i64), message: error_message(code as i64), path: Option::None }
+/// The error of a runtime code, for an operation on `path` when it had one.
+pub fn os_error(code: i64, path: Option<string>) -> IoError {
+    IoError { kind: error_kind(code), message: error_message(code), path }
 }
 
 pub fn read_file(path: &string) -> Result<string, IoError> {
@@ -86,7 +84,7 @@ pub fn read_file(path: &string) -> Result<string, IoError> {
     if code == 0 {
         Result::Ok(content)
     } else {
-        Result::Err(with_path(code, path))
+        Result::Err(os_error(code as i64, Option::Some(path.clone())))
     }
 }
 
@@ -97,7 +95,7 @@ pub fn write_file(path: &string, contents: &string) -> Result<(), IoError> {
     if code == 0 {
         Result::Ok(())
     } else {
-        Result::Err(with_path(code, path))
+        Result::Err(os_error(code as i64, Option::Some(path.clone())))
     }
 }
 
@@ -108,7 +106,7 @@ pub fn read_stdin() -> Result<string, IoError> {
     if code == 0 {
         Result::Ok(content)
     } else {
-        Result::Err(without_path(code))
+        Result::Err(os_error(code as i64, Option::None))
     }
 }
 
@@ -118,7 +116,7 @@ pub fn read_line() -> Result<Option<string>, IoError> {
     let mut line: string = "";
     let code = stdin_read_line(&mut line);
     if code != 0 {
-        return Result::Err(without_path(code));
+        return Result::Err(os_error(code as i64, Option::None));
     }
     Result::Ok(without_newline(line))
 }
