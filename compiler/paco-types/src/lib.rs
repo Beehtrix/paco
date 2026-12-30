@@ -32,7 +32,7 @@ pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, f
 pub use layout_queries::is_layout_query;
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::generators::{GENERATOR, LENDING_GENERATOR, Lending, lending_generators};
-use paco_syntax::parse::expr_span;
+use paco_syntax::parse::{MAX_CHAIN, MAX_NESTING, expr_span};
 pub use repr::{Consts, EnumRepr, Repr, ReprSpec, enum_repr, enum_repr_spec, module_consts, struct_repr};
 pub use scopes::ScopeRole;
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath, is_generator};
@@ -1094,6 +1094,8 @@ struct Program {
     generic_calls: RefCell<task_safe::GenericCalls>,
     /// Each expression coerced to a trait object.
     coercions: RefCell<HashMap<*const Expr, Coercion>>,
+    /// How many expressions `infer_expr` is inside of; see `MAX_DEPTH`.
+    depth: std::cell::Cell<usize>,
     /// Each expression used as what its `Box`es hold.
     see_through: RefCell<HashMap<*const Expr, SeeThrough>>,
     self_types: RefCell<HashMap<*const FnDecl, Type>>,
@@ -5497,9 +5499,20 @@ fn seed_closure_params(value: &Expr, expected: Option<&Type>, context: &mut Func
     }
 }
 
+/// Deeper than any tree the parser accepts: only code built by a `comptime`
+/// function gets here.
+const MAX_DEPTH: usize = MAX_CHAIN + 4 * MAX_NESTING;
+
 fn infer_expr(expr: &Expr, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
+    let depth = program.depth.get();
+    if depth == MAX_DEPTH {
+        reporter.push(Diagnostic::error("PACO-E0117", expr_span(expr), "nesting is too deep"));
+        return Type::Error;
+    }
+    program.depth.set(depth + 1);
     let reported = reporter.diagnostics().len();
     let ty = infer_expr_uncached(expr, program, context, reporter);
+    program.depth.set(depth);
     check_arg_names(expr, reported, program, reporter);
     program.see_through.borrow_mut().remove(&(expr as *const Expr));
     program.seen_through.borrow_mut().remove(&(expr as *const Expr));

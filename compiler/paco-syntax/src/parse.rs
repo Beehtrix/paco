@@ -22,6 +22,14 @@ pub struct ParseError;
 
 pub type ParseResult<T> = Result<T, ParseError>;
 
+/// How many brackets, prefix operators, types and patterns can be open inside
+/// one another. Every pass recurses over the tree, so its depth has a bound.
+pub const MAX_NESTING: usize = 256;
+
+/// How tall an expression's tree can be. A chain, `a + b + c` or `x.f().g()`,
+/// nests nothing in the source but adds a level to the tree for each link.
+pub const MAX_CHAIN: usize = 1024;
+
 pub fn parse_module(tokens: &[Token], reporter: &mut Reporter) -> ParseResult<Module> {
     parse_written_module(tokens, reporter).map(|mut module| {
         crate::self_type::expand(&mut module);
@@ -39,6 +47,8 @@ pub fn parse_written_module(tokens: &[Token], reporter: &mut Reporter) -> ParseR
         allow_struct_literals: true,
         allow_existentials: false,
         allow_assoc_bindings: false,
+        nesting: 0,
+        chain: 0,
         quotes: 0,
     }
     .parse_module()
@@ -59,6 +69,11 @@ struct Parser<'a, 'reporter> {
     allow_existentials: bool,
     /// Inside a bound, whose arguments may be `Item = Type`.
     allow_assoc_bindings: bool,
+    /// How many levels are open here; see `MAX_NESTING`.
+    nesting: usize,
+    /// A bound on the height of the expressions parsed so far at this level;
+    /// see `MAX_CHAIN`.
+    chain: usize,
     /// How many `quote` templates enclose this point, less the splices that
     /// step back out of one.
     quotes: usize,
@@ -244,7 +259,7 @@ impl Parser<'_, '_> {
     /// needs to distinguish them.
     fn parse_attribute_arg(&mut self) -> ParseResult<AttributeArg> {
         if self.check(TokenKind::Hash) {
-            return Ok(AttributeArg::Nested(self.parse_one_attribute()?));
+            return Ok(AttributeArg::Nested(self.nested(Self::parse_one_attribute)?));
         }
         if self.check(TokenKind::Identifier) {
             let start = self.peek().span.start();
@@ -992,6 +1007,10 @@ impl Parser<'_, '_> {
     }
 
     fn ty(&mut self) -> ParseResult<Ty> {
+        self.nested(Self::ty_at_this_level)
+    }
+
+    fn ty_at_this_level(&mut self) -> ParseResult<Ty> {
         let start = self.peek().span.start();
         // `type` (the comptime-only pseudo-type, `phase-9-comptime`
         // Decision 5) lexes as the `TokenKind::Type` keyword — the same
@@ -1185,14 +1204,18 @@ impl Parser<'_, '_> {
     }
 
     fn expr(&mut self) -> ParseResult<Expr> {
-        self.assignment()
+        // The expressions of a block or a list are side by side: the tallest counts.
+        let outer = std::mem::take(&mut self.chain);
+        let result = self.assignment();
+        self.chain = outer.max(self.chain);
+        result
     }
 
     fn assignment(&mut self) -> ParseResult<Expr> {
         let expr = self.logical_or()?;
         if self.matches(TokenKind::Equal) {
             let operator = self.previous().span;
-            let value = self.assignment()?;
+            let value = self.nested(Self::assignment)?;
             let span = join_expr_span(&expr, &value, operator);
             return Ok(Expr::Assign { target: Box::new(expr), value: Box::new(value), op: None, span });
         }
@@ -1210,7 +1233,7 @@ impl Parser<'_, '_> {
         ];
         if let Some(&(_, op)) = compound.iter().find(|(kind, _)| self.check(*kind)) {
             let operator = self.advance().span;
-            let rhs = self.assignment()?;
+            let rhs = self.nested(Self::assignment)?;
             let span = join_expr_span(&expr, &rhs, operator);
             let value = Expr::Binary { op, left: Box::new(expr.clone()), right: Box::new(rhs), span };
             return Ok(Expr::Assign { target: Box::new(expr), value: Box::new(value), op: Some(op), span });
@@ -1274,6 +1297,7 @@ impl Parser<'_, '_> {
             };
             self.advance();
             self.advance();
+            self.link()?;
             let right = self.range()?;
             let span = join_expr_span(&expr, &right, self.previous().span);
             expr = Expr::Binary { op, left: Box::new(expr), right: Box::new(right), span };
@@ -1325,6 +1349,7 @@ impl Parser<'_, '_> {
     fn cast(&mut self) -> ParseResult<Expr> {
         let mut expr = self.unary()?;
         while self.matches(TokenKind::As) {
+            self.link()?;
             let ty = self.ty()?;
             let span = Span::new(expr_span(&expr).file_id(), expr_span(&expr).start(), ty_span(&ty).end());
             expr = Expr::Cast { expr: Box::new(expr), ty, span };
@@ -1341,6 +1366,7 @@ impl Parser<'_, '_> {
         while let Some((_, op)) = operators.iter().find(|(kind, _)| self.check(*kind)) {
             let op = *op;
             self.advance();
+            self.link()?;
             let right = next(self)?;
             let span = join_expr_span(&expr, &right, self.previous().span);
             expr = Expr::Binary { op, left: Box::new(expr), right: Box::new(right), span };
@@ -1352,38 +1378,41 @@ impl Parser<'_, '_> {
         if self.matches(TokenKind::Ampersand) {
             let operator = self.previous().span;
             let mutable = self.matches(TokenKind::Mut);
-            let expr = self.unary()?;
+            let expr = self.nested(Self::unary)?;
             let span = Span::new(operator.file_id(), operator.start(), expr_span(&expr).end());
             return Ok(Expr::Borrow { mutable, expr: Box::new(expr), span });
         }
         if self.matches(TokenKind::Bang) {
             let operator = self.previous().span;
-            let expr = self.unary()?;
+            let expr = self.nested(Self::unary)?;
             let span = Span::new(operator.file_id(), operator.start(), expr_span(&expr).end());
             return Ok(Expr::Unary { op: UnaryOp::Not, expr: Box::new(expr), span });
         }
         if self.matches(TokenKind::Tilde) {
             let operator = self.previous().span;
-            let expr = self.unary()?;
+            let expr = self.nested(Self::unary)?;
             let span = Span::new(operator.file_id(), operator.start(), expr_span(&expr).end());
             return Ok(Expr::Unary { op: UnaryOp::BitNot, expr: Box::new(expr), span });
         }
         if self.matches(TokenKind::Minus) {
             let operator = self.previous().span;
-            let expr = self.unary()?;
+            let expr = self.nested(Self::unary)?;
             let span = Span::new(operator.file_id(), operator.start(), expr_span(&expr).end());
             return Ok(Expr::Unary { op: UnaryOp::Neg, expr: Box::new(expr), span });
         }
         if self.matches(TokenKind::Star) {
             let operator = self.previous().span;
-            let expr = self.unary()?;
+            let expr = self.nested(Self::unary)?;
             let span = Span::new(operator.file_id(), operator.start(), expr_span(&expr).end());
             return Ok(Expr::Unary { op: UnaryOp::Deref, expr: Box::new(expr), span });
         }
         if self.matches(TokenKind::Spawn) {
             let start = self.previous().span;
-            let expr =
-                if self.check(TokenKind::LeftBrace) { Expr::Block(Box::new(self.block()?)) } else { self.unary()? };
+            let expr = if self.check(TokenKind::LeftBrace) {
+                Expr::Block(Box::new(self.block()?))
+            } else {
+                self.nested(Self::unary)?
+            };
             let span = Span::new(start.file_id(), start.start(), expr_span(&expr).end());
             return Ok(Expr::Spawn { expr: Box::new(expr), span });
         }
@@ -1457,6 +1486,7 @@ impl Parser<'_, '_> {
             } else {
                 break;
             }
+            self.link()?;
         }
         Ok(expr)
     }
@@ -1529,7 +1559,7 @@ impl Parser<'_, '_> {
         }
         if self.matches(TokenKind::Yield) {
             let start = self.previous().span;
-            let value = self.expr()?;
+            let value = self.nested(Self::expr)?;
             let span = Span::new(start.file_id(), start.start(), expr_span(&value).end());
             return Ok(Expr::Yield(Box::new(value), span));
         }
@@ -1884,7 +1914,8 @@ impl Parser<'_, '_> {
             TokenKind::RightParen,
             TokenKind::RightBracket,
         ];
-        let value = if ends.into_iter().any(|kind| self.check(kind)) { None } else { Some(Box::new(self.expr()?)) };
+        let value =
+            if ends.into_iter().any(|kind| self.check(kind)) { None } else { Some(Box::new(self.nested(Self::expr)?)) };
         let end = value.as_ref().map_or(start.end(), |expr| expr_span(expr).end());
         Ok((value, Span::new(start.file_id(), start.start(), end)))
     }
@@ -2055,7 +2086,11 @@ impl Parser<'_, '_> {
             }
             self.consume(TokenKind::Pipe, "expected `|` after closure parameters")?;
         }
-        let body = if self.check(TokenKind::LeftBrace) { Expr::Block(Box::new(self.block()?)) } else { self.expr()? };
+        let body = if self.check(TokenKind::LeftBrace) {
+            Expr::Block(Box::new(self.block()?))
+        } else {
+            self.nested(Self::expr)?
+        };
         let span = Span::new(start.file_id(), start.start(), expr_span(&body).end());
         Ok(Expr::Closure { is_move, params, body: Box::new(body), span })
     }
@@ -2080,7 +2115,7 @@ impl Parser<'_, '_> {
         {
             let token = self.advance().clone();
             self.consume(TokenKind::At, "expected `@` after binding name")?;
-            let pattern = self.binding_pattern()?;
+            let pattern = self.nested(Self::binding_pattern)?;
             let span = Span::new(token.span.file_id(), token.span.start(), pat_span(&pattern).end());
             return Ok(Pat::Binding { name: token.lexeme, pattern: Box::new(pattern), span });
         }
@@ -2107,7 +2142,7 @@ impl Parser<'_, '_> {
         if self.matches(TokenKind::Ampersand) {
             let operator = self.previous().span;
             let mutable = self.matches(TokenKind::Mut);
-            let pattern = self.pattern_atom()?;
+            let pattern = self.nested(Self::pattern_atom)?;
             let span = Span::new(operator.file_id(), operator.start(), pat_span(&pattern).end());
             return Ok(Pat::Reference { mutable, pattern: Box::new(pattern), span });
         }
@@ -2145,7 +2180,7 @@ impl Parser<'_, '_> {
             if self.matches(TokenKind::LeftParen) {
                 if !self.check(TokenKind::RightParen) {
                     loop {
-                        fields.push(self.pattern()?);
+                        fields.push(self.nested(Self::pattern)?);
                         if !self.matches(TokenKind::Comma) || self.check(TokenKind::RightParen) {
                             break;
                         }
@@ -2168,7 +2203,7 @@ impl Parser<'_, '_> {
             let mut fields = Vec::new();
             if !self.check(TokenKind::RightParen) {
                 loop {
-                    fields.push(self.pattern()?);
+                    fields.push(self.nested(Self::pattern)?);
                     if !self.matches(TokenKind::Comma) || self.check(TokenKind::RightParen) {
                         break;
                     }
@@ -2191,7 +2226,7 @@ impl Parser<'_, '_> {
             }
             let name = self.consume(TokenKind::Identifier, "expected field name in struct pattern")?.clone();
             let pattern = if self.matches(TokenKind::Colon) {
-                self.pattern()?
+                self.nested(Self::pattern)?
             } else {
                 Pat::Ident(name.lexeme.clone(), name.span)
             };
@@ -2299,6 +2334,10 @@ impl Parser<'_, '_> {
     /// name), or in a `quote` template `#(name): value` (under `SPLICED_NAME`)
     /// and a list splice `#(fields)` (under `SPLICED_LIST`).
     fn struct_field(&mut self) -> ParseResult<(String, Expr)> {
+        self.nested(Self::field_and_value)
+    }
+
+    fn field_and_value(&mut self) -> ParseResult<(String, Expr)> {
         if self.matches(TokenKind::Hash) {
             let splice = self.splice_after_hash()?;
             if !self.matches(TokenKind::Colon) {
@@ -2434,6 +2473,7 @@ impl Parser<'_, '_> {
             return Ok(None);
         }
         if self.matches(TokenKind::If) {
+            self.link()?;
             Ok(Some(Box::new(self.if_expr()?)))
         } else {
             Ok(Some(Box::new(Expr::Block(Box::new(self.block()?)))))
@@ -2456,9 +2496,33 @@ impl Parser<'_, '_> {
         parse: impl FnOnce(&mut Self) -> ParseResult<T>,
     ) -> ParseResult<T> {
         let outer = std::mem::replace(&mut self.allow_struct_literals, allowed);
-        let result = parse(self);
+        let result = self.nested(parse);
         self.allow_struct_literals = outer;
         result
+    }
+
+    /// Parses something one level deeper than what it is in.
+    fn nested<T>(&mut self, parse: impl FnOnce(&mut Self) -> ParseResult<T>) -> ParseResult<T> {
+        if self.nesting == MAX_NESTING {
+            return self.too_deep();
+        }
+        let outer = std::mem::take(&mut self.chain);
+        self.nesting += 1;
+        let result = parse(self);
+        self.nesting -= 1;
+        self.chain = outer.max(self.chain + 1);
+        result
+    }
+
+    /// Counts one more link of a chain.
+    fn link(&mut self) -> ParseResult<()> {
+        self.chain += 1;
+        if self.chain > MAX_CHAIN { self.too_deep() } else { Ok(()) }
+    }
+
+    fn too_deep<T>(&mut self) -> ParseResult<T> {
+        self.error_here("PACO-E0117", "nesting is too deep");
+        Err(ParseError)
     }
 
     fn consume(&mut self, kind: TokenKind, message: &str) -> ParseResult<&Token> {

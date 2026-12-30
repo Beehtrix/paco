@@ -1689,6 +1689,69 @@ fn a_brace_after_a_name_in_a_header_opens_the_body() {
     assert!(parse_module(&tokens, &mut reporter).is_err() || reporter.has_errors());
 }
 
+/// What parsing `main`'s body reports, on a stack that holds a deep tree in an
+/// unoptimised build.
+fn codes_of_body(body: &str) -> Vec<String> {
+    let source = format!("fn main() {{ {body} }}");
+    let parse = move || {
+        let mut reporter = Reporter::new();
+        let tokens = lex(&source, paco_span::FileId::ROOT, &mut reporter);
+        let _ = parse_module(&tokens, &mut reporter);
+        reporter.diagnostics().iter().map(|diagnostic| diagnostic.code().to_string()).collect()
+    };
+    let thread = std::thread::Builder::new().stack_size(256 << 20).spawn(parse).expect("a thread");
+    thread.join().expect("the parser returns")
+}
+
+#[test]
+fn nesting_has_a_limit_in_every_construct() {
+    let wrap = |open: &str, close: &str, count: usize| format!("{}1{}", open.repeat(count), close.repeat(count));
+    for (open, close) in [
+        ("(", ")"),
+        ("f(", ")"),
+        ("v[", "]"),
+        ("{", "}"),
+        ("S { n: ", "}"),
+        ("if true {", "}"),
+        ("match 1 { _ => ", "}"),
+        ("-", ""),
+        ("& ", ""),
+        ("return ", ""),
+        ("|x| ", ""),
+        ("x = ", ""),
+        ("x += ", ""),
+    ] {
+        assert_eq!(codes_of_body(&wrap(open, close, 100)), Vec::<String>::new(), "{open}");
+        assert_eq!(codes_of_body(&wrap(open, close, 20_000)), ["PACO-E0117"], "{open}");
+    }
+    for (open, close) in [("& ", ""), ("[]", ""), ("Vec<", ">"), ("(", ")"), ("fn(", ")")] {
+        let (few, many) = (open.repeat(100), open.repeat(20_000));
+        assert_eq!(
+            codes_of_body(&format!("let x: {few}i64{} = y;", close.repeat(100))),
+            Vec::<String>::new(),
+            "{open}"
+        );
+        assert_eq!(codes_of_body(&format!("let x: {many}i64{} = y;", close.repeat(20_000))), ["PACO-E0117"], "{open}");
+    }
+    for (open, close) in [("& ", ""), ("(", ")"), ("Some(", ")"), ("S { n: ", " }"), ("a @ ", "")] {
+        let pattern = format!("{}a{}", open.repeat(20_000), close.repeat(20_000));
+        assert_eq!(codes_of_body(&format!("match x {{ {pattern} => 1 }}")), ["PACO-E0117"], "{open}");
+    }
+}
+
+#[test]
+fn a_chain_has_a_limit_and_siblings_do_not_add_up() {
+    for link in [" + 1", " && x", ".f()", ".n", "?", "[0]", "(1)", " as i64", " << 1", " else if x {}"] {
+        let head = if link.starts_with(" else") { "if x {}" } else { "x" };
+        assert_eq!(codes_of_body(&format!("{head}{}", link.repeat(1000))), Vec::<String>::new(), "{link}");
+        assert_eq!(codes_of_body(&format!("{head}{}", link.repeat(20_000))), ["PACO-E0117"], "{link}");
+    }
+    for statement in ["x = f(1 + 2 + 3, 4 + 5);", "let y = x + 1;", "x.f();", "if x > 1 {}", "[x + 1, y.n];"] {
+        assert_eq!(codes_of_body(&statement.repeat(5000)), Vec::<String>::new(), "{statement}");
+    }
+    assert_eq!(codes_of_body(&format!("[{}]", "f(1), ".repeat(5000))), Vec::<String>::new());
+}
+
 /// The diagnostics of `source`, each as its code and the text it points at.
 fn codes(source: &str) -> Vec<String> {
     let mut reporter = Reporter::new();

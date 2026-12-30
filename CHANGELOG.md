@@ -431,6 +431,10 @@ prints it.
   `panic(err)` works with a struct, an enum, a tuple or a collection. It crashed
   the compiler, and a second argument was lost
   ([#575](https://github.com/pacolang/paco/issues/575)).
+- Deep nesting is an error instead of a crash: more than 256 brackets, blocks,
+  prefix operators, types or patterns inside one another, or more than 1024 links in
+  one chain of operators, calls or `else if`, is `PACO-E0117`
+  ([#306](https://github.com/pacolang/paco/issues/306)).
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).
