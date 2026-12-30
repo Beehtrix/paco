@@ -267,6 +267,13 @@ prints it.
 
 ### Fixed
 
+- An argument of a call to a closure or a function value takes the type of its
+  parameter, as an argument of a `fn` does: `f(1)` works for a `u8`, and `f(None)`,
+  `f(Vec::new())` and trait objects work too
+  ([#395](https://github.com/pacolang/paco/issues/395)).
+- `Vec::new()` returned from a function that returns an `Option` is
+  `PACO-E0302`. A value whose type was not settled yet passed as any return type
+  ([#522](https://github.com/pacolang/paco/issues/522)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be
