@@ -1,0 +1,5 @@
+module ops_b;
+
+pub struct Op {
+    pub y: string,
+}

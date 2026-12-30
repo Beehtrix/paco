@@ -1,0 +1,9 @@
+fn sum<T: Add>(left: T, right: T) -> T {
+    left + right
+}
+
+fn main() {
+    let one = 1;
+    let two = 2;
+    sum(&one, &two);
+}

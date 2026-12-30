@@ -1596,3 +1596,36 @@ fn compound_assignment_is_right_associative_like_assignment() {
     let Expr::Binary { right, .. } = value.as_ref() else { panic!("expected `a + (b = 1)`") };
     assert!(matches!(right.as_ref(), Expr::Assign { op: None, .. }));
 }
+
+#[test]
+fn parser_keeps_the_trait_of_a_qualified_block() {
+    let mut sources = SourceMap::new();
+    let file = sources.add_file(
+        "main.paco",
+        "methods Grid: Index<i64> { type Output = f64; fn index(&self, i: i64) -> &f64 { &self.cells[i] } }\n\
+         methods Grid { fn area(&self) -> i64 { 0 } }",
+    );
+    let mut reporter = Reporter::new();
+    let tokens = lex(sources.source(file).unwrap(), file, &mut reporter);
+    let module = parse_module(&tokens, &mut reporter).unwrap();
+
+    let [Item::Methods(qualified), Item::Methods(plain)] = &module.items[..] else {
+        panic!("expected two methods blocks");
+    };
+    assert!(matches!(&qualified.trait_ref, Some(Ty::Generic { path, .. }) if path == &["Index"]));
+    assert_eq!(qualified.assoc_types[0].name, "Output");
+    assert_eq!(qualified.methods.len(), 1);
+    assert!(plain.trait_ref.is_none());
+    assert!(!reporter.has_errors());
+}
+
+#[test]
+fn parser_rejects_pub_in_a_qualified_block() {
+    let mut sources = SourceMap::new();
+    let file = sources.add_file("main.paco", "methods A: Show { pub fn show(&self) -> i64 { 1 } }");
+    let mut reporter = Reporter::new();
+    let tokens = lex(sources.source(file).unwrap(), file, &mut reporter);
+    let _ = parse_module(&tokens, &mut reporter);
+
+    assert!(reporter.diagnostics().iter().any(|diagnostic| diagnostic.code() == "PACO-E0110"));
+}

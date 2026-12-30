@@ -1,0 +1,13 @@
+struct Lines {
+    line: string,
+}
+
+methods Lines: Iter {
+    type Item = &string;
+
+    fn next(&mut self) -> Option<&string> {
+        Option::Some(&self.line)
+    }
+}
+
+fn main() {}

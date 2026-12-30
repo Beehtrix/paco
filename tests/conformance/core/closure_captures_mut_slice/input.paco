@@ -1,0 +1,14 @@
+fn main() {
+    let mut buf = slice_of_zeros<i64>(4);
+    let part = &mut buf[1..3];
+    let mut set = |i: i64| { part[i] = 9; };
+    set(0);
+    set(1);
+    print(part[0] + part[1]);
+    print(buf[2]);
+    let mut rows: Vec<[]i64> = Vec::new();
+    rows.push(slice_of_zeros<i64>(2));
+    let mut fill = || { for x in &mut rows[0] { *x = 4; } };
+    fill();
+    print(rows[0][1]);
+}

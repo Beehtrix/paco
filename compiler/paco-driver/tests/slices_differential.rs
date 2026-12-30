@@ -67,7 +67,9 @@ fn a_structurally_dispatched_index_method_matches_run_and_release_build() {
         r#"
         struct Bag {
             value: i64,
+        }
 
+        methods Bag: Index<i64> {
             fn index(&self, i: i64) -> &i64 {
                 &self.value
             }

@@ -1,0 +1,68 @@
+struct Rect {
+    w: i64,
+    h: i64,
+
+    pub fn area(&self) -> i64 {
+        self.w * self.h
+    }
+
+    pub fn grow(&mut self) {
+        self.w += 1;
+    }
+}
+
+struct Node {
+    value: i64,
+    name: string,
+    next: Option<Box<Node>>,
+
+    pub fn len(&self) -> i64 {
+        match &self.next {
+            Option::Some(next) => 1 + next.len(),
+            Option::None => 1,
+        }
+    }
+}
+
+fn area(r: &Rect) -> i64 {
+    r.area()
+}
+
+fn widen(r: &mut Rect) {
+    r.w += 10;
+}
+
+fn main() {
+    let mut b = Box::new(Rect { w: 2, h: 3 });
+    print(b.w + b.area());
+    b.grow();
+    b.h = 7;
+    widen(&mut b);
+    print(area(&b));
+    print((*b).h);
+    *b = Rect { w: 1, h: 1 };
+    let r = *b;
+    print(r.area());
+    let n = Box::new(41);
+    print(*n + 1);
+    let text = Box::new("hi");
+    let copy = text.clone();
+    print(text.into_inner());
+    print(*copy);
+    let tail = Node { value: 2, name: "tail", next: Option::None };
+    let list = Box::new(Node { value: 1, name: "head", next: Option::Some(Box::new(tail)) });
+    print(list.len());
+    let name = (*list).name;
+    print(name);
+    let nested = Box::new(Box::new(Rect { w: 4, h: 4 }));
+    print(nested.w + area(&nested));
+    let inner = *nested;
+    print(inner.area());
+    let mut items: Vec<i64> = Vec::new();
+    items.push(5);
+    items.push(6);
+    let mut boxed = Box::new(items);
+    boxed[0] = 9;
+    print(boxed[0] + boxed[1]);
+    print(boxed.len());
+}

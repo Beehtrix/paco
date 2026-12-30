@@ -1,0 +1,2 @@
+error[PACO-E0369] input.paco:27:11: `write` on `Report` is ambiguous: `Disk`, `Network` each define it
+  note: name the trait: `Disk::write(value, ..)`

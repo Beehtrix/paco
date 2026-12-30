@@ -5,10 +5,11 @@ use paco_diag::Diagnostic;
 use paco_span::Span;
 use paco_syntax::ast::{self, Expr};
 
-use super::{FunctionSig, IntWidth, Program, Receiver, Type};
+use super::traits::Bound;
+use super::{FunctionSig, IntWidth, Program, Receiver, Type, dyn_owner};
 
-/// The value behind the outermost `count` `Rc`s and `Arc`s of `ty`, each of
-/// which may be borrowed.
+/// The value behind the outermost `count` pointers (`Rc`, `Arc`, or a `Box` in
+/// one) of `ty`, each of which may be borrowed.
 pub fn see_through(ty: &Type, count: usize) -> &Type {
     match ty {
         Type::Borrow { ty, .. } if count > 0 => see_through(ty, count),
@@ -24,7 +25,7 @@ pub(crate) fn method_receiver(receiver: &Expr, ty: Type, method: &str, program: 
     let count = if method == ast::FOR_ITER_METHOD {
         0
     } else {
-        shared_layers(&ty, program, |name| program.methods.contains_key(&(name.to_string(), method.to_string())))
+        shared_layers(&ty, program, |ty| program.has_member(ty, method))
     };
     let receiver_ty = note_seen_through(receiver, ty, count, program);
     let (ty, borrow) = match receiver_ty {
@@ -56,16 +57,21 @@ fn note_seen_through(expr: &Expr, ty: Type, count: usize, program: &Program) -> 
     see_through(&ty, count).clone()
 }
 
-/// How many `Rc`s and `Arc`s to look through in `ty` to reach a type that is
-/// neither, or one that is `enough`.
-fn shared_layers(ty: &Type, program: &Program, enough: impl Fn(&str) -> bool) -> usize {
+/// How many `Rc`s and `Arc`s to look through in `ty`, with each `Box` inside
+/// one, to reach a type that is none of them, or one that is `enough`. A
+/// pointer to a `dyn Trait` is not looked through: it is what has the vtable.
+fn shared_layers(ty: &Type, program: &Program, enough: impl Fn(&Type) -> bool) -> usize {
     let mut layers = 0;
     let mut ty = ty;
     loop {
         ty = match ty {
             Type::Borrow { ty, .. } => ty,
-            Type::Struct(name, args) if matches!(name.as_str(), "Rc" | "Arc") && program.is_prelude(name) => {
-                if enough(name) {
+            _ if dyn_owner(ty).is_some() => return layers,
+            Type::Struct(name, args)
+                if matches!(name.as_str(), "Rc" | "Arc") && program.is_prelude(name)
+                    || layers > 0 && program.boxed(ty).is_some() =>
+            {
+                if enough(ty) {
                     return layers;
                 }
                 layers += 1;
@@ -116,7 +122,7 @@ impl Program {
             self.register_cell_method(name, "strong_count", &[], Vec::new(), Type::Int(IntWidth::I64));
         }
         self.register_cell_method("Cell", "get", &[], Vec::new(), generic("T"));
-        let copy = || vec![("T".to_string(), vec!["Copy".to_string()])];
+        let copy = || vec![("T".to_string(), vec![Bound::plain("Copy")])];
         self.struct_bounds.insert("Cell".to_string(), copy());
         self.bounds.insert("Cell::new".to_string(), copy());
         for name in ["RefCell", "Mutex", "RwLock"] {
@@ -141,7 +147,7 @@ impl Program {
                 params,
                 body_params,
                 return_ty,
-                receiver: Some(Receiver { mutable: false }),
+                receiver: Some(Receiver { mutable: false, by_value: false }),
                 requires_unsafe: false,
                 requires_comptime: false,
                 extern_abi: None,

@@ -1,0 +1,15 @@
+struct Celsius {
+    degrees: i64,
+
+    fn display(&self) -> i64 {
+        self.degrees
+    }
+}
+
+fn show<T: Display>(value: T) -> string {
+    value.display()
+}
+
+fn main() {
+    print(show(Celsius { degrees: 20 }));
+}

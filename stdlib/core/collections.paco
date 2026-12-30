@@ -10,7 +10,7 @@ pub struct Vec<T> {
     }
 
     pub fn push(&mut self, value: T) {
-        self.reserve_one();
+        self.reserve(1);
         self.data[self.len] = value;
         self.len = self.len + 1
     }
@@ -44,7 +44,7 @@ pub struct Vec<T> {
         if i < 0 || i > self.len {
             index_out_of_bounds(i, self.len);
         }
-        self.reserve_one();
+        self.reserve(1);
         let mut j = self.len;
         while j > i {
             self.data[j] = slice_take(&mut self.data, j - 1);
@@ -107,20 +107,6 @@ pub struct Vec<T> {
         self.len
     }
 
-    pub fn index(&self, i: i64) -> &T {
-        if i < 0 || i >= self.len {
-            index_out_of_bounds(i, self.len);
-        }
-        &self.data[i]
-    }
-
-    pub fn index_mut(&mut self, i: i64) -> &mut T {
-        if i < 0 || i >= self.len {
-            index_out_of_bounds(i, self.len);
-        }
-        &mut self.data[i]
-    }
-
     pub fn set(&mut self, i: i64, value: T) {
         if i < 0 || i >= self.len {
             index_out_of_bounds(i, self.len);
@@ -145,11 +131,48 @@ pub struct Vec<T> {
         VecIntoIter { data: self.data, pos: 0, len: len }
     }
 
-    /// Room for one more element: a full buffer doubles, and its elements
-    /// move to the new one rather than being copied and dropped.
-    fn reserve_one(&mut self) {
-        if self.len >= self.cap {
-            let new_cap: i64 = if self.cap == 0 { 4 } else { self.cap * 2 };
+    /// Moves every element of `other` to the end, in order.
+    pub fn extend(&mut self, other: Vec<T>) {
+        self.reserve(other.len);
+        for value in other {
+            self.push(value);
+        }
+    }
+
+    /// Reverses the order of the elements in place.
+    pub fn reverse(&mut self) {
+        for i in 0..(self.len / 2) {
+            self.swap(i, self.len - 1 - i);
+        }
+    }
+
+    /// Exchanges the elements at `i` and `j` in place. Panics unless both are
+    /// in `0..len()`; does nothing when they are equal.
+    pub fn swap(&mut self, i: i64, j: i64) {
+        if i < 0 || i >= self.len {
+            index_out_of_bounds(i, self.len);
+        }
+        if j < 0 || j >= self.len {
+            index_out_of_bounds(j, self.len);
+        }
+        if i == j {
+            return;
+        }
+        let moved = slice_take(&mut self.data, i);
+        self.data[i] = slice_take(&mut self.data, j);
+        self.data[j] = moved
+    }
+
+    /// Room for `extra` more elements: a full buffer doubles until they fit,
+    /// and its elements move to the new one rather than being copied and
+    /// dropped.
+    fn reserve(&mut self, extra: i64) {
+        let needed = self.len + extra;
+        if needed > self.cap {
+            let mut new_cap: i64 = if self.cap == 0 { 4 } else { self.cap * 2 };
+            while new_cap < needed {
+                new_cap = new_cap * 2;
+            }
             let mut new_data: []T = slice_of_zeros<T>(new_cap);
             for i in 0..self.len {
                 new_data[i] = slice_take(&mut self.data, i);
@@ -157,6 +180,28 @@ pub struct Vec<T> {
             self.data = new_data;
             self.cap = new_cap
         }
+    }
+}
+
+methods<T> Vec<T>: Index<i64> {
+    type Output = T;
+
+    fn index(&self, i: i64) -> &T {
+        if i < 0 || i >= self.len {
+            index_out_of_bounds(i, self.len);
+        }
+        &self.data[i]
+    }
+}
+
+methods<T> Vec<T>: IndexMut<i64> {
+    type Output = T;
+
+    fn index_mut(&mut self, i: i64) -> &mut T {
+        if i < 0 || i >= self.len {
+            index_out_of_bounds(i, self.len);
+        }
+        &mut self.data[i]
     }
 }
 
@@ -503,6 +548,27 @@ pub methods<K: Hash + Eq, V> Map<K, V> {
     }
 }
 
+pub methods<K: Clone, V: Clone> Map<K, V> {
+    /// A new `Map` holding a clone of every key and value. The copy has the
+    /// same slots, so it iterates in the same order and hashes nothing.
+    pub fn clone(&self) -> Map<K, V> {
+        let capacity = self.used.len();
+        let mut keys: []K = slice_of_zeros<K>(capacity);
+        let mut values: []V = slice_of_zeros<V>(capacity);
+        let mut used: []bool = slice_of_zeros<bool>(capacity);
+        let mut deleted: []bool = slice_of_zeros<bool>(capacity);
+        for i in 0..capacity {
+            if self.used[i] {
+                keys[i] = self.keys[i].clone();
+                values[i] = self.values[i].clone();
+                used[i] = true;
+            }
+            deleted[i] = self.deleted[i];
+        }
+        Map { keys: keys, values: values, used: used, deleted: deleted, len: self.len, holes: self.holes }
+    }
+}
+
 /// The slot of a power-of-two table holding `key`, or the slot where an
 /// insertion belongs: the first tombstone on the probe path, else the first
 /// empty slot.
@@ -576,6 +642,13 @@ pub methods<T: Hash + Eq> Set<T> {
 
     pub fn contains(&self, value: &T) -> bool {
         self.items.contains_key(value)
+    }
+}
+
+pub methods<T: Clone> Set<T> {
+    /// A new `Set` holding a clone of every element, in the same order.
+    pub fn clone(&self) -> Set<T> {
+        Set { items: self.items.clone() }
     }
 }
 
@@ -680,6 +753,17 @@ pub methods<T: Eq> Vec<T> {
     }
 }
 
+pub methods<T: Hash> Vec<T> {
+    /// A hash of the length and of every element in order.
+    pub fn hash(&self) -> u64 {
+        let mut hash = self.len.hash();
+        for i in 0..self.len {
+            hash = (hash, self.data[i].hash()).hash();
+        }
+        hash
+    }
+}
+
 pub methods<T: Clone> Vec<T> {
     /// A new `Vec` holding a clone of every element.
     pub fn clone(&self) -> Vec<T> {
@@ -688,6 +772,14 @@ pub methods<T: Clone> Vec<T> {
             out.push(self.data[i].clone());
         }
         out
+    }
+}
+
+pub methods Vec<string> {
+    /// The strings in order with `sep` between them:
+    /// `["a", "b"].join(&", ")` is `"a, b"`. An empty `Vec` gives `""`.
+    pub fn join(&self, sep: &string) -> string {
+        string_join(&self.data[0..self.len], sep)
     }
 }
 
@@ -826,7 +918,6 @@ fn merge_pass<T: Ord>(src: &mut []T, dst: &mut []T, n: i64, width: i64) {
 }
 
 fn sort_prefix_by<T>(xs: &mut []T, n: i64, compare: fn(&T, &T) -> i64) {
-    let mut compare = compare;
     let mut start: i64 = 0;
     while start < n {
         let end = if start + SORT_RUN < n { start + SORT_RUN } else { n };
@@ -846,9 +937,9 @@ fn sort_prefix_by<T>(xs: &mut []T, n: i64, compare: fn(&T, &T) -> i64) {
     let mut in_xs = true;
     while width < n {
         if in_xs {
-            compare = merge_pass_by(xs, &mut scratch, n, width, compare);
+            merge_pass_by(xs, &mut scratch, n, width, |a, b| compare(a, b));
         } else {
-            compare = merge_pass_by(&mut scratch, xs, n, width, compare);
+            merge_pass_by(&mut scratch, xs, n, width, |a, b| compare(a, b));
         }
         in_xs = !in_xs;
         width = width * 2;
@@ -860,8 +951,7 @@ fn sort_prefix_by<T>(xs: &mut []T, n: i64, compare: fn(&T, &T) -> i64) {
     }
 }
 
-/// Hands `compare` back so the caller can use it for the next pass.
-fn merge_pass_by<T>(src: &mut []T, dst: &mut []T, n: i64, width: i64, compare: fn(&T, &T) -> i64) -> fn(&T, &T) -> i64 {
+fn merge_pass_by<T>(src: &mut []T, dst: &mut []T, n: i64, width: i64, compare: fn(&T, &T) -> i64) {
     let mut lo: i64 = 0;
     while lo < n {
         let mid = if lo + width < n { lo + width } else { n };
@@ -879,5 +969,4 @@ fn merge_pass_by<T>(src: &mut []T, dst: &mut []T, n: i64, width: i64, compare: f
         }
         lo = hi;
     }
-    compare
 }

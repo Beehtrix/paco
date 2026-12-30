@@ -1,0 +1,2 @@
+error[PACO-E0367] input.paco:1:1: neither `Vec<i64>` nor `Display` is declared in this module
+  note: a `methods T: Trait` block belongs in the module of the type or of the trait, so two modules can't disagree

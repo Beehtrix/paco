@@ -1,0 +1,31 @@
+error[PACO-E0604] input.paco:26:5: cannot borrow `s.items` as mutable because it is already borrowed by `item`
+  note at input.paco:25:16: first borrow is here
+  note at input.paco:27:12: borrow is still used here
+error[PACO-E0604] input.paco:31:30: cannot borrow `s.items` as shared because it is already borrowed by `<temporary>`
+  note at input.paco:31:16: first borrow is here
+error[PACO-E0605] input.paco:31:30: cannot borrow `s.items` because another call argument already borrows it
+  note at input.paco:31:16: first borrow is here
+error[PACO-E0604] input.paco:36:9: cannot borrow `s` as mutable because it is already borrowed by the `for` loop
+  note at input.paco:35:17: first borrow is here
+  note at input.paco:38:5: borrow is still used here
+error[PACO-E0604] input.paco:43:14: cannot borrow `s.at` as shared because it is already borrowed by `x`
+  note at input.paco:42:13: first borrow is here
+  note at input.paco:44:6: borrow is still used here
+error[PACO-E0604] input.paco:50:13: cannot borrow `s.at.x` as mutable because it is already borrowed by `at`
+  note at input.paco:49:14: first borrow is here
+  note at input.paco:52:11: borrow is still used here
+error[PACO-E0607] input.paco:57:5: cannot assign to `s.at` while it is borrowed
+  note at input.paco:56:13: first borrow is here
+  note at input.paco:58:12: borrow is still used here
+error[PACO-E0604] input.paco:63:18: cannot borrow `s.at.x` as shared because it is already borrowed by `x`
+  note at input.paco:62:13: first borrow is here
+  note at input.paco:64:6: borrow is still used here
+error[PACO-E0604] input.paco:69:13: cannot borrow `s.items` as mutable because it is already borrowed by `a`
+  note at input.paco:68:13: first borrow is here
+  note at input.paco:70:6: borrow is still used here
+error[PACO-E0604] input.paco:76:5: cannot borrow `s.other` as mutable because it is already borrowed by `picked`
+  note at input.paco:75:18: first borrow is here
+  note at input.paco:77:6: borrow is still used here
+error[PACO-E0604] input.paco:83:20: cannot borrow `s` as mutable because it is already borrowed by `at`
+  note at input.paco:82:14: first borrow is here
+  note at input.paco:85:11: borrow is still used here

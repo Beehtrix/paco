@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use paco_span::Span;
 use paco_syntax::ast::{
-    self, Block, Expr, FnDecl, Item, Literal, MatchArm, MutVisit, Pat, QuoteBody, SPLICED_LIST, SPLICED_NAME,
-    SPLICED_VARIANT, Stmt, Ty,
+    self, Block, Expr, FnDecl, Item, Literal, MatchArm, MethodsBlock, MutVisit, Pat, QuoteBody, SPLICED_LIST,
+    SPLICED_NAME, SPLICED_VARIANT, Stmt, Ty,
 };
 use paco_syntax::parse::expr_span;
 use paco_types::{FloatWidth, IntWidth, Type};
@@ -224,7 +224,10 @@ impl Splicer<'_> {
                 }
             }
             Ty::Generic { args, .. } | Ty::Tuple(args, _) => args.iter_mut().for_each(|arg| self.ty(arg)),
-            Ty::Slice(inner, _) | Ty::Borrow { ty: inner, .. } | Ty::RawPointer { ty: inner, .. } => self.ty(inner),
+            Ty::AssocBinding(_, inner, _)
+            | Ty::Slice(inner, _)
+            | Ty::Borrow { ty: inner, .. }
+            | Ty::RawPointer { ty: inner, .. } => self.ty(inner),
             Ty::Fn { params, return_ty, .. } => {
                 params.iter_mut().for_each(|param| self.ty(param));
                 if let Some(return_ty) = return_ty {
@@ -282,7 +285,12 @@ impl MutVisit for Splicer<'_> {
         match item {
             Item::Methods(block) => {
                 self.ty(&mut block.target);
+                if let Some(trait_ref) = &mut block.trait_ref {
+                    self.ty(trait_ref);
+                }
+                block.assoc_types.iter_mut().filter_map(|assoc| assoc.default.as_mut()).for_each(|ty| self.ty(ty));
                 block.methods.iter_mut().for_each(|method| self.function(method));
+                block.qualify_methods();
             }
             Item::Fn(function) => self.function(function),
             Item::Struct(decl) => decl.methods.iter_mut().for_each(|method| self.function(method)),
@@ -462,11 +470,13 @@ pub(crate) fn join(pieces: Vec<QuoteBody>, separator: &str) -> Result<QuoteBody,
             let QuoteBody::Item(Item::Methods(block)) = piece else {
                 return Err("Code::join cannot mix `methods` blocks with other `Code`".to_string());
             };
-            if ty_name(&block.target) != ty_name(&merged.target) {
+            let trait_text = |block: &MethodsBlock| block.trait_ref.as_ref().map(paco_syntax::fmt::format_ty);
+            if ty_name(&block.target) != ty_name(&merged.target) || trait_text(block) != trait_text(&merged) {
                 return Err("Code::join can only merge `methods` blocks for the same type".to_string());
             }
             merged.methods.extend(block.methods.iter().cloned());
             merged.consts.extend(block.consts.iter().cloned());
+            merged.assoc_types.extend(block.assoc_types.iter().cloned());
         }
         return Ok(QuoteBody::Item(Item::Methods(merged)));
     }

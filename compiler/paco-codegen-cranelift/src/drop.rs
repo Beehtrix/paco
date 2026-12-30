@@ -10,8 +10,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use paco_mir::glue::{
-    CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, STATIC_ENV_COUNT, glue_fields,
-    handle_fns, is_cell, owning_types,
+    CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, OBJECT_VTABLE_OFFSET,
+    STATIC_ENV_COUNT, boxed, dyn_owner, glue_fields, handle_fns, is_cell, owning_types,
 };
 use paco_mir::{Body, TypeLayouts};
 use paco_types::Type;
@@ -100,7 +100,7 @@ pub fn build_glue<M: Module>(
                 let mut emitter = Emitter { module, glue: &glue, layouts, free, malloc, handles: &handles, cleanup };
                 let addr = builder.block_params(entry)[0];
                 if is_drop {
-                    if let Some(user) = user_drops.get(ty) {
+                    if let Some(user) = user_drops.get(&layouts.canonical(ty)) {
                         match layouts.live_offset(ty) {
                             Some(offset) => {
                                 let live = builder.ins().load(types::I8, MemFlagsData::trusted(), addr, offset as i32);
@@ -251,6 +251,40 @@ impl<M: Module> Emitter<'_, '_, M> {
         paco_mir::glue::element_size(elem, self.layouts)
     }
 
+    /// Runs `release` on the owning pointer stored at `addr`, unless it was
+    /// moved out.
+    fn if_live(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        addr: Value,
+        release: impl FnOnce(&mut Self, &mut FunctionBuilder, Value),
+    ) {
+        let pointer = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+        let live = builder.create_block();
+        let exit = builder.create_block();
+        builder.ins().brif(pointer, live, &[], exit, &[]);
+        builder.switch_to_block(live);
+        release(self, builder, pointer);
+        builder.ins().jump(exit, &[]);
+        builder.switch_to_block(exit);
+    }
+
+    /// Drops the value at `value` with the glue in the vtable of the trait
+    /// object at `addr`.
+    fn drop_object_value(&mut self, builder: &mut FunctionBuilder, addr: Value, value: Value) {
+        let vtable = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, OBJECT_VTABLE_OFFSET);
+        let drop_fn = builder.ins().load(types::I64, MemFlagsData::trusted(), vtable, 0);
+        let owns = builder.create_block();
+        let done = builder.create_block();
+        builder.ins().brif(drop_fn, owns, &[], done, &[]);
+        builder.switch_to_block(owns);
+        let sig = builder.import_signature(glue_signature(self.module));
+        builder.ins().call_indirect(sig, drop_fn, &[value]);
+        self.enter_cleanup_if_unwinding(builder);
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(done);
+    }
+
     fn drop_contents(&mut self, builder: &mut FunctionBuilder, ty: &Type, addr: Value) {
         if let Some(&(_, release)) = self.handles.get(ty) {
             let handle = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
@@ -258,16 +292,7 @@ impl<M: Module> Emitter<'_, '_, M> {
             return;
         }
         if let Some(guard) = CellGuard::of(ty) {
-            let cell = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
-            let left = match guard {
-                CellGuard::Reader => {
-                    let readers = builder.ins().load(types::I64, MemFlagsData::trusted(), cell, CELL_LOCK_OFFSET);
-                    builder.ins().iadd_imm_s(readers, -1)
-                }
-                CellGuard::Writer => builder.ins().iconst(types::I64, 0),
-                CellGuard::Lock => return crate::unlock_cell(builder, cell),
-            };
-            builder.ins().store(MemFlagsData::trusted(), left, cell, CELL_LOCK_OFFSET);
+            release_cell(builder, guard, addr);
             return;
         }
         match ty {
@@ -316,7 +341,20 @@ impl<M: Module> Emitter<'_, '_, M> {
                 }
                 self.call(builder, self.free, &[data]);
             }
-            _ if is_cell(ty, self.layouts) => {
+            _ if let Some(inner) = boxed(ty, self.layouts) => {
+                let inner_drop = self.glue.drop_fn(inner);
+                self.if_live(builder, addr, |glue, builder, pointer| {
+                    if let Some(inner_drop) = inner_drop {
+                        glue.call(builder, inner_drop, &[pointer]);
+                    }
+                    glue.call(builder, glue.free, &[pointer]);
+                });
+            }
+            _ if dyn_owner(ty) == Some(paco_types::BOX) => self.if_live(builder, addr, |glue, builder, pointer| {
+                glue.drop_object_value(builder, addr, pointer);
+                glue.call(builder, glue.free, &[pointer]);
+            }),
+            _ if is_cell(ty, self.layouts) || dyn_owner(ty).is_some() => {
                 let cell = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
                 let live = builder.create_block();
                 let release = builder.create_block();
@@ -329,7 +367,10 @@ impl<M: Module> Emitter<'_, '_, M> {
                 let last = builder.ins().icmp_imm_s(IntCC::Equal, previous, 1);
                 builder.ins().brif(last, release, &[], exit, &[]);
                 builder.switch_to_block(release);
-                if let Type::Struct(_, args) = ty
+                if dyn_owner(ty).is_some() {
+                    let value = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
+                    self.drop_object_value(builder, addr, value);
+                } else if let Type::Struct(_, args) = ty
                     && let Some(&(inner_drop, _)) = args.first().and_then(|inner| self.glue.fns.get(inner))
                 {
                     let value = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
@@ -390,7 +431,28 @@ impl<M: Module> Emitter<'_, '_, M> {
                     self.each_element(builder, copy, len, elem_size, elem_clone);
                 }
             }
-            _ if is_cell(ty, self.layouts) => {
+            _ if let Some(inner) = boxed(ty, self.layouts) => {
+                let size = self.element_size(inner);
+                let inner_clone = self.glue.fns.get(inner).map(|&(_, clone)| clone);
+                self.if_live(builder, addr, |glue, builder, pointer| {
+                    let bytes = builder.ins().iconst(types::I64, size.max(1) as i64);
+                    let copy = glue.call(builder, glue.malloc, &[bytes]).expect("malloc returns a pointer");
+                    let config = glue.module.target_config();
+                    let bytes = builder.ins().iconst(types::I64, size as i64);
+                    builder.call_memcpy(config, copy, pointer, bytes);
+                    builder.ins().store(MemFlagsData::trusted(), copy, addr, 0);
+                    if let Some(inner_clone) = inner_clone {
+                        glue.call(builder, inner_clone, &[copy]);
+                    }
+                });
+            }
+            // The type checker rejects every clone that would get here; a null
+            // pointer owns nothing.
+            _ if dyn_owner(ty) == Some(paco_types::BOX) => {
+                let null = builder.ins().iconst(types::I64, 0);
+                builder.ins().store(MemFlagsData::trusted(), null, addr, 0);
+            }
+            _ if is_cell(ty, self.layouts) || dyn_owner(ty).is_some() => {
                 let cell = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
                 let live = builder.create_block();
                 let exit = builder.create_block();
@@ -408,4 +470,18 @@ impl<M: Module> Emitter<'_, '_, M> {
             }
         }
     }
+}
+
+/// Gives back the access that the guard at `addr` holds.
+fn release_cell(builder: &mut FunctionBuilder, guard: CellGuard, addr: Value) {
+    let cell = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+    let left = match guard {
+        CellGuard::Reader => {
+            let readers = builder.ins().load(types::I64, MemFlagsData::trusted(), cell, CELL_LOCK_OFFSET);
+            builder.ins().iadd_imm_s(readers, -1)
+        }
+        CellGuard::Writer => builder.ins().iconst(types::I64, 0),
+        CellGuard::Lock => return crate::unlock_cell(builder, cell),
+    };
+    builder.ins().store(MemFlagsData::trusted(), left, cell, CELL_LOCK_OFFSET);
 }

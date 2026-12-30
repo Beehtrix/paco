@@ -81,7 +81,7 @@ pub struct Instant {
     }
 }
 
-/// The current wall-clock time, as whole seconds since the Unix epoch and
+/// A wall-clock time, as whole seconds since the Unix epoch and
 /// the nanosecond remainder.
 #[derive(Copy)]
 pub struct SystemTime {
@@ -89,6 +89,11 @@ pub struct SystemTime {
 
     pub fn now() -> SystemTime {
         SystemTime { nanos: rt_wall_ns() }
+    }
+
+    /// The time `nanos` nanoseconds after the Unix epoch.
+    pub fn from_unix_nanos(nanos: u64) -> SystemTime {
+        SystemTime { nanos: nanos }
     }
 
     pub fn seconds(&self) -> i64 {

@@ -1,0 +1,19 @@
+trait Total {
+    fn total(&self) -> i64;
+}
+
+methods Vec<i64> {
+    fn total(&self) -> i64 {
+        self.len()
+    }
+}
+
+fn read<T: Total>(value: T) -> i64 {
+    value.total()
+}
+
+fn main() {
+    let values: Vec<i64> = Vec::new();
+    print(values.total());
+    print(read(values));
+}

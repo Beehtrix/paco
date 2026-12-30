@@ -1,0 +1,35 @@
+trait Shape {
+    fn area(&self) -> i64;
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+
+    pub fn area(&self) -> i64 {
+        self.w * self.h
+    }
+}
+
+fn area_rc(shape: Rc<dyn Shape>) -> i64 {
+    shape.area()
+}
+
+fn area_arc(shape: Arc<dyn Shape>) -> i64 {
+    shape.area()
+}
+
+fn area_ref(shape: &dyn Shape) -> i64 {
+    shape.area()
+}
+
+fn borrowed(shape: &dyn Shape) {
+    let handle = spawn area_ref(shape);
+}
+
+fn main() {
+    let ok: Arc<dyn Shape> = Arc::new(Rect { w: 1, h: 2 });
+    let first = spawn area_arc(ok);
+    let shape: Rc<dyn Shape> = Rc::new(Rect { w: 1, h: 2 });
+    let second = spawn area_rc(shape);
+}

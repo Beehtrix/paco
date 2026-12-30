@@ -48,6 +48,7 @@ const PRELUDE_VALUES: &[&str] = &[
     // spurious "name not found" the moment any generated (or hand-
     // written) code called them.
     "string_concat",
+    "string_join",
     "int_to_string",
     "uint_to_string",
     "bool_to_string",
@@ -82,6 +83,17 @@ const PRELUDE_VALUES: &[&str] = &[
     "rt_tcp_read",
     "rt_tcp_read_string",
     "rt_tcp_write",
+    "rt_fs_read",
+    "rt_fs_write",
+    "rt_fs_list",
+    "rt_fs_create_dir",
+    "rt_fs_create_new_dir",
+    "rt_fs_remove_file",
+    "rt_fs_remove_dir_all",
+    "rt_fs_rename",
+    "rt_fs_metadata",
+    "rt_fs_canonical",
+    "rt_fs_set_executable",
     "rt_os_error_kind",
     "rt_os_error_message",
 ];

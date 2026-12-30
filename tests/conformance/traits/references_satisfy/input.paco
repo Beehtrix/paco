@@ -1,0 +1,42 @@
+struct User {
+    id: i64,
+
+    fn display(&self) -> string {
+        "user " + self.id.to_string()
+    }
+
+    fn eq(&self, other: &User) -> bool {
+        self.id == other.id
+    }
+
+    fn clone(&self) -> User {
+        User { id: self.id + 100 }
+    }
+}
+
+fn concat<T: Add>(left: T, right: T) -> T {
+    left + right
+}
+
+fn show<T: Display>(value: T) -> string {
+    value.display()
+}
+
+fn duplicate<X: Clone>(value: X) -> X {
+    value.clone()
+}
+
+fn same<X: Eq>(left: X, right: X) -> bool {
+    left == right && left.eq(&right)
+}
+
+fn main() {
+    let ana = User { id: 1 };
+    let bia = User { id: 2 };
+    print(concat("ab", "cd"));
+    print(show(&ana));
+    let copy: &User = duplicate(&ana);
+    print(copy.id);
+    print(same(&ana, copy));
+    print(same(&ana, &bia));
+}

@@ -24,6 +24,13 @@ impl Lowerer<'_> {
             && self.registry.struct_field_order(type_name).is_none()
     }
 
+    /// Whether `type_name`, erased or not, is a counted pointer, whose `clone`
+    /// makes another owner.
+    pub(super) fn is_counted(&self, type_name: &str) -> bool {
+        let owner = paco_types::dyn_owner_of(type_name).unwrap_or(type_name);
+        matches!(owner, "Rc" | "Arc") && self.is_cell_type(owner)
+    }
+
     pub(super) fn cell_call(&mut self, op: &str, args: Vec<Operand>, ty: Type) -> Operand {
         self.emit_call(CallTarget(format!("$cell::{op}")), args, ty)
     }
@@ -36,6 +43,10 @@ impl Lowerer<'_> {
         args: &[Expr],
         call_expr: &Expr,
     ) -> Operand {
+        if paco_types::dyn_owner_of(type_name).is_some() {
+            let held = strip_borrow(&self.type_of(receiver)).clone();
+            return self.lower_dyn_owner_method(method, receiver, held);
+        }
         let handle = self.lower_handle_receiver(receiver);
         let ty = self.type_of(call_expr);
         match (type_name, method, args) {
@@ -180,7 +191,15 @@ impl Lowerer<'_> {
         for layer in 1..=count {
             let value_ty = paco_types::see_through(&ty, 1).clone();
             let borrow_ty = Type::Borrow { mutable: false, ty: Box::new(value_ty.clone()) };
-            let value = self.cell_call("value", vec![handle], paco_types::erase_symbolic(&borrow_ty));
+            let erased = paco_types::erase_symbolic(&borrow_ty);
+            let value = if self.boxed(&ty).is_some() {
+                let place = Place::Deref { address: Box::new(handle), ty: paco_types::erase_symbolic(&value_ty) };
+                let local = self.declare_local(None, erased, false);
+                self.push(Statement::Assign(Place::Local(local), Rvalue::Ref { place, mutable: false }));
+                Operand::Copy(Place::Local(local))
+            } else {
+                self.cell_call("value", vec![handle], erased)
+            };
             if layer == count {
                 let (Operand::Copy(mut place) | Operand::Move(mut place)) = value else {
                     panic!("a borrow is a place")

@@ -20,6 +20,10 @@ pub const CLOSURE_HEADER: i64 = 8;
 /// or a static.
 pub const STATIC_ENV_COUNT: i64 = -1;
 pub const CLOSURE_DROP_FN: i32 = 8;
+/// The words of a vtable before its methods: drop glue, size, alignment.
+pub const VTABLE_HEADER: usize = 3;
+/// Where a trait object that owns its value keeps the vtable's address.
+pub const OBJECT_VTABLE_OFFSET: i32 = 8;
 pub const SLICE_DATA_OFFSET: i32 = 0;
 pub const SLICE_LEN_OFFSET: i32 = 8;
 
@@ -66,6 +70,22 @@ pub fn is_cell(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
         if matches!(name.as_str(), "Rc" | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock") && !layouts.has_struct(name))
 }
 
+/// What the built-in `Box` type `ty` holds, if it is one.
+pub fn boxed<'t>(ty: &'t Type, layouts: &TypeLayouts<'_>) -> Option<&'t Type> {
+    match ty {
+        Type::Struct(name, args) if name == paco_types::BOX && !layouts.has_struct(name) => args.first(),
+        _ => None,
+    }
+}
+
+/// The pointer (`Box`, `Rc` or `Arc`) of a trait object that owns its value.
+pub fn dyn_owner(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::Struct(name, _) => paco_types::dyn_owner_of(name),
+        _ => None,
+    }
+}
+
 /// The runtime's `(retain, release)` pair for an opaque concurrency handle.
 pub fn handle_fns(ty: &Type, layouts: &TypeLayouts<'_>) -> Option<(&'static str, &'static str)> {
     let Type::Struct(name, _) = ty else { return None };
@@ -94,8 +114,21 @@ pub fn element_size(elem: &Type, layouts: &TypeLayouts<'_>) -> u64 {
     }
 }
 
+/// How many locals that may need a drop a function can have before a backend
+/// keeps their ownership in memory instead of registers.
+///
+/// Every call that can unwind jumps to the block that runs the drops a frame
+/// owes, and there each register takes one more input per call. A function
+/// where each call yields another value to drop, like a run of
+/// `let x = f()?;`, then costs the square of its length to compile. On such
+/// runs, `--release` builds faster and smaller from memory above some 30
+/// owners, and from registers below that.
+pub const MAX_REGISTER_OWNERS: usize = 32;
+
 /// Maps each type with a user `fn drop(&mut self)` to that function's symbol.
-pub fn user_drop_fns(bodies: &[(String, Body)]) -> HashMap<Type, String> {
+/// The keys are canonical (`TypeLayouts::canonical`): a type is `Item` in the
+/// body of its `drop` and `a::Item` where another module holds one.
+pub fn user_drop_fns(bodies: &[(String, Body)], layouts: &TypeLayouts<'_>) -> HashMap<Type, String> {
     bodies
         .iter()
         .filter_map(|(name, body)| {
@@ -108,7 +141,7 @@ pub fn user_drop_fns(bodies: &[(String, Body)]) -> HashMap<Type, String> {
             // type's own name in this body may be bare, so accept the
             // qualified form as the same method.
             ((name == &expected || name.ends_with(&format!("::{expected}"))) && body.return_ty == Type::Unit)
-                .then(|| (ty.as_ref().clone(), name.clone()))
+                .then(|| (layouts.canonical(ty), name.clone()))
         })
         .collect()
 }
@@ -137,11 +170,11 @@ impl<V> Analysis<'_, '_, V> {
             // draws the same line.
             Type::Fn(_, _, extern_abi, ..) => extern_abi.is_none(),
             _ if is_cell(ty, self.layouts) || handle_fns(ty, self.layouts).is_some() => true,
-            _ if CellGuard::of(ty).is_some() => true,
+            _ if CellGuard::of(ty).is_some() || boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
             Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) => {
-                self.user_drops.contains_key(ty)
+                self.user_drops.contains_key(&self.layouts.canonical(ty))
                     || children(ty, self.layouts).iter().any(|child| self.needs_drop(child))
             }
             _ => false,
@@ -165,6 +198,7 @@ pub fn children(ty: &Type, layouts: &TypeLayouts<'_>) -> Vec<Type> {
     match ty {
         Type::Slice(elem) => vec![elem.as_ref().clone()],
         Type::Struct(_, args) if is_cell(ty, layouts) => args.iter().take(1).cloned().collect(),
+        _ if let Some(inner) = boxed(ty, layouts) => vec![inner.clone()],
         Type::Struct(name, args) if layouts.has_struct(name) => {
             layouts.struct_fields(name, args).into_iter().map(|(ty, _)| ty).collect()
         }
@@ -186,9 +220,10 @@ fn body_types(body: &Body, out: &mut Vec<Type>) {
                 Statement::Assign(place, rvalue) => {
                     place_types(place, out);
                     match rvalue {
-                        Rvalue::Aggregate { ty, .. } | Rvalue::Load { ty, .. } | Rvalue::DropGlue(ty) => {
-                            out.push(ty.clone())
-                        }
+                        Rvalue::Aggregate { ty, .. }
+                        | Rvalue::Load { ty, .. }
+                        | Rvalue::Vtable { ty, .. }
+                        | Rvalue::DropGlue(ty) => out.push(ty.clone()),
                         Rvalue::Clone(place)
                         | Rvalue::Ref { place, .. }
                         | Rvalue::Discriminant(place)
@@ -223,26 +258,31 @@ pub fn owning_types<V>(
     layouts: &TypeLayouts<'_>,
     user_drops: &HashMap<Type, V>,
 ) -> Vec<Type> {
+    let mut analysis = Analysis { layouts, user_drops, memo: HashMap::new(), visiting: HashSet::new() };
+    let mut types = reachable_types(bodies, layouts, &mut HashSet::new());
+    types.retain(|ty| analysis.needs_drop(ty));
+    types
+}
+
+/// Every concrete type the values of `bodies` hold or reach, less those
+/// already in `seen`.
+pub fn reachable_types(bodies: &[(String, Body)], layouts: &TypeLayouts<'_>, seen: &mut HashSet<Type>) -> Vec<Type> {
     let mut pending = vec![Type::String];
     for (_, body) in bodies {
         body_types(body, &mut pending);
     }
-    let mut seen = HashSet::new();
-    let mut analysis = Analysis { layouts, user_drops, memo: HashMap::new(), visiting: HashSet::new() };
-    let mut owning = Vec::new();
+    let mut reached = Vec::new();
     while let Some(ty) = pending.pop() {
-        if !seen.insert(ty.clone()) || unresolved(&ty) {
+        if unresolved(&ty) || !seen.insert(ty.clone()) {
             continue;
-        }
-        if analysis.needs_drop(&ty) {
-            owning.push(ty.clone());
         }
         match &ty {
             Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } => pending.push(ty.as_ref().clone()),
             _ => pending.extend(children(&ty, layouts)),
         }
+        reached.push(ty);
     }
-    owning
+    reached
 }
 
 /// The fields glue visits for a struct or tuple, with their byte offsets.

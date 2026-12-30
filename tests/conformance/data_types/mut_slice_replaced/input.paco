@@ -1,0 +1,31 @@
+module main;
+
+struct Grid {
+    cells: []i64,
+
+    fn clear(&mut self) {
+        let cells = &mut self.cells;
+        *cells = slice_of_zeros<i64>(0);
+    }
+
+    fn reset(&mut self) {
+        self.cells = slice_of_zeros<i64>(0);
+    }
+}
+
+fn direct(r: &mut []i64) {
+    *r = slice_of_zeros<i64>(3);
+}
+
+fn main() {
+    let mut buf = slice_of_zeros<i64>(4);
+    direct(&mut buf);
+    let mut rows: Vec<[]i64> = Vec::new();
+    rows.push(slice_of_zeros<i64>(1));
+    rows[0] = slice_of_zeros<i64>(2);
+    if let Option::Some(row) = rows.get_mut(0) {
+        *row = slice_of_zeros<i64>(2);
+    }
+    let fixed = slice_of_zeros<i64>(4);
+    let part = &mut fixed[0..2];
+}

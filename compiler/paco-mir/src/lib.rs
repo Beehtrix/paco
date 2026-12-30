@@ -6,10 +6,13 @@ pub mod body;
 mod c_abi;
 pub mod comptime;
 pub mod dims;
+mod exits;
 pub mod glue;
+pub mod impls;
 pub mod layout;
 pub mod lower;
 pub mod type_layout;
+pub mod views;
 
 pub use backend::{Backend, ENTRY_RETURNS_VALUE_SYMBOL, ENTRY_SYMBOL, ObjectFile, SourceLocator, Target};
 pub use body::{
@@ -18,10 +21,12 @@ pub use body::{
 };
 pub use c_abi::lower_c_abi;
 pub use comptime::{ComptimeKey, ComptimeValue, splice_sites};
-pub use layout::{FieldLayout, Layout, Repr, is_shared_view, scalar_layout, struct_layout};
+pub use exits::share_exits;
+pub use impls::ImplTable;
+pub use layout::{FieldLayout, Layout, Repr, is_slice_view, scalar_layout, struct_layout};
 pub use lower::{
-    ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, collect_symbols, is_comptime_only,
-    is_primitive_type_name, lower_function, lower_function_with_substitutions, lower_instance, lower_iter_fn,
-    lower_iter_fn_with_substitutions, mangled_name,
+    BOX_NEW, ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, collect_symbols,
+    is_comptime_only, is_primitive_type_name, lower_function, lower_function_with_substitutions, lower_instance,
+    lower_iter_fn, lower_iter_fn_with_substitutions, mangled_name,
 };
 pub use type_layout::TypeLayouts;

@@ -1,0 +1,19 @@
+struct Words {
+    left: i64,
+
+    fn next(&mut self) -> Option<string> {
+        Option::None
+    }
+}
+
+fn total<I: Iter<Item = i64>>(items: I) -> i64 {
+    let mut sum = 0;
+    for item in items {
+        sum += item;
+    }
+    sum
+}
+
+fn main() {
+    print(total(Words { left: 0 }));
+}

@@ -1,0 +1,13 @@
+fn main() {
+    let mut parts: Vec<string> = Vec::new();
+    print("[" + parts.join(&", ") + "]");
+    parts.push("é" + 1.to_string());
+    print(parts.join(&", "));
+    parts.push("");
+    parts.push("z");
+    print(parts.join(&", "));
+    print(parts.join(&""));
+    let _ = parts.pop();
+    print(parts.join(&"→"));
+    print(parts.len());
+}

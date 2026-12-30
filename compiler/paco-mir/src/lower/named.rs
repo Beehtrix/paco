@@ -43,26 +43,28 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn symbolic_type_of(&self, expr: &Expr) -> Type {
-        if let Some(ty) = self.seen_through.get(&std::ptr::from_ref(expr)) {
+        let key = std::ptr::from_ref(expr);
+        if let Some(ty) = self.seen_through.get(&key) {
             return ty.clone();
         }
-        let ty = self.typed.type_of(expr).unwrap_or_else(|| panic!("expression has no recorded type: {expr:?}"));
-        self.symbolic(ty)
-    }
-
-    fn callee_params(&self, owner: Option<&str>) -> &'a [GenericParam] {
-        owner.map_or(&[], |owner| self.registry.owner_generics(owner))
+        let coercion = self.typed.coercion(expr).filter(|_| self.uncoerced != Some(key));
+        let seen = self.typed.see_through(expr).filter(|_| self.unopened == Some(key));
+        let ty = match (seen, coercion) {
+            (Some(seen), _) => Some(&seen.raw),
+            (None, Some(coercion)) => Some(&coercion.target),
+            (None, None) => self.typed.type_of(expr),
+        };
+        self.symbolic(ty.unwrap_or_else(|| panic!("expression has no recorded type: {expr:?}")))
     }
 
     /// The instance a call with these type arguments reaches, and the hidden
     /// dimension arguments it takes.
     pub(super) fn instance_of(
         &self,
-        owner: Option<&str>,
+        owner_params: &[GenericParam],
         callee: Option<&FnDecl>,
         symbolic_args: &[Type],
     ) -> (Vec<Type>, Vec<Slot>) {
-        let owner_params = self.callee_params(owner);
         let key = instance_args(owner_params, callee, symbolic_args);
         let slots = hidden_slots(owner_params, callee, &key);
         (key, slots)
@@ -73,13 +75,12 @@ impl<'a> Lowerer<'a> {
     /// fixed it.
     pub(super) fn hidden_values(
         &mut self,
-        owner: Option<&str>,
+        owner_params: &[GenericParam],
         callee: Option<&FnDecl>,
         slots: &[Slot],
         symbolic_args: &[Type],
         args: &[(Operand, Type)],
     ) -> Vec<Operand> {
-        let owner_params = self.callee_params(owner);
         slots
             .iter()
             .map(|slot| {
@@ -321,9 +322,9 @@ impl<'a> Lowerer<'a> {
     /// every hidden dimension of the call passed as unknown.
     pub(super) fn emit_extent(&mut self, receiver: Operand, ty: &Type, axis: usize) -> Option<Operand> {
         let Type::Struct(name, args) = strip_borrow(ty).clone() else { return None };
-        let (decl, _) = self.registry.find_method_decl(&name, "extent")?;
-        let (key, slots) = self.instance_of(Some(&name), Some(decl), &args);
-        let target = CallTarget(self.instantiations.record(&self.registry.symbol(&format!("{name}::extent")), &key));
+        let callee = self.callee(&Type::Struct(name.clone(), args), &name, "extent", None);
+        callee.function?;
+        let (target, slots) = self.instance(&callee, &callee.args);
         let mut call_args: Vec<Operand> = slots.iter().map(|_| int(-1)).collect();
         call_args.push(receiver);
         call_args.push(int(axis as i64));

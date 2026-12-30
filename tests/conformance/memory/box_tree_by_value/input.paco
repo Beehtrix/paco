@@ -1,0 +1,66 @@
+enum Expr {
+    Num(i64),
+    Add(Box<Expr>, Box<Expr>),
+    Neg(Box<Expr>),
+}
+
+fn fold(e: Expr) -> Expr {
+    match e {
+        Expr::Add(a, b) => match (fold(*a), fold(*b)) {
+            (Expr::Num(x), Expr::Num(y)) => Expr::Num(x + y),
+            (x, y) => Expr::Add(Box::new(x), Box::new(y)),
+        },
+        Expr::Neg(a) => match fold(*a) {
+            Expr::Num(x) => Expr::Num(0 - x),
+            other => Expr::Neg(Box::new(other)),
+        },
+        other => other,
+    }
+}
+
+fn value(e: &Expr) -> i64 {
+    match e {
+        Expr::Num(n) => *n,
+        Expr::Add(a, b) => value(a) + value(b),
+        Expr::Neg(a) => 0 - value(a),
+    }
+}
+
+fn sample(n: i64) -> Expr {
+    Expr::Neg(Box::new(Expr::Add(Box::new(Expr::Num(n)), Box::new(Expr::Num(2)))))
+}
+
+trait Shape {
+    fn area(&self) -> i64;
+}
+
+struct Square {
+    side: i64,
+
+    pub fn area(&self) -> i64 {
+        self.side * self.side
+    }
+}
+
+fn total() -> i64 {
+    let mut shapes: Vec<Box<dyn Shape>> = Vec::new();
+    shapes.push(Box::new(Square { side: 3 }));
+    let shared: Rc<dyn Shape> = Rc::new(Square { side: 2 });
+    let other = shared.clone();
+    shapes[0].area() + other.area()
+}
+
+const FOLDED: i64 = comptime {
+    value(&fold(sample(1)))
+};
+
+const TOTAL: i64 = comptime {
+    total()
+};
+
+fn main() {
+    print(FOLDED);
+    print(value(&fold(sample(5))));
+    print(TOTAL);
+    print(total());
+}

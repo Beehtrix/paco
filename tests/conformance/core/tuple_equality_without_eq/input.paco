@@ -1,0 +1,8 @@
+struct Point {
+    x: i64,
+}
+
+fn main() {
+    print((1, Point { x: 1 }) == (1, Point { x: 1 }));
+    print((1, 2) == (1, "a"));
+}

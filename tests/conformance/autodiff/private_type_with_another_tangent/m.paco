@@ -1,0 +1,34 @@
+module m;
+
+use stdlib::autodiff as ad;
+
+#[derive(Copy)]
+struct Small {
+    q: f64,
+
+    fn add(&self, other: Small) -> Small {
+        Small { q: self.q + other.q }
+    }
+}
+
+#[derive(Copy)]
+struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+methods Vec2: ad::Differentiable {
+    type Tangent = Small;
+
+    fn zero_tangent(&self) -> Small {
+        Small { q: 0.0 }
+    }
+
+    fn move_by(&mut self, offset: &Small) {
+        self.x += offset.q;
+    }
+}
+
+pub fn q(v: i64) -> i64 {
+    v
+}

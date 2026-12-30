@@ -6,7 +6,9 @@ struct Point {
 struct Grid {
     cells: []i64,
     cols: i64,
+}
 
+methods Grid: Index<(i64, i64)> {
     fn index(&self, at: (i64, i64)) -> &i64 {
         let (r, c) = at;
         &self.cells[r * self.cols + c]

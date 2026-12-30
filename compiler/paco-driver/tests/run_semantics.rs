@@ -258,8 +258,10 @@ fn question_mark_converts_the_error_via_from_at_runtime() {
 struct ParseError { code: i64 }
 struct AppError {
     code: i64,
+}
 
-    fn from(e: ParseError) -> Self { AppError { code: e.code } }
+methods AppError: From<ParseError> {
+    fn from(e: ParseError) -> AppError { AppError { code: e.code } }
 }
 fn parse() -> Result<i64, ParseError> { Err(ParseError { code: 7 }) }
 fn f() -> Result<i64, AppError> {

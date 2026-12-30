@@ -1,0 +1,4 @@
+error[PACO-E0340] input.paco:11:13: `(i64, Handle)` does not satisfy `Clone`, required by `Self` in `Clone::clone`
+  note: its element `Handle` does not: it has no method `clone`
+error[PACO-E0340] input.paco:12:13: `(i64, Handle)` does not satisfy `Clone`, required by `T` in `copy_of`
+  note: its element `Handle` does not: it has no method `clone`
