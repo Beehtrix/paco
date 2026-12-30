@@ -878,6 +878,11 @@ fn first_admin(us: &[]User) -> Option<&User> {
 }
 ```
 
+`?` on a `Result` needs a function that returns a `Result`, and `?` on an
+`Option` one that returns an `Option` (`PACO-E0323`). It never turns one into the
+other: `o.ok_or(err)?` and `r.ok()?` do, in plain sight. An early return drops
+what the function owns, as `return` does.
+
 ### Combinators
 
 Both types carry their combinators in the prelude, written in Paco

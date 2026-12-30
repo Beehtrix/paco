@@ -267,6 +267,9 @@ prints it.
 
 ### Fixed
 
+- `?` works on an `Option`: it takes the value out of `Some` and returns `None`
+  from a function that returns an `Option`. It was only accepted on a `Result`
+  ([#472](https://github.com/pacolang/paco/issues/472)).
 - A file in a subdirectory of a project, such as `src/main.paco`, can import the
   dependencies that `paco.mod` declares. `paco check`, `run` and `build` only
   looked for `paco.mod` next to the file

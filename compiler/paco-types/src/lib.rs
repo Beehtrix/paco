@@ -5445,21 +5445,24 @@ fn infer_try(
     if operand_ty == Type::Error {
         return Type::Error;
     }
+    if let Some(payload) = option_type_arg(&operand_ty) {
+        if option_type_arg(context.expected_return).is_none() {
+            reporter.push(try_return_mismatch(span, "an `Option`", "Option<U>", context.expected_return));
+            return Type::Error;
+        }
+        return payload;
+    }
     let Some((ok_ty, src_error)) = result_type_args(&operand_ty) else {
         reporter.push(Diagnostic::error(
             "PACO-E0322",
             span,
-            format!("`?` requires a `Result<T, E>` operand, found {}", operand_ty.name()),
+            format!("`?` requires a `Result<T, E>` or `Option<T>` operand, found {}", operand_ty.name()),
         ));
         return Type::Error;
     };
 
     let Some((_, dst_error)) = result_type_args(context.expected_return) else {
-        reporter.push(Diagnostic::error(
-            "PACO-E0323",
-            span,
-            "`?` can only be used in a function returning `Result<U, E>`",
-        ));
+        reporter.push(try_return_mismatch(span, "a `Result`", "Result<U, E>", context.expected_return));
         return Type::Error;
     };
 
@@ -5492,6 +5495,27 @@ fn infer_try(
     );
 
     ok_ty
+}
+
+/// `PACO-E0323`. The note says how to turn one of `Option` and `Result` into
+/// the other, which `?` never does.
+fn try_return_mismatch(span: Span, operand: &str, required: &str, expected_return: &Type) -> Diagnostic {
+    let message = format!("`?` on {operand} can only be used in a function returning `{required}`");
+    let diagnostic = Diagnostic::error("PACO-E0323", span, message);
+    if result_type_args(expected_return).is_some() {
+        diagnostic.with_note("`ok_or(err)` turns an `Option` into a `Result`")
+    } else if option_type_arg(expected_return).is_some() {
+        diagnostic.with_note("`ok()` turns a `Result` into an `Option` and discards the error")
+    } else {
+        diagnostic
+    }
+}
+
+fn option_type_arg(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Enum(name, args) if name == "Option" => args.first().cloned(),
+        _ => None,
+    }
 }
 
 fn result_type_args(ty: &Type) -> Option<(Type, Type)> {

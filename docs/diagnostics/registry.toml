@@ -1301,12 +1301,13 @@ status = "active"
 lint = false
 
 [E0322]
-message_template = "`?` requires a `Result<T, E>` operand, found {found}"
+message_template = "`?` requires a `Result<T, E>` or `Option<T>` operand, found {found}"
 severity = "error"
 explanation = """
-`?` unwraps an `Ok` value or returns early with the `Err`. It is defined only for `Result`."""
-cause = "The operand of `?` is not a `Result`."
-fix = "Apply `?` to a `Result`, or handle the value with `match`."
+`?` unwraps an `Ok` or `Some` value, or returns early with the `Err` or `None`. It is defined only for \
+`Result` and `Option`."""
+cause = "The operand of `?` is neither a `Result` nor an `Option`."
+fix = "Apply `?` to a `Result` or an `Option`, or use the value as it is."
 spec_ref = "docs/design/spec.md#4-explicit-errors-and-absence"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0005-error-handling.md"
 introduced_in = "phase-4"
@@ -1314,12 +1315,13 @@ status = "active"
 lint = false
 
 [E0323]
-message_template = "`?` can only be used in a function returning `Result<U, E>`"
+message_template = "`?` on {operand} can only be used in a function returning `{required}`"
 severity = "error"
 explanation = """
-`?` may return early with an `Err`, so the enclosing function must itself return a `Result`."""
-cause = "`?` is used in a function whose return type is not `Result`."
-fix = "Change the function to return `Result<U, E>`, or handle the error with `match`."
+`?` may return early with an `Err` or a `None`, so the enclosing function must itself return a `Result` \
+or an `Option`, the same one as the operand. `?` never turns one into the other."""
+cause = "`?` is used in a function whose return type is not the operand's kind, `Result` or `Option`."
+fix = "Change the return type, convert the operand with `ok_or(err)` or `ok()`, or handle it with `match`."
 spec_ref = "docs/design/spec.md#4-explicit-errors-and-absence"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0005-error-handling.md"
 introduced_in = "phase-4"
