@@ -377,6 +377,10 @@ prints it.
   is now held to its signature, where it could return a borrow of another
   parameter and the caller would free it too soon (`PACO-E0603`)
   ([#442](https://github.com/pacolang/paco/issues/442)).
+- What `?`, `unsafe { .. }`, `select` and an overloaded operator give keeps what it
+  borrows borrowed, and a `Copy` value taken apart from one, as in
+  `let (a, b) = f()?;`, is not moved by its first use
+  ([#532](https://github.com/pacolang/paco/issues/532)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

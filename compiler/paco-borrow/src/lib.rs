@@ -1915,6 +1915,12 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         }
         Expr::Yield(expr, _) => consume_expr(expr, program, state, reporter),
         Expr::Try { expr: inner_expr, .. } => {
+            // `?` returns the error, which may hold a borrow of its own.
+            if let Some(paco_types::Type::Enum(_, args)) = program.expr_types.get(&std::ptr::from_ref(&**inner_expr))
+                && args.get(1).is_some_and(|error| program.type_holds(error))
+            {
+                check_return_borrow_escape(inner_expr, program, state, reporter);
+            }
             consume_expr(inner_expr, program, state, reporter);
             if let Some(frame) = state.closure.clone() {
                 check_closure_stores(&frame, state, reporter);
@@ -3710,7 +3716,24 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
         Expr::MethodCall { receiver, method, args, .. } => {
             method_call_borrow_origins(expr, receiver, method, args, program, state)
         }
-        Expr::Block(block) => borrow_origins_from_block(block, program, state),
+        Expr::Block(block) | Expr::Unsafe(block, _) => borrow_origins_from_block(block, program, state),
+        // What `?` takes out holds what the `Result` or `Option` did.
+        Expr::Try { expr: inner, .. } => {
+            let holds = program.expr_types.get(&std::ptr::from_ref(expr)).is_none_or(|ty| program.type_may_hold(ty));
+            if holds { borrow_origins_from_expr(inner, program, state) } else { Vec::new() }
+        }
+        Expr::Select { arms, default, .. } => arms
+            .iter()
+            .map(|arm| &arm.body)
+            .chain(default)
+            .flat_map(|body| borrow_origins_from_block(body, program, state))
+            .collect(),
+        Expr::Binary { op, left, right, .. } => operator_method(*op)
+            .map(|method| {
+                let args = std::slice::from_ref(right.as_ref());
+                method_call_borrow_origins(expr, left, method, args, program, state)
+            })
+            .unwrap_or_default(),
         Expr::Field { .. } | Expr::Index { .. } | Expr::Unary { op: UnaryOp::Deref, .. } => {
             places::read_origins(expr, program, state)
         }
@@ -4627,7 +4650,8 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
         }
         Expr::Literal(literal, span) => Some(literal_ty(literal, *span)),
         Expr::Ident(..) => state.get(expr).and_then(|binding| binding.ty.clone()),
-        Expr::Block(block) => block_ty(block, program, state),
+        Expr::Block(block) | Expr::Unsafe(block, _) => block_ty(block, program, state),
+        Expr::Try { .. } | Expr::Select { .. } => typed(),
         Expr::If { then_branch, else_branch, .. } => {
             let then_ty = block_ty(then_branch, program, state)?;
             let else_ty = else_branch.as_ref().and_then(|branch| expr_ty(branch, program, state))?;
