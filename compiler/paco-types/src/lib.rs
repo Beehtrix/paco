@@ -4688,13 +4688,10 @@ fn open_let(statement: &LetStmt, ty: &Type, program: &Program, context: &mut Fun
 }
 
 /// Type parameters in `ty` that are not `known`, open variables included,
-/// leaving out a variant's own parameter (marked `#`, refined by its
-/// branches) and a dimension or const argument, which has its own inference.
+/// leaving out a dimension or const argument, which has its own inference.
 fn unbound_generics(ty: &Type, known: &HashMap<String, Type>, program: &Program, out: &mut Vec<String>) {
     match ty {
-        Type::Generic(name) if type_has_foreign_generic(ty, known) && !name.contains('#') && !out.contains(name) => {
-            out.push(name.clone())
-        }
+        Type::Generic(name) if type_has_foreign_generic(ty, known) && !out.contains(name) => out.push(name.clone()),
         Type::Struct(name, args) | Type::Enum(name, args) => {
             let kinds = program.structs.get(name).map(|info| &info.kinds);
             let kinds = kinds.or_else(|| program.enums.get(name).map(|info| &info.kinds));
@@ -6770,7 +6767,7 @@ fn infer_call(
                     Diagnostic::error("PACO-E0314", span, message)
                         .with_note(format!("`#[derive(Display)]` on `{name}` generates it")),
                 );
-            } else if matches!(ty, Type::Tuple(items) if !items.is_empty())
+            } else if matches!(ty, Type::Tuple(args) | Type::Struct(_, args) | Type::Enum(_, args) if !args.is_empty())
                 && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
             {
                 let message = format!("`{}` does not satisfy `Display`; `print` requires it", ty.name());
@@ -8732,9 +8729,13 @@ fn infer_assign(
     named::set_hint(value, target_ty.clone(), context);
     let value_ty = infer_expr(value, program, context, reporter);
     let value_ty = coerce(value, &target_ty, value_ty, program, context, reporter);
+    // The value decides what an open `let` left out (`let mut x = None; x = Some(1);`).
+    let mut names = Vec::new();
+    unbound_generics(&target_ty, &context.generics, program, &mut names);
+    let decided = names.iter().any(|name| is_open_var(name)) && unify_type(&target_ty, &value_ty, &mut HashMap::new());
     if let Some(diagnostic) = named::outlives(target, &value_ty, span, program, context) {
         reporter.push(diagnostic);
-    } else if !named::decays_to(&value_ty, &target_ty) {
+    } else if !decided && !named::decays_to(&value_ty, &target_ty) {
         if let Some((axis, name)) = named::dyn_escape(&target_ty, &value_ty, program) {
             let diagnostic = named::escape_diagnostic(span, axis, &name, "assigned to a `Dyn` place");
             reporter.push(named::escape_fixes(diagnostic, Some(value), axis, &name, None, program));
