@@ -24,6 +24,13 @@ prints it.
 - `#[derive(..)]` works on a type with type parameters: each one is bounded by
   the derived trait, so `Pair<T>` has the derived `clone` when `T` has one
   ([#393](https://github.com/pacolang/paco/issues/393)).
+- `stdlib::env` reads environment variables, the current directory, the path of
+  the running program and the target's system and processor. `stdlib::path`
+  joins paths and takes them apart by the target's rules
+  ([#385](https://github.com/pacolang/paco/issues/385)).
+- `stdlib::process` runs another program with `Command`, which passes its
+  arguments as written, feeds its stdin, and captures its output or leaves it on
+  the terminal ([#383](https://github.com/pacolang/paco/issues/383)).
 - `stdlib::fs` reads and writes files as bytes, lists, creates and removes
   directories, renames, and tells a file's kind, size and date.
   `io::ErrorKind` has `NotADirectory` and `DirectoryNotEmpty`, which used to be
@@ -248,6 +255,10 @@ prints it.
 - A `loop` that only leaves through `return` can be the value of a `match` arm
   or a branch; it crashed the compiler
   ([#427](https://github.com/pacolang/paco/issues/427)).
+- A field of an imported struct or enum keeps its type's module, so
+  `geo::make().inner.ok()` works when `geo` declares both types. It crashed the
+  compiler, and passing the field where `&geo::Inner` is expected was
+  `PACO-E0302` ([#428](https://github.com/pacolang/paco/issues/428)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran

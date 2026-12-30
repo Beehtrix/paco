@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 
 mod autodiff;
+mod env;
 #[cfg(unix)]
 mod fd;
 mod fs;
@@ -25,15 +26,18 @@ mod math;
 mod net;
 mod os_error;
 mod panic;
+mod process;
 mod stdin;
 mod time;
 mod trace;
+pub use env::*;
 #[cfg(unix)]
 pub use fd::*;
 pub use fs::*;
 pub use helpers::*;
 pub use net::*;
 pub use panic::*;
+pub use process::*;
 pub use stdin::*;
 pub use time::*;
 

@@ -1,0 +1,19 @@
+src\main.paco
+src/main.paco
+C:\src\main.paco
+D:\lib
+C:\lib
+src
+main.paco
+src\main.paco: [src] [main.paco] [main] [paco] false
+src/main.paco: [src] [main.paco] [main] [paco] false
+main.paco: [.] [main.paco] [main] [paco] false
+C:\main: [C:\] [main] [main] [-] true
+C:\: [-] [-] [-] [-] true
+\main: [\] [main] [main] [-] false
+\\host\share\a.txt: [\\host\share\] [a.txt] [a] [txt] true
+..: [-] [-] [-] [-] false
+: [-] [-] [-] [-] false
+split C:\bin;D:\x y: [C:\bin][D:\x y]
+split C:\a;;b: [C:\a][][b]
+split : 

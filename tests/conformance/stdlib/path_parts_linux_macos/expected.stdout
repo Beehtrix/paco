@@ -1,0 +1,25 @@
+src/main.paco
+src/main.paco
+/etc
+/etc/hosts
+src
+main.paco
+src/../lib
+src/main.paco: [src] [main.paco] [main] [paco] false
+main.paco: [.] [main.paco] [main] [paco] false
+/main: [/] [main] [main] [-] true
+/a/b/archive.tar.gz: [/a/b] [archive.tar.gz] [archive.tar] [gz] true
+dir/: [.] [dir] [dir] [-] false
+home/.bashrc: [home] [.bashrc] [.bashrc] [-] false
+name.: [.] [name.] [name] [] false
+olá/ação.txt: [olá] [ação.txt] [ação] [txt] false
+back\slash.txt: [.] [back\slash.txt] [back\slash] [txt] false
+/: [-] [-] [-] [-] true
+.: [-] [-] [-] [-] false
+..: [-] [-] [-] [-] false
+a/..: [-] [-] [-] [-] false
+: [-] [-] [-] [-] false
+split /usr/bin:/bin: [/usr/bin][/bin]
+split /bin::x y: [/bin][][x y]
+split /a;b: [/a;b]
+split : 

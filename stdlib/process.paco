@@ -1,0 +1,165 @@
+module process;
+
+use stdlib::fs;
+use stdlib::io;
+
+/// How a program ended.
+#[derive(Copy)]
+pub struct ExitStatus {
+    signalled: bool,
+    value: i32,
+
+    /// Whether it exited with code 0.
+    pub fn success(&self) -> bool {
+        !self.signalled && self.value == 0
+    }
+
+    /// The exit code, or `None` when a signal ended the program.
+    pub fn code(&self) -> Option<i32> {
+        if self.signalled {
+            Option::None
+        } else {
+            Option::Some(self.value)
+        }
+    }
+
+    /// The signal that ended the program, or `None` when it exited.
+    pub fn signal(&self) -> Option<i32> {
+        if self.signalled {
+            Option::Some(self.value)
+        } else {
+            Option::None
+        }
+    }
+}
+
+/// What a program that ran to its end wrote, and how it ended.
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: []u8,
+    pub stderr: []u8,
+}
+
+/// A program to run, with its arguments. No shell is involved: each argument
+/// reaches the program as it was written.
+pub struct Command {
+    words: Vec<string>,
+    variables: Vec<string>,
+    directory: Option<string>,
+    input: Option<string>,
+
+    /// A name without a separator is searched in `PATH`. One with a separator
+    /// is a path relative to this process's directory, also after `dir`.
+    pub fn new(program: string) -> Command {
+        let mut words: Vec<string> = Vec::new();
+        words.push(program);
+        Command { words, variables: Vec::new(), directory: Option::None, input: Option::None }
+    }
+
+    pub fn arg(&mut self, a: string) {
+        self.words.push(a)
+    }
+
+    pub fn args(&mut self, list: Vec<string>) {
+        for a in list {
+            self.words.push(a);
+        }
+    }
+
+    /// Sets an environment variable of the program, which gets this
+    /// process's others too.
+    pub fn env(&mut self, name: string, value: string) {
+        self.variables.push(name);
+        self.variables.push(value)
+    }
+
+    /// The directory the program starts in, instead of this process's.
+    pub fn dir(&mut self, path: string) {
+        self.directory = Option::Some(path)
+    }
+
+    /// The whole of what the program reads from stdin.
+    pub fn stdin(&mut self, text: string) {
+        self.input = Option::Some(text)
+    }
+
+    /// Runs the program on this process's stdin, stdout and stderr, and
+    /// waits for it, suspending only the calling task. It is an error when
+    /// the program can't be started, not when it fails.
+    pub fn status(&self) -> Result<ExitStatus, io::IoError> {
+        Result::Ok(self.run(0)?.status)
+    }
+
+    /// Runs the program, waits for it as `status` does, and keeps what it
+    /// writes. Its stdin is empty unless `stdin` gave it a text.
+    pub fn output(&self) -> Result<Output, io::IoError> {
+        self.run(4)
+    }
+
+    /// Runs the program in place of this one, and returns only when it can't
+    /// be started. Windows can't do that: there it runs the program, waits,
+    /// and exits with its code. After `stdin` it is an `InvalidInput` error.
+    pub fn replace(&self) -> io::IoError {
+        let words = strings(&self.words);
+        let variables = strings(&self.variables);
+        self.error(rt_process_replace(&words, &variables, &text(&self.directory), self.options()))
+    }
+
+    fn run(&self, capture: i64) -> Result<Output, io::IoError> {
+        let words = strings(&self.words);
+        let variables = strings(&self.variables);
+        let options = self.options() + capture;
+        match rt_process_run(&words, &variables, &text(&self.directory), &text(&self.input), options) {
+            Ok((ended_by, value, stdout, stderr)) => {
+                let status = ExitStatus { signalled: ended_by == 1, value: value as i32 };
+                Result::Ok(Output { status, stdout, stderr })
+            }
+            Err(code) => Result::Err(self.error(code)),
+        }
+    }
+
+    /// The bits the runtime's `process.rs` names.
+    fn options(&self) -> i64 {
+        let dir = if self.directory.is_some() { 1 } else { 0 };
+        let stdin = if self.input.is_some() { 2 } else { 0 };
+        dir + stdin
+    }
+
+    /// The operating system doesn't say whether the program or the directory
+    /// was the problem.
+    fn error(&self, code: i64) -> io::IoError {
+        match &self.directory {
+            Some(dir) => {
+                if !is_dir(dir) {
+                    return io::os_error(code, Option::Some(dir.clone()));
+                }
+            }
+            None => {}
+        }
+        io::os_error(code, Option::Some(self.words[0].clone()))
+    }
+}
+
+fn is_dir(path: &string) -> bool {
+    match fs::metadata(path) {
+        Ok(found) => found.is_dir,
+        Err(_) => false,
+    }
+}
+
+fn text(value: &Option<string>) -> string {
+    match value {
+        Some(value) => value.clone(),
+        None => "",
+    }
+}
+
+fn strings(list: &Vec<string>) -> []string {
+    let mut out = slice_of_zeros<string>(list.len());
+    let mut i = 0;
+    while i < list.len() {
+        out[i] = list[i].clone();
+        i = i + 1;
+    }
+    out
+}

@@ -2221,7 +2221,9 @@ problem the language creates.
 | Free functions | `print`, `panic` |
 
 Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`),
-I/O (`stdlib::io`), the file system (`stdlib::fs`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
+I/O (`stdlib::io`), the file system (`stdlib::fs`), other programs
+(`stdlib::process`), the program's own environment (`stdlib::env`), paths
+(`stdlib::path`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
 (`stdlib::autodiff`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
@@ -2249,6 +2251,48 @@ it in `spawn_blocking` when the file system may be slow.
 | `exists(&path) -> bool` | Whether `metadata` succeeds. |
 | `canonical(&path) -> Result<string, IoError>` | The absolute path with symbolic links resolved. On Windows it has no `\\?\` prefix when the path is valid without one. |
 | `set_executable(&path)` | Lets everyone who can read the file run it. On Windows it only checks that the file exists. |
+
+`stdlib::process` runs another program, without a shell: each argument reaches
+it as written. Waiting suspends the task.
+
+```paco
+let mut git = process::Command::new("git");
+git.arg("rev-parse");
+git.arg("HEAD");
+git.dir("vendor/json");
+let output = git.output()?;             // Err: git could not be started
+if !output.status.success() { ... }     // git ran and failed
+```
+
+| Method of `Command` | What it does |
+|---|---|
+| `new(program)` | A name without a separator is searched in `PATH`. A path is relative to this process's directory, also after `dir`. |
+| `arg(a)`, `args(list)` | Add arguments. |
+| `env(name, value)` | Sets a variable; the program inherits the others. |
+| `dir(path)` | The directory it starts in. When it doesn't exist, the error's path is the directory. |
+| `stdin(text)` | All the program reads from stdin. A program that ends without reading it is not an error. |
+| `status() -> Result<ExitStatus, IoError>` | Runs it on this process's stdin, stdout and stderr. What this process printed comes out first. |
+| `output() -> Result<Output, IoError>` | Runs it and keeps `stdout` and `stderr`, as `[]u8`, with the `status`. Its stdin is empty unless `stdin` was called. |
+| `replace() -> IoError` | Replaces this process, and returns only on failure. On Windows it runs the program, waits and exits with its code. After `stdin(text)` it is an `InvalidInput` error. |
+
+`ExitStatus` has `success()`, `code() -> Option<i32>` and
+`signal() -> Option<i32>`: a program ended by a signal has no code. A NUL byte
+in an argument, and a variable name that is empty or has `=`, are `InvalidInput`.
+
+`stdlib::env` tells a program about itself, and `stdlib::path` joins paths and
+takes them apart. `path` looks only at the text, by the rules of the system the
+program was compiled for.
+
+| Function | What it does |
+|---|---|
+| `env::args()`, `env::exit(code)` | The program as it was called and its arguments; ends the process. |
+| `env::var(&name) -> Option<string>` | `None` when it isn't set or isn't UTF-8. Nothing sets one: a child gets its own through `Command::env`. |
+| `env::current_dir()`, `env::current_exe()` | `Result<string, IoError>`. `current_exe` has symbolic links resolved. |
+| `env::os()`, `env::arch()` | The target: `linux`, `macos` or `windows`, and `x86_64` or `aarch64`. |
+| `path::join(&a, &b) -> string` | `b` inside `a`. When `b` is absolute the result is `b`, and when one is empty it is the other. |
+| `path::is_absolute(&path) -> bool` | |
+| `path::parent`, `file_name`, `stem`, `extension` | `Option<string>`, all `None` for `/`, `.`, `..` and the empty path. The parent of a name alone is `.`; `.bashrc` has no extension. |
+| `path::split_list(&value) -> Vec<string>` | The paths in a variable such as `PATH`. An empty value has none. |
 
 `Bencher` is not imported either; the `#[bench]` attribute brings it into scope
 the way a parameter would.
