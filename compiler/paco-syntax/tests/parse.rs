@@ -1725,7 +1725,6 @@ fn every_list_takes_a_trailing_comma() {
         "fn f() { let (a, b,) = (1, 2,); S { a, }; h<i64,>(1,); }",
         "fn f() { match e { E::A(a, b,) => a, E::B { x, } => x, } }",
     ] {
-        let source = source.replace("", "");
-        assert!(codes(&source).is_empty(), "{source}: {:?}", codes(&source));
+        assert!(codes(source).is_empty(), "{source}: {:?}", codes(source));
     }
 }

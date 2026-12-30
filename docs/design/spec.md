@@ -107,6 +107,14 @@ Decisions:
   in a block (`if`, `match`, `while`, `for`, `loop`, `{ }`) used as a statement
   needs no `;`.
 - **Last expression is the return**, but `return` exists for early exit.
+- **`return`, `break`, `continue` and `panic(..)` are expressions that give no
+  value**, so they go where a value of any type is expected: `None => return,` in a
+  `match`, or `let n: i64 = panic("not yet");`.
+- **The functions and constants of a module share one set of names.** Declaring a
+  name twice is `PACO-E0317`, and assigning to one is `PACO-E0307`: only variables
+  can be assigned to.
+- **Every comma-separated list may end in a comma.** `paco fmt` prints a list on one
+  line without it.
 - **Named arguments are optional at the call site.** `f(capacity: 8)` and
   `f(8)` are both valid; a named argument must match the parameter's declared
   name. Naming is a readability choice, not part of the signature — there are no

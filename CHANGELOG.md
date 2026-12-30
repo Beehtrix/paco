@@ -313,6 +313,16 @@ prints it.
 
 ### Fixed
 
+- `panic(..)`, `return`, `break` and `continue` are accepted where a value of any type
+  is expected: a `let` with a type, an argument, a field, an assignment, a tuple's
+  element ([#524](https://github.com/pacolang/paco/issues/524)). Printing or borrowing
+  one, or giving it to `panic` or `match`, no longer crashes the compiler
+  ([#529](https://github.com/pacolang/paco/issues/529)).
+- Assigning to a function, a constant, a type or an enum variant is `PACO-E0307`. It
+  crashed the compiler ([#527](https://github.com/pacolang/paco/issues/527)).
+- A second function with the same name, or one with a constant's name, is
+  `PACO-E0317`. It was ignored
+  ([#528](https://github.com/pacolang/paco/issues/528)).
 - A trailing comma is accepted in struct literals, tuple types and patterns, enum
   variants and type arguments, as it was in calls, and `paco fmt` drops it from type
   arguments ([#517](https://github.com/pacolang/paco/issues/517)).
