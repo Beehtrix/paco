@@ -14,7 +14,9 @@ pub mod lower;
 pub mod type_layout;
 pub mod views;
 
-pub use backend::{Backend, ENTRY_RETURNS_VALUE_SYMBOL, ENTRY_SYMBOL, ObjectFile, SourceLocator, Target};
+pub use backend::{
+    Backend, ENTRY_RETURNS_VALUE_SYMBOL, ENTRY_SYMBOL, LOCATION_SIZE, LocationTable, ObjectFile, SourceLocator, Target,
+};
 pub use body::{
     BasicBlock, BasicBlockId, BinOp, BlockSpans, Body, CallTarget, Constant, Local, LocalDecl, MathOp, Operand, Place,
     Profile, QuoteTemplate, Rvalue, Statement, Terminator, UnOp,

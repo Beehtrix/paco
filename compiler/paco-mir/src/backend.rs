@@ -60,3 +60,38 @@ impl<'a> SourceLocator<'a> {
         Some((name, line as u32, column as u32))
     }
 }
+
+/// The size of a location table's entry: the address of a NUL-terminated
+/// file name, a line and a column. `PacoLocation` in `paco-runtime-ffi` has
+/// the same layout.
+pub const LOCATION_SIZE: usize = 16;
+
+/// The places one function can panic at, in the order its code uses them.
+/// Code refers to one by its index, so moving a function to other lines
+/// changes its table and not its code (#440). `F` is how a backend refers to
+/// a file name.
+pub struct LocationTable<F> {
+    entries: Vec<(F, u32, u32)>,
+    indices: std::collections::HashMap<(F, u32, u32), usize>,
+}
+
+impl<F> Default for LocationTable<F> {
+    fn default() -> Self {
+        Self { entries: Vec::new(), indices: Default::default() }
+    }
+}
+
+impl<F: Copy + Eq + std::hash::Hash> LocationTable<F> {
+    /// The index of an entry, which is added if it is new.
+    pub fn index(&mut self, file: F, line: u32, column: u32) -> usize {
+        let entry = (file, line, column);
+        *self.indices.entry(entry).or_insert_with(|| {
+            self.entries.push(entry);
+            self.entries.len() - 1
+        })
+    }
+
+    pub fn entries(&self) -> &[(F, u32, u32)] {
+        &self.entries
+    }
+}
