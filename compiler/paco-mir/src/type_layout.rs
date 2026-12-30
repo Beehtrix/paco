@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use paco_syntax::ast::{
     EnumDecl, GenericParam, GenericParamKind, Item, MethodsBlock, Module, StructDecl, Ty, generic_names,
@@ -15,6 +16,7 @@ use paco_types::{
     struct_repr, substitute_generics,
 };
 
+use crate::impls::{ImplTable, has_projection};
 use crate::layout::{Layout, align_up, scalar_layout, struct_layout};
 
 const DISCRIMINANT_SIZE: u64 = 8;
@@ -168,6 +170,8 @@ pub struct TypeLayouts<'a> {
     /// The module of the declaration whose field types are being resolved:
     /// it writes its own types without a qualifier.
     declaring_module: RefCell<Option<String>>,
+    /// The associated types of every module, for a field like `Option<I::Item>`.
+    impls: Option<Rc<ImplTable<'a>>>,
 }
 
 impl<'a> TypeLayouts<'a> {
@@ -223,6 +227,7 @@ impl<'a> TypeLayouts<'a> {
             enum_in_progress: RefCell::new(HashSet::new()),
             max_instantiations: DEFAULT_MAX_INSTANTIATIONS_PER_ITEM,
             declaring_module: RefCell::new(None),
+            impls: None,
         }
     }
 
@@ -367,7 +372,11 @@ impl<'a> TypeLayouts<'a> {
         };
         let declared = members.iter().find(|item| item.name == "Tangent")?.default.as_ref()?;
         let substitutions: HashMap<String, Type> = generics.iter().cloned().zip(type_args.iter().cloned()).collect();
-        Some(substitute_generics(&self.resolve_ty_template(declared, &generics), &substitutions))
+        let template = self.resolve_ty_template(declared, &generics);
+        // A `T::Tangent` is the block's to name, so the table has it resolved.
+        let owner = || Type::Struct(name.to_string(), type_args.to_vec());
+        let named = self.impls.as_ref().filter(|_| has_projection(&template));
+        named.and_then(|impls| impls.tangent(&owner())).or_else(|| Some(substitute_generics(&template, &substitutions)))
     }
 
     /// `ty` with one name for each struct and enum, whichever module's name for
@@ -477,7 +486,7 @@ impl<'a> TypeLayouts<'a> {
             .iter()
             .map(|field| {
                 let template = self.field_template(name, &field.ty, &generic_names(&decl.generics));
-                let concrete = substitute_generics(&template, &substitutions);
+                let concrete = self.instantiated(name, &template, &substitutions);
                 let layout = self.layout_of(&concrete);
                 (field.name.clone(), concrete, layout)
             })
@@ -550,7 +559,7 @@ impl<'a> TypeLayouts<'a> {
                 .into_iter()
                 .map(|ty| {
                     let template = self.field_template(name, ty, &generic_names(&decl.generics));
-                    let concrete = substitute_generics(&template, &substitutions);
+                    let concrete = self.instantiated(name, &template, &substitutions);
                     let layout = self.layout_of(&concrete);
                     (concrete, layout)
                 })
@@ -584,6 +593,20 @@ impl<'a> TypeLayouts<'a> {
         self.enum_in_progress.borrow_mut().remove(&key);
         self.enum_cache.borrow_mut().insert(key, info.clone());
         info
+    }
+
+    /// Gives the layouts the program's associated types, which a field's type
+    /// may name.
+    pub fn set_impls(&mut self, impls: Option<Rc<ImplTable<'a>>>) {
+        self.impls = impls;
+    }
+
+    /// The type of a field of `owner` for the type arguments in `bound`.
+    fn instantiated(&self, owner: &str, template: &Type, bound: &HashMap<String, Type>) -> Type {
+        match &self.impls {
+            Some(impls) => impls.field_type(owner, template, bound.clone()),
+            None => substitute_generics(template, bound),
+        }
     }
 
     /// `ty`, the type of a field of `owner`, resolved in the module that
@@ -639,6 +662,9 @@ impl<'a> TypeLayouts<'a> {
             }
             Ty::Path(path, _) => {
                 let key = path.join("::");
+                if generics.contains(&path[0]) {
+                    return Type::Generic(key);
+                }
                 if self.struct_decls.contains_key(key.as_str()) {
                     return Type::Struct(key, Vec::new());
                 }

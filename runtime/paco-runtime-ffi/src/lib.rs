@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use corosensei::{Coroutine, CoroutineResult, Yielder};
+use paco_runtime::select::{Arm, Limit, select};
 
 mod autodiff;
 mod env;
@@ -49,9 +50,18 @@ fn runtime() -> &'static paco_runtime::Runtime {
 
 /// Initializes the process-global runtime. Must be called exactly once,
 /// before any other `paco_rt_*` entry point; [`paco_rt_main`] calls it
-/// before the program's `main` runs.
+/// before the program's `main` runs. Ends the process with status 2 when
+/// `PACO_TASK_STACK` isn't a valid stack size.
 #[unsafe(no_mangle)]
 pub extern "C" fn paco_rt_init() {
+    if let Some(size) = std::env::var_os("PACO_TASK_STACK")
+        && let Err(error) = paco_runtime::set_stack_size(&size)
+    {
+        eprintln!("PACO_TASK_STACK: {error}");
+        std::process::exit(2);
+    }
+    // `main` runs on this thread to the end of the process, and may drive generators.
+    std::mem::forget(paco_runtime::ThreadGuard::install());
     let worker_count = std::thread::available_parallelism().map_or(1, |count| count.get());
     RUNTIME
         .set(paco_runtime::Runtime::new(worker_count))
@@ -289,20 +299,101 @@ pub unsafe extern "C" fn paco_rt_receiver_close(receiver: *mut ReceiverOpaque) {
     unsafe { &*receiver }.0.close();
 }
 
-/// # Safety
-/// `sender` must be a live pointer from [`paco_rt_channel`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn paco_rt_sender_is_ready(sender: *mut SenderOpaque) -> i32 {
-    // SAFETY: the caller guarantees `sender` is a live handle.
-    i32::from(unsafe { &*sender }.0.is_ready())
+/// One channel arm of [`paco_rt_select`]: three words.
+#[repr(C)]
+pub struct SelectArmRaw {
+    /// [`SELECT_RECV`] or [`SELECT_SEND`]. In the arm that ran it becomes the
+    /// status that `paco_rt_recv` or `paco_rt_send` would have returned.
+    kind: i64,
+    /// The `ReceiverOpaque` or `SenderOpaque`.
+    channel: *mut std::ffi::c_void,
+    /// Where a received value goes, or the value to send.
+    value: *mut u8,
 }
 
+const SELECT_RECV: i64 = 0;
+const SELECT_SEND: i64 = 1;
+
+/// Runs one of `count` arms, waiting up to `timeout_ns` for one that can
+/// proceed (`-1` for no limit, `0` to try once). Returns its index, or `count`
+/// when none could. Only the value of the arm that ran is moved.
+///
 /// # Safety
-/// `receiver` must be a live pointer from [`paco_rt_channel`].
+/// `arms` must point to `count` arms, or may be anything when `count` is zero.
+/// Each one's `channel` must be a live handle of its `kind`, and its `value`
+/// must point to what `paco_rt_recv` or `paco_rt_send` asks for.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn paco_rt_receiver_is_ready(receiver: *mut ReceiverOpaque) -> i32 {
-    // SAFETY: the caller guarantees `receiver` is a live handle.
-    i32::from(unsafe { &*receiver }.0.is_ready())
+pub unsafe extern "C" fn paco_rt_select(arms: *mut SelectArmRaw, count: i64, timeout_ns: i64) -> i64 {
+    let arms: &mut [SelectArmRaw] = match count {
+        0 => &mut [],
+        // SAFETY: the caller guarantees `count` arms, which only this call uses.
+        _ => unsafe { std::slice::from_raw_parts_mut(arms, count as usize) },
+    };
+    let operations: Vec<Arm<'_>> = arms
+        .iter()
+        .map(|arm| {
+            if arm.kind == SELECT_SEND {
+                // SAFETY: the caller guarantees a live handle of this kind.
+                Arm::Send(unsafe { &(*arm.channel.cast::<SenderOpaque>()).0 }, arm.value)
+            } else {
+                debug_assert_eq!(arm.kind, SELECT_RECV);
+                // SAFETY: as above.
+                Arm::Recv(unsafe { &(*arm.channel.cast::<ReceiverOpaque>()).0 }, arm.value)
+            }
+        })
+        .collect();
+    let limit = match timeout_ns {
+        0 => Limit::TryOnce,
+        1.. => Limit::After(std::time::Duration::from_nanos(timeout_ns.unsigned_abs())),
+        _ => Limit::None,
+    };
+    // SAFETY: the caller guarantees each arm's value pointer.
+    match unsafe { select(runtime(), &operations, limit) } {
+        Some((index, moved)) => {
+            arms[index].kind = i64::from(!moved);
+            index as i64
+        }
+        None => count,
+    }
+}
+
+// ---------------------------------------------------------------------
+// the locks of `Mutex` and `RwLock`
+// ---------------------------------------------------------------------
+
+/// Takes the lock at `word`, shared when `exclusive` is 0, suspending the task
+/// until it is free. Returns 1 if the cell is poisoned, else 0; the caller
+/// holds the lock either way.
+///
+/// # Safety
+/// `word` must be the aligned lock word of a live cell, which only atomic
+/// operations touch, and stay alive until the lock is given back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_rt_cell_lock(word: *mut u64, exclusive: i64) -> i64 {
+    use paco_runtime::Access;
+    // SAFETY: the caller guarantees an aligned, live word under atomic access.
+    let word = unsafe { std::sync::atomic::AtomicU64::from_ptr(word) };
+    let access = if exclusive == 0 { Access::Shared } else { Access::Exclusive };
+    i64::from(runtime().lock_cell(word, access))
+}
+
+/// Gives back the lock at `word`: 0 a shared one, 1 an exclusive one, 2 an
+/// exclusive one, poisoning the cell, 3 an exclusive one, clearing the poison.
+///
+/// # Safety
+/// As [`paco_rt_cell_lock`], and the caller holds the lock that way.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_rt_cell_unlock(word: *mut u64, unlock: i64) {
+    use paco_runtime::{Access, Poison};
+    // SAFETY: as in `paco_rt_cell_lock`.
+    let word = unsafe { std::sync::atomic::AtomicU64::from_ptr(word) };
+    let (access, poison) = match unlock {
+        0 => (Access::Shared, Poison::Keep),
+        1 => (Access::Exclusive, Poison::Keep),
+        2 => (Access::Exclusive, Poison::Set),
+        _ => (Access::Exclusive, Poison::Clear),
+    };
+    paco_runtime::unlock_cell(word, access, poison);
 }
 
 // ---------------------------------------------------------------------
@@ -310,12 +401,13 @@ pub unsafe extern "C" fn paco_rt_receiver_is_ready(receiver: *mut ReceiverOpaque
 // ---------------------------------------------------------------------
 
 /// The resume input is `true` when the generator is being dropped.
-type GenCoroutine = Coroutine<bool, (), (), corosensei::stack::DefaultStack>;
+type GenCoroutine = Coroutine<bool, (), (), paco_runtime::Stack>;
 type GenThunk = unsafe extern "C-unwind" fn(*const u8, i64);
 
 pub struct GeneratorOpaque {
     coroutine: Mutex<Option<GenCoroutine>>,
     yielder: Box<AtomicUsize>,
+    stack: paco_runtime::StackFrame,
     _captures: Bytes,
 }
 
@@ -324,9 +416,10 @@ impl GeneratorOpaque {
     /// caller, still unwinding.
     fn resume(&self, coroutine: &mut GenCoroutine, cancel: bool) -> std::thread::Result<CoroutineResult<(), ()>> {
         let slot: *const () = std::ptr::from_ref(self.yielder.as_ref()).cast();
-        let outer = paco_runtime::replace_current_generator(slot);
+        let mut stack = self.stack;
+        let outer = paco_runtime::enter_generator(slot, &mut stack);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| coroutine.resume(cancel)));
-        paco_runtime::replace_current_generator(outer);
+        paco_runtime::leave_generator(outer, &stack);
         outcome
     }
 }
@@ -355,10 +448,11 @@ impl Drop for GeneratorOpaque {
     }
 }
 
-// SAFETY: the coroutine is the only field that isn't `Send`. Its stack holds
+// SAFETY: the coroutine and the `StackFrame` are the only fields that aren't
+// `Send`. The frame's one pointer is null: `resume` links a copy. The
+// coroutine's stack holds
 // the generator body's Paco locals, which may cross threads as a task's may
-// (see `TaskEntry` in paco-runtime, and #142 for the borrows that get
-// through). Every resume makes it the current generator of the resuming task
+// (see `TaskEntry` in paco-runtime). Every resume makes it the current generator of the resuming task
 // (or thread), whose locals travel with a task that suspends inside it, so it
 // may be resumed, and continue after such a suspension, on another thread
 // than the last one.
@@ -394,7 +488,9 @@ pub unsafe extern "C" fn paco_rt_generator_new(
     let captures_addr = if captures_len == 0 { 0 } else { captures_buf.as_ptr() as usize };
     let yielder = Box::new(AtomicUsize::new(0));
     let slot = std::ptr::from_ref(yielder.as_ref()) as usize;
-    let coroutine = GenCoroutine::new(move |yielder: &Yielder<bool, ()>, cancel: bool| {
+    let stack = paco_runtime::new_stack();
+    let frame = paco_runtime::StackFrame::new(&stack);
+    let coroutine = GenCoroutine::with_stack(stack, move |yielder: &Yielder<bool, ()>, cancel: bool| {
         // SAFETY: `slot` is the address of the boxed `AtomicUsize` the
         // `GeneratorOpaque` below owns next to this coroutine, so it is alive
         // whenever the coroutine runs.
@@ -409,6 +505,7 @@ pub unsafe extern "C" fn paco_rt_generator_new(
     Arc::into_raw(Arc::new(GeneratorOpaque {
         coroutine: Mutex::new(Some(coroutine)),
         yielder,
+        stack: frame,
         _captures: captures_buf,
     }))
     .cast_mut()

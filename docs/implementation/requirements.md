@@ -221,7 +221,7 @@ compiler that covers more of the language.
 - **Deliverable:** `paco build` produces a native binary.
 
 ### Phase 8 — Concurrency
-- Runtime: M:N scheduler, growable stacks, automatic suspension on I/O.
+- Runtime: M:N scheduler, fixed-size task stacks, automatic suspension on I/O.
 - `spawn`, channels, `select`, per-task panic isolation (`handle.join()`).
 - `iter` (synchronous generators).
 - **Deliverable:** the HTTP server example runs concurrently.

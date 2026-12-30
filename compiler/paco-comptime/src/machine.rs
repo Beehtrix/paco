@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use paco_mir::arrays::elements;
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard,
+    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, CellRelease,
     OBJECT_VTABLE_OFFSET, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, children,
     dyn_owner, element_size, glue_fields, handle_fns, is_cell, unresolved,
 };
@@ -700,10 +700,10 @@ impl<'p, 'b> Machine<'p, 'b> {
     /// Gives back the access that the guard at `address` holds.
     fn release_cell(&mut self, guard: CellGuard, address: u64) -> Result<(), Error> {
         let state = self.memory.read_u64(address)? + CELL_LOCK_OFFSET as u64;
-        let left = match guard {
-            CellGuard::Reader => self.memory.read_u64(state)? - 1,
-            CellGuard::Writer => 0,
-            CellGuard::Lock => return Ok(()),
+        let left = match guard.release() {
+            CellRelease::Reader => self.memory.read_u64(state)? - 1,
+            CellRelease::Writer => 0,
+            CellRelease::Unlock(_) => return Ok(()),
         };
         self.memory.write_u64(state, left)
     }
@@ -1498,7 +1498,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             | "paco_rt_recv"
             | "paco_rt_sender_close"
             | "paco_rt_receiver_close"
-            | "paco_rt_receiver_is_ready" => return Err(not_allowed("using a channel")),
+            | "paco_rt_select" => return Err(not_allowed("using a channel")),
             "paco_rt_generator_new" | "paco_rt_generator_next" | "paco_rt_generator_yield" => {
                 return Err(not_allowed("running a generator (`iter fn`)"));
             }
@@ -1804,8 +1804,11 @@ impl<'p, 'b> Machine<'p, 'b> {
             cell = self.memory.read_u64(cell)?;
         }
         match op {
-            // Comptime runs on one thread: holding the lock is a no-op.
-            "lock" | "unlock" => Ok(None),
+            // Comptime runs on one thread and ends at a panic: a lock is always
+            // free and never poisoned.
+            "lock_shared" | "lock_exclusive" => Ok(Some(0i64.to_le_bytes().to_vec())),
+            "unlock_shared" | "unlock_exclusive" | "unlock_clear" => Ok(None),
+            "is_poisoned" => Ok(Some(vec![0])),
             "address" | "guard" => Ok(Some(cell.to_le_bytes().to_vec())),
             "value" => Ok(Some((cell + CELL_VALUE_OFFSET as u64).to_le_bytes().to_vec())),
             "get" => {

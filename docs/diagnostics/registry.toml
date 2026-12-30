@@ -114,9 +114,9 @@ lint = false
 message_template = "cannot infer the type of this binding (`{type}`); add a type annotation"
 severity = "error"
 explanation = """
-A call like `Vec::new()` or `Map::new()` does not say what its collection holds. An unannotated `let` \
-bound to it takes that type from the first later use that determines it: `v.push(1)`, an argument \
-of a known type, a struct field. When nothing in the function determines it, the binding's type is \
+A call like `Vec::new()` or `Map::new()` does not say what its collection holds, and `None` or `Err("bad")` \
+does not say what the other variant holds. An unannotated `let` bound to one takes that type from the first \
+later use that determines it: `v.push(1)`, an argument of a known type, a struct field, an assignment. When nothing in the function determines it, the binding's type is \
 left incomplete, shown with `_` in the message, and the compiler cannot lay the value out. An empty array \
 `[]` has no element to take a type from, so it needs an expected type (`let a: [i64; 0] = [];`). The operands \
 of a comparison complete each other (`x == Option::None`), so two that both leave the type open, as in \
@@ -211,9 +211,10 @@ severity = "error"
 explanation = """
 A call on a concrete type looks at the type's own methods first and then at its `methods T: Trait` \
 blocks. When several blocks define the name, the argument types choose between instantiations of one \
-generic trait. If none fits, or more than one does, the call has to name the trait."""
-cause = "Several `methods T: Trait` blocks define the method and the arguments do not single one out."
-fix = "Write the call as `Trait<Args>::method(value, args)`."
+generic trait. If none fits, or more than one does, the call has to name the trait. \
+Two imported modules that each add a method of one name to another module's type are ambiguous too."""
+cause = "Several `methods T: Trait` blocks define the method and the arguments do not single one out, or two imported modules add it to the same type."
+fix = "Write the call as `Trait<Args>::method(value, args)`, or rename the method in one of the modules."
 spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
 introduced_in = "trait-signatures"
@@ -931,6 +932,37 @@ introduced_in = "directory-modules"
 status = "active"
 lint = false
 
+[E1006]
+message_template = "`{name}` already names another imported module"
+severity = "error"
+explanation = """
+An import binds its module to one name in the file: the last part of its path, or the name after `as`. When two imports bind the same name to different modules, `{name}::item` could mean either one, so the second import is rejected."""
+cause = "Two `use` declarations in one module end in the same name and name different files."
+fix = "Bind one of them to another name: `use two::util as other;`."
+spec_ref = "docs/design/spec.md#imports-bind-whole-modules"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
+[E1010]
+message_template = "`{dependency}` uses `extern` or `unsafe`, and this project does not allow it"
+severity = "error"
+explanation = """
+`extern` and `unsafe` let a module run native code, outside what the compiler \
+can check. A project states which dependencies it trusts with that in the `ffi` \
+field of its `paco.mod`. The compiler reports a dependency that has either word in \
+a module the program imports and is not in the list, at the first one it finds. \
+Only the project's own `paco.mod` counts, not the one of a dependency. An entry \
+is a statement of trust, not a sandbox: the dependency has every privilege of the \
+program."""
+cause = "The program imports a module that contains `extern` or `unsafe`, from a dependency that `ffi` in `paco.mod` does not list."
+fix = "Read the code the diagnostic points to. If you trust the dependency to run native code, add its `[dependencies]` key to `ffi`, above the `[dependencies]` table: `ffi = [\"example.com/team/fastlib\"]`."
+spec_ref = "docs/design/spec.md#dependencies-that-run-native-code"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0018-ffi-and-unsafe.md"
+introduced_in = "#367"
+status = "active"
+lint = false
+
 [E0001]
 message_template = "main function was not found"
 severity = "error"
@@ -1260,9 +1292,9 @@ lint = false
 message_template = "const initializer is not evaluable at compile time"
 severity = "error"
 explanation = """
-A `const` is evaluated during compilation and has no address, so its initializer may only use literals, other constants and operators on them."""
-cause = "The initializer calls a function, reads a variable, or uses another construct that needs run time."
-fix = "Use a compile-time expression, or make the value a `let` binding inside a function."
+A `const` is evaluated during compilation and has no address, so its initializer may only use literals, other constants, operators on them, calls of a `comptime fn` and `comptime` blocks."""
+cause = "The initializer calls a function that isn't a `comptime fn`, reads a variable, or uses another construct that needs run time."
+fix = "Put the expression in a `comptime` block, or make the value a `let` binding inside a function."
 spec_ref = "docs/design/spec.md#17-constants-and-compile-time-values"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0008-constants.md"
 introduced_in = "phase-6"
@@ -1306,12 +1338,13 @@ status = "active"
 lint = false
 
 [E0322]
-message_template = "`?` requires a `Result<T, E>` operand, found {found}"
+message_template = "`?` requires a `Result<T, E>` or `Option<T>` operand, found {found}"
 severity = "error"
 explanation = """
-`?` unwraps an `Ok` value or returns early with the `Err`. It is defined only for `Result`."""
-cause = "The operand of `?` is not a `Result`."
-fix = "Apply `?` to a `Result`, or handle the value with `match`."
+`?` unwraps an `Ok` or `Some` value, or returns early with the `Err` or `None`. It is defined only for \
+`Result` and `Option`."""
+cause = "The operand of `?` is neither a `Result` nor an `Option`."
+fix = "Apply `?` to a `Result` or an `Option`, or use the value as it is."
 spec_ref = "docs/design/spec.md#4-explicit-errors-and-absence"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0005-error-handling.md"
 introduced_in = "phase-4"
@@ -1319,12 +1352,13 @@ status = "active"
 lint = false
 
 [E0323]
-message_template = "`?` can only be used in a function returning `Result<U, E>`"
+message_template = "`?` on {operand} can only be used in a function returning `{required}`"
 severity = "error"
 explanation = """
-`?` may return early with an `Err`, so the enclosing function must itself return a `Result`."""
-cause = "`?` is used in a function whose return type is not `Result`."
-fix = "Change the function to return `Result<U, E>`, or handle the error with `match`."
+`?` may return early with an `Err` or a `None`, so the enclosing function must itself return a `Result` \
+or an `Option`, the same one as the operand. `?` never turns one into the other."""
+cause = "`?` is used in a function whose return type is not the operand's kind, `Result` or `Option`."
+fix = "Change the return type, convert the operand with `ok_or(err)` or `ok()`, or handle it with `match`."
 spec_ref = "docs/design/spec.md#4-explicit-errors-and-absence"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0005-error-handling.md"
 introduced_in = "phase-4"
@@ -1376,9 +1410,9 @@ lint = false
 message_template = "malformed `select`"
 severity = "error"
 explanation = """
-A `select` needs at least one arm, and an arm that binds a received value must bind it to a plain identifier."""
-cause = "The `select` has no arms, or an arm's binding target is not an identifier."
-fix = "Add at least one `.recv()` arm and bind received values to identifiers."
+A `select` needs at least one arm. Each waits for a channel's `recv()` or `send(value)`, or is `timeout(duration)` or `default`. `default` means the `select` never waits, so it does not go with `timeout`, and one `timeout` is enough."""
+cause = "The `select` has no arms, an arm waits for something else, or it has two `timeout` arms or a `timeout` and a `default`."
+fix = "Wait for `rx.recv()`, `tx.send(value)` or `timeout(duration)`, and keep one of `timeout` and `default`."
 spec_ref = "docs/design/spec.md#8-concurrency-tasks-generators-and-channels"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0017-tasks-and-channels.md"
 introduced_in = "phase-8"
@@ -1586,6 +1620,19 @@ The attribute says that an iterator's `next` hands out each element once, and th
 cause = "A method outside the standard library is marked `#[builtin(detached)]`."
 fix = "Remove the attribute. The compiler works out by itself which iterators lend their items."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
+[E0383]
+message_template = "the value of constant `{name}` depends on itself"
+severity = "error"
+explanation = """
+Constants may be declared in any order, and each one's value is computed from the constants its initializer names. When that chain comes back to where it started, no value satisfies it."""
+cause = "The initializer names the constant itself, or a constant whose value needs it."
+fix = "Give one of the constants in the cycle a value that doesn't use the others."
+spec_ref = "docs/design/spec.md#17-constants-and-compile-time-values"
+adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0008-constants.md"
 introduced_in = "1.0.0"
 status = "active"
 lint = false

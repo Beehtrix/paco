@@ -14,6 +14,15 @@ pub const CELL_VALUE_OFFSET: i32 = 16;
 /// The lock word of a `RefCell` while an `update` runs. Otherwise it is the
 /// number of `read`s that run.
 pub const REF_CELL_UPDATING: i64 = -1;
+/// The lock word of a `Mutex` or an `RwLock` is 0 when nobody holds it, the
+/// number of readers, or this while a writer holds it. Every value above is for
+/// the runtime (`paco-runtime/src/cell_lock.rs`).
+pub const CELL_WRITER: i64 = 1 << 32;
+pub const CELL_POISONED_BIT: i64 = 33;
+/// `(lock word address, 0 for shared or 1 for exclusive) -> whether it is poisoned`
+pub const CELL_LOCK: &str = "paco_rt_cell_lock";
+/// `(lock word address, a CellUnlock)`
+pub const CELL_UNLOCK: &str = "paco_rt_cell_unlock";
 /// A closure value points just past its environment's reference count, at
 /// `[thunk, drop_fn, captures...]`.
 pub const CLOSURE_HEADER: i64 = 8;
@@ -29,26 +38,67 @@ pub const SLICE_DATA_OFFSET: i32 = 0;
 pub const SLICE_LEN_OFFSET: i32 = 8;
 
 /// The access a running `read` or `update` holds on a cell: a pointer to the
-/// cell whose drop, on return or on unwinding, gives the access back. No source
-/// names its type, and nothing clones it.
+/// cell whose drop gives the access back. A `Mutex` or an `RwLock` is unlocked
+/// without its guard when the closure returns, so the guard's drop means that a
+/// panic left the closure. No source names its type, and nothing clones it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CellGuard {
     /// One of a `RefCell`'s readers.
     Reader,
     /// A `RefCell`'s `update`.
     Writer,
-    /// The spin lock of a `Mutex` or an `RwLock`.
-    Lock,
+    /// The `read` of an `RwLock`.
+    Shared,
+    /// The `read` of a `Mutex`.
+    Exclusive,
+    /// The `update` of a `Mutex` or an `RwLock`.
+    Poisoning,
+}
+
+/// What the drop of a guard does to its cell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CellRelease {
+    /// `lock word -= 1`.
+    Reader,
+    /// `lock word = 0`.
+    Writer,
+    /// Calls [`CELL_UNLOCK`].
+    Unlock(CellUnlock),
+}
+
+/// How a `Mutex` or an `RwLock` is unlocked, as [`CELL_UNLOCK`]'s second argument.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CellUnlock {
+    Shared = 0,
+    Exclusive = 1,
+    /// Exclusive, and the cell becomes poisoned.
+    Poison = 2,
+    /// Exclusive, and the cell is no longer poisoned.
+    Clear = 3,
+}
+
+impl CellUnlock {
+    /// The unlock that `$cell::{op}` names.
+    pub fn named(op: &str) -> Option<Self> {
+        match op {
+            "unlock_shared" => Some(Self::Shared),
+            "unlock_exclusive" => Some(Self::Exclusive),
+            "unlock_clear" => Some(Self::Clear),
+            _ => None,
+        }
+    }
 }
 
 impl CellGuard {
-    const ALL: [Self; 3] = [Self::Reader, Self::Writer, Self::Lock];
+    const ALL: [Self; 5] = [Self::Reader, Self::Writer, Self::Shared, Self::Exclusive, Self::Poisoning];
 
     fn name(self) -> &'static str {
         match self {
             Self::Reader => "$cell::Reader",
             Self::Writer => "$cell::Writer",
-            Self::Lock => "$cell::Lock",
+            Self::Shared => "$cell::Shared",
+            Self::Exclusive => "$cell::Exclusive",
+            Self::Poisoning => "$cell::Poisoning",
         }
     }
 
@@ -61,9 +111,30 @@ impl CellGuard {
         Self::named(name)
     }
 
+    pub fn release(self) -> CellRelease {
+        match self {
+            Self::Reader => CellRelease::Reader,
+            Self::Writer => CellRelease::Writer,
+            Self::Shared => CellRelease::Unlock(CellUnlock::Shared),
+            Self::Exclusive => CellRelease::Unlock(CellUnlock::Exclusive),
+            Self::Poisoning => CellRelease::Unlock(CellUnlock::Poison),
+        }
+    }
+
     pub fn ty(self) -> Type {
         Type::Struct(self.name().to_string(), Vec::new())
     }
+}
+
+/// Whether another task may hold the cell or counted pointer `ty`, or the one
+/// it borrows, so its count needs atomic operations. The rest stay in one task (`PACO-E0505`).
+pub fn crosses_tasks(ty: &Type) -> bool {
+    let name = match ty {
+        Type::Borrow { ty, .. } => return crosses_tasks(ty),
+        Type::Struct(name, _) => dyn_owner(ty).unwrap_or(name),
+        _ => return true,
+    };
+    !matches!(name, "Rc" | "Cell" | "RefCell")
 }
 
 pub fn is_cell(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {

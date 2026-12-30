@@ -9,6 +9,9 @@ use paco_span::Span;
 /// of source code.
 pub const FOR_ITER_METHOD: &str = "$iter";
 
+/// The method that `value(args)` calls when `value` is not a function.
+pub const CALL_METHOD: &str = "call";
+
 /// The prelude types `a..b` and `a..=b` build, through their `new`.
 pub const RANGE_TYPE: &str = "Range";
 pub const RANGE_INCLUSIVE_TYPE: &str = "RangeInclusive";
@@ -506,10 +509,13 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    /// `T::name(args)`, or the path `T::name` when `called` is false: a unit
+    /// variant or a constant.
     AssociatedCall {
         ty: Ty,
         function: String,
         args: Vec<Expr>,
+        called: bool,
         span: Span,
     },
     Binary {
@@ -626,11 +632,48 @@ pub struct ClosureParam {
     pub span: Span,
 }
 
+/// `binding = operation => body`, one arm of a `select`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SelectArm {
+    /// A name or `_`; `None` when the arm has no `=`.
+    pub binding: Option<Pat>,
     pub operation: Expr,
     pub body: Block,
     pub span: Span,
+}
+
+/// What a `select` arm waits for.
+#[derive(Clone, Copy, Debug)]
+pub enum SelectOperation<'a> {
+    Recv {
+        receiver: &'a Expr,
+    },
+    Send {
+        sender: &'a Expr,
+        value: &'a Expr,
+    },
+    /// `timeout(limit)`, which is part of the `select` syntax and not a call.
+    Timeout {
+        limit: &'a Expr,
+    },
+}
+
+impl SelectArm {
+    /// `None` when the operation has none of the three forms.
+    pub fn waits_for(&self) -> Option<SelectOperation<'_>> {
+        match &self.operation {
+            Expr::MethodCall { receiver, method, args, .. } => match (method.as_str(), args.as_slice()) {
+                ("recv", []) => Some(SelectOperation::Recv { receiver }),
+                ("send", [value]) => Some(SelectOperation::Send { sender: receiver, value }),
+                _ => None,
+            },
+            Expr::Call { callee, args, .. } if self.binding.is_none() => match (callee.as_ref(), args.as_slice()) {
+                (Expr::Ident(name, _), [limit]) if name == "timeout" => Some(SelectOperation::Timeout { limit }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1284,6 +1327,7 @@ pub fn walk_expr_mut<V: MutVisit + ?Sized>(visitor: &mut V, expr: &mut Expr) {
         },
         Expr::Select { arms, default, .. } => {
             for arm in arms {
+                arm.binding.iter_mut().for_each(|binding| visitor.visit_pat_mut(binding));
                 visitor.visit_expr_mut(&mut arm.operation);
                 walk_block_mut(visitor, &mut arm.body);
             }

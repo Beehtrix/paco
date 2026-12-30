@@ -29,7 +29,7 @@ pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
 pub use traits::{
     AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_types, names_autodiff_trait, trait_name,
 };
-use traits::{Bound, Bounds, ImplInfo, Member, TraitHead, match_template, same_type};
+use traits::{Bound, Bounds, Definers, ImplInfo, Member, TraitHead, match_template, same_type};
 
 use paco_diag::{Diagnostic, Reporter};
 use paco_match::{Constructor, Shape, Signature, analyze_match, empty_range, missed_by};
@@ -268,11 +268,14 @@ pub struct TypedModule<'a> {
     return_types: HashMap<*const FnDecl, Type>,
     call_generics: HashMap<*const Expr, Vec<Type>>,
     call_targets: HashMap<*const Expr, Type>,
+    const_paths: HashMap<*const Expr, ConstPath>,
+    const_types: HashMap<*const Expr, Type>,
     self_types: HashMap<*const FnDecl, Type>,
     coercions: HashMap<*const Expr, Coercion>,
     see_through: HashMap<*const Expr, SeeThrough>,
     dyn_methods: HashMap<String, Vec<String>>,
     referent_matches: HashSet<*const Expr>,
+    value_calls: HashSet<*const Expr>,
     borrowed_matches: HashMap<*const Expr, bool>,
     seen_through: HashMap<*const Expr, usize>,
     captures: HashMap<*const Expr, Captures>,
@@ -285,6 +288,7 @@ pub struct TypedModule<'a> {
     impls: Vec<ImplBlock<'a>>,
     own_methods: Vec<(Type, String)>,
     assoc_types: Vec<AssocEntry>,
+    type_projections: Vec<(String, Vec<Projection>)>,
     projections: HashMap<*const FnDecl, Vec<Projection>>,
     dyn_traits: HashMap<String, TraitId>,
     task_types: TaskTypes,
@@ -326,9 +330,24 @@ impl<'a> TypedModule<'a> {
         self.call_targets.get(&(call as *const Expr))
     }
 
+    /// The constant `expr` reads, when it is a path to one.
+    pub fn const_path(&self, expr: &Expr) -> Option<&ConstPath> {
+        self.const_paths.get(&(expr as *const Expr))
+    }
+
+    /// The declared type of the constant that `initializer` belongs to.
+    pub fn type_of_const(&self, initializer: &Expr) -> Option<&Type> {
+        self.const_types.get(&(initializer as *const Expr))
+    }
+
     /// The trait object `expr` coerces to where it is passed or bound as one.
     pub fn coercion(&self, expr: &Expr) -> Option<&Coercion> {
         self.coercions.get(&(expr as *const Expr))
+    }
+
+    /// Every expression [`TypedModule::coercion`] has an answer for.
+    pub fn coerced(&self) -> impl Iterator<Item = *const Expr> {
+        self.coercions.keys().copied()
     }
 
     /// Every expression [`TypedModule::see_through`] has an answer for.
@@ -367,6 +386,12 @@ impl<'a> TypedModule<'a> {
     /// The associated types this module's types, and its traits, fix.
     pub fn assoc_types(&self) -> &[AssocEntry] {
         &self.assoc_types
+    }
+
+    /// The associated types of its type parameters that each of this module's
+    /// structs and enums can name in a field.
+    pub fn type_projections(&self) -> &[(String, Vec<Projection>)] {
+        &self.type_projections
     }
 
     /// The associated types of `function`'s type parameters its body can
@@ -412,6 +437,11 @@ impl<'a> TypedModule<'a> {
     /// so the match reads the referent and moves nothing.
     pub fn referent_matches(&self) -> &HashSet<*const Expr> {
         &self.referent_matches
+    }
+
+    /// The calls `value(..)` that call the value's `call` method.
+    pub fn value_calls(&self) -> &HashSet<*const Expr> {
+        &self.value_calls
     }
 
     /// Which types may cross into another task, by the names this module uses.
@@ -543,6 +573,7 @@ pub fn infer_module_with_imports<'a>(
         Err(TypeError)
     } else {
         let assoc_types = program.assoc_entries();
+        let type_projections = program.own_type_projections();
         let impls = program.own_impls(module);
         let own_methods = program.own_methods();
         let own_types = std::mem::take(&mut program.own_types);
@@ -566,6 +597,7 @@ pub fn infer_module_with_imports<'a>(
             impls,
             own_methods,
             assoc_types,
+            type_projections,
             projections: program.fn_projections.take(),
             dyn_traits: program.traits.iter().map(|(name, info)| (name.clone(), info.id.clone())).collect(),
             own_types,
@@ -578,11 +610,14 @@ pub fn infer_module_with_imports<'a>(
             return_types: program.return_types.into_inner(),
             call_generics: program.call_generics.into_inner(),
             call_targets: program.call_targets.into_inner(),
+            const_paths: program.const_paths.into_inner(),
+            const_types: program.const_types.into_inner(),
             coercions: program.coercions.into_inner(),
             see_through: program.see_through.into_inner(),
             dyn_methods: program.traits.iter().map(|(name, info)| (name.clone(), info.method_order.clone())).collect(),
             self_types: program.self_types.into_inner(),
             referent_matches: program.referent_matches.into_inner(),
+            value_calls: program.value_calls.into_inner(),
             borrowed_matches: program.borrowed_matches.into_inner(),
             seen_through: program.seen_through.into_inner(),
             captures: program.captures.into_inner(),
@@ -907,6 +942,23 @@ struct ConstInfo {
 }
 
 #[derive(Clone, Debug)]
+struct ImportedConst {
+    ty: Type,
+    /// The constant's path from the root of its library or program.
+    path: String,
+    is_pub: bool,
+}
+
+/// The constant a path such as `Type::NAME` or `module::NAME` reads.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConstPath {
+    /// One this module declares: `NAME` or `Type::NAME`.
+    Own(String),
+    /// One another module declares, with that module's name in front.
+    Imported(String),
+}
+
+#[derive(Clone, Debug)]
 struct TraitInfo {
     id: TraitId,
     generics: Vec<String>,
@@ -990,8 +1042,19 @@ struct Program {
     iter_functions: HashSet<String>,
     methods: HashMap<(String, String), FunctionSig>,
     associated: HashMap<(String, String), FunctionSig>,
+    /// The imported modules that add each method to a type of another module.
+    added_by: HashMap<(String, String), Vec<String>>,
     consts: HashMap<String, ConstInfo>,
     assoc_consts: HashMap<(String, String), ConstInfo>,
+    /// Constants of other modules, by the path that names them: `m::NAME`,
+    /// `m::Type::NAME`, and `Type::NAME` for a type seen by its bare name.
+    imported_consts: HashMap<String, ImportedConst>,
+    /// The last name of every path in the two tables above.
+    const_names: HashSet<String>,
+    /// Each path that reads a constant, and the constant.
+    const_paths: RefCell<HashMap<*const Expr, ConstPath>>,
+    /// The type of each constant, by its initializer.
+    const_types: RefCell<HashMap<*const Expr, Type>>,
     types: RefCell<HashMap<*const Expr, Type>>,
     param_types: RefCell<HashMap<*const Param, Type>>,
     return_types: RefCell<HashMap<*const FnDecl, Type>>,
@@ -1006,6 +1069,8 @@ struct Program {
     /// Scrutinees of `match`es on a borrow whose arms look inside it: they
     /// match the referent, as `match *e` would.
     referent_matches: RefCell<HashSet<*const Expr>>,
+    /// Calls `value(..)` of a value that is not a function: `value.call(..)`.
+    value_calls: RefCell<HashSet<*const Expr>>,
     borrowed_matches: RefCell<HashMap<*const Expr, bool>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
     seen_through: RefCell<HashMap<*const Expr, usize>>,
@@ -1025,7 +1090,8 @@ struct Program {
     instantiations: RefCell<Vec<InstantiationEdge>>,
     instantiation_limits: HashMap<String, usize>,
     bounds: HashMap<String, Bounds>,
-    struct_bounds: HashMap<String, Bounds>,
+    /// The bounds of each struct's and enum's parameters.
+    type_bounds: HashMap<String, Bounds>,
     /// While an imported module's signatures are resolved, its own bare
     /// type names mean its qualified types.
     import_qualifier: RefCell<Option<String>>,
@@ -1163,6 +1229,10 @@ fn check_bounds(
             }
         }
     }
+    // A bound may name another parameter's type, as in `B: Iter<Item = A::Item>`.
+    let mut substitutions = substitutions.clone();
+    program.bind_projections(bounds, &mut substitutions, context.map(|context| &context.bounds));
+    let substitutions = &substitutions;
     // `Self::<Iter>::max` is how a trait's default method is stored.
     let what = what.rsplit_once("Self::<").map_or(what.to_string(), |(_, method)| method.replacen('>', "", 1));
     for (param, bounds) in bounds {
@@ -1175,7 +1245,11 @@ fn check_bounds(
             continue;
         }
         for bound in bounds {
-            let bound = bound.substituted(substitutions);
+            let mut bound = bound.substituted(substitutions);
+            // What a signature's own parameter has as `A::Item` is only known where it is called.
+            if context.is_none() {
+                bound.assoc.retain(|(_, ty)| !type_has_foreign_generic(ty, &HashMap::new()));
+            }
             let Err(note) = program.unmet(ty, &bound, context) else { continue };
             let diagnostic = Diagnostic::error(
                 "PACO-E0340",
@@ -1301,16 +1375,17 @@ impl Program {
         // Before the functions, whose signatures may name a trait.
         program.import_traits(imports);
         for (qualifier, imported_module) in imports {
-            program.import_struct_bounds(imported_module, qualifier);
+            program.import_type_bounds(imported_module, qualifier);
         }
         for (qualifier, imported_module) in imports {
             *program.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.clone());
             program.import_functions_and_methods(imported_module, qualifier, &imported_shapes, &mut Reporter::new());
+            program.import_consts(imported_module, qualifier);
         }
         *program.import_qualifier.borrow_mut() = None;
         program.collect_types(module, &imported_shapes, reporter);
         *program.deferred_bounds.borrow_mut() = DeferredBounds::Pending(Vec::new());
-        program.collect_struct_bounds(module);
+        program.collect_type_bounds(module);
         program.collect_traits(module, reporter);
         program.check_generic_bounds_declared(module, reporter);
         // Only the prelude is checked without a prelude among its imports.
@@ -1418,30 +1493,54 @@ impl Program {
         }
     }
 
-    /// The bounds of an imported module's structs, which may name any type.
-    fn import_struct_bounds(&mut self, module: &Module, qualifier: &str) {
+    /// The names of the parameters of the struct or enum `key`.
+    fn type_generics(&self, key: &str) -> Option<&[String]> {
+        let of_struct = self.structs.get(key).map(|info| info.generics.as_slice());
+        of_struct.or_else(|| self.enums.get(key).map(|info| info.generics.as_slice()))
+    }
+
+    /// The bounds on the parameters that `ty`, a type being built, leaves open,
+    /// by the names they have in `ty`.
+    fn open_type_bounds(&self, ty: &Type) -> Bounds {
+        let (Type::Struct(key, args) | Type::Enum(key, args)) = ty else { return Vec::new() };
+        let (Some(bounds), Some(names)) = (self.type_bounds.get(key), self.type_generics(key)) else {
+            return Vec::new();
+        };
+        let mut named: HashMap<String, Type> = names.iter().cloned().zip(args.iter().cloned()).collect();
+        self.bind_projections(bounds, &mut named, None);
+        let open = bounds.iter().filter_map(|(param, bounds)| {
+            let Some(Type::Generic(own)) = named.get(param) else { return None };
+            Some((own.clone(), bounds.iter().map(|bound| bound.substituted(&named)).collect()))
+        });
+        open.collect()
+    }
+
+    /// The bounds of an imported module's types, which may name any type.
+    fn import_type_bounds(&mut self, module: &Module, qualifier: &str) {
         *self.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.to_string());
         for item in &module.items {
-            let Item::Struct(decl) = item else { continue };
-            if !decl.is_pub {
+            let (Item::Struct(StructDecl { is_pub: true, name, generics, .. })
+            | Item::Enum(EnumDecl { is_pub: true, name, generics, .. })) = item
+            else {
                 continue;
-            }
-            let bounds =
-                self.resolve_bounds(&decl.generics, &generic_substitutions(&ast::generic_names(&decl.generics)));
+            };
+            let bounds = self.resolve_bounds(generics, &generic_substitutions(&ast::generic_names(generics)));
             if !qualifier.is_empty() {
-                self.struct_bounds.entry(format!("{qualifier}::{}", decl.name)).or_insert_with(|| bounds.clone());
+                self.type_bounds.entry(format!("{qualifier}::{name}")).or_insert_with(|| bounds.clone());
             }
-            self.struct_bounds.entry(decl.name.clone()).or_insert(bounds);
+            self.type_bounds.entry(name.clone()).or_insert(bounds);
         }
         *self.import_qualifier.borrow_mut() = None;
     }
 
-    fn collect_struct_bounds(&mut self, module: &Module) {
+    fn collect_type_bounds(&mut self, module: &Module) {
         for item in &module.items {
-            let Item::Struct(decl) = item else { continue };
-            let bounds =
-                self.resolve_bounds(&decl.generics, &generic_substitutions(&ast::generic_names(&decl.generics)));
-            self.struct_bounds.insert(decl.name.clone(), bounds);
+            let (Item::Struct(StructDecl { name, generics, .. }) | Item::Enum(EnumDecl { name, generics, .. })) = item
+            else {
+                continue;
+            };
+            let bounds = self.resolve_bounds(generics, &generic_substitutions(&ast::generic_names(generics)));
+            self.type_bounds.insert(name.clone(), bounds);
         }
     }
 
@@ -1502,10 +1601,55 @@ impl Program {
                             params: &block.generics,
                             assoc_types: &[],
                         };
+                        if owner.home.is_none() {
+                            for method in &block.methods {
+                                let key = (type_name.clone(), method.name.clone());
+                                self.added_by.entry(key).or_default().push(qualifier.to_string());
+                            }
+                        }
                         self.import_attached_functions(&type_name, &owner, &block.methods, reporter);
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn import_consts(&mut self, module: &Module, qualifier: &str) {
+        let home = match qualifier {
+            "" => module.name.as_ref().map_or("core", |name| name.name.as_str()),
+            _ => qualifier,
+        };
+        for item in &module.items {
+            let (owner, consts) = match item {
+                Item::Const(decl) => (None, std::slice::from_ref(decl)),
+                Item::Struct(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+                Item::Enum(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+                Item::Methods(block) if !block.consts.is_empty() => {
+                    let env = generic_substitutions(&ast::generic_names(&block.generics));
+                    let target = self.ty_from_ast(&block.target, &env, &mut Reporter::new());
+                    let Some(owner) = target_type_name(&target) else { continue };
+                    (Some(owner), block.consts.as_slice())
+                }
+                _ => continue,
+            };
+            for decl in consts {
+                self.const_names.insert(decl.name.clone());
+                let ty = self.ty_from_ast(&decl.ty, &HashMap::new(), &mut Reporter::new());
+                let local = match &owner {
+                    None => decl.name.clone(),
+                    Some(owner) => {
+                        let owner = owner.strip_prefix(&format!("{qualifier}::")).unwrap_or(owner);
+                        format!("{owner}::{}", decl.name)
+                    }
+                };
+                let constant = ImportedConst { ty, path: format!("{home}::{local}"), is_pub: decl.is_pub };
+                if !qualifier.is_empty() {
+                    self.imported_consts.entry(format!("{qualifier}::{local}")).or_insert_with(|| constant.clone());
+                }
+                if owner.is_some() {
+                    self.imported_consts.entry(local).or_insert(constant);
+                }
             }
         }
     }
@@ -2427,38 +2571,38 @@ impl Program {
         );
     }
 
+    /// Declares every constant, then checks the initializers: one may name a
+    /// constant declared further down.
     fn collect_consts(&mut self, module: &Module, reporter: &mut Reporter) {
+        let mut declared = Vec::new();
         for item in &module.items {
-            match item {
-                Item::Const(decl) => self.collect_one_const(decl, None, reporter),
-                Item::Struct(decl) => {
-                    for constant in &decl.consts {
-                        self.collect_one_const(constant, Some(&decl.name), reporter);
-                    }
+            let (owner, consts) = match item {
+                Item::Const(decl) => (None, std::slice::from_ref(decl)),
+                Item::Struct(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+                Item::Enum(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+                Item::Methods(block) if !block.consts.is_empty() => {
+                    let generics = generic_substitutions(&ast::generic_names(&block.generics));
+                    let target_ty = self.ty_from_ast(&block.target, &generics, reporter);
+                    let Some(type_name) = target_type_name(&target_ty) else { continue };
+                    (Some(type_name), block.consts.as_slice())
                 }
-                Item::Enum(decl) => {
-                    for constant in &decl.consts {
-                        self.collect_one_const(constant, Some(&decl.name), reporter);
-                    }
+                _ => continue,
+            };
+            for decl in consts {
+                if let Some(name) = self.declare_const(decl, owner.as_deref(), reporter) {
+                    declared.push((name, decl));
                 }
-                Item::Methods(block) => {
-                    let target_ty = self.ty_from_ast(
-                        &block.target,
-                        &generic_substitutions(&ast::generic_names(&block.generics)),
-                        reporter,
-                    );
-                    if let Some(type_name) = target_type_name(&target_ty) {
-                        for constant in &block.consts {
-                            self.collect_one_const(constant, Some(&type_name), reporter);
-                        }
-                    }
-                }
-                Item::Fn(_) | Item::Trait(_) | Item::Use(_) | Item::Extern(_) => {}
             }
         }
+        for (_, decl) in &declared {
+            self.check_const(decl, reporter);
+        }
+        self.check_const_cycles(&declared, reporter);
     }
 
-    fn collect_one_const(&mut self, decl: &ConstDecl, owner: Option<&str>, reporter: &mut Reporter) {
+    /// The name of the constant among the module's own: `NAME`, or
+    /// `Type::NAME` for a type's.
+    fn declare_const(&mut self, decl: &ConstDecl, owner: Option<&str>, reporter: &mut Reporter) -> Option<String> {
         let key = owner.map(|owner| (owner.to_string(), decl.name.clone()));
         let is_duplicate = match &key {
             None => self.consts.contains_key(&decl.name),
@@ -2466,34 +2610,37 @@ impl Program {
         };
         if is_duplicate {
             reporter.push(Diagnostic::error("PACO-E0317", decl.span, format!("duplicate constant `{}`", decl.name)));
-            return;
+            return None;
         }
+        let ty = self.ty_from_ast(&decl.ty, &HashMap::new(), reporter);
+        self.const_types.borrow_mut().insert(&decl.value as *const Expr, ty.clone());
+        Some(match key {
+            None => {
+                self.consts.insert(decl.name.clone(), ConstInfo { ty });
+                decl.name.clone()
+            }
+            Some(key) => {
+                let name = format!("{}::{}", key.0, key.1);
+                self.const_names.insert(decl.name.clone());
+                self.assoc_consts.insert(key, ConstInfo { ty });
+                name
+            }
+        })
+    }
 
-        let declared_ty = self.ty_from_ast(&decl.ty, &HashMap::new(), reporter);
-
-        let mut context = FunctionContext {
-            captured_scopes: 0,
-            frozen_scopes: 0,
-            borrows_self: false,
-            scopes: Vec::new(),
-            expected_return: &Type::Unit,
-            loop_depth: 0,
-            in_unsafe: false,
-            in_iter: false,
-            in_comptime: false,
-            generics: HashMap::new(),
-            const_values: HashMap::new(),
-            item: decl.name.clone(),
-            bounds: HashMap::new(),
-            closure_params: HashMap::new(),
-            unresolved_closure_params: Vec::new(),
-            open_lets: OpenLets::default(),
-            dims: Default::default(),
-        };
-        named::set_hint(&decl.value, declared_ty.clone(), &mut context);
-        let actual_ty = infer_expr(&decl.value, self, &mut context, reporter);
-        if !compatible(&actual_ty, &declared_ty) {
-            reporter.push(mismatch_diagnostic(decl.span, "", &declared_ty, &actual_ty));
+    fn check_const(&self, decl: &ConstDecl, reporter: &mut Reporter) {
+        let declared_ty = self.const_types.borrow()[&(&decl.value as *const Expr)].clone();
+        // Two passes, like a function body: the first solves the open `let`s
+        // and closure parameters that the second one checks.
+        let mut first_pass = Reporter::new();
+        let recorded = self.instantiations.borrow().len();
+        let (closure_params, solved_lets) =
+            self.check_initializer(decl, &declared_ty, HashMap::new(), HashMap::new(), &mut first_pass);
+        if closure_params.is_empty() && solved_lets.is_empty() {
+            first_pass.diagnostics().iter().for_each(|diagnostic| reporter.push(diagnostic.clone()));
+        } else {
+            self.instantiations.borrow_mut().truncate(recorded);
+            self.check_initializer(decl, &declared_ty, closure_params, solved_lets, reporter);
         }
         if !self.is_evaluable_at_compile_time(&decl.value) {
             reporter.push(Diagnostic::error(
@@ -2502,16 +2649,87 @@ impl Program {
                 "const initializer is not evaluable at compile time",
             ));
         }
+    }
 
-        let info = ConstInfo { ty: declared_ty };
-        match key {
-            None => {
-                self.consts.insert(decl.name.clone(), info);
-            }
-            Some(key) => {
-                self.assoc_consts.insert(key, info);
+    /// Reports each constant whose own value its initializer needs.
+    fn check_const_cycles(&self, declared: &[(String, &ConstDecl)], reporter: &mut Reporter) {
+        let uses: HashMap<&str, Vec<String>> =
+            declared.iter().map(|(name, decl)| (name.as_str(), self.consts_used(&decl.value))).collect();
+        for (name, decl) in declared {
+            let mut seen = HashSet::new();
+            let mut pending: Vec<&String> = uses[name.as_str()].iter().collect();
+            while let Some(used) = pending.pop() {
+                if used == name {
+                    let message = format!("the value of constant `{name}` depends on itself");
+                    reporter.push(Diagnostic::error("PACO-E0383", decl.span, message));
+                    break;
+                }
+                if seen.insert(used) {
+                    pending.extend(uses.get(used.as_str()).into_iter().flatten());
+                }
             }
         }
+    }
+
+    /// The constants of this module `initializer` names.
+    fn consts_used(&self, initializer: &Expr) -> Vec<String> {
+        struct Uses<'a>(&'a Program, Vec<String>);
+        impl ast::Visit for Uses<'_> {
+            fn visit_expr(&mut self, expr: &Expr) {
+                if let Expr::Ident(name, _) = expr
+                    && self.0.consts.contains_key(name)
+                    && self.0.locals.expr(expr).is_none()
+                {
+                    self.1.push(name.clone());
+                }
+                if let Some(ConstPath::Own(name)) = self.0.const_paths.borrow().get(&(expr as *const Expr)) {
+                    self.1.push(name.clone());
+                }
+                ast::walk_expr(self, expr);
+            }
+        }
+        let mut uses = Uses(self, Vec::new());
+        ast::Visit::visit_expr(&mut uses, initializer);
+        uses.1
+    }
+
+    fn check_initializer(
+        &self,
+        decl: &ConstDecl,
+        declared_ty: &Type,
+        closure_params: HashMap<*const Expr, Vec<Type>>,
+        solved_lets: HashMap<*const LetStmt, Type>,
+        reporter: &mut Reporter,
+    ) -> (HashMap<*const Expr, Vec<Type>>, HashMap<*const LetStmt, Type>) {
+        let second_pass = !closure_params.is_empty() || !solved_lets.is_empty();
+        take_open_solutions();
+        let mut context = FunctionContext {
+            captured_scopes: 0,
+            frozen_scopes: 0,
+            borrows_self: false,
+            scopes: vec![HashMap::new()],
+            expected_return: &Type::Unit,
+            loop_depth: 0,
+            in_unsafe: false,
+            in_iter: false,
+            in_comptime: true,
+            generics: HashMap::new(),
+            const_values: HashMap::new(),
+            item: decl.name.clone(),
+            bounds: HashMap::new(),
+            closure_params,
+            unresolved_closure_params: Vec::new(),
+            open_lets: OpenLets { open: Vec::new(), solved: solved_lets },
+            dims: Default::default(),
+        };
+        named::set_hint(&decl.value, declared_ty.clone(), &mut context);
+        let actual_ty = infer_expr(&decl.value, self, &mut context, reporter);
+        if !compatible(&actual_ty, declared_ty) {
+            reporter.push(mismatch_diagnostic(decl.span, "", declared_ty, &actual_ty));
+        }
+        report_unresolved_closure_params(&context, reporter);
+        let solved = solve_open_lets(&mut context, second_pass, self, reporter);
+        (context.closure_params, solved)
     }
 
     fn is_evaluable_at_compile_time(&self, expr: &Expr) -> bool {
@@ -2525,8 +2743,14 @@ impl Program {
             Expr::Array(items, _) => items.iter().all(|item| self.is_evaluable_at_compile_time(item)),
             Expr::ArrayRepeat { value, .. } => self.is_evaluable_at_compile_time(value),
             Expr::Comptime { .. } => true,
-            Expr::Call { callee, .. } => matches!(callee.as_ref(), Expr::Ident(name, _)
-                if layout_queries::is_layout_query(name) && !self.functions.contains_key(name)),
+            Expr::Call { callee, .. } => {
+                matches!(callee.as_ref(), Expr::Ident(name, _)
+                if self.functions.get(name).map_or_else(
+                    || layout_queries::is_layout_query(name),
+                    |signature| signature.requires_comptime,
+                ))
+            }
+            Expr::AssociatedCall { .. } => self.const_paths.borrow().contains_key(&(expr as *const Expr)),
             _ => false,
         }
     }
@@ -2815,14 +3039,7 @@ impl Program {
                 return Some(own);
             }
         }
-        if known {
-            return Some(name);
-        }
-        // The imported module knows the trait's module by a name that this
-        // one doesn't (`use b as z`), so the trait's own name must do.
-        let suffix = format!("::{}", path.last()?);
-        let mut candidates = self.traits.keys().filter(|key| key.ends_with(&suffix));
-        candidates.next().filter(|_| candidates.next().is_none()).cloned()
+        known.then_some(name)
     }
 
     /// Reports every bound in the module that `check_bounds_declared` rejects,
@@ -3631,8 +3848,8 @@ impl Program {
         if let Some(diagnostic) = self.cell_content_error(key, &out, span) {
             reporter.push(diagnostic);
         }
-        if let (Some(bounds), Some(info)) = (self.struct_bounds.get(key), self.structs.get(key)) {
-            let substitutions: HashMap<String, Type> = info.generics.iter().cloned().zip(out.iter().cloned()).collect();
+        if let (Some(bounds), Some(names)) = (self.type_bounds.get(key), self.type_generics(key)) {
+            let substitutions: HashMap<String, Type> = names.iter().cloned().zip(out.iter().cloned()).collect();
             check_bounds(bounds, &substitutions, key, span, self, None, reporter);
         }
         if has_pack {
@@ -4735,13 +4952,10 @@ fn open_let(statement: &LetStmt, ty: &Type, program: &Program, context: &mut Fun
 }
 
 /// Type parameters in `ty` that are not `known`, open variables included,
-/// leaving out a variant's own parameter (marked `#`, refined by its
-/// branches) and a dimension or const argument, which has its own inference.
+/// leaving out a dimension or const argument, which has its own inference.
 fn unbound_generics(ty: &Type, known: &HashMap<String, Type>, program: &Program, out: &mut Vec<String>) {
     match ty {
-        Type::Generic(name) if type_has_foreign_generic(ty, known) && !name.contains('#') && !out.contains(name) => {
-            out.push(name.clone())
-        }
+        Type::Generic(name) if type_has_foreign_generic(ty, known) && !out.contains(name) => out.push(name.clone()),
         Type::Struct(name, args) | Type::Enum(name, args) => {
             let kinds = program.structs.get(name).map(|info| &info.kinds);
             let kinds = kinds.or_else(|| program.enums.get(name).map(|info| &info.kinds));
@@ -5138,7 +5352,7 @@ fn infer_expr_uncached(
             }
             ty
         }
-        Expr::AssociatedCall { ty, function, args, span } => {
+        Expr::AssociatedCall { ty, function, args, span, .. } => {
             infer_associated_call(expr, ty, function, args, *span, program, context, reporter)
         }
         Expr::StructLiteral { ty, fields, span } => {
@@ -5497,21 +5711,24 @@ fn infer_try(
     if operand_ty == Type::Error {
         return Type::Error;
     }
+    if let Some(payload) = option_type_arg(&operand_ty) {
+        if option_type_arg(context.expected_return).is_none() {
+            reporter.push(try_return_mismatch(span, "an `Option`", "Option<U>", context.expected_return));
+            return Type::Error;
+        }
+        return payload;
+    }
     let Some((ok_ty, src_error)) = result_type_args(&operand_ty) else {
         reporter.push(Diagnostic::error(
             "PACO-E0322",
             span,
-            format!("`?` requires a `Result<T, E>` operand, found {}", operand_ty.name()),
+            format!("`?` requires a `Result<T, E>` or `Option<T>` operand, found {}", operand_ty.name()),
         ));
         return Type::Error;
     };
 
     let Some((_, dst_error)) = result_type_args(context.expected_return) else {
-        reporter.push(Diagnostic::error(
-            "PACO-E0323",
-            span,
-            "`?` can only be used in a function returning `Result<U, E>`",
-        ));
+        reporter.push(try_return_mismatch(span, "a `Result`", "Result<U, E>", context.expected_return));
         return Type::Error;
     };
 
@@ -5544,6 +5761,27 @@ fn infer_try(
     );
 
     ok_ty
+}
+
+/// `PACO-E0323`. The note says how to turn one of `Option` and `Result` into
+/// the other, which `?` never does.
+fn try_return_mismatch(span: Span, operand: &str, required: &str, expected_return: &Type) -> Diagnostic {
+    let message = format!("`?` on {operand} can only be used in a function returning `{required}`");
+    let diagnostic = Diagnostic::error("PACO-E0323", span, message);
+    if result_type_args(expected_return).is_some() {
+        diagnostic.with_note("`ok_or(err)` turns an `Option` into a `Result`")
+    } else if option_type_arg(expected_return).is_some() {
+        diagnostic.with_note("`ok()` turns a `Result` into an `Option` and discards the error")
+    } else {
+        diagnostic
+    }
+}
+
+fn option_type_arg(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Enum(name, args) if name == "Option" => args.first().cloned(),
+        _ => None,
+    }
 }
 
 fn result_type_args(ty: &Type) -> Option<(Type, Type)> {
@@ -5787,7 +6025,7 @@ fn find_zero_field_variant_enum(name: &str, program: &Program) -> Option<Type> {
     candidates.sort_by_key(|(enum_name, _)| enum_name.contains("::"));
     candidates.first().map(|(enum_name, info)| {
         let args = info.generics.iter().cloned().map(Type::Generic).collect();
-        fresh_enum_params(Type::Enum((*enum_name).clone(), args))
+        fresh_params(Type::Enum((*enum_name).clone(), args))
     })
 }
 
@@ -6411,10 +6649,9 @@ fn require_comptime(reporter: &mut Reporter, span: Span, in_comptime: bool, what
     }
 }
 
-/// The binding form (`name = expr.recv() => body`) unwraps the channel's
-/// `Result<T, RecvError>` to a plain `T` inside `body` — by the time an arm
-/// runs, `select` has already established that channel had a value ready,
-/// so the `RecvError` case cannot occur there.
+/// The type of a `select`: what its arms' bodies have in common (spec §8). An
+/// arm binds the `Result` its operation gives, since a closed channel makes
+/// it ready too.
 fn infer_select(
     arms: &[ast::SelectArm],
     default: Option<&Block>,
@@ -6423,51 +6660,112 @@ fn infer_select(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    let mut branch_types = Vec::new();
-    for arm in arms {
-        context.scopes.push(HashMap::new());
-        match &arm.operation {
-            Expr::Assign { target, value, .. } => {
-                let Expr::Ident(..) = target.as_ref() else {
-                    reporter.push(Diagnostic::error(
-                        "PACO-E0327",
-                        arm.span,
-                        "select binding target must be an identifier",
-                    ));
-                    context.scopes.pop();
-                    continue;
-                };
-                let value_ty = infer_expr(value, program, context, reporter);
-                let item_ty = match &value_ty {
-                    Type::Enum(name, args) if name == "Result" && !args.is_empty() => args[0].clone(),
-                    other => other.clone(),
-                };
-                if let Some(id) = program.locals.expr(target) {
-                    context
-                        .scopes
-                        .last_mut()
-                        .expect("every construct that binds names pushes a scope first")
-                        .insert(id, Binding { ty: item_ty, mutable: false, closure: None });
-                }
-            }
-            other => {
-                infer_expr(other, program, context, reporter);
-            }
-        }
-        branch_types.push(infer_block(&arm.body, program, context, reporter));
-        context.scopes.pop();
-    }
-    if let Some(default) = default {
-        branch_types.push(infer_block(default, program, context, reporter));
-    }
-    if branch_types.is_empty() {
+    if arms.is_empty() && default.is_none() {
         reporter.push(Diagnostic::error("PACO-E0327", span, "select must have at least one arm"));
         return Type::Error;
     }
-    branch_types
-        .into_iter()
-        .reduce(|a, b| join_branch_types(&a, &b, &context.generics).unwrap_or(Type::Unit))
-        .unwrap_or(Type::Unit)
+    let mut result_ty = None;
+    let mut join = |ty: Type, span: Span, context: &FunctionContext<'_>, reporter: &mut Reporter| {
+        result_ty = Some(match result_ty.take() {
+            None => ty,
+            Some(previous) => join_branch_types(&previous, &ty, &context.generics).unwrap_or_else(|| {
+                if previous != Type::Error && ty != Type::Error {
+                    reporter.push(Diagnostic::error(
+                        "PACO-E0304",
+                        span,
+                        format!("select arms have incompatible types: {} and {}", previous.name(), ty.name()),
+                    ));
+                }
+                Type::Error
+            }),
+        });
+    };
+    let mut timeout: Option<Span> = None;
+    for arm in arms {
+        context.scopes.push(HashMap::new());
+        let operation_ty = infer_select_operation(arm, program, context, reporter);
+        if let Some(binding) = &arm.binding {
+            bind_pattern_types(binding, &operation_ty, program, context, reporter);
+        }
+        if matches!(arm.waits_for(), Some(ast::SelectOperation::Timeout { .. })) {
+            let span = expr_span(&arm.operation);
+            if let Some(first) = timeout {
+                reporter.push(
+                    Diagnostic::error("PACO-E0327", span, "a select has at most one `timeout` arm")
+                        .with_secondary(first, "the first one is here"),
+                );
+            } else if default.is_some() {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0327",
+                    span,
+                    "a select with a `default` arm never waits, so it can't have a `timeout` arm",
+                ));
+            }
+            timeout.get_or_insert(span);
+        }
+        let ty = infer_block(&arm.body, program, context, reporter);
+        context.scopes.pop();
+        join(ty, arm.span, context, reporter);
+    }
+    if let Some(default) = default {
+        let ty = infer_block(default, program, context, reporter);
+        join(ty, default.span, context, reporter);
+    }
+    let result_ty = result_ty.expect("the select has an arm");
+    for body in arms.iter().map(|arm| &arm.body).chain(default) {
+        if let Some(tail) = &body.tail {
+            refine_branch(program, tail, &result_ty);
+        }
+    }
+    result_ty
+}
+
+/// The type of what a `select` arm waits for: the operation's own `Result`, or
+/// unit for `timeout(limit)`.
+fn infer_select_operation(
+    arm: &ast::SelectArm,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    let span = expr_span(&arm.operation);
+    let (channel, wanted) = match arm.waits_for() {
+        Some(ast::SelectOperation::Timeout { limit }) => {
+            let ty = infer_expr(limit, program, context, reporter);
+            if ty != Type::Error && !matches!(&ty, Type::Struct(name, _) if name == "time::Duration") {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0303",
+                    expr_span(limit),
+                    format!("`timeout` takes a `time::Duration`, found {}", ty.name()),
+                ));
+            }
+            return Type::Unit;
+        }
+        Some(ast::SelectOperation::Recv { receiver }) => (receiver, "Receiver"),
+        Some(ast::SelectOperation::Send { sender, .. }) => (sender, "Sender"),
+        None => {
+            reporter.push(Diagnostic::error(
+                "PACO-E0327",
+                span,
+                "a select arm waits for `rx.recv()`, `tx.send(value)` or `timeout(duration)`",
+            ));
+            return Type::Error;
+        }
+    };
+    let ty = infer_expr(&arm.operation, program, context, reporter);
+    let channel_ty = program.types.borrow().get(&std::ptr::from_ref(channel)).cloned();
+    if ty != Type::Error
+        && let Some(channel_ty) = channel_ty
+        && !matches!(strip_borrows(&channel_ty), Type::Struct(name, _) if name == wanted)
+    {
+        reporter.push(Diagnostic::error(
+            "PACO-E0327",
+            span,
+            format!("a select arm waits on a channel's `{wanted}`, found {}", channel_ty.name()),
+        ));
+        return Type::Error;
+    }
+    ty
 }
 
 /// Type-checks a `quote { .. }` template's splice points only
@@ -6750,6 +7048,32 @@ fn infer_spawn_blocking(
     }
 }
 
+/// `value(args)` where `value` is not a function: `value.call(args)`.
+fn infer_value_call(
+    call: &Expr,
+    callee: &Expr,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    program.value_calls.borrow_mut().insert(call as *const Expr);
+    infer_method_call(call, callee, ast::CALL_METHOD, args, span, program, context, reporter)
+}
+
+/// The error of calling a method that `receiver_ty` doesn't have, which for
+/// `value(..)` is that the value cannot be called.
+fn method_not_found(call: &Expr, receiver_ty: &Type, message: String, span: Span) -> Diagnostic {
+    let Expr::Call { callee, .. } = call else { return Diagnostic::error("PACO-E0314", span, message) };
+    let ty = receiver_ty.name();
+    let message = match callee.as_ref() {
+        Expr::Ident(name, _) => format!("`{name}` has type {ty} and cannot be called"),
+        _ => format!("a value of type {ty} cannot be called"),
+    };
+    Diagnostic::error("PACO-E0302", span, message)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_call(
     call: &Expr,
@@ -6769,14 +7093,7 @@ fn infer_call(
                 infer_closure_call(&binding, args, span, program, context, reporter)
             }
             Type::Error | Type::Unknown => Type::Error,
-            other => {
-                reporter.push(Diagnostic::error(
-                    "PACO-E0302",
-                    span,
-                    format!("a value of type {} cannot be called", other.name()),
-                ));
-                Type::Error
-            }
+            _ => infer_value_call(call, callee, args, span, program, context, reporter),
         };
     };
     if let Some(binding) = lookup(program, &context.scopes, callee) {
@@ -6786,12 +7103,7 @@ fn infer_call(
             return infer_closure_call(&binding, args, span, program, context, reporter);
         }
         if !matches!(binding.ty, Type::Unknown | Type::Error) {
-            reporter.push(Diagnostic::error(
-                "PACO-E0302",
-                span,
-                format!("`{name}` has type {} and cannot be called", binding.ty.name()),
-            ));
-            return Type::Error;
+            return infer_value_call(call, callee, args, span, program, context, reporter);
         }
     } else if name == "spawn_blocking" {
         return infer_spawn_blocking(args, span, program, context, reporter);
@@ -6822,7 +7134,7 @@ fn infer_call(
                     Diagnostic::error("PACO-E0314", span, message)
                         .with_note(format!("`#[derive(Display)]` on `{name}` generates it")),
                 );
-            } else if matches!(ty, Type::Tuple(items) | Type::Array(items) if !items.is_empty())
+            } else if matches!(ty, Type::Tuple(args) | Type::Struct(_, args) | Type::Enum(_, args) | Type::Array(args) if !args.is_empty())
                 && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
             {
                 let message = format!("`{}` does not satisfy `Display`; `print` requires it", ty.name());
@@ -6865,7 +7177,7 @@ fn infer_bare_variant_construction(
     let Some((enum_name, generics, variant)) = candidates.into_iter().next() else {
         return Type::Unknown;
     };
-    let target_ty = fresh_enum_params(Type::Enum(enum_name, generics.into_iter().map(Type::Generic).collect()));
+    let target_ty = fresh_params(Type::Enum(enum_name, generics.into_iter().map(Type::Generic).collect()));
     let mut substitutions = HashMap::new();
     if let Some(hint) = named::peek_hint(call, context)
         && !type_has_foreign_generic(&hint, &context.generics)
@@ -6874,7 +7186,9 @@ fn infer_bare_variant_construction(
     }
     let enum_ty = substitute_generics(&target_ty, &substitutions);
     check_variant_args(&variant, args, &enum_ty, span, program, context, reporter, &mut substitutions);
-    substitute_generics(&enum_ty, &substitutions)
+    let built = substitute_generics(&enum_ty, &substitutions);
+    check_built_bounds(&built, span, program, context, reporter);
+    built
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7126,16 +7440,16 @@ fn infer_method_call(
                 reporter,
             );
         }
-        if let Some(ty) = infer_primitive_method(receiver_ty, method, args, span, program, context, reporter) {
+        if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        reporter.push(Diagnostic::error("PACO-E0314", span, format!("method `{method}` not found")));
+        reporter.push(method_not_found(call, &receiver_ty, format!("method `{method}` not found"), span));
         return Type::Error;
     };
     let mut arg_types = || scratch_types(args, program, context);
     let member = program.member(&receiver_ty, &type_name, method, true, &mut arg_types);
-    if let Member::Ambiguous(traits) = &member {
-        return report_ambiguous(&type_name, method, traits, args, span, program, context, reporter);
+    if let Member::Ambiguous(definers) = &member {
+        return report_ambiguous(&type_name, method, definers, args, span, program, context, reporter);
     }
     let Member::Found(key, trait_call) = member else {
         if let Some(ty) = infer_inherited_call(
@@ -7156,10 +7470,11 @@ fn infer_method_call(
             return ty;
         }
         let owner = if receiver_ty.as_array().is_some() { receiver_ty.name() } else { type_name };
-        if let Some(ty) = infer_primitive_method(receiver_ty, method, args, span, program, context, reporter) {
+        if let Some(ty) = infer_primitive_method(receiver_ty.clone(), method, args, span, program, context, reporter) {
             return ty;
         }
-        reporter.push(Diagnostic::error("PACO-E0314", span, format!("method `{method}` not found for `{owner}`")));
+        let message = format!("method `{method}` not found for `{owner}`");
+        reporter.push(method_not_found(call, &receiver_ty, message, span));
         return Type::Error;
     };
     if let Some(trait_call) = trait_call {
@@ -7267,7 +7582,7 @@ fn infer_inherited_call(
             reporter,
         ),
         _ => {
-            let traits: Vec<String> = bounds.iter().map(Bound::text).collect();
+            let traits = Definers::Traits(bounds.iter().map(Bound::text).collect());
             Some(report_ambiguous(&receiver_ty.name(), method, &traits, args, span, program, context, reporter))
         }
     }
@@ -7308,13 +7623,13 @@ fn scratch_types(args: &[Expr], program: &Program, context: &mut FunctionContext
     args.iter().map(|arg| infer_expr(arg, program, context, &mut Reporter::new())).collect()
 }
 
-/// `PACO-E0369`: `traits` all give `type_name` a `method`, and nothing in the
+/// `PACO-E0369`: `definers` all give `type_name` a `method`, and nothing in the
 /// call says which is meant.
 #[allow(clippy::too_many_arguments)]
 fn report_ambiguous(
     type_name: &str,
     method: &str,
-    traits: &[String],
+    definers: &Definers,
     args: &[Expr],
     span: Span,
     program: &Program,
@@ -7324,17 +7639,21 @@ fn report_ambiguous(
     for arg in args {
         infer_expr(arg, program, context, reporter);
     }
-    let listed = traits.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+    let (names, note) = match definers {
+        Definers::Traits(names) => {
+            let first = names.first().map_or("Trait", String::as_str);
+            (names, format!("name the trait: `{first}::{method}(value, ..)`"))
+        }
+        Definers::Modules(names) => (names, "these modules each add it to the type: rename it in one".to_string()),
+    };
+    let listed = names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
     reporter.push(
         Diagnostic::error(
             "PACO-E0369",
             span,
             format!("`{method}` on `{type_name}` is ambiguous: {listed} each define it"),
         )
-        .with_note(format!(
-            "name the trait: `{}::{method}(value, ..)`",
-            traits.first().map_or("Trait", String::as_str)
-        )),
+        .with_note(note),
     );
     Type::Error
 }
@@ -7493,18 +7812,9 @@ fn infer_primitive_method(
         });
     }
     if let Type::Int(_) = receiver_ty
-        && let Some((family, _)) = int_overflow_method(method)
+        && let Some((family, operation)) = int_overflow_method(method)
     {
-        check_args(
-            args,
-            std::slice::from_ref(&receiver_ty),
-            span,
-            program,
-            context,
-            reporter,
-            &mut HashMap::new(),
-            None,
-        );
+        check_overflow_args(operation, &receiver_ty, args, span, program, context, reporter);
         return Some(match family {
             "checked" => Type::Enum("Option".to_string(), vec![receiver_ty]),
             "overflowing" => Type::Tuple(vec![receiver_ty, Type::Bool]),
@@ -7526,6 +7836,30 @@ fn infer_primitive_method(
         return Some(receiver_ty);
     }
     None
+}
+
+/// The arguments of an integer's explicit overflow method: none for `neg`, an
+/// amount of any integer type for a shift, as `<<` takes, and otherwise a
+/// value of the receiver's type.
+fn check_overflow_args(
+    operation: &str,
+    receiver_ty: &Type,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    let params = if operation == "neg" { &[][..] } else { std::slice::from_ref(receiver_ty) };
+    if let (true, [amount]) = (is_shift(operation), args) {
+        let ty = infer_expr(amount, program, context, reporter);
+        if !matches!(ty, Type::Int(_) | Type::Error | Type::Unknown) {
+            let message = format!("a shift amount must be an integer, found {}", ty.name());
+            reporter.push(Diagnostic::error("PACO-E0302", expr_span(amount), message));
+        }
+        return;
+    }
+    check_args(args, params, span, program, context, reporter, &mut HashMap::new(), None);
 }
 
 /// `offset`/`add` (element-scaled pointer arithmetic), `is_null`, `read`
@@ -7778,7 +8112,7 @@ fn infer_bound_member(
         }
         _ => {
             let traits: Vec<String> = found.iter().map(|(bound, _)| bound.text()).collect();
-            report_ambiguous(name, method, &traits, args, span, program, context, reporter);
+            report_ambiguous(name, method, &Definers::Traits(traits), args, span, program, context, reporter);
             None
         }
     }
@@ -7957,6 +8291,46 @@ fn infer_dyn_method_call(
 }
 
 /// `module::function(args)`, or `None` when `ty` names no imported function's module.
+/// The type of the constant `ty::name` reads, `None` when there is none.
+fn infer_constant_path(
+    expr: &Expr,
+    ty: &Ty,
+    name: &str,
+    span: Span,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Option<Type> {
+    if !program.const_names.contains(name) {
+        return None;
+    }
+    let imported = |path: &str| program.imported_consts.get(path);
+    let module_constant = match ty {
+        Ty::Path(path, _) => imported(&format!("{}::{name}", path.join("::"))),
+        _ => None,
+    };
+    let constant = match module_constant {
+        Some(constant) => constant,
+        None => {
+            let target = program.ty_from_ast_omitted(ty, &context.generics, true, &mut Reporter::new());
+            let owner = target_type_name(&target)?;
+            if let Some(constant) = program.assoc_consts.get(&(owner.clone(), name.to_string())) {
+                let path = ConstPath::Own(format!("{owner}::{name}"));
+                program.const_paths.borrow_mut().insert(expr as *const Expr, path);
+                return Some(constant.ty.clone());
+            }
+            imported(&format!("{owner}::{name}"))?
+        }
+    };
+    if !constant.is_pub {
+        let owner = constant.path.rsplit_once("::").map_or("", |(owner, _)| owner);
+        reporter.push(Diagnostic::error("PACO-E0333", span, format!("`{name}` is private in `{owner}`")));
+        return Some(Type::Error);
+    }
+    program.const_paths.borrow_mut().insert(expr as *const Expr, ConstPath::Imported(constant.path.clone()));
+    Some(constant.ty.clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_module_function_call(
     call: &Expr,
@@ -8001,7 +8375,9 @@ fn infer_variant_call(
     }
     let enum_ty = substitute_generics(target_ty, &substitutions);
     check_variant_args(variant, args, &enum_ty, span, program, context, reporter, &mut substitutions);
-    substitute_generics(&enum_ty, &substitutions)
+    let built = substitute_generics(&enum_ty, &substitutions);
+    check_built_bounds(&built, span, program, context, reporter);
+    built
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8015,6 +8391,11 @@ fn infer_associated_call(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
+    if matches!(call, Expr::AssociatedCall { called: false, .. })
+        && let Some(constant) = infer_constant_path(call, ty, function, span, program, context, reporter)
+    {
+        return constant;
+    }
     if let Some(result) = infer_module_function_call(call, ty, function, args, span, program, context, reporter) {
         return result;
     }
@@ -8053,14 +8434,14 @@ fn infer_associated_call(
     if let Some(enum_info) = program.enums.get(&type_name)
         && let Some(variant) = enum_info.variants.iter().find(|variant| variant.name == function)
     {
-        let target_ty = if matches!(ty, Ty::Path(..)) { fresh_enum_params(target_ty) } else { target_ty };
+        let target_ty = if matches!(ty, Ty::Path(..)) { fresh_params(target_ty) } else { target_ty };
         return infer_variant_call(call, variant, &target_ty, args, span, program, context, reporter);
     }
 
     let mut arg_types = || scratch_types(args, program, context);
     let member = program.member(&target_ty, &type_name, function, false, &mut arg_types);
-    if let Member::Ambiguous(traits) = &member {
-        return report_ambiguous(&type_name, function, traits, args, span, program, context, reporter);
+    if let Member::Ambiguous(definers) = &member {
+        return report_ambiguous(&type_name, function, definers, args, span, program, context, reporter);
     }
     let (key, trait_call) = match member {
         Member::Found(key, trait_call) => (key, trait_call),
@@ -8084,7 +8465,7 @@ fn infer_associated_call(
                 }
             }
             bounds => {
-                let traits: Vec<String> = bounds.iter().map(Bound::text).collect();
+                let traits = Definers::Traits(bounds.iter().map(Bound::text).collect());
                 return report_ambiguous(&type_name, function, &traits, args, span, program, context, reporter);
             }
         }
@@ -8228,31 +8609,8 @@ fn infer_struct_literal(
         ));
         return Type::Error;
     }
-    let variant = match variant_literal_target(ty, span, program, context, reporter) {
-        Some(Err(())) => {
-            for (_, value) in fields {
-                infer_expr(value, program, context, reporter);
-            }
-            return Type::Error;
-        }
-        Some(Ok(target)) => Some(target),
-        None => None,
-    };
-    let (struct_ty, name, expected_fields) = if let Some((enum_ty, variant)) = variant {
-        let types = variant_field_types(variant, &enum_ty, program, reporter);
-        let fields = variant.fields.names().into_iter().map(str::to_string).zip(types).collect();
-        (enum_ty, variant.name.clone(), fields)
-    } else {
-        let struct_ty = program.ty_from_ast_omitted(ty, &context.generics, true, reporter);
-        let Type::Struct(name, _) = &struct_ty else {
-            reporter.push(Diagnostic::error("PACO-E0311", span, "struct literal target must be a struct type"));
-            return Type::Error;
-        };
-        let name = name.clone();
-        let Some(fields) = instantiated_struct_fields(&struct_ty, program, reporter) else {
-            return Type::Error;
-        };
-        (struct_ty, name, fields)
+    let Some((struct_ty, name, expected_fields)) = literal_target(ty, fields, span, program, context, reporter) else {
+        return Type::Error;
     };
     let name = name.as_str();
     let is_struct = matches!(struct_ty, Type::Struct(..));
@@ -8265,7 +8623,11 @@ fn infer_struct_literal(
         unify_type(&struct_ty, &hint, &mut substitutions);
     }
     let mut provided = HashSet::new();
+    let bounds = program.open_type_bounds(&struct_ty);
+    let mut conflicts = Vec::new();
+    let mut inferred = Vec::new();
     for (field_name, value) in fields {
+        conflicts.extend(program.solve_projections(&bounds, &mut substitutions, context));
         if !provided.insert(field_name.clone()) {
             reporter.push(Diagnostic::error("PACO-E0311", span, format!("duplicate field `{field_name}`")));
         }
@@ -8316,13 +8678,89 @@ fn infer_struct_literal(
         if !program.coercions.borrow().contains_key(&std::ptr::from_ref(value)) {
             recache(program, value, &resolved_ty);
         }
+        inferred.push((value, expected_ty, resolved_ty));
+    }
+    conflicts.extend(program.solve_projections(&bounds, &mut substitutions, context));
+    report_projection_conflict(span, &conflicts, reporter);
+    // A field after `value` may have said what its `I::Item` is.
+    for (value, expected_ty, ty) in inferred {
+        if !program.coercions.borrow().contains_key(&std::ptr::from_ref(value)) {
+            recache_resolved_arg(value, expected_ty, &ty, program, context, &substitutions);
+        }
     }
     let mut missing: Vec<&String> = expected_fields.keys().filter(|field| !provided.contains(*field)).collect();
     missing.sort();
     for field_name in missing {
         reporter.push(Diagnostic::error("PACO-E0311", span, format!("missing field `{field_name}` for `{name}`")));
     }
-    substitute_generics(&struct_ty, &substitutions)
+    let built = substitute_generics(&struct_ty, &substitutions);
+    check_built_bounds(&built, span, program, context, reporter);
+    built
+}
+
+/// The type a literal builds, with its own parameters open, what to call it, and
+/// the type of each of its fields; `None` when the error is already reported.
+fn literal_target(
+    ty: &Ty,
+    fields: &[(String, Expr)],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Option<(Type, String, HashMap<String, Type>)> {
+    let variant = match variant_literal_target(ty, span, program, context, reporter) {
+        Some(Err(())) => {
+            for (_, value) in fields {
+                infer_expr(value, program, context, reporter);
+            }
+            return None;
+        }
+        Some(Ok(target)) => Some(target),
+        None => None,
+    };
+    if let Some((enum_ty, variant)) = variant {
+        let types = variant_field_types(variant, &enum_ty, program, reporter);
+        let fields = variant.fields.names().into_iter().map(str::to_string).zip(types).collect();
+        Some((enum_ty, variant.name.clone(), fields))
+    } else {
+        let struct_ty = program.ty_from_ast_omitted(ty, &context.generics, true, reporter);
+        let struct_ty = if matches!(ty, Ty::Path(..)) { fresh_params(struct_ty) } else { struct_ty };
+        let Type::Struct(name, _) = &struct_ty else {
+            reporter.push(Diagnostic::error("PACO-E0311", span, "struct literal target must be a struct type"));
+            return None;
+        };
+        let name = name.clone();
+        let fields = instantiated_struct_fields(&struct_ty, program, reporter)?;
+        Some((struct_ty, name, fields))
+    }
+}
+
+/// Checks the arguments a value's fields gave `ty` against its bounds.
+fn check_built_bounds(
+    ty: &Type,
+    span: Span,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    let (Type::Struct(key, args) | Type::Enum(key, args)) = ty else { return };
+    let (Some(bounds), Some(names)) = (program.type_bounds.get(key), program.type_generics(key)) else { return };
+    let known = names.iter().cloned().zip(args.iter().cloned());
+    let known = known.filter(|(_, arg)| !type_has_foreign_generic(arg, &context.generics)).collect();
+    check_bounds(bounds, &known, key, span, program, Some(context), reporter);
+}
+
+/// Reports the first `P::Name` that one argument or field gave another type
+/// than the one `P` has.
+fn report_projection_conflict(span: Span, conflicts: &[(String, Type, Type)], reporter: &mut Reporter) {
+    let Some((name, projected, found)) = conflicts.first() else { return };
+    // An enum's own parameter is `I#Enum` while a value of it is built.
+    let (param, assoc) = name.split_once("::").unwrap_or((name, ""));
+    let param = param.split('#').next().unwrap_or(param);
+    reporter.push(
+        mismatch_diagnostic(span, "", projected, found)
+            .with_note(format!("`{param}::{assoc}` is `{}` here", projected.name())),
+    );
 }
 
 /// The enum and the variant that a literal `Enum::Variant { .. }` builds, `None`
@@ -8351,7 +8789,7 @@ fn variant_literal_target<'a>(
         report_wrong_variant_form(variant, span, reporter);
         return Some(Err(()));
     }
-    Some(Ok((fresh_enum_params(enum_ty), variant)))
+    Some(Ok((fresh_params(enum_ty), variant)))
 }
 
 fn infer_field(
@@ -8803,9 +9241,13 @@ fn infer_assign(
     named::set_hint(value, target_ty.clone(), context);
     let value_ty = infer_expr(value, program, context, reporter);
     let value_ty = coerce(value, &target_ty, value_ty, program, context, reporter);
+    // The value decides what an open `let` left out (`let mut x = None; x = Some(1);`).
+    let mut names = Vec::new();
+    unbound_generics(&target_ty, &context.generics, program, &mut names);
+    let decided = names.iter().any(|name| is_open_var(name)) && unify_type(&target_ty, &value_ty, &mut HashMap::new());
     if let Some(diagnostic) = named::outlives(target, &value_ty, span, program, context) {
         reporter.push(diagnostic);
-    } else if !named::decays_to(&value_ty, &target_ty) {
+    } else if !decided && !named::decays_to(&value_ty, &target_ty) {
         if let Some((axis, name)) = named::dyn_escape(&target_ty, &value_ty, program) {
             let diagnostic = named::escape_diagnostic(span, axis, &name, "assigned to a `Dyn` place");
             reporter.push(named::escape_fixes(diagnostic, Some(value), axis, &name, None, program));
@@ -9253,9 +9695,20 @@ pub const ARRAY_TYPE_NAME: &str = "[T; N]";
 /// family (`wrapping`, `saturating`, `checked`, `overflowing`) and operation.
 pub fn int_overflow_method(method: &str) -> Option<(&str, &str)> {
     let (family, operation) = method.split_once('_')?;
-    (matches!(family, "wrapping" | "saturating" | "checked" | "overflowing")
-        && matches!(operation, "add" | "sub" | "mul" | "div" | "rem"))
-    .then_some((family, operation))
+    let known = match family {
+        "wrapping" | "checked" | "overflowing" => {
+            is_shift(operation) || matches!(operation, "add" | "sub" | "mul" | "div" | "rem" | "neg")
+        }
+        // What overflows in a shift is the amount, so there is no bound to
+        // clamp the result to.
+        "saturating" => matches!(operation, "add" | "sub" | "mul" | "div" | "rem" | "neg"),
+        _ => false,
+    };
+    known.then_some((family, operation))
+}
+
+fn is_shift(operation: &str) -> bool {
+    matches!(operation, "shl" | "shr")
 }
 
 /// Operand count after the receiver of each float math method.
@@ -9468,12 +9921,7 @@ fn check_args_with_secondary(
         }
     }
     conflicts.extend(program.solve_projections(bounds, substitutions, context));
-    if let Some((name, projected, found)) = conflicts.first() {
-        reporter.push(
-            mismatch_diagnostic(span, "", projected, found)
-                .with_note(format!("`{name}` is `{}` here", projected.name())),
-        );
-    }
+    report_projection_conflict(span, &conflicts, reporter);
 }
 
 fn recache_resolved_arg(
@@ -9563,19 +10011,24 @@ fn infer_type_value_arg(
     resolved
 }
 
-/// Renames an enum's own still-unbound parameters so binding them to
-/// argument types cannot capture a same-named parameter of the caller.
-fn fresh_enum_params(ty: Type) -> Type {
+/// Renames a struct's or an enum's own still-unbound parameters so binding them
+/// to argument types cannot capture a same-named parameter of the caller.
+fn fresh_params(ty: Type) -> Type {
+    let fresh = |name: &str, args: Vec<Type>| {
+        let rename = |arg| match arg {
+            Type::Generic(param) => Type::Generic(format!("{param}#{name}")),
+            other => other,
+        };
+        args.into_iter().map(rename).collect()
+    };
     match ty {
         Type::Enum(name, args) => {
-            let args = args
-                .into_iter()
-                .map(|arg| match arg {
-                    Type::Generic(param) => Type::Generic(format!("{param}#{name}")),
-                    other => other,
-                })
-                .collect();
+            let args = fresh(&name, args);
             Type::Enum(name, args)
+        }
+        Type::Struct(name, args) => {
+            let args = fresh(&name, args);
+            Type::Struct(name, args)
         }
         other => other,
     }
@@ -9610,7 +10063,7 @@ fn check_variant_args(
         substitutions,
         None,
         Some(variant.span),
-        &[],
+        &program.open_type_bounds(enum_ty),
     );
 }
 
@@ -9871,7 +10324,7 @@ fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Repor
         _ => (HashMap::new(), None),
     };
     // `I::Item`, where the struct's `I: Iter` is a type that says what it is.
-    if let Some(bounds) = owner_name.and_then(|name| program.struct_bounds.get(name)) {
+    if let Some(bounds) = owner_name.and_then(|name| program.type_bounds.get(name)) {
         program.bind_projections(bounds, &mut env, None);
     }
     // `ty` names types the way `owner`'s own module spells them (bare,
@@ -10178,7 +10631,15 @@ pub fn substitute_generics(ty: &Type, substitutions: &HashMap<String, Type>) -> 
             *is_unsafe,
             *is_move,
         ),
-        Type::Dim(dim) => dims::substitute_dim(dim, substitutions),
+        Type::Dim(dim) => match SUBSTITUTING.with(|stack| stack.borrow().last().cloned()) {
+            // The same for a dimension (`N` ↦ `N + 1`).
+            Some(name) if substitutions.contains_key(&name) => {
+                let mut others = substitutions.clone();
+                others.remove(&name);
+                dims::substitute_dim(dim, &others)
+            }
+            _ => dims::substitute_dim(dim, substitutions),
+        },
         Type::Pack(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
@@ -10673,6 +11134,11 @@ fn refine_children(program: &Program, expr: &Expr, target: &Type) {
             }
             if let Some(else_branch) = else_branch {
                 refine_branch(program, else_branch, target);
+            }
+        }
+        Expr::Select { arms, default, .. } => {
+            for tail in arms.iter().map(|arm| &arm.body).chain(default).filter_map(|body| body.tail.as_deref()) {
+                refine_branch(program, tail, target);
             }
         }
         Expr::Match { arms, .. } => {

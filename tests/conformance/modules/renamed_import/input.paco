@@ -1,0 +1,56 @@
+// Modules bound to other names: one bound to the name of another, one named
+// like a standard library module, and two that have the same name.
+module main;
+
+use stdlib::io as sio;
+
+use stdlib::mem as m;
+
+use io;
+
+use oth::util as b;
+
+use shapes as s;
+
+use sub::util as a;
+
+use user as shapes;
+
+fn pick(k: &s::Kind) -> i64 {
+    match k {
+        s::Kind::Big(n) => *n,
+        s::Kind::Small => 0,
+    }
+}
+
+fn main() {
+    let mut n = 1;
+    print(m::replace(&mut n, 2));
+    print(n);
+    print(io::hello());
+    let q = s::Sq { n: 3 };
+    print(q.area());
+    print(s::area(&q));
+    print(shapes::dynamic(&q));
+    print(shapes::gen(&q));
+    print(shapes::sq(4).area());
+    let d: &dyn s::Area = &q;
+    print(d.area());
+    print(pick(&s::kind(5)));
+    print(pick(&s::Kind::Small));
+    let h: s::Holder<s::Sq> = s::hold(s::Sq::new(2));
+    print(h.value.area());
+    let u = a::Sq::new(5);
+    let v = b::Sq::new(5);
+    print(u.area());
+    print(v.area());
+    print(a::area(&u));
+    print(b::area(&v));
+    let t = spawn s::id(6);
+    print(t.join().unwrap());
+    print(comptime {
+        s::id(9)
+    });
+    let c = |x: s::Sq| x.area();
+    print(c(s::Sq { n: 10 }));
+}

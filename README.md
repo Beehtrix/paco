@@ -134,6 +134,7 @@ Change `Grid<512, 3072>` in `main` to `Grid<768, 3072>` and check again. Run `pa
 | `paco get` | Fetch the dependencies declared in `paco.mod` |
 | `paco test` | Run the project’s tests |
 | `paco explain PACO-E0336` | Look up the cause and fix for a diagnostic |
+| `paco guide ownership` | Read how Paco does one thing, or list the topics with `paco guide` |
 | `paco run` | Build with Cranelift and run the cached executable |
 | `paco build --release` | Build an optimized native executable with LLVM in the official distribution |
 
@@ -156,7 +157,7 @@ Add `compiler/target/release` to `PATH` and keep `paco` and `paco-compile` toget
 
 An editor or agent can use the [diagnostic code](docs/diagnostics/README.md) and source location to find a problem even when the wording changes. On `v0.1.0-beta.1`, use `paco check main.paco --format json`. On `main`, use `paco check main.paco --json` for [JSON Lines](AGENTS.md#diagnostic-contract).
 
-[Give your coding agent the Paco quick reference](AGENTS.md)
+On `main`, `paco guide` prints [how to write Paco](docs/guide/overview.md) for the version you have installed, and `paco new` writes an `AGENTS.md` that sends your coding agent to it.
 
 ## Explore Paco
 
