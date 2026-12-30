@@ -2083,6 +2083,10 @@ fn compile_terminator<M: Module>(
             } else if target.0 == "slice_take" {
                 let place = destination.as_ref().expect("`slice_take` always returns a value");
                 compile_slice_take_call(builder, args, place, cx);
+            } else if target.0 == "value_replace" {
+                if let Some(place) = destination {
+                    compile_value_replace_call(builder, args, place, cx);
+                }
             } else if target.0 == "slice_as_ptr" || target.0 == "slice_as_mut_ptr" {
                 let place = destination.as_ref().expect("`slice_as_ptr`/`slice_as_mut_ptr` always return a value");
                 compile_slice_as_ptr_call(builder, args, place, cx);
@@ -2638,6 +2642,18 @@ fn compile_slice_take_call(builder: &mut FunctionBuilder, args: &[Operand], dest
     let addr = compile_slice_element_address(builder, base_addr, &args[1], &elem_ty, cx);
     if let Some(value) = take_at(builder, addr, &elem_ty, cx) {
         write_place(builder, destination, value, cx);
+    }
+}
+
+/// `value_replace(dest, value)`: takes the value at `dest` out and stores
+/// `value` over it, cloning and dropping neither.
+fn compile_value_replace_call(builder: &mut FunctionBuilder, args: &[Operand], destination: &Place, cx: &Ctx) {
+    let ty = place_ty(destination, cx);
+    let addr = compile_operand(builder, &args[0], cx);
+    let value = compile_owned_operand(builder, &args[1], cx);
+    if let Some(old) = take_at(builder, addr, &ty, cx) {
+        store_field(builder, value, &ty, addr, 0, cx.layouts);
+        write_place(builder, destination, old, cx);
     }
 }
 

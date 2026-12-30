@@ -1378,6 +1378,13 @@ impl<'p, 'b> Machine<'p, 'b> {
             "bytes_write_string" => self.bytes_write_string(args)?,
             "slice_sort" => self.slice_sort(args)?,
             "slice_take" => self.slice_take(args)?,
+            "value_replace" => {
+                let address = u64::from_le_bytes(self.operand(&args[0])?[..8].try_into().expect("a pointer"));
+                let value = self.owned_operand(&args[1])?;
+                let old = self.memory.read(address, value.len())?;
+                self.memory.write(address, &value)?;
+                Some(old)
+            }
             "string_hash" => self.string_hash(args)?,
             "uint_to_string" => {
                 let value = self.int_operand(&args[0], &Type::Int(IntWidth::U64))? as u64;

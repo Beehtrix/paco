@@ -1,0 +1,23 @@
+use stdlib::mem;
+
+struct S {
+    name: string,
+    next: Option<i64>,
+}
+
+fn swapped() -> string {
+    let mut s = S { name: "a" + "b", next: Option::None };
+    let old = mem::replace(&mut s.name, "c" + "d");
+    old + s.name
+}
+
+fn taken() -> i64 {
+    let mut s = S { name: "a" + "b", next: Option::Some(4) };
+    let n = s.next.take().unwrap();
+    if s.next.is_none() { n } else { 0 }
+}
+
+fn main() {
+    print(swapped());
+    print(taken());
+}

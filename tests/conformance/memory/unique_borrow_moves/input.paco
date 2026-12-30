@@ -1,0 +1,10 @@
+fn twice(v: &mut Vec<i64>) {
+    let w = v;
+    w.push(1);
+    v.push(2);
+}
+
+fn main() {
+    let mut x: Vec<i64> = Vec::new();
+    twice(&mut x);
+}

@@ -224,6 +224,15 @@ their annotated spellings do. Inside a generic item, a parameter bounded by `Cop
 copies; one without the bound moves. `T: Copy` is satisfied only by `Copy` types, so
 a struct without the derive, a `string` or a `[]T` is rejected where it is required.
 
+`let b = a;` moves a `&mut T` binding. Passing one as an argument or using it as
+a receiver reborrows it for the call, so it stays usable afterwards: with
+`v: &mut Vec<i64>`, `g(v); g(v);` is accepted.
+
+To take a value out of a place that cannot be moved from, such as a field
+reached through `&mut`, put another one in: `mem::replace(&mut self.name, name)`
+(`stdlib::mem`) returns the old value, and `self.next.take()` moves an `Option`
+out and leaves `None`.
+
 A value moved inside a loop is valid on the next iteration when every path through
 the body gives it a new value first (`s = relay(s);`). A move that some path leaves
 unreassigned is still an error.
@@ -291,6 +300,11 @@ Assigning to a captured variable is `PACO-E0381` for the same reason: the
 closure holds a copy, so the caller would never see the assignment. Mutate
 shared state through a `Cell` (or a `Mutex` across tasks) instead.
 
+
+A call can store one argument in another. When it passes a `&mut H` and `H` can
+hold a borrow, every borrow in the other arguments counts as held by the `H`
+afterwards, so `register(&mut handlers, || *r + 1)` keeps what `r` points at
+borrowed for as long as `handlers` is used (`PACO-E0602`).
 
 ### Lifetime inference
 
@@ -1627,8 +1641,8 @@ problem the language creates.
 | Free functions | `print`, `panic` |
 
 Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`),
-I/O (`stdlib::io`), TCP sockets (`stdlib::net`), maths (`stdlib::math`) and gradients
-(`stdlib::autodiff`). `stdlib::net` provides `listen`, `Listener::accept` and
+I/O (`stdlib::io`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
+(`stdlib::autodiff`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
 `stdlib` today, but are marked for extraction to official libraries outside `stdlib`

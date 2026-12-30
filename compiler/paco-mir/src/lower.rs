@@ -241,9 +241,8 @@ impl<'a> TypeRegistry<'a> {
     /// Whether values of `ty` are copied rather than moved: the one predicate
     /// in `paco_types`, against this module's derived-`Copy` set.
     fn is_copy(&self, ty: &Type) -> bool {
-        // Until the reborrow rule of #271 lands, a `&mut` operand is copied
-        // like a shared one; moving it would turn every `&mut` argument into a
-        // move out of its binding.
+        // A borrow is an address that nothing drops, so reading one never needs
+        // to clear its place. The borrow checker is what makes a `&mut` move.
         if matches!(ty, Type::Borrow { .. }) {
             return true;
         }

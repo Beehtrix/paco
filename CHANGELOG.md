@@ -21,8 +21,17 @@ prints it.
   without a sentinel
   ([#257](https://github.com/pacolang/paco/issues/257)).
 
+- `mem::replace` (`stdlib::mem`) and `Option::take` move a value out of a place
+  that cannot be moved from, such as a field reached through `&mut`, without
+  cloning it ([#271](https://github.com/pacolang/paco/issues/271)).
+
 ### Changed
 
+- `let b = a;` moves a `&mut` binding; passing it to a call or calling a method
+  on it reborrows it. A call that takes a `&mut` to something that can hold a
+  borrow keeps the borrows in its other arguments alive with it, so storing a
+  borrow of a shorter-lived local is `PACO-E0602`
+  ([#271](https://github.com/pacolang/paco/issues/271)).
 - One `Copy` predicate in `paco-types` now decides for the type checker, MIR
   and the borrow checker. An `extern "C"` function pointer is `Copy`.
   `Option<T>` and `Result<T, E>` derive `Copy` and are copied when their
@@ -45,6 +54,9 @@ prints it.
 
 ### Fixed
 
+- A generic function can pass `Option<T>` to another generic function whose own
+  parameter is also named `T`
+  ([#271](https://github.com/pacolang/paco/issues/271)).
 - Evaluation is strictly left to right, and an operand's value is fixed before
   a later sibling runs: `x + bump(&mut x)` and `f(x, bump(&mut x))` use the old
   `x`, and an argument moved into a call no longer picks up a value assigned to

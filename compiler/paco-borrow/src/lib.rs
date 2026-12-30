@@ -1373,6 +1373,39 @@ fn store_borrows(
     }
 }
 
+/// A call may store one argument in another: passed a `&mut H` where `H` can
+/// hold a borrow, every other argument's borrows count as held by the `H`
+/// from the call on.
+fn store_argument_borrows(
+    args: &[Expr],
+    params: &[Ty],
+    program: &Program,
+    state: &mut OwnershipState,
+    reporter: &mut Reporter,
+) {
+    for (index, (holder, param)) in args.iter().zip(params).enumerate() {
+        let Ty::Borrow { mutable: true, ty: declared, .. } = param else { continue };
+        let place = match holder {
+            Expr::Borrow { mutable: true, expr, .. } => expr.as_ref(),
+            other => other,
+        };
+        let held = match expr_ty(place, program, state) {
+            Some(Ty::Borrow { ty, .. }) => Some(*ty),
+            other => other,
+        };
+        if !ty_may_hold_borrow(declared, program) && !held.is_some_and(|ty| ty_may_hold_borrow(&ty, program)) {
+            continue;
+        }
+        let origins: Vec<BorrowOrigin> = args
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .flat_map(|(_, arg)| borrow_origins_from_expr(arg, program, state))
+            .collect();
+        store_borrows(place, &origins, true, expr_span(holder), state, reporter);
+    }
+}
+
 fn ty_may_hold_borrow(ty: &Ty, program: &Program) -> bool {
     fn walk(ty: &Ty, own_params: &[String], program: &Program, seen: &mut HashSet<String>) -> bool {
         match ty {
@@ -1622,11 +1655,14 @@ fn check_associated_call(
     }
     let params = associated_function_params(ty, function, program);
     for (index, arg) in args.iter().enumerate() {
-        if params.and_then(|params| params.get(index)).is_some_and(|ty| ty_is_copy(ty, &state.copy_names)) {
-            check_expr_with_temporary_borrows(arg, &temporaries, program, state, reporter);
-        } else {
-            consume_expr_with_temporary_borrows(arg, &temporaries, program, state, reporter);
+        match params.and_then(|params| params.get(index)) {
+            // A variant's payload is stored, so a `&mut` moves into it.
+            None => consume_expr_with_temporary_borrows(arg, &temporaries, program, state, reporter),
+            param => check_argument(arg, param, &temporaries, program, state, reporter),
         }
+    }
+    if let Some(params) = params {
+        store_argument_borrows(args, params, program, state, reporter);
     }
 }
 
@@ -1920,14 +1956,15 @@ fn check_call(callee: &Expr, args: &[Expr], program: &Program, state: &mut Owner
     }
     let signature = program.functions.get(name);
     for (index, arg) in args.iter().enumerate() {
-        if signature
-            .and_then(|signature| signature.params.get(index))
-            .is_some_and(|ty| ty_is_copy(ty, &state.copy_names))
-        {
-            check_expr_with_temporary_borrows(arg, &temporaries, program, state, reporter);
-        } else {
+        let param = signature.and_then(|signature| signature.params.get(index));
+        if is_variant_constructor(name, program) {
             consume_expr_with_temporary_borrows(arg, &temporaries, program, state, reporter);
+        } else {
+            check_argument(arg, param, &temporaries, program, state, reporter);
         }
+    }
+    if let Some(signature) = signature {
+        store_argument_borrows(args, &signature.params, program, state, reporter);
     }
     if let Some(body) = once_closure {
         state.once_closures.remove(&body);
@@ -2155,6 +2192,12 @@ fn check_method_call(
     for receiver_borrow in receiver_borrows.iter().filter(|_| !reborrows_through_binding) {
         check_borrow_conflict(expr_span(receiver), receiver_borrow, state, reporter);
     }
+    // A borrow parameter is a lookup key unless the receiver's own fields are
+    // declared to hold borrows.
+    let receiver_holds_borrows = receiver_ty
+        .as_ref()
+        .and_then(type_name)
+        .is_some_and(|name| ty_may_hold_borrow(&Ty::Path(vec![name], expr_span(receiver)), program));
     let stored_origins: Vec<BorrowOrigin> = signature
         .filter(|signature| matches!(signature.params.first(), Some(Ty::Borrow { mutable: true, .. })))
         .map(|signature| {
@@ -2163,8 +2206,9 @@ fn check_method_call(
                 .iter()
                 .skip(1)
                 .zip(args)
-                .filter(|(param, _)| {
-                    !matches!(param, Ty::Borrow { .. }) && ty_may_hold_borrow_or_generic(param, program)
+                .filter(|(param, _)| match param {
+                    Ty::Borrow { .. } => receiver_holds_borrows,
+                    _ => ty_may_hold_borrow_or_generic(param, program),
                 })
                 .flat_map(|(_, arg)| borrow_origins_from_expr(arg, program, state))
                 .collect()
@@ -2188,7 +2232,8 @@ fn check_method_call(
     }
     let receiver_root =
         place_root(receiver).filter(|root| state.get(root).is_some_and(|binding| binding.moved_at.is_none()));
-    if receiver_is_copy || receiver_is_borrowed {
+    let reborrowed = place_root(receiver).is_some() && is_unique_borrow(receiver, program, state);
+    if receiver_is_copy || receiver_is_borrowed || reborrowed {
         check_expr_with_temporary_borrows(receiver, &temporaries, program, state, reporter);
     } else {
         consume_expr_with_temporary_borrows(receiver, &temporaries, program, state, reporter);
@@ -2210,15 +2255,8 @@ fn check_method_arguments(
     reporter: &mut Reporter,
 ) {
     for (index, arg) in args.iter().enumerate() {
-        if typed_copy(arg, program, state) == Some(true)
-            || signature
-                .and_then(|signature| signature.params.get(index + 1))
-                .is_some_and(|ty| ty_is_copy(ty, &state.copy_names))
-        {
-            check_expr_with_temporary_borrows(arg, temporaries, program, state, reporter);
-        } else {
-            consume_expr_with_temporary_borrows(arg, temporaries, program, state, reporter);
-        }
+        let param = signature.and_then(|signature| signature.params.get(index + 1));
+        check_argument(arg, param, temporaries, program, state, reporter);
     }
 }
 
@@ -2666,6 +2704,34 @@ fn check_discarded_expr(expr: &Expr, program: &Program, state: &mut OwnershipSta
     } else {
         consume_expr(expr, program, state, reporter);
     }
+}
+
+/// Checks a call's argument. A `&mut T` place is reborrowed for the call, so
+/// its binding stays usable afterwards; a value that copies is read, and any
+/// other one moves.
+fn check_argument(
+    arg: &Expr,
+    param: Option<&Ty>,
+    temporaries: &[BorrowBinding],
+    program: &Program,
+    state: &mut OwnershipState,
+    reporter: &mut Reporter,
+) {
+    let read = typed_copy(arg, program, state) == Some(true)
+        || param.is_some_and(|ty| matches!(ty, Ty::Borrow { .. }) || ty_is_copy(ty, &state.copy_names))
+        || (place_root(arg).is_some() && is_unique_borrow(arg, program, state));
+    if read {
+        check_expr_with_temporary_borrows(arg, temporaries, program, state, reporter);
+    } else {
+        consume_expr_with_temporary_borrows(arg, temporaries, program, state, reporter);
+    }
+}
+
+fn is_unique_borrow(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    // The recorded type of a receiver may already be the referent's, as for
+    // `self.len()` with `self: &mut []T`; its declared type says it is a borrow.
+    matches!(program.expr_types.get(&(expr as *const Expr)), Some(paco_types::Type::Borrow { mutable: true, .. }))
+        || matches!(expr_ty(expr, program, state), Some(Ty::Borrow { mutable: true, .. }))
 }
 
 fn check_ident_use(expr: &Expr, state: &OwnershipState, reporter: &mut Reporter) {
@@ -3637,7 +3703,6 @@ fn collect_select_uses(
 fn type_is_copy(ty: &paco_types::Type, copy_names: &HashSet<String>) -> Option<bool> {
     match ty {
         paco_types::Type::Unknown | paco_types::Type::Error => None,
-        paco_types::Type::Borrow { .. } => Some(true),
         _ => Some(paco_types::is_copy(ty, copy_names)),
     }
 }
@@ -4113,10 +4178,8 @@ fn resolve_self_ty(ty: &Ty, self_ty: Option<&str>) -> Ty {
 }
 
 fn ty_is_copy(ty: &Ty, copy_names: &HashSet<String>) -> bool {
-    // Until the reborrow rule of #271 lands, a `&mut` binding is copied like
-    // a shared one: moving it would make every `&mut` argument a move.
-    if matches!(ty, Ty::Borrow { .. }) {
-        return true;
+    if let Ty::Borrow { mutable, .. } = ty {
+        return !mutable;
     }
     ty_to_type(ty, copy_names).is_some_and(|ty| paco_types::is_copy(&ty, copy_names))
 }
@@ -4210,11 +4273,14 @@ mod tests {
     }
 
     #[test]
-    fn borrow_types_are_copy_for_move_analysis() {
+    fn only_shared_borrows_copy_for_move_analysis() {
         let borrowed =
             Ty::Borrow { mutable: false, lifetime: None, ty: Box::new(path_ty("Box")), span: Span::new_root(0, 0) };
 
         assert!(ty_is_copy(&borrowed, &HashSet::new()));
+        let unique =
+            Ty::Borrow { mutable: true, lifetime: None, ty: Box::new(path_ty("Box")), span: Span::new_root(0, 0) };
+        assert!(!ty_is_copy(&unique, &HashSet::new()));
     }
 
     fn path_ty(name: &str) -> Ty {

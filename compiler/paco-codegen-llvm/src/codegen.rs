@@ -1754,6 +1754,10 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 } else if self.builtin(frame, name, args, destination.as_ref()) {
                 } else if name == "slice_of_zeros" || name == "slice_take" {
                     self.slice_builtin(frame, name, args, destination.as_ref().expect("returns a value"));
+                } else if name == "value_replace" {
+                    if let Some(place) = destination {
+                        self.value_replace(frame, args, place);
+                    }
                 } else if name == "slice_as_ptr" || name == "slice_as_mut_ptr" {
                     let base = self.as_ptr(self.operand(frame, &args[0]));
                     let data = self.load(self.ptr().into(), base, i64::from(SLICE_DATA_OFFSET));
@@ -2167,6 +2171,18 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         self.store(descriptor, i64::from(SLICE_DATA_OFFSET), self.as_ptr(data).into());
         self.store(descriptor, i64::from(SLICE_LEN_OFFSET), len);
         self.write_place(frame, destination, descriptor.into());
+    }
+
+    /// `value_replace(dest, value)`: takes the value at `dest` out and stores
+    /// `value` over it, cloning and dropping neither.
+    fn value_replace(&self, frame: &Frame<'ctx, '_>, args: &[Operand], destination: &Place) {
+        let ty = self.place_ty(frame, destination);
+        let address = self.as_ptr(self.operand(frame, &args[0]));
+        let value = self.owned_operand(frame, &args[1]);
+        if let Some(old) = self.take_at(frame, address, &ty) {
+            self.store_field(value, &ty, address, 0);
+            self.write_place(frame, destination, old);
+        }
     }
 
     /// `slice_take(xs, i)`: copies `xs[i]`'s bytes out without cloning them,
