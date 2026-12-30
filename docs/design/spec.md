@@ -1186,7 +1186,8 @@ other overloading: two inherent methods with one name are `PACO-E0314`.
 **Bounds.** A bound keeps its trait arguments, so `T: From<X>` and `T: From<Y>` are
 different bounds. A bound may fix an associated type: `I: Iter<Item = i64>` accepts an
 iterator whose `Item` is `i64`, and `Item = Self::Item` or `Item = B::Item` names the
-associated type of another parameter.
+associated type of another parameter. A `where` clause may bound an associated type
+as well: `where I::Item: Ord`.
 
 **Primitives and references.** The compiler supplies the traits of the primitive types:
 `Add`, `Sub`, `Mul`, `Div`, `Rem` and `Neg` on the numeric types that have the
@@ -1209,6 +1210,72 @@ satisfies only these:
 | every other trait | no | no |
 
 A function that should accept a `&User` for another trait takes `&T` with `T: Trait`.
+
+### Default methods
+
+A trait method with a body is a method of every type that satisfies the trait and has
+no method of that name in its own block or in its block for the trait.
+
+1. In the body, `Self` is the type that inherits it, and only the trait's methods can be
+   called on it. It is compiled for each type that uses it, like any generic function.
+2. It is called like an inherent method, on a concrete type or through a bound, and may
+   have type parameters. `it.collect<Vec<i64>>()` writes them at the call; on a method
+   without any it is `PACO-E0316`.
+3. A type's own method replaces the default everywhere, also through a bound. It must have
+   the trait's signature: with another one the type does not satisfy the trait
+   (`PACO-E0340`). A method that another module adds replaces nothing.
+4. A `where` clause on a default method is checked at each call: `max` of `Iter`, with
+   `where Self::Item: Ord`, does not keep an iterator of other items from being an `Iter`.
+5. `&mut it` is an iterator when `it` is, so a default method that takes `self` can take
+   the borrow instead: `(&mut it).take(2)` leaves `it` where the adaptor stopped.
+
+### Iterators
+
+Every type that satisfies `Iter`, by having `next`, has the methods below. An adaptor
+takes the iterator and gives another; a consumer walks it.
+
+| Adaptor | Returns | `Item` |
+|---|---|---|
+| `map<U>(self, f: fn(Self::Item) -> U)` | `MappedIter<Self, Self::Item, U>` | `U` |
+| `filter(self, f: fn(&Self::Item) -> bool)` | `FilterIter<Self, Self::Item>` | `Self::Item` |
+| `take(self, n: i64)`, `skip(self, n: i64)` | `TakeIter<Self>`, `SkipIter<Self>` | `Self::Item` |
+| `enumerate(self)` | `EnumerateIter<Self>` | `(i64, Self::Item)`, from 0 |
+| `zip<B: Iter>(self, other: B)` | `ZipIter<Self, B>` | `(Self::Item, B::Item)`; ends with the shorter |
+| `chain<B: Iter<Item = Self::Item>>(self, other: B)` | `ChainIter<Self, B>` | `Self::Item` |
+
+| Consumer | Returns |
+|---|---|
+| `collect<C: FromIter<Self::Item>>(self)` | `C` |
+| `fold<B>(self, init: B, f: fn(B, Self::Item) -> B)` | `B` |
+| `count(self)` | `i64` |
+| `last(self)`, `nth(&mut self, n: i64)` | `Option<Self::Item>`; `nth` consumes `n + 1` items |
+| `find(&mut self, f: fn(&Self::Item) -> bool)` | `Option<Self::Item>`, the first match |
+| `position(&mut self, f: fn(&Self::Item) -> bool)` | `Option<i64>` |
+| `any(&mut self, f: fn(&Self::Item) -> bool)`, `all(..)` | `bool`; stop once the answer is known |
+| `min(self)`, `max(self)`, where `Self::Item: Ord` | `Option<Self::Item>`; of equal items, `min` gives the first and `max` the last |
+
+1. An adaptor is lazy. Building one runs no closure and calls no `next`; each `next` of the
+   outermost one pulls what it needs, and a closure runs once per item, in order.
+2. An adaptor allocates nothing: it is a struct that holds the iterator it wraps, a closure
+   or a counter. `collect` is the only one of these methods that allocates.
+3. The closures are `fn`, so they borrow what they capture (§3), and the adaptor cannot
+   outlive it (`PACO-E0602`). Write `move` on the closure to return the adaptor.
+4. An adaptor consumes the iterator: using it again is `PACO-E0501`. What the items borrow
+   stays borrowed while the adaptor, or a collection of the items, is used.
+5. `take`, `skip` and `nth` panic when `n` is negative.
+6. `collect` builds any type that satisfies the prelude trait `FromIter<T>`: `Vec<T>`, `[]T`
+   and `Set<T>` from `T`, `Map<K, V>` from `(K, V)`, where the last of equal keys stays,
+   and `string` from `char` or `&string`.
+7. `rev(self)` is a method of ranges and of what `iter()` and `iter_mut()` give for a `Vec`
+   or a slice, not of `Iter`: only those can be walked from the back.
+8. An iterator whose items borrow it does not satisfy `Iter` (§3), so it has none of these
+   methods; it is used with `for`.
+
+```paco
+let long = words.iter().filter(|w| w.len() > 2).enumerate().take(10);
+for (i, word) in long { print(word) }
+let sizes = words.iter().map(|w| w.len()).collect<Vec<i64>>();
+```
 
 ### Passing a concrete type where a `dyn Trait` is expected
 
@@ -2269,7 +2336,7 @@ problem the language creates.
 | Group | Names |
 |---|---|
 | Desugaring targets | `Option`, `Some`, `None`, `Result`, `Ok`, `Err`, `Range`, `RangeInclusive` |
-| Traits the compiler resolves | `From`, `Into`, `Display`, `Clone`, `Copy`, `Drop`, `Eq`, `Ord`, `Hash`, `Default`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `IndexMut`, `Iter`, `Call`, `Numeric` |
+| Traits the compiler resolves | `From`, `Into`, `Display`, `Clone`, `Copy`, `Drop`, `Eq`, `Ord`, `Hash`, `Default`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `IndexMut`, `Iter`, `FromIter`, `Call`, `Numeric` |
 | Collections | `Vec`, `Map`, `Set`, `StringBuf` |
 | Ownership escape hatches | `Box`, `Rc`, `Arc`, `Cell`, `RefCell`, `Mutex`, `RwLock` |
 | Concurrency | `channel`, `Sender`, `Receiver`, `spawn_blocking`, `TaskPanic` |

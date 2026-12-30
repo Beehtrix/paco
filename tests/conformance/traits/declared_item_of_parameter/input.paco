@@ -1,0 +1,49 @@
+module main;
+
+use stdlib::string;
+
+struct Drain {
+    type Item = string;
+    left: Vec<string>,
+
+    fn next(&mut self) -> Option<string> {
+        self.left.pop()
+    }
+}
+
+struct EveryOther<I: Iter> {
+    type Item = I::Item;
+    inner: I,
+
+    fn next(&mut self) -> Option<I::Item> {
+        self.inner.next();
+        self.inner.next()
+    }
+}
+
+fn every_other<I: Iter>(inner: I) -> EveryOther<I> {
+    EveryOther { inner: inner }
+}
+
+fn first<I: Iter>(items: &mut I) -> Option<I::Item> {
+    items.next()
+}
+
+fn drain() -> Drain {
+    let mut left: Vec<string> = Vec::new();
+    for word in "a b c d e f g h".split(&" ") {
+        left.push(word.clone());
+    }
+    Drain { left: left }
+}
+
+fn main() {
+    for item in every_other(drain()) {
+        print(item);
+    }
+    let mut twice = every_other(every_other(drain()));
+    print(first(&mut twice));
+    let lengths: Vec<i64> = every_other(drain()).map(|word| word.len()).collect();
+    print(lengths.len());
+    print(every_other(1..9).map(|n| n * 10).collect<Vec<i64>>());
+}

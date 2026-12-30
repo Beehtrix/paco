@@ -147,9 +147,17 @@ pub enum GenericParamKind {
     Const(Ty),
     ConstPack(Ty),
     Dim,
+    /// `where T::Item: Ord`: no parameter, only the bounds of a projection,
+    /// whose `name` is `T::Item`.
+    Projection,
 }
 
 impl GenericParam {
+    /// Whether a use of the item gives it an argument.
+    pub fn takes_argument(&self) -> bool {
+        !matches!(self.kind, GenericParamKind::Lifetime | GenericParamKind::Projection)
+    }
+
     pub fn is_const(&self) -> bool {
         matches!(self.kind, GenericParamKind::Const(_) | GenericParamKind::ConstPack(_))
     }
@@ -216,7 +224,7 @@ pub fn bound_names(param: &GenericParam) -> Vec<String> {
 }
 
 pub fn generic_names(params: &[GenericParam]) -> Vec<String> {
-    params.iter().filter(|param| param.kind != GenericParamKind::Lifetime).map(|param| param.name.clone()).collect()
+    params.iter().filter(|param| param.takes_argument()).map(|param| param.name.clone()).collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -489,6 +497,7 @@ pub enum Expr {
     MethodCall {
         receiver: Box<Expr>,
         method: String,
+        type_args: Vec<Ty>,
         args: Vec<Expr>,
         span: Span,
     },
@@ -1210,8 +1219,9 @@ pub fn walk_expr_mut<V: MutVisit + ?Sized>(visitor: &mut V, expr: &mut Expr) {
             type_args.iter_mut().for_each(|ty| visitor.visit_ty_mut(ty));
             args.iter_mut().for_each(|arg| visitor.visit_expr_mut(arg));
         }
-        Expr::MethodCall { receiver, args, .. } => {
+        Expr::MethodCall { receiver, type_args, args, .. } => {
             visitor.visit_expr_mut(receiver);
+            type_args.iter_mut().for_each(|ty| visitor.visit_ty_mut(ty));
             args.iter_mut().for_each(|arg| visitor.visit_expr_mut(arg));
         }
         Expr::AssociatedCall { ty, args, .. } => {
@@ -1365,7 +1375,7 @@ pub fn visit_template_ty_splices(body: &QuoteBody, f: &mut dyn FnMut(&Expr)) {
             match expr {
                 Expr::Quote(..) | Expr::Splice(..) => return,
                 Expr::AssociatedCall { ty, .. } | Expr::StructLiteral { ty, .. } | Expr::Cast { ty, .. } => self.ty(ty),
-                Expr::Call { type_args, .. } => {
+                Expr::Call { type_args, .. } | Expr::MethodCall { type_args, .. } => {
                     for ty in type_args {
                         self.ty(ty);
                     }

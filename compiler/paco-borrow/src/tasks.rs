@@ -76,6 +76,8 @@ impl TaskSummary {
 pub(super) fn item_key(function: &FnDecl, typed: &TypedModule<'_>) -> String {
     match typed.self_type_of(function).and_then(paco_types::target_type_name) {
         Some(owner) => format!("{owner}::{}", function.name),
+        // A trait's default method, on whatever type inherits it.
+        None if function.name.starts_with('<') => format!("Self::{}", function.name),
         None => function.name.clone(),
     }
 }
@@ -456,6 +458,7 @@ impl Solver<'_> {
     /// The module that declares the item `name` means in `module`, and the
     /// name it has there.
     fn resolve(&self, module: usize, name: &str) -> Option<(usize, String)> {
+        let name = name.strip_prefix("self::").unwrap_or(name);
         let declares = |index: usize, name: &str| {
             self.modules[index].tasks.items.contains_key(name).then(|| (index, name.to_string()))
         };
@@ -581,7 +584,7 @@ impl Solver<'_> {
         let last = |path: &str| path.rsplit("::").next().map(str::to_string);
         let defines = |item: &str| {
             split_method_symbol(item).is_some_and(|(ty, method)| {
-                method.starts_with('<') && base_method_name(method) == name && last(ty) == last(owner)
+                method.starts_with('<') && base_method_name(method) == name && (ty == "Self" || last(ty) == last(owner))
             })
         };
         let modules = self.modules.iter().enumerate();
@@ -593,6 +596,10 @@ impl Solver<'_> {
     }
 
     fn method_item(&mut self, module: usize, call: &GenericCall, on: &Type, home: usize, item: &str) {
+        if item.starts_with("Self::") {
+            self.call_item(module, call, home, item, &[("Self".to_string(), on.clone())]);
+            return;
+        }
         let Some(Some(template)) = self.modules[home].tasks.items.get(item) else { return };
         let (Type::Struct(_, params) | Type::Enum(_, params)) = template else { return };
         let (Type::Struct(_, args) | Type::Enum(_, args)) = on else { return };

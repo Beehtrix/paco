@@ -148,7 +148,9 @@ impl<'a> Sites<'a> {
                 return;
             }
             Expr::AssociatedCall { ty, .. } | Expr::StructLiteral { ty, .. } | Expr::Cast { ty, .. } => self.ty(ty),
-            Expr::Call { type_args, .. } => type_args.iter().for_each(|ty| self.ty(ty)),
+            Expr::Call { type_args, .. } | Expr::MethodCall { type_args, .. } => {
+                type_args.iter().for_each(|ty| self.ty(ty))
+            }
             Expr::Closure { params, .. } => {
                 params.iter().filter_map(|param| param.ty.as_ref()).for_each(|ty| self.ty(ty))
             }

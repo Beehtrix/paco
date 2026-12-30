@@ -28,6 +28,15 @@ prints it.
   their contents do, so `print` shows them and a type with such fields can derive
   `Display`. `#[derive(Debug)]` says to derive `Display`
   ([#381](https://github.com/pacolang/paco/issues/381)).
+- Every iterator has `map`, `filter`, `take`, `skip`, `enumerate`, `zip` and `chain`,
+  which are lazy and allocate nothing, and `collect`, `fold`, `count`, `last`, `nth`,
+  `find`, `position`, `any`, `all`, `min` and `max`. The new prelude trait `FromIter`
+  says what `collect` builds. Ranges and the iterators of `Vec` and slices have `rev`
+  ([#163](https://github.com/pacolang/paco/issues/163)).
+- A type inherits the default methods of a trait it satisfies, a method call can write
+  its type arguments (`it.collect<Vec<i64>>()`), and a `where` clause can bound an
+  associated type (`where I::Item: Ord`)
+  ([#163](https://github.com/pacolang/paco/issues/163)).
 - A tuple has `clone`, and satisfies `Clone`, when its elements do
   ([#392](https://github.com/pacolang/paco/issues/392)).
 - `#[derive(..)]` works on a type with type parameters: each one is bounded by
@@ -266,6 +275,11 @@ prints it.
   `v.contains(&Vec::new())` no longer crash the compiler, and `&2` is a `&u8`
   where one is expected
   ([#375](https://github.com/pacolang/paco/issues/375)).
+- Printing an `Option<&i64>`, or calling `display` on a number behind two borrows,
+  no longer crashes the program ([#163](https://github.com/pacolang/paco/issues/163)).
+- A value built from an iterator's borrows by a generic function keeps them, so the
+  source cannot be changed while the value is used
+  ([#163](https://github.com/pacolang/paco/issues/163)).
 - `self` in a tuple is the borrow the method declares, so `match (self, other)`
   binds borrows on both sides instead of the values inside `self`
   ([#378](https://github.com/pacolang/paco/issues/378)).

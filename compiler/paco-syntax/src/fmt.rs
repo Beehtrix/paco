@@ -6,6 +6,7 @@ use crate::ast::{
     SPLICED_LIST, SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl,
     VariantFields, base_method_name, written_name,
 };
+use crate::defaults::is_default_block;
 use crate::escape::literal_chars;
 use crate::lex::{Comment, Token, lex, lex_with_comments};
 use crate::parse::{expr_span, is_block_like};
@@ -365,7 +366,8 @@ impl<'a> Formatter<'a> {
                 self.newline();
             }
         }
-        for (i, item) in module.items.iter().enumerate() {
+        let written = |item: &&Item| !matches!(item, Item::Methods(block) if is_default_block(block));
+        for (i, item) in module.items.iter().filter(written).enumerate() {
             if i > 0 {
                 self.newline();
                 self.newline();
@@ -500,22 +502,37 @@ impl<'a> Formatter<'a> {
         self.write(";");
     }
 
+    /// ` where T::Item: A + B`, the bounds that have no parameter to follow.
+    fn format_where(&mut self, generics: &[GenericParam]) {
+        let projections = generics.iter().filter(|param| param.kind == GenericParamKind::Projection);
+        for (i, param) in projections.enumerate() {
+            self.write(if i == 0 { " where " } else { ", " });
+            self.write(&param.name);
+            self.format_param_bounds(param);
+        }
+    }
+
+    fn format_param_bounds(&mut self, param: &GenericParam) {
+        for (index, bound) in param.bounds.iter().enumerate() {
+            self.write(if index == 0 { ": " } else { " + " });
+            self.format_ty(bound);
+        }
+    }
+
     fn format_generics(&mut self, generics: &[GenericParam]) {
+        let generics: Vec<_> = generics.iter().filter(|param| param.kind != GenericParamKind::Projection).collect();
         if generics.is_empty() {
             return;
         }
         self.write("<");
-        for (i, param) in generics.iter().enumerate() {
+        for (i, param) in generics.into_iter().enumerate() {
             if i > 0 {
                 self.write(", ");
             }
             match &param.kind {
                 GenericParamKind::Type => {
                     self.write(&param.name);
-                    for (index, bound) in param.bounds.iter().enumerate() {
-                        self.write(if index == 0 { ": " } else { " + " });
-                        self.format_ty(bound);
-                    }
+                    self.format_param_bounds(param);
                 }
                 GenericParamKind::Lifetime => {
                     self.write("'");
@@ -534,6 +551,7 @@ impl<'a> Formatter<'a> {
                         self.write("...");
                     }
                 }
+                GenericParamKind::Projection => {}
             }
         }
         self.write(">");
@@ -583,6 +601,7 @@ impl<'a> Formatter<'a> {
             self.write(" -> ");
             self.format_ty(ret_ty);
         }
+        self.format_where(&fn_decl.generics);
         self.write(" ");
         self.format_block(&fn_decl.body);
     }
@@ -626,6 +645,7 @@ impl<'a> Formatter<'a> {
         self.write("struct ");
         self.write(&struct_decl.name);
         self.format_generics(&struct_decl.generics);
+        self.format_where(&struct_decl.generics);
         self.write(" {");
         self.newline();
         self.indent();
@@ -685,6 +705,7 @@ impl<'a> Formatter<'a> {
         self.write("enum ");
         self.write(&enum_decl.name);
         self.format_generics(&enum_decl.generics);
+        self.format_where(&enum_decl.generics);
         self.write(" {");
         self.newline();
         self.indent();
@@ -764,6 +785,7 @@ impl<'a> Formatter<'a> {
         self.write("trait ");
         self.write(&trait_decl.name);
         self.format_generics(&trait_decl.generics);
+        self.format_where(&trait_decl.generics);
         self.write(" {");
         self.newline();
         self.indent();
@@ -790,6 +812,7 @@ impl<'a> Formatter<'a> {
                 self.write(" -> ");
                 self.format_ty(ret_ty);
             }
+            self.format_where(&method.generics);
             match &method.body {
                 Some(body) => {
                     self.write(" ");
@@ -819,6 +842,7 @@ impl<'a> Formatter<'a> {
             self.write(": ");
             self.format_ty(trait_ref);
         }
+        self.format_where(&methods_block.generics);
         if methods_block.methods.is_empty()
             && methods_block.consts.is_empty()
             && methods_block.assoc_types.is_empty()
@@ -1193,7 +1217,12 @@ impl<'a> Formatter<'a> {
             Expr::Match { scrutinee, arms, .. } => self.format_match(scrutinee, arms),
             Expr::Tuple(items, _) => self.format_tuple(items),
             Expr::Call { callee, type_args, args, .. } => self.format_call(callee, type_args, args),
-            Expr::MethodCall { receiver, method, args, .. } => self.format_method_call(receiver, method, args),
+            Expr::MethodCall { receiver, method, type_args, args, .. } => {
+                self.format_expr_with_precedence(receiver, 12);
+                self.write(".");
+                self.write(method);
+                self.format_call_arguments(type_args, args);
+            }
             Expr::AssociatedCall { ty, function, args, span } => self.format_associated_call(ty, function, args, *span),
             Expr::Binary { op, left, right, .. } => self.format_binary(op, left, right),
             Expr::Unary { op, expr, .. } => {
@@ -1318,6 +1347,11 @@ impl<'a> Formatter<'a> {
 
     fn format_call(&mut self, callee: &Expr, type_args: &[Ty], args: &[Expr]) {
         self.format_expr_with_precedence(callee, 12);
+        self.format_call_arguments(type_args, args);
+    }
+
+    /// `<A, B>(x, y)`.
+    fn format_call_arguments(&mut self, type_args: &[Ty], args: &[Expr]) {
         if !type_args.is_empty() {
             self.write("<");
             for (i, ty) in type_args.iter().enumerate() {
@@ -1328,20 +1362,6 @@ impl<'a> Formatter<'a> {
             }
             self.write(">");
         }
-        self.write("(");
-        for (i, arg) in args.iter().enumerate() {
-            if i > 0 {
-                self.write(", ");
-            }
-            self.format_expr(arg);
-        }
-        self.write(")");
-    }
-
-    fn format_method_call(&mut self, receiver: &Expr, method: &str, args: &[Expr]) {
-        self.format_expr_with_precedence(receiver, 12);
-        self.write(".");
-        self.write(method);
         self.write("(");
         for (i, arg) in args.iter().enumerate() {
             if i > 0 {

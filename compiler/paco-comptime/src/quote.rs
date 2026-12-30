@@ -344,7 +344,8 @@ impl MutVisit for Splicer<'_> {
                 self.args(args);
                 return;
             }
-            Expr::MethodCall { receiver, args, .. } => {
+            Expr::MethodCall { receiver, type_args, args, .. } => {
+                type_args.iter_mut().for_each(|ty| self.ty(ty));
                 self.visit_expr_mut(receiver);
                 self.args(args);
                 return;
