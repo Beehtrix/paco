@@ -1,0 +1,36 @@
+use lib;
+
+fn show(value: &lib::Value) {
+    match value {
+        lib::Value::Empty => print("empty"),
+        lib::Value::Text(text) => print(text),
+        lib::Value::List(entries) => {
+            for entry in entries {
+                print(entry.key.clone());
+                show(&entry.value);
+            }
+        }
+    }
+}
+
+fn take(value: lib::Value) {
+    show(&value);
+}
+
+fn main() {
+    let mut entries: Vec<lib::Entry> = Vec::new();
+    entries.push(lib::Entry { key: "a", value: lib::Value::Text("one") });
+    entries.push(lib::Entry { key: "b", value: lib::Value::Empty });
+    let entry = lib::Entry { key: "all", value: lib::Value::List(entries) };
+    show(&entry.value);
+    let borrowed: &lib::Value = &entry.value;
+    show(borrowed);
+    take(entry.value);
+
+    let pair = lib::Pair { item: 1, entry: Some(lib::Entry { key: "p", value: lib::Value::Empty }) };
+    let held: Option<lib::Entry> = pair.entry;
+    match &held {
+        Some(entry) => show(&entry.value),
+        None => print("none"),
+    }
+}

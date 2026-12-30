@@ -1350,6 +1350,17 @@ impl Program {
         }
     }
 
+    /// Runs `resolve` with bare type names resolved in the module that
+    /// declares `type_name`, whose fields and payloads are written that way
+    /// even when the type is imported.
+    fn in_module_of<T>(&self, type_name: &str, resolve: impl FnOnce() -> T) -> T {
+        let qualifier = type_name.rsplit_once("::").map(|(qualifier, _)| qualifier.to_string());
+        let previous = std::mem::replace(&mut *self.import_qualifier.borrow_mut(), qualifier);
+        let result = resolve();
+        *self.import_qualifier.borrow_mut() = previous;
+        result
+    }
+
     fn import_attached_functions(
         &mut self,
         type_name: &str,
@@ -8539,7 +8550,9 @@ fn instantiated_struct_fields(ty: &Type, program: &Program, reporter: &mut Repor
         return Some(HashMap::new());
     }
     let env = info.generics.iter().cloned().zip(args.iter().cloned()).collect::<HashMap<_, _>>();
-    Some(info.fields.iter().map(|(name, ty, _)| (name.clone(), program.ty_from_ast(ty, &env, reporter))).collect())
+    Some(program.in_module_of(name, || {
+        info.fields.iter().map(|(name, ty, _)| (name.clone(), program.ty_from_ast(ty, &env, reporter))).collect()
+    }))
 }
 
 fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Reporter) -> Type {
@@ -8562,14 +8575,10 @@ fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Repor
         ),
         _ => (HashMap::new(), None),
     };
-    // `ty` names types the way `owner`'s own module spells them (bare,
-    // even for a cross-module struct); resolve bare names against that
-    // module's qualifier, as `import_functions_and_methods` does.
-    let qualifier = owner_name.and_then(|name| name.rsplit_once("::")).map(|(qualifier, _)| qualifier.to_string());
-    let previous = std::mem::replace(&mut *program.import_qualifier.borrow_mut(), qualifier);
-    let result = program.ty_from_ast(ty, &env, reporter);
-    *program.import_qualifier.borrow_mut() = previous;
-    result
+    match owner_name {
+        Some(name) => program.in_module_of(name, || program.ty_from_ast(ty, &env, reporter)),
+        None => program.ty_from_ast(ty, &env, reporter),
+    }
 }
 
 fn generic_substitutions(generics: &[String]) -> HashMap<String, Type> {

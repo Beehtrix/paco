@@ -1,0 +1,17 @@
+module lib;
+
+pub enum Value {
+    Empty,
+    Text(string),
+    List(Vec<Entry>),
+}
+
+pub struct Entry {
+    pub key: string,
+    pub value: Value,
+}
+
+pub struct Pair<T> {
+    pub item: T,
+    pub entry: Option<Entry>,
+}

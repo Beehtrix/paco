@@ -141,6 +141,9 @@ prints it.
 
 ### Fixed
 
+- A public field of an imported type has the type its module gives it, so
+  `show(&entry.value)` compiles when `value` is a `lib::Value`
+  ([#430](https://github.com/pacolang/paco/issues/430)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran
