@@ -52,9 +52,16 @@ prints it.
 - `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
   resource behind it may be used from any task (`PACO-E0380` elsewhere)
   ([#312](https://github.com/pacolang/paco/issues/312)).
+- Different fields of one value can be used at the same time:
+  `for x in &self.a { self.b.push(*x); }` compiles. Borrow errors name the field,
+  `self.b`, instead of the variable
+  ([#387](https://github.com/pacolang/paco/issues/387)).
 
 ### Changed
 
+- Reading a field that a live `&mut` borrows, or that a method's `&mut` result
+  may point to, is `PACO-E0604`
+  ([#387](https://github.com/pacolang/paco/issues/387)).
 - A closure borrows what it captures instead of copying it, so it can change a
   captured variable and never allocates. `move |x| ..` captures by value and has
   the new type `move fn(..) -> ..`, which can be returned, stored past its block,
@@ -133,6 +140,11 @@ prints it.
 
 ### Fixed
 
+- A borrow that a loop leaves in an outer variable is live in the next
+  iteration, and one assigned inside a block stays live after it. Changing the
+  borrowed value there compiled and read freed memory. A `&mut self` method can
+  no longer store a borrow of one of its fields in another (`PACO-E0602`)
+  ([#387](https://github.com/pacolang/paco/issues/387)).
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).

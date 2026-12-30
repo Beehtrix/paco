@@ -1,0 +1,121 @@
+struct Pos {
+    line: i64,
+    col: i64,
+}
+
+struct Scanner {
+    input: Vec<i64>,
+    tokens: Vec<i64>,
+    pos: Pos,
+    name: string,
+    peeked: Option<i64>,
+    marks: Vec<Pos>,
+
+    fn run(&mut self) {
+        for c in &self.input {
+            self.tokens.push(*c);
+            self.pos.col = self.pos.col + 1;
+        }
+    }
+
+    fn double(&mut self) {
+        for c in &mut self.input {
+            *c = *c * 2;
+            self.tokens.push(*c);
+        }
+    }
+
+    fn take_peeked(&mut self) {
+        match &mut self.peeked {
+            Some(p) => {
+                self.tokens.push(*p);
+                *p = self.pos.col;
+            }
+            None => {}
+        }
+    }
+
+    fn mark(&mut self) {
+        let mark = &mut self.marks[0];
+        self.tokens.push(mark.line);
+        mark.line = self.pos.line + 10;
+    }
+}
+
+// What `src` points to belongs to someone else, so the struct may hold it twice.
+struct Cursor {
+    src: &[]i64,
+    current: &i64,
+    at: i64,
+
+    fn advance(&mut self) {
+        self.current = &self.src[self.at];
+        self.at = self.at + 1;
+    }
+}
+
+fn append_len(to: &mut Vec<i64>, from: &Vec<i64>) {
+    to.push(from.len());
+}
+
+fn bump(n: &mut i64) -> string {
+    *n = *n + 1;
+    "!" + "?"
+}
+
+fn first<'a>(lexer: &'a mut Scanner) -> &'a i64 {
+    let c = &lexer.input[0];
+    lexer.tokens.push(*c);
+    c
+}
+
+fn main() {
+    let mut lexer = Scanner {
+        input: Vec::new(),
+        tokens: Vec::new(),
+        pos: Pos { line: 1, col: 0 },
+        name: "a" + "b",
+        peeked: Some(7),
+        marks: Vec::new()
+    };
+    lexer.input.push(1);
+    lexer.input.push(2);
+    lexer.marks.push(Pos { line: 5, col: 6 });
+    lexer.run();
+    lexer.double();
+    lexer.take_peeked();
+    lexer.mark();
+    append_len(&mut lexer.tokens, &lexer.input);
+    print(*first(&mut lexer));
+    for t in &lexer.tokens {
+        print(*t);
+    }
+    print(lexer.marks[0].line);
+
+    // Two fields of a field, both exclusive.
+    let line = &mut lexer.pos.line;
+    let col = &mut lexer.pos.col;
+    *line = 40;
+    *col = 50;
+    *line = *line + *col;
+    print(lexer.pos.line);
+
+    // Assigning one field while another is borrowed.
+    let kept = &lexer.input[0];
+    lexer.name = "c" + "d";
+    lexer.pos = Pos { line: 3, col: 4 };
+    print(*kept);
+
+    // The left operand is read in place after the right one runs.
+    print(lexer.name + bump(&mut lexer.pos.col));
+    print(lexer.pos.col);
+
+    let mut buf = slice_of_zeros<i64>(2);
+    buf[0] = 8;
+    buf[1] = 9;
+    let none = 0;
+    let mut cursor = Cursor { src: &buf, current: &none, at: 0 };
+    cursor.advance();
+    cursor.advance();
+    print(*cursor.current);
+}

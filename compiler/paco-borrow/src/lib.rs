@@ -788,15 +788,35 @@ struct BindingState {
     borrows: Vec<BorrowBinding>,
 }
 
+/// The place a borrow is of: a local, and the fields that lead from it to the
+/// part that is borrowed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Owner {
     id: Option<LocalId>,
     name: String,
+    path: Vec<String>,
 }
 
 impl Owner {
+    /// All of a local.
+    fn local(id: Option<LocalId>, name: String) -> Self {
+        Self { id, name, path: Vec::new() }
+    }
+
     fn temporary() -> Self {
-        Self { id: None, name: TEMPORARY_BORROW_OWNER.to_string() }
+        Self::local(None, TEMPORARY_BORROW_OWNER.to_string())
+    }
+
+    /// Whether the two places share memory: one is the other, or holds it.
+    fn overlaps(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.path.iter().zip(&other.path).all(|(left, right)| left == right)
+    }
+
+    /// The place as it is written, `self.items`.
+    fn place(&self) -> String {
+        std::iter::once(&self.name).chain(&self.path).map(String::as_str).collect::<Vec<_>>().join(".")
     }
 
     fn is_temporary(&self) -> bool {
@@ -932,7 +952,14 @@ impl OwnershipState {
             Expr::Ident(name, _) => name.clone(),
             _ => String::new(),
         };
-        Owner { id: self.get(expr).map(|binding| binding.id), name }
+        Owner::local(self.get(expr).map(|binding| binding.id), name)
+    }
+
+    /// The place `expr` is, when it starts from a local.
+    fn place(&self, expr: &Expr) -> Option<Owner> {
+        let mut owner = self.owner(place_root(expr)?);
+        extend_place_path(expr, &mut owner.path);
+        Some(owner)
     }
 
     fn binding_by_id(&self, id: Option<LocalId>) -> Option<&BindingState> {
@@ -1248,7 +1275,7 @@ fn local_borrow_owner_from_place(expr: &Expr, scope: &EscapeScope, program: &Pro
         Expr::Ident(..) => {
             let id = program.locals.expr(expr)?;
             match scope.names.get(&id) {
-                Some(name) => Some(Owner { id: Some(id), name: name.clone() }),
+                Some(name) => Some(Owner::local(Some(id), name.clone())),
                 None => scope.origins.get(&id).cloned(),
             }
         }
@@ -1311,8 +1338,10 @@ fn check_return_borrow_escape(value: &Expr, program: &Program, state: &Ownership
     }
 }
 
+/// Whether `binding` is a reference to something that is not a local here. A
+/// borrow stored in a field of what it points to doesn't say where it points.
 fn binding_is_reference(binding: &BindingState) -> bool {
-    binding.borrows.is_empty() && matches!(binding.ty, Some(Ty::Borrow { .. }))
+    matches!(binding.ty, Some(Ty::Borrow { .. })) && binding.borrows.iter().all(|borrow| borrow.field_path.is_some())
 }
 
 fn origin_is_local(origin: &BorrowOrigin, state: &OwnershipState) -> bool {
@@ -1380,6 +1409,28 @@ fn place_root(expr: &Expr) -> Option<&Expr> {
     }
 }
 
+/// Appends the fields that lead from the local `expr` starts from to `expr`,
+/// up to the first index: which element an index names isn't known, so all
+/// that is reached through one counts as the whole collection. Returns whether
+/// `expr` has no index.
+fn extend_place_path(expr: &Expr, path: &mut Vec<String>) -> bool {
+    match expr {
+        Expr::Field { base, field, .. } => {
+            let exact = extend_place_path(base, path);
+            if exact {
+                path.push(field.clone());
+            }
+            exact
+        }
+        Expr::Index { base, .. } => {
+            extend_place_path(base, path);
+            false
+        }
+        Expr::Unary { op: UnaryOp::Deref, expr, .. } => extend_place_path(expr, path),
+        _ => true,
+    }
+}
+
 /// Whether a place path reads through an index, which makes moving out of it
 /// a move from a collection element rather than from a local.
 fn place_has_index(expr: &Expr) -> bool {
@@ -1408,6 +1459,7 @@ fn store_borrows(
     origins: &[BorrowOrigin],
     attach_to_root: bool,
     span: Span,
+    program: &Program,
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
@@ -1433,7 +1485,8 @@ fn store_borrows(
             .filter(|borrow| !by_value || borrow.mutable)
             .map(|borrow| borrow.owner.clone())
             .collect();
-        owners.dedup();
+        let mut seen = HashSet::new();
+        owners.retain(|owner| seen.insert(owner.id));
         if by_value {
             owners.push(state.owner(root));
         }
@@ -1445,6 +1498,10 @@ fn store_borrows(
         }
         let external = state.binding_by_id(holder.id).is_none_or(binding_is_reference);
         for origin in origins {
+            if external && origin.owner.id == holder.id && !behind_shared_borrow(&origin.owner, program, state) {
+                reporter.push(stored_in_itself(origin, &holder.name, span));
+                return;
+            }
             let escapes = if external {
                 origin_is_local(origin, state)
             } else {
@@ -1482,12 +1539,7 @@ fn store_borrows(
         if external || (holder.id == Some(root_id) && !attach_to_root) {
             continue;
         }
-        let last_use = state
-            .last_uses
-            .iter()
-            .filter_map(|uses| uses.get(&holder.id?).copied())
-            .max_by_key(|span| span.start())
-            .unwrap_or_else(|| Span::new_root(0, 0));
+        let last_use = holder.id.map_or_else(|| Span::new_root(0, 0), |id| last_use_of(id, state));
         if let Some(binding) = state.binding_by_id_mut(holder.id) {
             binding.borrows.extend(origins.iter().map(|origin| BorrowBinding {
                 owner: origin.owner.clone(),
@@ -1499,6 +1551,27 @@ fn store_borrows(
             }));
         }
     }
+}
+
+/// Whether `owner` is reached through a field that is a shared borrow, so that
+/// what is borrowed belongs to someone else.
+fn behind_shared_borrow(owner: &Owner, program: &Program, state: &OwnershipState) -> bool {
+    let mut ty = state.binding_by_id(owner.id).and_then(|binding| binding.ty.clone());
+    owner.path.iter().any(|field| {
+        ty = ty.as_ref().and_then(|ty| field_ty_from_type(ty, field, program));
+        matches!(ty, Some(Ty::Borrow { mutable: false, .. }))
+    })
+}
+
+/// A borrow of a part of what a reference points to, stored in that same
+/// value: the caller would go on using it without knowing it is borrowed.
+fn stored_in_itself(origin: &BorrowOrigin, holder: &str, span: Span) -> Diagnostic {
+    let place = origin.owner.place();
+    Diagnostic::error("PACO-E0602", span, format!("borrow of `{place}` is stored in `{holder}`, which it is a part of"))
+        .with_secondary(origin.created_at, "borrowed here")
+        .with_note(format!(
+            "whoever uses `{holder}` next could change `{place}` under the borrow; store an index or an owned value"
+        ))
 }
 
 /// A call may store one argument in another: passed a `&mut H` where `H` can
@@ -1530,7 +1603,7 @@ fn store_argument_borrows(
             .filter(|(other, _)| *other != index)
             .flat_map(|(_, arg)| borrow_origins_from_expr(arg, program, state))
             .collect();
-        store_borrows(place, &origins, true, expr_span(holder), state, reporter);
+        store_borrows(place, &origins, true, expr_span(holder), program, state, reporter);
     }
 }
 
@@ -1687,14 +1760,14 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         Expr::Literal(_, _) => {}
         Expr::Ident(..) => {
             check_ident_use(expr, state, reporter);
-            check_read_while_mutably_borrowed(expr, false, state, reporter);
+            check_read_while_mutably_borrowed(expr, state, reporter);
         }
         Expr::Block(block) => check_block(block, program, state, reporter),
         Expr::Unsafe(block, _) => check_block(block, program, state, reporter),
         Expr::If { condition, then_branch, else_branch, .. } => {
             check_if(condition, then_branch, else_branch.as_deref(), program, state, reporter)
         }
-        Expr::Loop { body, span } => check_loop_body(*span, body, false, program, state, reporter),
+        Expr::Loop { body, span } => check_loop_body(*span, body, None, program, state, reporter),
         Expr::While { condition, body, span } => check_while(condition, body, *span, program, state, reporter),
         Expr::Match { scrutinee, arms, .. } => check_match(scrutinee, arms, program, state, reporter),
         Expr::Call { callee, args, .. } => {
@@ -1727,7 +1800,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         Expr::Field { base, .. } => match root_place_name(base) {
             Some(root) => {
                 check_ident_use(root, state, reporter);
-                check_read_while_mutably_borrowed(root, true, state, reporter);
+                check_read_while_mutably_borrowed(expr, state, reporter);
             }
             None => check_expr(base, program, state, reporter),
         },
@@ -1803,13 +1876,23 @@ fn check_while(
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
+    check_condition(condition, span, program, state, reporter);
+    check_loop_body(span, body, Some(condition), program, state, reporter);
+}
+
+fn check_condition(
+    condition: &Expr,
+    span: Span,
+    program: &Program,
+    state: &mut OwnershipState,
+    reporter: &mut Reporter,
+) {
     // A closure in the condition is a new one each time it runs.
     state.push_scope(expr_span(condition));
     declare_envs(condition, program, state);
     check_expr(condition, program, state, reporter);
     check_scope_end_escapes(span, state, reporter);
     state.pop_scope();
-    check_loop_body(span, body, true, program, state, reporter);
 }
 
 fn check_return(
@@ -1891,7 +1974,7 @@ fn check_assign(
     if !matches!(target, Expr::Ident(..)) {
         let origins = borrow_origins_from_expr(value, program, state);
         let attach_to_root = !matches!(target, Expr::Field { .. });
-        store_borrows(target, &origins, attach_to_root, span, state, reporter);
+        store_borrows(target, &origins, attach_to_root, span, program, state, reporter);
     }
     match value {
         // `place op= value` reads the place only after `value` has run.
@@ -1919,7 +2002,7 @@ fn check_assign(
         }
         Expr::Field { .. } => {
             if let Some(root) = root_place_name(target) {
-                check_assignment_while_borrowed(root, span, state, reporter);
+                check_assignment_while_borrowed(target, span, state, reporter);
                 if let Some(field_path) = place_field_path(target) {
                     let last_use = current_last_use(root, state);
                     let field_borrows = borrow_bindings_for_name(value, last_use, program, state)
@@ -1935,9 +2018,7 @@ fn check_assign(
             check_expr(target, program, state, reporter);
         }
         _ => {
-            if let Some(root) = place_root(target) {
-                check_assignment_while_borrowed(root, span, state, reporter);
-            }
+            check_assignment_while_borrowed(target, span, state, reporter);
             check_expr(target, program, state, reporter);
         }
     }
@@ -2087,25 +2168,42 @@ fn leave_loop_body(
 }
 
 /// Checks a loop body, then leaves `state` as it is after the loop: the merge
-/// of every `break` and, for a `while` (`exits_at_condition`), of the loop's
+/// of every `break` and, for a `while` (one with a `condition`), of the loop's
 /// entry, where its condition can first be false.
+///
+/// A borrow that one iteration leaves in an outer local is live when the next
+/// one starts, so the body is checked again until no iteration leaves a new one.
 fn check_loop_body(
     span: Span,
     body: &Block,
-    exits_at_condition: bool,
+    condition: Option<&Expr>,
     program: &Program,
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
     let before = state.clone();
-    let mut body_state = before.clone();
-    let exits = Rc::new(RefCell::new(LoopExits::default()));
-    body_state.loop_boundaries.push(body_state.scopes.len());
-    body_state.loop_exits.push(exits.clone());
-    check_block(body, program, &mut body_state, reporter);
-    body_state.loop_boundaries.pop();
-    body_state.loop_exits.pop();
-    let LoopExits { mut breaks, continues } = exits.take();
+    let mut entry = before.clone();
+    let (mut body_state, mut exits) = check_iteration(body, &entry, program, reporter);
+    while carry_borrows(&mut entry, std::iter::once(&body_state).chain(&exits.continues)) {
+        // What an earlier pass found is kept, and not reported twice.
+        let mut again = Reporter::new();
+        reporter.diagnostics().iter().for_each(|known| again.push(known.clone()));
+        let known = again.diagnostics().len();
+        let tasks = program.tasks.borrow().clone();
+        if let Some(condition) = condition {
+            check_condition(condition, span, program, &mut entry.clone(), &mut again);
+        }
+        (body_state, exits) = check_iteration(body, &entry, program, &mut again);
+        program.tasks.replace(tasks);
+        for found in &again.diagnostics()[known..] {
+            let same =
+                |known: &Diagnostic| known.code() == found.code() && known.primary().span == found.primary().span;
+            if !reporter.diagnostics().iter().any(same) {
+                reporter.push(found.clone());
+            }
+        }
+    }
+    let LoopExits { mut breaks, continues } = exits;
     // Every path that starts another iteration: the end of the body and each `continue`.
     let repeats: Vec<_> = std::iter::once(&body_state).chain(&continues).filter(|repeat| repeat.reachable).collect();
     for scope_index in 0..before.scopes.len() {
@@ -2130,12 +2228,55 @@ fn check_loop_body(
             }
         }
     }
-    if exits_at_condition {
-        breaks.push(before.clone());
+    if condition.is_some() {
+        breaks.push(entry);
     }
     if !breaks.is_empty() {
         merge_many_branch_states(&before, &breaks, state);
     }
+}
+
+/// Checks one iteration of a loop that starts in the state `entry`.
+fn check_iteration(
+    body: &Block,
+    entry: &OwnershipState,
+    program: &Program,
+    reporter: &mut Reporter,
+) -> (OwnershipState, LoopExits) {
+    let mut state = entry.clone();
+    let exits = Rc::new(RefCell::new(LoopExits::default()));
+    state.loop_boundaries.push(state.scopes.len());
+    state.loop_exits.push(exits.clone());
+    check_block(body, program, &mut state, reporter);
+    state.loop_boundaries.pop();
+    state.loop_exits.pop();
+    (state, exits.take())
+}
+
+/// Adds to `entry` the borrows its locals hold at the end of an iteration, and
+/// returns whether there was a new one.
+fn carry_borrows<'a>(entry: &mut OwnershipState, ends: impl Iterator<Item = &'a OwnershipState>) -> bool {
+    let mut carried = false;
+    for end in ends.filter(|end| end.reachable) {
+        for (before, after) in entry.scopes.iter_mut().zip(&end.scopes) {
+            for (id, binding) in before {
+                for borrow in after.get(id).into_iter().flat_map(|after| &after.borrows) {
+                    if !holds_borrow(&binding.borrows, borrow) {
+                        binding.borrows.push(borrow.clone());
+                        carried = true;
+                    }
+                }
+            }
+        }
+    }
+    carried
+}
+
+/// Whether `borrows` has `borrow`, taken at the same place in the source.
+fn holds_borrow(borrows: &[BorrowBinding], borrow: &BorrowBinding) -> bool {
+    borrows.iter().any(|known| {
+        same_borrow(known, borrow) && known.created_at == borrow.created_at && known.field_path == borrow.field_path
+    })
 }
 
 fn check_call(callee: &Expr, args: &[Expr], program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
@@ -2273,7 +2414,7 @@ fn check_method_call(
                 .collect()
         })
         .unwrap_or_default();
-    store_borrows(receiver, &stored_origins, true, expr_span(receiver), state, reporter);
+    store_borrows(receiver, &stored_origins, true, expr_span(receiver), program, state, reporter);
     // The `&mut` borrow of a receiver starts at the call, once the arguments
     // have run: it conflicts with a borrow one of them passes in, not with
     // what computing them borrows.
@@ -2340,7 +2481,7 @@ fn check_argument_temporary_borrow_conflicts_with(
         for borrow in temporary_borrows_for_expr(arg, program, state) {
             if let Some(existing) = temporaries
                 .iter()
-                .find(|existing| existing.owner == borrow.owner && (existing.mutable || borrow.mutable))
+                .find(|existing| existing.owner.overlaps(&borrow.owner) && (existing.mutable || borrow.mutable))
             {
                 reporter.push(with_borrow_labels(
                     Diagnostic::error(
@@ -2348,7 +2489,7 @@ fn check_argument_temporary_borrow_conflicts_with(
                         expr_span(arg),
                         format!(
                             "cannot borrow `{}` because another call argument already borrows it",
-                            borrow.owner.name
+                            borrow.owner.place()
                         ),
                     ),
                     existing,
@@ -2422,12 +2563,12 @@ fn same_borrow(left: &BorrowBinding, right: &BorrowBinding) -> bool {
     left.owner == right.owner && left.mutable == right.mutable
 }
 
-/// A shared borrow of the local `expr` is a part of, for an operand that is
+/// A shared borrow of the place `expr`, for an operand that is
 /// read in place only after its later siblings have run.
 fn held_place(expr: &Expr, state: &OwnershipState) -> Option<BorrowBinding> {
-    let root = place_root(expr).filter(|root| state.get(root).is_some())?;
+    place_root(expr).filter(|root| state.get(root).is_some())?;
     Some(BorrowBinding {
-        owner: state.owner(root),
+        owner: state.place(expr)?,
         mutable: false,
         created_at: expr_span(expr),
         last_use: forever_span(),
@@ -2883,11 +3024,9 @@ fn check_ident_use(expr: &Expr, state: &OwnershipState, reporter: &mut Reporter)
     }
 }
 
-/// Reports a read of a local, or with `field` of a part of it, that something
-/// else can change through a live `&mut`. A use that borrows the local reports
-/// that conflict itself. A closure holds whole locals, so reading any part
-/// conflicts with it; another borrow may be of a different field.
-fn check_read_while_mutably_borrowed(expr: &Expr, field: bool, state: &OwnershipState, reporter: &mut Reporter) {
+/// Reports a read of the place `expr` that something else can change through a
+/// live `&mut`. A use that borrows the place reports that conflict itself.
+fn check_read_while_mutably_borrowed(expr: &Expr, state: &OwnershipState, reporter: &mut Reporter) {
     let span = expr_span(expr);
     let reported = reporter.diagnostics().iter().any(|diagnostic| {
         let primary = diagnostic.primary().span;
@@ -2896,17 +3035,12 @@ fn check_read_while_mutably_borrowed(expr: &Expr, field: bool, state: &Ownership
             && primary.start() <= span.start()
             && span.end() <= primary.end()
     });
-    if state.get(expr).is_none() || reported {
-        return;
-    }
-    let owner = state.owner(expr);
-    let changed = state.scopes.iter().flat_map(|scope| scope.values()).any(|holder| {
-        let live = |borrow: &BorrowBinding| {
-            borrow.mutable && borrow.owner == owner && borrow.last_use.start() >= state.current_statement
-        };
-        holder.borrows.iter().any(live) && (!field || holder.borrows.iter().any(|borrow| borrow.owner.is_env()))
-    });
-    if changed && let Some(read) = held_place(expr, state) {
+    let Some(read) = held_place(expr, state).filter(|_| !reported) else { return };
+    let changed =
+        state.scopes.iter().flat_map(|scope| scope.values()).flat_map(|holder| &holder.borrows).any(|borrow| {
+            borrow.mutable && borrow.owner.overlaps(&read.owner) && borrow.last_use.start() >= state.current_statement
+        });
+    if changed {
         check_borrow_conflict(span, &read, state, reporter);
     }
 }
@@ -2937,8 +3071,8 @@ fn consume_local(id: LocalId, span: Span, state: &mut OwnershipState, reporter: 
         return;
     };
     check_local_use(binding, span, reporter);
-    let owner = Owner { id: Some(id), name: binding.name.clone() };
-    let called = || state.called.iter().find(|called| called.owner == owner);
+    let owner = Owner::local(Some(id), binding.name.clone());
+    let called = || state.called.iter().find(|called| called.owner.overlaps(&owner));
     if let Some(existing) = active_borrows_of(&owner, state).map(|(_, borrow)| borrow).next().or_else(called) {
         reporter.push(with_borrow_labels(
             Diagnostic::error("PACO-E0606", span, format!("cannot move `{}` while it is borrowed", owner.name)),
@@ -2994,11 +3128,7 @@ fn merge_many_branch_states(before: &OwnershipState, branches: &[OwnershipState]
                 for branch in &reachable_branches {
                     let held = branch.scopes.get(scope_index).and_then(|scope| scope.get(name));
                     for borrow in held.into_iter().flat_map(|held| &held.borrows) {
-                        if !borrows.iter().any(|known| {
-                            same_borrow(known, borrow)
-                                && known.created_at == borrow.created_at
-                                && known.field_path == borrow.field_path
-                        }) {
+                        if !holds_borrow(&borrows, borrow) {
                             borrows.push(borrow.clone());
                         }
                     }
@@ -3417,7 +3547,7 @@ fn lent_by_receiver(
         (Some(root), _) if matches!(expr_ty(root, program, state), Some(Ty::Borrow { .. })) => {
             borrow_owners(receiver, mutable, state)
         }
-        (Some(root), _) => vec![(state.owner(root), mutable)],
+        (Some(_), _) => state.place(receiver).map(|owner| (owner, mutable)).into_iter().collect(),
     };
     owners
         .into_iter()
@@ -3604,11 +3734,15 @@ fn borrow_owners_or_temporary(
     }
 }
 
+/// The last use of the local `expr` in any enclosing block: one assigned in an
+/// inner block may be used after it.
 fn current_last_use(expr: &Expr, state: &OwnershipState) -> Span {
-    let Some(id) = state.id(expr) else {
-        return Span::new_root(0, 0);
-    };
-    state.last_uses.iter().rev().find_map(|uses| uses.get(&id).copied()).unwrap_or_else(|| Span::new_root(0, 0))
+    state.id(expr).map_or_else(|| Span::new_root(0, 0), |id| last_use_of(id, state))
+}
+
+fn last_use_of(id: LocalId, state: &OwnershipState) -> Span {
+    let uses = state.last_uses.iter().filter_map(|uses| uses.get(&id).copied());
+    uses.max_by_key(|span| span.start()).unwrap_or_else(|| Span::new_root(0, 0))
 }
 
 fn target_identifier(expr: &Expr) -> Option<&Expr> {
@@ -3653,19 +3787,20 @@ fn place_field_path(expr: &Expr) -> Option<Vec<String>> {
 }
 
 /// Reborrowing through a reference reaches the owners of what it borrows, but
-/// never more mutably than the held borrow itself. A value that only holds
+/// never more mutably than the held borrow itself. Those are borrowed whole,
+/// since the reference may point to any part of them. A value that only holds
 /// borrows, such as an iterator, is an owner too.
 fn borrow_owners(expr: &Expr, mutable: bool, state: &OwnershipState) -> Vec<(Owner, bool)> {
     let Some(root) = place_root(expr) else {
         return Vec::new();
     };
-    let own = (state.owner(root), mutable);
+    let own = state.place(expr).map(|owner| (owner, mutable));
     match state.get(root) {
         Some(binding) if !binding.borrows.is_empty() => {
             let held = binding.borrows.iter().map(|borrow| (borrow.owner.clone(), mutable && borrow.mutable));
-            if holds_by_value(binding) { std::iter::once(own).chain(held).collect() } else { held.collect() }
+            if holds_by_value(binding) { own.into_iter().chain(held).collect() } else { held.collect() }
         }
-        _ => vec![own],
+        _ => own.into_iter().collect(),
     }
 }
 
@@ -3679,9 +3814,10 @@ fn conflicting_owners(expr: &Expr, mutable: bool, state: &OwnershipState) -> Vec
     owners
 }
 
-/// Whether `binding` is a value that may hold borrows, not a reference.
+/// Whether the borrows of `binding` are held in it, or in what it points to,
+/// and not what it points to itself.
 fn holds_by_value(binding: &BindingState) -> bool {
-    binding.ty.as_ref().is_some_and(|ty| !matches!(ty, Ty::Borrow { .. }))
+    binding.ty.as_ref().is_some_and(|ty| !matches!(ty, Ty::Borrow { .. })) || binding_is_reference(binding)
 }
 
 fn check_borrow_conflict(span: Span, new_borrow: &BorrowBinding, state: &OwnershipState, reporter: &mut Reporter) {
@@ -3696,7 +3832,7 @@ fn check_borrow_conflict(span: Span, new_borrow: &BorrowBinding, state: &Ownersh
                 span,
                 format!(
                     "cannot borrow `{}` as {} because it is already borrowed by {holder}",
-                    new_borrow.owner.name,
+                    new_borrow.owner.place(),
                     if new_borrow.mutable { "mutable" } else { "shared" },
                 ),
             ),
@@ -3715,11 +3851,11 @@ fn with_borrow_labels(diagnostic: Diagnostic, borrow: &BorrowBinding) -> Diagnos
 }
 
 fn check_assignment_while_borrowed(place: &Expr, span: Span, state: &OwnershipState, reporter: &mut Reporter) {
-    let owner = state.owner(place);
-    let called = || state.called.iter().find(|called| called.owner == owner);
+    let Some(owner) = state.place(place) else { return };
+    let called = || state.called.iter().find(|called| called.owner.overlaps(&owner));
     if let Some(existing) = active_borrows_of(&owner, state).map(|(_, borrow)| borrow).next().or_else(called) {
         reporter.push(with_borrow_labels(
-            Diagnostic::error("PACO-E0607", span, format!("cannot assign to `{}` while it is borrowed", owner.name)),
+            Diagnostic::error("PACO-E0607", span, format!("cannot assign to `{}` while it is borrowed", owner.place())),
             existing,
         ));
     }
@@ -3733,7 +3869,7 @@ fn root_place_name(expr: &Expr) -> Option<&Expr> {
     }
 }
 
-/// Live borrows of `owner`, each with the name of the binding holding it.
+/// Live borrows that overlap `owner`, each with the name of the binding holding it.
 fn active_borrows_of<'a>(
     owner: &'a Owner,
     state: &'a OwnershipState,
@@ -3744,7 +3880,7 @@ fn active_borrows_of<'a>(
         .flat_map(|scope| scope.values())
         .flat_map(|binding| binding.borrows.iter().map(|borrow| (binding.name.as_str(), borrow)))
         .chain(state.temporary_borrows.iter().map(|borrow| (TEMPORARY_BORROW_OWNER, borrow)))
-        .filter(move |(_, borrow)| borrow.owner == *owner && borrow.last_use.start() >= state.current_statement)
+        .filter(move |(_, borrow)| borrow.owner.overlaps(owner) && borrow.last_use.start() >= state.current_statement)
 }
 
 fn block_last_uses(block: &Block, locals: &Locals) -> HashMap<LocalId, Span> {
