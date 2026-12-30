@@ -100,3 +100,15 @@ pub methods<T: Clone> Option<T> {
     }
 }
 
+pub methods<T: Eq> Option<T> {
+    /// Whether both are `None`, or both have a value and the values are equal.
+    pub fn eq(&self, other: &Option<T>) -> bool {
+        match self {
+            Option::Some(a) => match other {
+                Option::Some(b) => *a == *b,
+                Option::None => false,
+            },
+            Option::None => other.is_none(),
+        }
+    }
+}

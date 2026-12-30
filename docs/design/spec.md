@@ -587,7 +587,9 @@ struct Span {
 ```
 
 `drop` runs before the value's fields are dropped; fields drop in declaration
-order, enum payloads and slice elements in order.
+order, enum payloads and slice elements in order. It runs wherever the owner is,
+in the module that declares the type or in another, and a generic type has one
+`drop` per instance.
 
 ### Collection construction
 
@@ -755,12 +757,13 @@ fn first_admin(us: &[]User) -> Option<&User> {
 
 Both types carry their combinators in the prelude, written in Paco
 (`stdlib/core/option.paco`, `stdlib/core/result.paco`). Each takes `self`
-except `clone`, which takes `&self` and needs the contents to be `Clone`; the
-closures are plain `fn(..) -> ..` parameters:
+except `clone` and `eq`, which take `&self` and need the contents to be `Clone`
+and `Eq`; the closures are plain `fn(..) -> ..` parameters:
 
 | `Option<T>` | `Result<T, E>` |
 |---|---|
 | `clone(&self) -> Option<T>` (`T: Clone`) | `clone(&self) -> Result<T, E>` (`T: Clone`, `E: Clone`) |
+| `eq(&self, other: &Option<T>) -> bool` (`T: Eq`), used by `==` | `eq(&self, other: &Result<T, E>) -> bool` (`T: Eq`, `E: Eq`), used by `==` |
 | `unwrap_or(default: T) -> T` | `unwrap_or(default: T) -> T` |
 | `unwrap_or_else(f: fn() -> T) -> T` | `unwrap_or_else(f: fn(E) -> T) -> T` |
 | `map(f: fn(T) -> U) -> Option<U>` | `map(f: fn(T) -> U) -> Result<U, E>` |
@@ -883,6 +886,8 @@ enum Color { Red = 4, Green, Blue = 9 }    // Green is 5
 - **`@` bindings**: `n @ 1..=9 => ...`
 - **Integer patterns**, `7`, `-1` or `-10..=-1`, on any integer type. The literal
   takes the matched value's type (§9).
+- **`char` ranges**, `'a'..='z'`, in code point order. A range that holds no
+  value, of either kind, is an error (`PACO-E0402`).
 - **Destructuring** of structs, tuples, and slices.
 - `if let` / `while let` as sugar for single cases.
 
@@ -987,6 +992,8 @@ Syntax notes:
 - Slices are `[]u8`, `[]i64`.
 - Defining methods **inside** the struct is the canonical form; a separate
   `methods T { ... }` block is **only** for extending a type from another module.
+  A module can call those methods when it imports the block's module, directly or
+  through another import.
   If extending a generic type, generic parameters must be explicitly declared:
   `methods<T> Vec<T> where T: Display { ... }`.
 
@@ -1739,6 +1746,10 @@ at compile time (`comptime`) and at run time, on every backend:
 
 Strings are **always valid UTF-8**, not raw bytes. This eliminates a whole class
 of encoding bugs, at the cost of slicing needing to be char/byte aware.
+
+A literal's escapes are `\n`, `\t`, `\r`, `\0`, `\\`, the quote that delimits it and
+`\u{...}`, a Unicode scalar value in hexadecimal; any other is `PACO-E0105`
+([`tokens.md`](../grammar/tokens.md#escapes)).
 
 ```paco,body
 use stdlib::string;

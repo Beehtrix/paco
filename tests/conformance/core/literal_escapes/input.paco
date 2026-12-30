@@ -1,0 +1,35 @@
+use stdlib::string;
+
+const NUL: char = '\0';
+
+fn name(c: char) -> string {
+    match c {
+        '\0' => "nul",
+        '\u{e9}' => "e acute",
+        '\'' => "quote",
+        _ => "other",
+    }
+}
+
+fn main() {
+    let s = "a\0b";
+    print(s.len());
+    for b in s.bytes() {
+        print(b);
+    }
+    print(s == "a" + "\u{0}" + "b");
+    print(s == "a");
+
+    print("\u{e9}\u{1F980}\u{000041}");
+    print("\u{e9}" == "é");
+    print("\u{1f980}".len());
+    print("\\u{e9} \\0 \"");
+
+    print('\0' as u32);
+    print('\u{10FFFF}' as u32);
+    print(NUL == '\u{0}');
+    print(name('\0'));
+    print(name('é'));
+    print(name('\''));
+    print(name('0'));
+}

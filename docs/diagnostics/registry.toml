@@ -112,9 +112,11 @@ explanation = """
 A call like `Vec::new()` or `Map::new()` does not say what its collection holds. An unannotated `let` \
 bound to it takes that type from the first later use that determines it: `v.push(1)`, an argument \
 of a known type, a struct field. When nothing in the function determines it, the binding's type is \
-left incomplete, shown with `_` in the message, and the compiler cannot lay the value out."""
-cause = "An unannotated `let` holds a value whose generic parameter no later use determines."
-fix = "Annotate the binding (`let v: Vec<i64> = Vec::new();`), or use it in a way that fixes the type."
+left incomplete, shown with `_` in the message, and the compiler cannot lay the value out. The operands \
+of a comparison complete each other (`x == Option::None`), so two that both leave the type open, as in \
+`Option::None == Option::None`, have the same problem."""
+cause = "An unannotated `let` holds a value whose generic parameter no later use determines, or neither operand of a comparison determines it."
+fix = "Annotate the binding (`let v: Vec<i64> = Vec::new();`), or use it in a way that fixes the type. Bind an operand to an annotated `let` first."
 spec_ref = "docs/design/spec.md#collection-construction"
 introduced_in = "first-beta"
 status = "active"
@@ -941,6 +943,21 @@ introduced_in = "numeric-literal-forms-and-bitwise-ops"
 status = "active"
 lint = false
 
+[E0105]
+message_template = "unknown escape `\\{character}`"
+severity = "error"
+explanation = """
+In a string or `char` literal, a `\\` starts an escape: `\\n` (newline), `\\t` (tab), `\\r` (carriage \
+return), `\\0` (NUL), `\\\\` (a backslash), `\\"` in a string, `\\'` in a `char`, and `\\u{...}` with the one \
+to six hexadecimal digits of a Unicode scalar value. Any other escape is an error, and so is a \
+`\\u{...}` that names no character: a surrogate (`D800` to `DFFF`) or a value above `10FFFF`."""
+cause = "A string or `char` literal has a `\\` that isn't followed by one of the escapes above."
+fix = "Write `\\\\` for a backslash, or `\\u{...}` for a character that has no escape of its own."
+spec_ref = "docs/grammar/tokens.md"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0110]
 message_template = "expected item declaration"
 severity = "error"
@@ -1007,7 +1024,7 @@ lint = false
 message_template = "pattern does not match the scrutinee type"
 severity = "error"
 explanation = """
-A pattern's shape must agree with the type of the value it is matched against: an enum pattern needs an enum value of that enum, a range pattern needs an integer, and `&pat` (`&mut pat`) needs a shared (mutable) borrow `&T` (`&mut T`), whose referent it matches `pat` against."""
+A pattern's shape must agree with the type of the value it is matched against: an enum pattern needs an enum value of that enum, a range pattern needs an integer or a `char`, and `&pat` (`&mut pat`) needs a shared (mutable) borrow `&T` (`&mut T`), whose referent it matches `pat` against."""
 cause = "The pattern names a different enum, or uses an enum, range or reference pattern against a value of an incompatible type."
 fix = "Match against the scrutinee's own type: use its enum's variants, or a pattern that fits its type. Through a `&mut T`, write `&mut pat`; on an owned value, drop the `&`."
 spec_ref = "docs/design/spec.md#5-pattern-matching-and-strong-enums"
@@ -1482,9 +1499,9 @@ lint = false
 message_template = "unreachable match arm: `{witness}` is already covered"
 severity = "error"
 explanation = """
-Arms are tried in order; an arm whose every value is matched by earlier arms can never run."""
-cause = "An earlier arm (often a wildcard or binding) already covers this arm's pattern."
-fix = "Remove the arm, or move it before the arm that covers it."
+Arms are tried in order; an arm whose every value is matched by earlier arms can never run. Neither can a range that holds no value (`'z'..='a'`, `5..5`)."""
+cause = "An earlier arm (often a wildcard or binding) already covers this arm's pattern, or the pattern is an empty range."
+fix = "Remove the arm, or move it before the arm that covers it. Write a range from its lower to its upper bound."
 spec_ref = "docs/design/spec.md#5-pattern-matching-and-strong-enums"
 introduced_in = "phase-3"
 status = "active"

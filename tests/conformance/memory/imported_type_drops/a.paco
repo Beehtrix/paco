@@ -1,0 +1,52 @@
+module a;
+
+pub struct Item {
+    pub n: i64,
+
+    fn drop(&mut self) {
+        print("drop item " + self.n.to_string());
+    }
+}
+
+pub fn item(n: i64) -> Item {
+    Item { n }
+}
+
+pub fn own(n: i64) {
+    let mine = item(n);
+    print("own " + mine.n.to_string());
+}
+
+pub enum Slot {
+    Full(i64),
+    Empty,
+
+    fn drop(&mut self) {
+        match self {
+            Slot::Full(n) => print("drop slot " + n.to_string()),
+            Slot::Empty => print("drop empty"),
+        }
+    }
+}
+
+pub struct Holder<T> {
+    pub value: T,
+    pub tag: string,
+
+    pub fn drop(&mut self) {
+        print("drop holder " + self.tag);
+    }
+}
+
+pub fn hold<T>(value: T, tag: string) -> Holder<T> {
+    Holder { value, tag }
+}
+
+pub struct Pair {
+    pub left: Item,
+    pub right: Slot,
+}
+
+pub fn pair(n: i64) -> Pair {
+    Pair { left: Item { n }, right: Slot::Full(n) }
+}

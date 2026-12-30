@@ -67,6 +67,18 @@ fn collect_imported_decls<'a>(
     }
 }
 
+/// For each name, the shortest name of the same declaration.
+fn shortest_names<T>(decls: &HashMap<String, &T>) -> HashMap<String, String> {
+    let mut shortest: HashMap<*const T, &String> = HashMap::new();
+    for (name, decl) in decls {
+        let best = shortest.entry(std::ptr::from_ref(*decl)).or_insert(name);
+        if (name.len(), name) < (best.len(), best) {
+            *best = name;
+        }
+    }
+    decls.iter().map(|(name, decl)| (name.clone(), shortest[&std::ptr::from_ref(*decl)].clone())).collect()
+}
+
 /// No RFC specifies a concrete number (RFC 0020, shape generics's own "configurable cap"
 /// precedent doesn't either) — this is a deliberately generous default that
 /// only exists to turn runaway recursive-generic construction into a clear
@@ -105,6 +117,8 @@ pub struct TypeLayouts<'a> {
     /// Enums with a `#[repr]`, by declaration.
     enum_reprs: HashMap<*const EnumDecl, EnumRepr>,
     extra_drops: HashSet<String>,
+    /// The one name `canonical` uses for each struct and enum name.
+    canonical_names: HashMap<String, String>,
     struct_cache: RefCell<HashMap<InstantiationKey, StructInfo>>,
     enum_cache: RefCell<HashMap<InstantiationKey, EnumInfo>>,
     struct_in_progress: RefCell<HashSet<InstantiationKey>>,
@@ -146,7 +160,10 @@ impl<'a> TypeLayouts<'a> {
                 }
             }
         }
+        let mut canonical_names = shortest_names(&struct_decls);
+        canonical_names.extend(shortest_names(&enum_decls));
         Self {
+            canonical_names,
             struct_decls,
             enum_decls,
             enum_reprs,
@@ -298,11 +315,46 @@ impl<'a> TypeLayouts<'a> {
         Some(substitute_generics(&self.resolve_ty_template(declared, &generics), &substitutions))
     }
 
+    /// `ty` with one name for each struct and enum, whichever module's name for
+    /// it `ty` was written with: `Item` and `a::Item` are the same type.
+    pub fn canonical(&self, ty: &Type) -> Type {
+        let name_of = |name: &String| self.canonical_names.get(name).unwrap_or(name).clone();
+        let all = |items: &[Type]| items.iter().map(|item| self.canonical(item)).collect();
+        match ty {
+            Type::Struct(name, args) => Type::Struct(name_of(name), all(args)),
+            Type::Enum(name, args) => Type::Enum(name_of(name), all(args)),
+            Type::Tuple(items) => Type::Tuple(all(items)),
+            Type::Pack(items) => Type::Pack(all(items)),
+            Type::Slice(item) => Type::Slice(Box::new(self.canonical(item))),
+            Type::Borrow { mutable, ty } => Type::Borrow { mutable: *mutable, ty: Box::new(self.canonical(ty)) },
+            Type::RawPointer { mutable, ty } => {
+                Type::RawPointer { mutable: *mutable, ty: Box::new(self.canonical(ty)) }
+            }
+            Type::Fn(params, ret, abi, is_unsafe, is_move) => {
+                Type::Fn(all(params), Box::new(self.canonical(ret)), abi.clone(), *is_unsafe, *is_move)
+            }
+            _ => ty.clone(),
+        }
+    }
+
     /// Whether two names (one qualified by its module, one not) declare the
     /// same struct.
     pub fn same_struct(&self, left: &str, right: &str) -> bool {
         left == right
             || matches!((self.struct_decls.get(left), self.struct_decls.get(right)), (Some(left), Some(right)) if std::ptr::eq(*left, *right))
+    }
+
+    /// The bare name of the type `name`, when `module` declares it.
+    pub fn declared_in<'n>(&self, name: &str, module: &'n Module) -> Option<&'n str> {
+        module.items.iter().find_map(|item| match item {
+            Item::Struct(decl) if self.struct_decls.get(name).is_some_and(|found| std::ptr::eq(*found, decl)) => {
+                Some(decl.name.as_str())
+            }
+            Item::Enum(decl) if self.enum_decls.get(name).is_some_and(|found| std::ptr::eq(*found, decl)) => {
+                Some(decl.name.as_str())
+            }
+            _ => None,
+        })
     }
 
     pub fn struct_has_method(&self, name: &str, method: &str) -> bool {

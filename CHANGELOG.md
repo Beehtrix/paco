@@ -20,6 +20,9 @@ prints it.
   are `Clone`, so a borrowed config field or a value used twice can be copied
   without a sentinel
   ([#257](https://github.com/pacolang/paco/issues/257)).
+- `==` and `!=` compare `Option<T>` and `Result<T, E>` values whose contents are
+  `Eq`, so `#[derive(Eq)]` works on a type that holds one
+  ([#374](https://github.com/pacolang/paco/issues/374)).
 - `%` works on floats, at compile time and on both backends: the result is C
   `fmod`, and gradients flow through it. Integers have the `wrapping_`,
   `saturating_`, `checked_` and `overflowing_` forms of `div` and `rem`, and
@@ -56,9 +59,18 @@ prints it.
 - `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
   resource behind it may be used from any task (`PACO-E0380` elsewhere)
   ([#312](https://github.com/pacolang/paco/issues/312)).
+- `\0` (NUL) and `\u{...}` (one to six hexadecimal digits) are escapes in string
+  and `char` literals ([#376](https://github.com/pacolang/paco/issues/376)).
 
 ### Changed
 
+- An unknown escape in a string or `char` literal, such as `"\q"` or `"\'"`, is
+  `PACO-E0105`. It used to lose its backslash and compile
+  ([#376](https://github.com/pacolang/paco/issues/376)).
+- A module can call the methods another module adds to a type only when it
+  imports that module, directly or through another import. It used to be enough
+  for any module of the program to import it
+  ([#366](https://github.com/pacolang/paco/issues/366)).
 - A closure borrows what it captures instead of copying it, so it can change a
   captured variable and never allocates. `move |x| ..` captures by value and has
   the new type `move fn(..) -> ..`, which can be returned, stored past its block,
@@ -141,6 +153,14 @@ prints it.
   of crashing the program, and an argument that can't is an error: the parameter
   accepted any value. A trait's signature may name a trait declared after it
   ([#397](https://github.com/pacolang/paco/issues/397)).
+- The `drop` of a struct or enum runs in every module, not only in the one that
+  declares the type, and the `drop` of a generic type runs at all: neither ran
+  before, and nothing said so
+  ([#396](https://github.com/pacolang/paco/issues/396)).
+- A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
+  value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
+  compiled to an arm that never ran
+  ([#372](https://github.com/pacolang/paco/issues/372)).
 - Integer patterns work on every integer type, not only `i64`, and may be
   negative, alone or as a range bound (`-10..=-1`)
   ([#358](https://github.com/pacolang/paco/issues/358)).
@@ -148,6 +168,10 @@ prints it.
   becomes `0`: `u64` literals work up to `18446744073709551615`, and a literal
   that does not fit its type is `PACO-E0329` with no annotation and in patterns
   too ([#349](https://github.com/pacolang/paco/issues/349)).
+- `paco check` checks a module against the modules it imports, directly or
+  through another import, instead of against the whole program, so its time no
+  longer grows with the square of the number of modules
+  ([#366](https://github.com/pacolang/paco/issues/366)).
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).

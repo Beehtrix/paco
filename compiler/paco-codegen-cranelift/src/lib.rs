@@ -250,8 +250,10 @@ fn define_all<M: Module>(
         })
         .collect();
     let all_bodies: Vec<(String, Body)> = bodies.iter().chain(imports).cloned().collect();
-    let user_drops: HashMap<Type, FuncId> =
-        paco_mir::glue::user_drop_fns(&all_bodies).into_iter().map(|(ty, name)| (ty, func_ids[&name])).collect();
+    let user_drops: HashMap<Type, FuncId> = paco_mir::glue::user_drop_fns(&all_bodies, layouts)
+        .into_iter()
+        .map(|(ty, name)| (ty, func_ids[&name]))
+        .collect();
     let glue = drop::build_glue(module, bodies, layouts, &user_drops)?;
 
     let mut ctx = module.make_context();

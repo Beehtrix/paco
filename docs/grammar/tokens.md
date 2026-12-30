@@ -58,9 +58,25 @@ either direction. Widening is as explicit as narrowing (`x as f32`). See §9 of
 | Integer (hex) | `0xFF`, `0xDEAD_BEEF` |
 | Integer (binary) | `0b1010`, `0b1111_0000` |
 | Float | `3.14`, `1.0e9`, `2.5e-3` |
-| String | `"UTF-8 text"` — escapes: `\n \t \r \" \\` |
-| Char | `'a'`, `'\n'`, `'\\'` |
+| String | `"UTF-8 text"`, `"a\tb"` |
+| Char | `'a'`, `'\n'`, `'\u{e9}'` |
 | Bool | `true`, `false` |
+
+### Escapes
+
+| Escape | Character |
+|--------|-----------|
+| `\n` | line feed |
+| `\t` | tab |
+| `\r` | carriage return |
+| `\0` | NUL, code point 0 |
+| `\\` | `\` |
+| `\"` | `"`, in a string only |
+| `\'` | `'`, in a `char` only |
+| `\u{...}` | the Unicode scalar value with these one to six hexadecimal digits: `\u{e9}` is `é` |
+
+A `\` followed by anything else is `PACO-E0105`. A string isn't terminated by a
+NUL of its own: write the `\0` when a foreign function expects one.
 
 ## Identifiers
 
