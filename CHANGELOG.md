@@ -216,6 +216,11 @@ prints it.
   formatted text would not mean the same as its source is left as it is
   ([#347](https://github.com/pacolang/paco/issues/347),
   [#348](https://github.com/pacolang/paco/issues/348)).
+- `paco run` rebuilds after `paco.mod` or `paco.lock` is changed, created or
+  deleted. It kept running the cached binary, so a dependency pointed
+  elsewhere, a compiler range that excludes the running `paco` and a lock file
+  that no longer matches the package cache all went unnoticed
+  ([#364](https://github.com/pacolang/paco/issues/364)).
 
 ## [0.1.0-beta.1] - 2026-12-09
 
