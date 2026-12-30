@@ -89,6 +89,7 @@ impl<'a> LlvmBackend<'a> {
         for (name, body) in &self.bodies {
             generator.define(name, body);
         }
+        generator.add_function_attributes();
         generator.finish_debug_info();
         if let Some((_, entry)) = self.bodies.iter().find(|(name, _)| name == paco_mir::ENTRY_SYMBOL) {
             let flag = module.add_global(context.i8_type(), None, paco_mir::ENTRY_RETURNS_VALUE_SYMBOL);
@@ -379,13 +380,24 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    fn finish_debug_info(&mut self) {
-        for function in self.module.get_functions() {
-            if function.count_basic_blocks() > 0 && self.frame_pointers {
-                let attribute = self.context.create_string_attribute("frame-pointer", "all");
-                function.add_attribute(inkwell::attributes::AttributeLoc::Function, attribute);
+    fn add_function_attributes(&self) {
+        let mut attributes = Vec::new();
+        if self.frame_pointers {
+            attributes.push(self.context.create_string_attribute("frame-pointer", "all"));
+        }
+        // A frame larger than the guard page below the stack must not step
+        // over it. On Windows LLVM probes such frames without being asked.
+        if !self.module.get_triple().as_str().to_string_lossy().contains("windows") {
+            attributes.push(self.context.create_string_attribute("probe-stack", "inline-asm"));
+        }
+        for function in self.module.get_functions().filter(|function| function.count_basic_blocks() > 0) {
+            for attribute in &attributes {
+                function.add_attribute(inkwell::attributes::AttributeLoc::Function, *attribute);
             }
         }
+    }
+
+    fn finish_debug_info(&mut self) {
         let Some(debug) = &self.debug_info else { return };
         debug.builder.finalize();
         let i32_ = self.context.i32_type();
