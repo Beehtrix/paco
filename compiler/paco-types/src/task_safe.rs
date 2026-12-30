@@ -38,6 +38,9 @@ struct Decl {
     holds_fn: bool,
     /// It declares a `drop` method of its own.
     has_drop: bool,
+    /// A field is a generator, whose drop runs those of the values its body
+    /// has alive. Its type doesn't name them.
+    holds_generator: bool,
     /// The declarations its fields name, by index.
     fields: Vec<usize>,
 }
@@ -74,6 +77,12 @@ fn builtin_kind(name: &str) -> Option<UnsafeKind> {
         "Generator" | "LendingGenerator" => Some(UnsafeKind::Generator),
         _ => None,
     }
+}
+
+/// Whether the built-in type `name` is a generator. It holds whatever its
+/// `iter fn` was given, borrows included, and its type doesn't say what.
+pub fn is_generator(name: &str) -> bool {
+    builtin_kind(name) == Some(UnsafeKind::Generator)
 }
 
 /// Whether the type written `ty` has a raw pointer in it.
@@ -126,6 +135,10 @@ impl<'a> Builder<'a> {
                     None => {
                         if let Some(kind) = builtin_kind(&path.join("::")) {
                             found(kind);
+                            if kind == UnsafeKind::Generator {
+                                decl.holds_generator = true;
+                                decl.holds_borrow = true;
+                            }
                         }
                     }
                 }
@@ -295,10 +308,10 @@ impl TaskTypes {
             }
             Type::Borrow { .. } => true,
             Type::Struct(name, args) | Type::Enum(name, args) => {
-                self.names
-                    .get(name)
-                    .is_some_and(|index| self.reachable(*index).any(|decl| self.decls[decl].holds_borrow))
-                    || args.iter().any(|arg| self.holds_borrow(arg, params))
+                self.names.get(name).map_or_else(
+                    || is_generator(name),
+                    |index| self.reachable(*index).any(|decl| self.decls[decl].holds_borrow),
+                ) || args.iter().any(|arg| self.holds_borrow(arg, params))
             }
             Type::Slice(ty) => self.holds_borrow(ty, params),
             Type::Tuple(items) | Type::Array(items) => items.iter().any(|item| self.holds_borrow(item, params)),
@@ -312,9 +325,12 @@ impl TaskTypes {
         match ty {
             Type::Fn(..) => ty.is_exclusive_fn(),
             Type::Struct(name, args) | Type::Enum(name, args) => {
-                self.names.get(name).is_some_and(|index| {
-                    self.reachable(*index).any(|decl| self.decls[decl].holds_borrow || self.decls[decl].holds_fn)
-                }) || args.iter().any(|arg| self.holds_borrow_or_fn(arg))
+                self.names.get(name).map_or_else(
+                    || is_generator(name),
+                    |index| {
+                        self.reachable(*index).any(|decl| self.decls[decl].holds_borrow || self.decls[decl].holds_fn)
+                    },
+                ) || args.iter().any(|arg| self.holds_borrow_or_fn(arg))
             }
             Type::Slice(ty) => self.holds_borrow_or_fn(ty),
             Type::Tuple(items) | Type::Array(items) => items.iter().any(|item| self.holds_borrow_or_fn(item)),
@@ -324,13 +340,15 @@ impl TaskTypes {
 
     /// Whether dropping a value of the struct or enum `name` runs a `drop`
     /// method that can reach a borrow in the value: one its fields declare, or
-    /// one of its type arguments when `borrowed_args`.
+    /// one of its type arguments when `borrowed_args`. A generator may hold any.
     pub fn drop_reaches_borrow(&self, name: &str, borrowed_args: bool) -> bool {
-        self.names.get(name).is_some_and(|index| {
-            self.reachable(*index).any(|decl| {
-                self.decls[decl].has_drop
+        let Some(index) = self.names.get(name) else {
+            return is_generator(name);
+        };
+        self.reachable(*index).any(|decl| {
+            self.decls[decl].holds_generator
+                || self.decls[decl].has_drop
                     && (borrowed_args || self.reachable(decl).any(|held| self.decls[held].holds_borrow))
-            })
         })
     }
 

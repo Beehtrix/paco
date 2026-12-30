@@ -933,6 +933,11 @@ impl Parser<'_, '_> {
         }
     }
 
+    /// The `'a` of `&'a T`, without its quote.
+    fn lifetime(&mut self) -> Option<String> {
+        self.matches(TokenKind::Lifetime).then(|| self.previous().lexeme.trim_start_matches('\'').to_string())
+    }
+
     fn parameter_list(&mut self) -> ParseResult<Vec<Param>> {
         let mut params = Vec::new();
         if self.check(TokenKind::RightParen) {
@@ -945,6 +950,7 @@ impl Parser<'_, '_> {
             // A leading `&` can only begin a receiver here: an ordinary
             // parameter is always `name: Type`.
             let (name, ty) = if self.matches(TokenKind::Ampersand) {
+                let lifetime = self.lifetime();
                 let mutable = self.matches(TokenKind::Mut);
                 let name = self.consume_identifier("expected `self` after `&` in receiver")?;
                 if name != "self" {
@@ -959,7 +965,7 @@ impl Parser<'_, '_> {
                     name,
                     Ty::Borrow {
                         mutable,
-                        lifetime: None,
+                        lifetime,
                         ty: Box::new(Ty::Path(vec!["Self".to_string()], self.previous().span)),
                         span,
                     },
@@ -1031,11 +1037,7 @@ impl Parser<'_, '_> {
         }
         if self.matches(TokenKind::Ampersand) {
             let ampersand = self.previous().span;
-            let lifetime = if self.matches(TokenKind::Lifetime) {
-                Some(self.previous().lexeme.trim_start_matches('\'').to_string())
-            } else {
-                None
-            };
+            let lifetime = self.lifetime();
             let mutable = self.matches(TokenKind::Mut);
             let ty = self.ty()?;
             let span = Span::new(ampersand.file_id(), start, ty_span(&ty).end());

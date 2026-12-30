@@ -415,6 +415,18 @@ struct Lexer {
   ```
 
   A value whose drop runs no such method keeps its borrows only while it is used.
+- A borrow taken through another borrow is of what that one points to, not of the
+  variable or temporary that holds it. After `let inner = self.inner();`, both
+  `&inner.items` and `&self.inner().items` borrow `self` and may be returned.
+- A borrow read out of a field, an element or a call's result (`holder.r`,
+  `list[0]`, `*rr`) stays a borrow of what it points to, and not of the value it
+  was read from. A shared one can't be written through, even when the variable it
+  is reached from is `mut` (`PACO-E0307`).
+- A generator holds every borrow its `iter fn` was given, and dropping it uses
+  them: the drop runs the `drop` methods of the locals its body still holds, and
+  `Generator<T>` doesn't show them. The borrows are live until the generator is
+  dropped or moved, as into the `for` that consumes it (`PACO-E0604`). A cell or
+  an object that hides its type can't hold a generator (`PACO-E0602`).
 
 A function used as a value has one of two types, `fn(A) -> R` and
 `move fn(A) -> R`: see "Closures" below.
@@ -2914,6 +2926,9 @@ ambiguous; the compiler reports it and suggests the annotation:
 // No annotation:
 fn first(s: &string) -> &string { ... }
 
+// A method's result follows `self`:
+fn row(&self, at: &i64) -> &Row { &self.rows[*at] }
+
 // Ambiguous: which input does the return follow? Then you annotate.
 fn longest<'a>(x: &'a string, y: &'a string) -> &'a string {
     if x.len() > y.len() { x } else { y }
@@ -2921,6 +2936,13 @@ fn longest<'a>(x: &'a string, y: &'a string) -> &'a string {
 ```
 
 - A struct that holds a borrow rarely needs a lifetime parameter (§3).
+- A borrow returned by a method that takes `&self` or `&mut self` follows `self`
+  unless a lifetime says otherwise, whatever other borrows it takes. A receiver
+  can carry a lifetime too: `&'a self`, `&'a mut self`.
+- The signature is what a caller goes by, so the body is held to it: returning a
+  borrow of a parameter that the signature leaves out is `PACO-E0603`. So is a
+  method of `methods T: Trait` whose result borrows a parameter that the trait's
+  declaration leaves out.
 - `'static` is deduced, not written.
 - The diagnostic contains the exact annotation to paste.
 

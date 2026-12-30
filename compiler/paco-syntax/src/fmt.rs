@@ -628,10 +628,15 @@ impl<'a> Formatter<'a> {
         if let Pat::Ident(ref name, _) = param.pattern {
             if name == "self" {
                 match &param.ty {
-                    Ty::Borrow { mutable, ty, .. } => {
+                    Ty::Borrow { mutable, lifetime, ty, .. } => {
                         if let Ty::Path(path, _) = &**ty {
                             if path.as_slice() == ["Self"] {
                                 self.write("&");
+                                if let Some(lifetime) = lifetime {
+                                    self.write("'");
+                                    self.write(lifetime);
+                                    self.write(" ");
+                                }
                                 if *mutable {
                                     self.write("mut ");
                                 }

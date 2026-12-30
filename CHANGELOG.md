@@ -399,6 +399,18 @@ prints it.
 - `self` of a `#[derive(Copy)]` type, put in a tuple, a variant or a `Box` by a
   method that takes `&self`, is the value and not its address
   ([#390](https://github.com/pacolang/paco/issues/390)).
+- A generator keeps what its `iter fn` was given borrowed until it is dropped or
+  consumed. Its type showed no borrow, so a function could return one that reads
+  a local, or change a variable that the generator still used
+  ([#485](https://github.com/pacolang/paco/issues/485)).
+- A borrow through a borrowed local or a call's result is of what they point to:
+  `let inner = self.inner(); &inner.items` and `&self.inner().items` can be
+  returned, and `self.inner_mut().items.push(x)` works
+  ([#441](https://github.com/pacolang/paco/issues/441)).
+- A borrow read out of a field, an element or a call's result keeps what it points
+  to borrowed. It could be changed or freed while the copy was in use. A `mut`
+  variable no longer gives write access through a shared borrow it holds
+  (`PACO-E0307`) ([#526](https://github.com/pacolang/paco/issues/526)).
 - `paco check` on a file with a `#[bench]` function no longer says that `Bencher` is
   not supported ([#434](https://github.com/pacolang/paco/issues/434)).
 - `paco fix` no longer prints a debug line for every call to a method named `add`,
@@ -424,6 +436,15 @@ prints it.
   returning `*const T` and `*mut T` as spec §18 shows; `as_mut_ptr()` requires a
   mutable receiver and counts as a mutable borrow
   ([#377](https://github.com/pacolang/paco/issues/377)).
+- A method that takes `&self` and other borrows can return a borrow: it follows
+  `self` unless a lifetime says otherwise, and `&'a self` can be written. The body
+  is now held to its signature, where it could return a borrow of another
+  parameter and the caller would free it too soon (`PACO-E0603`)
+  ([#442](https://github.com/pacolang/paco/issues/442)).
+- What `?`, `unsafe { .. }`, `select` and an overloaded operator give keeps what it
+  borrows borrowed, and a `Copy` value taken apart from one, as in
+  `let (a, b) = f()?;`, is not moved by its first use
+  ([#532](https://github.com/pacolang/paco/issues/532)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be
