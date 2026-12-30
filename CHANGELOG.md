@@ -83,6 +83,10 @@ prints it.
   type, `I: Iter<Item = i64>`, and an ambiguous call names its trait,
   `Trait<Args>::method(value)`
   ([#274](https://github.com/pacolang/paco/issues/274)).
+
+- `Map` and `Set` have `clone`, so `#[derive(Clone)]` works on a struct that
+  holds one. `Vec` has `extend`, `reverse` and `swap`, and a `Vec<string>` has
+  `join` ([#382](https://github.com/pacolang/paco/issues/382)).
 - `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
   resource behind it may be used from any task (`PACO-E0380` elsewhere)
   ([#312](https://github.com/pacolang/paco/issues/312)).

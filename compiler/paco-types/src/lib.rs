@@ -1958,6 +1958,14 @@ impl Program {
                 vec![Type::Borrow { mutable: true, ty: Box::new(bytes) }, Type::Int(IntWidth::I64), string_ref.clone()],
                 Type::Bool,
             ),
+            (
+                "string_join",
+                vec![
+                    Type::Borrow { mutable: false, ty: Box::new(Type::Slice(Box::new(Type::String))) },
+                    string_ref.clone(),
+                ],
+                Type::String,
+            ),
             ("string_hash", vec![string_ref.clone()], Type::Int(IntWidth::U64)),
             (
                 "string_parse_float",

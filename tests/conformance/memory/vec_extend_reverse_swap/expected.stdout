@@ -1,0 +1,15 @@
+a0 a1 a2 b0 b1 b2 b3 b4 b5
+b5 b4 b3 b2 b1 b0 a2 a1 a0
+a0 b4 b3 b2 b1 b0 a2 a1 b5
+drop b5
+drop a1
+drop a2
+drop b0
+drop b1
+drop b2
+drop b3
+d0
+1
+drop d0
+drop a0
+drop b4

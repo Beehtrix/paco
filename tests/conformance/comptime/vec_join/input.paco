@@ -1,0 +1,18 @@
+use stdlib::string;
+
+comptime fn joined_len() -> i64 {
+    let mut parts: Vec<string> = Vec::new();
+    parts.push("a");
+    parts.push("bc");
+    parts.push("");
+    parts.reverse();
+    let copy = parts.clone();
+    parts.extend(copy);
+    parts.join(&", ").len()
+}
+
+fn main() {
+    print(comptime {
+        joined_len()
+    });
+}
