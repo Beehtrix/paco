@@ -1,0 +1,23 @@
+module main;
+
+// A method that returns a borrow inside an `Option` borrows its receiver like
+// one that returns the borrow itself.
+
+struct Bag {
+    items: Vec<string>,
+
+    fn get(&self, i: i64) -> Option<&string> {
+        Option::Some(&self.items[i])
+    }
+}
+
+fn main() {
+    let mut bag = Bag { items: Vec::new() };
+    bag.items.push("a" + "b");
+    let first = bag.get(0);
+    bag.items.clear();
+    match first {
+        Some(name) => print(name),
+        None => print("none"),
+    }
+}

@@ -5,7 +5,7 @@ struct Key {
         7
     }
 
-    fn eq(&self, other: Key) -> bool {
+    fn eq(&self, other: &Key) -> bool {
         self.id == other.id
     }
 }

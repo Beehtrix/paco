@@ -1,0 +1,50 @@
+struct S {
+    n: i64,
+}
+
+fn grow(v: &mut Vec<Vec<i64>>) -> i64 {
+    for i in 0..1000 {
+        v.push(Vec::new());
+    }
+    7
+}
+
+fn grow_and_set(v: &mut Vec<i64>) -> i64 {
+    for i in 0..1000 {
+        v.push(0);
+    }
+    v[0] = 5;
+    7
+}
+
+fn main() {
+    let mut i = 0;
+    let mut structs: Vec<S> = Vec::new();
+    structs.push(S { n: 0 });
+    structs.push(S { n: 0 });
+    structs[i].n = { i = 1; 7 };
+    print(structs[0].n);
+
+    let mut rows: Vec<Vec<i64>> = Vec::new();
+    rows.push(Vec::new());
+    rows[0].push(rows.len());
+    rows[0].push(rows[0].len());
+    rows[0].push(grow(&mut rows));
+    print(rows[0][0]);
+    print(rows[0][1]);
+    print(rows[0][2]);
+    i = 0;
+    rows[i][i] = { i = 1; grow(&mut rows) };
+    print(rows[0][0]);
+
+    let mut v: Vec<i64> = Vec::new();
+    v.push(v.len());
+    v[0] += grow_and_set(&mut v);
+    print(v[0]);
+    v.push(v[0]);
+    print(v[v.len() - 1]);
+
+    let mut x = 1;
+    x += { x = 5; 1 };
+    print(x);
+}

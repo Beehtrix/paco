@@ -10,9 +10,10 @@ pub struct FieldIter {
     pos: i64,
 
     pub fn next(&mut self) -> Option<FieldInfo> {
-        let result = self.items.get(self.pos);
-        self.pos = self.pos + 1;
-        result
+        if self.items.is_empty() {
+            return Option::None;
+        }
+        Option::Some(self.items.remove(0))
     }
 }
 
@@ -26,8 +27,9 @@ pub struct VariantIter {
     pos: i64,
 
     pub fn next(&mut self) -> Option<VariantInfo> {
-        let result = self.items.get(self.pos);
-        self.pos = self.pos + 1;
-        result
+        if self.items.is_empty() {
+            return Option::None;
+        }
+        Option::Some(self.items.remove(0))
     }
 }

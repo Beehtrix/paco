@@ -1,0 +1,67 @@
+module main;
+
+// `for` borrows, mutably borrows or consumes, by the type it iterates.
+
+fn join(words: &Vec<string>) -> string {
+    let mut out = "";
+    for w in words {
+        out = out + *w + " ";
+    }
+    out
+}
+
+fn shout(words: &mut Vec<string>) {
+    for w in words {
+        *w = *w + "!";
+    }
+}
+
+fn first_long(words: Vec<string>) -> string {
+    for w in words {
+        if w == "bb!!" {
+            // The words not reached yet are dropped with the iterator.
+            return w;
+        }
+    }
+    "none"
+}
+
+fn main() {
+    let mut words: Vec<string> = Vec::new();
+    words.push("a" + "a");
+    words.push("b" + "b");
+    words.push("c" + "c");
+    for w in &mut words {
+        *w = *w + "!";
+    }
+    shout(&mut words);
+    print(join(&words));
+    let mut kept: Vec<string> = Vec::new();
+    for w in words.clone() {
+        kept.push(w);
+    }
+    print(kept.len());
+    print(first_long(words));
+
+    // An iterator driven through a borrow is usable afterwards.
+    let mut it = kept.into_iter();
+    for w in &mut it {
+        print(w);
+        break;
+    }
+    match it.next() {
+        Some(w) => print(w),
+        None => print("done"),
+    }
+
+    let mut xs: []string = slice_of_zeros<string>(2);
+    for x in &mut xs {
+        *x = "x" + "y";
+    }
+    for x in &xs {
+        print(x);
+    }
+    for x in xs {
+        print(x);
+    }
+}

@@ -250,6 +250,7 @@ pub struct TypedModule<'a> {
     coercions: HashMap<*const Expr, String>,
     dyn_methods: HashMap<String, Vec<String>>,
     referent_matches: HashSet<*const Expr>,
+    borrowed_matches: HashMap<*const Expr, bool>,
     locals: paco_resolve::Locals,
     atoms: HashMap<String, AtomInfo>,
     atoms_by_local: HashMap<LocalId, Vec<String>>,
@@ -308,8 +309,14 @@ impl<'a> TypedModule<'a> {
         self.self_types.get(&(function as *const FnDecl))
     }
 
-    /// The scrutinees of `match`es on a borrow that match its referent
-    /// (`match e` read as `match *e`) because an arm looks inside it.
+    /// Each `match` scrutinee that is a place matched through a borrow of it,
+    /// with that borrow's mutability.
+    pub fn borrowed_matches(&self) -> &HashMap<*const Expr, bool> {
+        &self.borrowed_matches
+    }
+
+    /// The scrutinees of `match`es on a borrow where an arm looks inside it,
+    /// so the match reads the referent and moves nothing.
     pub fn referent_matches(&self) -> &HashSet<*const Expr> {
         &self.referent_matches
     }
@@ -443,6 +450,7 @@ pub fn infer_module_with_imports<'a>(
             dyn_methods: program.traits.iter().map(|(name, info)| (name.clone(), info.method_order.clone())).collect(),
             self_types: program.self_types.into_inner(),
             referent_matches: program.referent_matches.into_inner(),
+            borrowed_matches: program.borrowed_matches.into_inner(),
             locals: program.locals,
             _module: PhantomData,
         })
@@ -747,6 +755,9 @@ struct TraitInfo {
 struct Program {
     /// User types marked `#[derive(Copy)]`, by plain and qualified name.
     copy_types: HashSet<String>,
+    /// Iterators whose items don't borrow the iterator, by plain and
+    /// qualified name. Only these satisfy `Iter`.
+    detached: HashSet<String>,
     reprs: repr::Reprs,
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
@@ -773,6 +784,7 @@ struct Program {
     /// Scrutinees of `match`es on a borrow whose arms look inside it: they
     /// match the referent, as `match *e` would.
     referent_matches: RefCell<HashSet<*const Expr>>,
+    borrowed_matches: RefCell<HashMap<*const Expr, bool>>,
     private_imports: HashSet<String>,
     /// Structs declared by the module being checked; their fields are all
     /// visible to it.
@@ -810,17 +822,7 @@ fn param_bounds<'p>(params: impl IntoIterator<Item = &'p ast::GenericParam>) -> 
     params
         .into_iter()
         .filter(|param| !param.bounds.is_empty())
-        .map(|param| {
-            let traits = param
-                .bounds
-                .iter()
-                .filter_map(|bound| match bound {
-                    Ty::Path(path, _) | Ty::Generic { path, .. } => path.last().cloned(),
-                    _ => None,
-                })
-                .collect();
-            (param.name.clone(), traits)
-        })
+        .map(|param| (param.name.clone(), ast::bound_names(param)))
         .collect()
 }
 
@@ -870,9 +872,12 @@ fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&Fu
         let bounded = |name: &str| {
             context
                 .and_then(|context| context.bounds.get(name))
-                .is_some_and(|traits| traits.iter().any(|t| t == "Copy"))
+                .is_some_and(|traits| traits.iter().any(|t| ast::COPY_BOUNDS.contains(&t.as_str())))
         };
         return is_copy_type(ty, &program.copy_types, &bounded);
+    }
+    if trait_name == "Iter" && is_lending(ty, program) {
+        return false;
     }
     let arithmetic = |ty: &Type| match ty {
         Type::Int(_) => true,
@@ -914,6 +919,7 @@ fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&Fu
                             .is_none_or(|decl| decl.assoc.iter().any(|(name, _)| name == assoc))
                     };
                     methods
+                        && !compares_by_value(ty, &type_name, trait_name, program)
                         && (!matches!(trait_name, "Differentiable" | "Pullback")
                             || info.assoc_types.iter().all(declared))
                 }),
@@ -921,6 +927,36 @@ fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&Fu
         }
         _ => true,
     }
+}
+
+/// Whether `ty`, or what it borrows, is an iterator whose items borrow the
+/// iterator itself. Generic code over `Iter` may keep an item across a `next`,
+/// so such a type is driven only by `for` and by calling `next`.
+fn is_lending(ty: &Type, program: &Program) -> bool {
+    match ty {
+        Type::Borrow { ty, .. } => is_lending(ty, program),
+        Type::Struct(name, _) | Type::Enum(name, _) => {
+            program.methods.contains_key(&(name.clone(), "next".to_string())) && !program.detached.contains(name)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `ty`'s `eq` or `cmp` takes `other` by value though `ty` does not
+/// copy. `Eq` and `Ord` declare `other: &Self`, and generic code that compares
+/// two borrowed values has none to give away.
+fn compares_by_value(ty: &Type, type_name: &str, trait_name: &str, program: &Program) -> bool {
+    let method = match trait_name {
+        "Eq" => "eq",
+        "Ord" => "cmp",
+        _ => return false,
+    };
+    let by_value = program
+        .methods
+        .get(&(type_name.to_string(), method.to_string()))
+        .and_then(|signature| signature.params.first())
+        .is_some_and(|other| !matches!(other, Type::Borrow { .. }));
+    by_value && !is_copy(ty, &program.copy_types)
 }
 
 fn mutable_witness(name: &str, span: Span) -> Diagnostic {
@@ -947,11 +983,23 @@ fn check_bounds(
             continue;
         }
         if let Some(trait_name) = traits.iter().find(|trait_name| !satisfies(ty, trait_name, program, context)) {
-            reporter.push(Diagnostic::error(
+            let diagnostic = Diagnostic::error(
                 "PACO-E0340",
                 span,
                 format!("`{}` does not satisfy `{trait_name}`, required by `{param}` in `{what}`", ty.name()),
-            ));
+            );
+            let by_value =
+                target_type_name(ty).is_some_and(|type_name| compares_by_value(ty, &type_name, trait_name, program));
+            reporter.push(if trait_name == "Iter" && is_lending(ty, program) {
+                diagnostic.with_note(
+                    "its items borrow the iterator itself, so one is gone once `next` runs again: \
+                     drive it with `for` or by calling `next`",
+                )
+            } else if by_value {
+                diagnostic.with_note(format!("its method takes `other` by value: write `other: &{}`", ty.name()))
+            } else {
+                diagnostic
+            });
         }
     }
 }
@@ -996,6 +1044,12 @@ impl Program {
             ..Self::default()
         };
         program.register_prelude();
+        program.detached = paco_syntax::iteration::detached_iterators(
+            std::iter::once(("", module))
+                .chain(imports.iter().map(|(qualifier, module)| (qualifier.as_str(), *module))),
+        );
+        // `Receiver` and `Generator` move each item out.
+        program.detached.extend(["Receiver", "Generator"].map(String::from));
         for (qualifier, declared) in
             imports.iter().map(|(qualifier, imported)| (qualifier.as_str(), *imported)).chain([("", module)])
         {
@@ -1031,6 +1085,16 @@ impl Program {
             program.import_traits(imported_module, qualifier);
         }
         program.check_generic_bounds_declared(module, reporter);
+        // Only the prelude is checked without a prelude among its imports.
+        if imports.iter().any(|(qualifier, _)| qualifier.is_empty()) {
+            for span in paco_syntax::iteration::detached_claims(module) {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0382",
+                    span,
+                    "`#[builtin(detached)]` is reserved for the standard library",
+                ));
+            }
+        }
         program.validate_declared_types(module, reporter);
         program.collect_functions(module, reporter);
         program.collect_consts(module, reporter);
@@ -1401,6 +1465,24 @@ impl Program {
                 extern_abi: None,
             },
         );
+        // Puts `value` in `*dest` and returns what was there, dropping neither.
+        let replaced = vec![
+            Type::Borrow { mutable: true, ty: Box::new(Type::Generic("T".to_string())) },
+            Type::Generic("T".to_string()),
+        ];
+        self.functions.insert(
+            "value_replace".to_string(),
+            FunctionSig {
+                generics: vec!["T".to_string()],
+                params: replaced.clone(),
+                body_params: replaced,
+                return_ty: Type::Generic("T".to_string()),
+                receiver: None,
+                requires_unsafe: false,
+                requires_comptime: false,
+                extern_abi: None,
+            },
+        );
         self.functions.insert(
             "slice_of_zeros".to_string(),
             FunctionSig {
@@ -1715,12 +1797,14 @@ impl Program {
                 },
             );
         }
+        let string_ref = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
+        let params = vec![string_ref, Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)];
         self.functions.insert(
             "string_slice_utf8".to_string(),
             FunctionSig {
                 generics: Vec::new(),
-                params: vec![Type::String, Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)],
-                body_params: vec![Type::String, Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)],
+                params: params.clone(),
+                body_params: params,
                 return_ty: Type::Enum("Option".to_string(), vec![Type::String]),
                 receiver: None,
                 requires_unsafe: false,
@@ -2139,6 +2223,8 @@ impl Program {
         let declared_ty = self.ty_from_ast(&decl.ty, &HashMap::new(), reporter);
 
         let mut context = FunctionContext {
+            captured_scopes: 0,
+            borrows_self: false,
             scopes: Vec::new(),
             expected_return: &Type::Unit,
             loop_depth: 0,
@@ -3424,6 +3510,11 @@ struct FunctionContext<'a> {
     in_comptime: bool,
     generics: HashMap<String, Type>,
     const_values: HashMap<String, Type>,
+    /// The receiver is `&self` or `&mut self`; its binding has the type `Self`.
+    borrows_self: bool,
+    /// How many of `scopes` belong to the function around the closure being
+    /// checked: a local in one of them is a capture.
+    captured_scopes: usize,
     item: String,
     bounds: HashMap<String, Vec<String>>,
     closure_params: HashMap<*const Expr, Vec<Type>>,
@@ -4048,6 +4139,11 @@ fn check_function_body(
         expected_return: &placeholder,
         loop_depth: 0,
         in_unsafe: false,
+        captured_scopes: 0,
+        borrows_self: matches!(
+            function.params.first(),
+            Some(Param { pattern: Pat::Ident(name, _), ty: Ty::Borrow { .. }, .. }) if name == "self"
+        ),
         in_iter: function.is_iter,
         in_comptime: function.is_comptime
             || signature
@@ -4857,7 +4953,7 @@ fn infer_match(
     reporter: &mut Reporter,
 ) -> Type {
     let scrutinee_ty = infer_expr(scrutinee, program, context, reporter);
-    let scrutinee_ty = match_subject(scrutinee, scrutinee_ty, arms, program);
+    let scrutinee_ty = match_subject(scrutinee, scrutinee_ty, arms, program, context);
 
     let mut result_ty = None;
     for arm in arms {
@@ -4905,19 +5001,109 @@ fn infer_match(
     })
 }
 
-/// The type a `match`'s arms see. On a borrow (spec §5, `match &value`),
-/// arms that look inside it match the referent, as `match *e` would; arms
-/// that only bind a name or `_` keep the borrow itself.
-fn match_subject(scrutinee: &Expr, scrutinee_ty: Type, arms: &[MatchArm], program: &Program) -> Type {
-    let mut referent = &scrutinee_ty;
-    while let Type::Borrow { ty, .. } = referent {
-        referent = ty;
-    }
-    if std::ptr::eq(referent, &scrutinee_ty) || !arms.iter().any(|arm| inspects(&arm.pattern, referent, program)) {
+/// The type a `match`'s arms see: the scrutinee's own, or a borrow of it when
+/// it is a place that holds a value which neither copies nor can be moved out
+/// (`self.state` with `&self`, `v[i]`, `*r`). Records both kinds of match on
+/// a borrow for the later passes.
+fn match_subject(
+    scrutinee: &Expr,
+    scrutinee_ty: Type,
+    arms: &[MatchArm],
+    program: &Program,
+    context: &FunctionContext<'_>,
+) -> Type {
+    if matches!(scrutinee_ty, Type::Borrow { .. }) {
+        let referent = strip_borrows(&scrutinee_ty);
+        if arms.iter().any(|arm| inspects(&arm.pattern, referent, program)) {
+            program.referent_matches.borrow_mut().insert(scrutinee as *const Expr);
+        }
         return scrutinee_ty;
     }
-    program.referent_matches.borrow_mut().insert(scrutinee as *const Expr);
-    referent.clone()
+    // `self` in a `&self` method has its referent's type here, but is a borrow.
+    let borrowed_self = context.borrows_self && matches!(scrutinee, Expr::Ident(name, _) if name == "self");
+    if scrutinee_ty == Type::Error
+        || is_movable_place(scrutinee, program, context)
+        || !borrowed_self && satisfies(&scrutinee_ty, "Copy", program, Some(context))
+    {
+        return scrutinee_ty;
+    }
+    let mutable = is_mutable_place(scrutinee, program, context) && !starts_from_capture(scrutinee, program, context);
+    program.borrowed_matches.borrow_mut().insert(scrutinee as *const Expr, mutable);
+    Type::Borrow { mutable, ty: Box::new(scrutinee_ty) }
+}
+
+/// Whether a value that does not copy can be moved out of `expr`: a local, a
+/// field path of an owned local with no `drop` on the way, or anything that is
+/// not a place at all.
+fn is_movable_place(expr: &Expr, program: &Program, context: &FunctionContext<'_>) -> bool {
+    match expr {
+        Expr::Field { base, .. } => {
+            let base_ty = program.types.borrow().get(&std::ptr::from_ref(base.as_ref())).cloned();
+            let owned = base_ty.is_none_or(|ty| {
+                !matches!(ty, Type::Borrow { .. } | Type::RawPointer { .. })
+                    && target_type_name(&ty)
+                        .is_none_or(|name| !program.methods.contains_key(&(name, "drop".to_string())))
+            });
+            // The recorded type of a borrowed `self` may already be its referent's.
+            let through_borrow = matches!(base.as_ref(), Expr::Ident(..))
+                && lookup(program, &context.scopes, base)
+                    .is_some_and(|binding| matches!(binding.ty, Type::Borrow { .. } | Type::RawPointer { .. }));
+            owned && !through_borrow && is_movable_place(base, program, context)
+        }
+        Expr::Index { .. } | Expr::Unary { op: UnaryOp::Deref, .. } => false,
+        Expr::Ident(name, _) => {
+            !starts_from_capture(expr, program, context) && (name != "self" || !context.borrows_self)
+        }
+        _ => true,
+    }
+}
+
+/// Whether the place `expr` belongs to a local the closure being checked
+/// captures.
+fn starts_from_capture(expr: &Expr, program: &Program, context: &FunctionContext<'_>) -> bool {
+    match expr {
+        Expr::Ident(..) => program
+            .locals
+            .expr(expr)
+            .is_some_and(|id| context.scopes[..context.captured_scopes].iter().any(|scope| scope.contains_key(&id))),
+        Expr::Field { base, .. } | Expr::Index { base, .. } => starts_from_capture(base, program, context),
+        Expr::Unary { expr, .. } => starts_from_capture(expr, program, context),
+        _ => false,
+    }
+}
+
+fn strip_borrows(ty: &Type) -> &Type {
+    match ty {
+        Type::Borrow { ty, .. } => strip_borrows(ty),
+        _ => ty,
+    }
+}
+
+/// Whether what `ty` borrows, through every layer, can be changed through it.
+fn borrows_mutably(ty: &Type) -> bool {
+    match ty {
+        Type::Borrow { mutable, ty } => *mutable && borrows_mutably(ty),
+        _ => true,
+    }
+}
+
+/// What `pattern` matches a value of type `ty` as. A pattern that looks inside
+/// a borrow matches the referent, and what it binds there is borrowed in turn:
+/// the second value is that borrow's mutability.
+fn pattern_subject<'t>(pattern: &Pat, ty: &'t Type, program: &Program) -> (&'t Type, Option<bool>) {
+    let referent = strip_borrows(ty);
+    if !matches!(ty, Type::Borrow { .. }) || !inspects(pattern, referent, program) {
+        return (ty, None);
+    }
+    (referent, Some(borrows_mutably(ty)))
+}
+
+/// The type a part of a matched value is bound as (see `pattern_subject`).
+fn bound_part(ty: Type, borrowed: Option<bool>) -> Type {
+    match borrowed {
+        Some(mutable) if ty != Type::Error => Type::Borrow { mutable, ty: Box::new(ty) },
+        _ => ty,
+    }
 }
 
 /// Whether `pattern` looks inside a `referent` value rather than naming it.
@@ -4969,18 +5155,24 @@ fn bind_pattern_types(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) {
+    let (subject, borrowed) = pattern_subject(pattern, expected, program);
     match pattern {
-        Pat::Ident(name, _) if is_zero_field_variant(expected, name, program) => {}
+        Pat::Ident(name, _) if is_zero_field_variant(subject, name, program) => {}
         Pat::Ident(..) => {
             bind_local(pattern, expected.clone(), false, program, context);
         }
-        Pat::Binding { pattern: inner, .. } => {
+        Pat::Binding { name, pattern: inner, .. } => {
             bind_local(pattern, expected.clone(), false, program, context);
             bind_pattern_types(inner, expected, program, context, reporter);
+            if !satisfies(expected, "Copy", program, Some(context)) {
+                let holder = format!("`{name}` already holds the whole value");
+                report_moves_in_pattern(inner, &holder, program, context, reporter);
+            }
         }
         Pat::Reference { mutable, pattern: inner, span } => {
             let referent = reference_pattern_referent(*mutable, *span, expected, reporter);
             bind_pattern_types(inner, &referent, program, context, reporter);
+            report_moves_in_pattern(inner, "it is behind a borrow", program, context, reporter);
         }
         Pat::Splice(_, span) => {
             reporter.push(Diagnostic::error("PACO-E0365", *span, "a pattern splice `#(..)` belongs inside a `quote`"));
@@ -4988,27 +5180,27 @@ fn bind_pattern_types(
         Pat::Wildcard(_) => {}
         Pat::Literal(literal, span) => {
             let actual = literal_type(literal);
-            if !compatible(&actual, expected) {
-                reporter.push(mismatch_diagnostic(*span, "pattern ", expected, &actual));
+            if !compatible(&actual, subject) {
+                reporter.push(mismatch_diagnostic(*span, "pattern ", subject, &actual));
             }
         }
         Pat::Range { start, end, span, .. } => {
-            if !matches!(expected, Type::Int(_) | Type::Error) {
+            if !matches!(subject, Type::Int(_) | Type::Error) {
                 reporter.push(Diagnostic::error(
                     "PACO-E0302",
                     *span,
-                    format!("range pattern requires an integer type, found {}", expected.name()),
+                    format!("range pattern requires an integer type, found {}", subject.name()),
                 ));
             }
             if !is_int_literal_pattern(start) || !is_int_literal_pattern(end) {
                 reporter.push(Diagnostic::error("PACO-E0306", *span, "range pattern bounds must be integer literals"));
                 return;
             }
-            bind_pattern_types(start, expected, program, context, reporter);
-            bind_pattern_types(end, expected, program, context, reporter);
+            bind_pattern_types(start, subject, program, context, reporter);
+            bind_pattern_types(end, subject, program, context, reporter);
         }
         Pat::Enum { path, fields, span } => {
-            bind_enum_pattern_types(path, fields, *span, expected, program, context, reporter);
+            bind_enum_pattern_types(path, fields, *span, subject, borrowed, program, context, reporter);
         }
         Pat::Or(patterns, span) => {
             bind_or_pattern_types(patterns, *span, expected, program, context, reporter);
@@ -5017,7 +5209,7 @@ fn bind_pattern_types(
             bind_tuple_pattern(elements, *span, expected, false, program, context, reporter);
         }
         Pat::Struct { .. } => {
-            bind_struct_pattern_types(pattern, expected, program, context, reporter);
+            bind_struct_pattern_types(pattern, subject, borrowed, program, context, reporter);
         }
     }
 }
@@ -5025,6 +5217,7 @@ fn bind_pattern_types(
 fn bind_struct_pattern_types(
     pattern: &Pat,
     expected: &Type,
+    borrowed: Option<bool>,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
@@ -5070,7 +5263,7 @@ fn bind_struct_pattern_types(
             bind_pattern_types(pattern, &Type::Error, program, context, reporter);
             continue;
         }
-        bind_pattern_types(pattern, field_ty, program, context, reporter);
+        bind_pattern_types(pattern, &bound_part(field_ty.clone(), borrowed), program, context, reporter);
     }
     if !rest {
         let mut missing: Vec<&String> =
@@ -5086,11 +5279,13 @@ fn bind_struct_pattern_types(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_enum_pattern_types(
     path: &[String],
     fields: &[Pat],
     span: Span,
     expected: &Type,
+    borrowed: Option<bool>,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
@@ -5139,7 +5334,7 @@ fn bind_enum_pattern_types(
         ));
     }
     for (field, field_ty) in fields.iter().zip(expected_fields) {
-        bind_pattern_types(field, &field_ty, program, context, reporter);
+        bind_pattern_types(field, &bound_part(field_ty, borrowed), program, context, reporter);
     }
 }
 
@@ -5152,6 +5347,11 @@ fn bind_tuple_pattern(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) {
+    let borrowed = match expected {
+        Type::Borrow { .. } if matches!(strip_borrows(expected), Type::Tuple(_)) => Some(borrows_mutably(expected)),
+        _ => None,
+    };
+    let expected = if borrowed.is_some() { strip_borrows(expected) } else { expected };
     let Type::Tuple(expected_items) = expected else {
         if elements.is_empty() && *expected == Type::Unit {
             return;
@@ -5179,7 +5379,7 @@ fn bind_tuple_pattern(
         return;
     }
     for (element, element_ty) in elements.iter().zip(expected_items) {
-        bind_let_pattern(element, element_ty, mutable, program, context, reporter);
+        bind_let_pattern(element, &bound_part(element_ty.clone(), borrowed), mutable, program, context, reporter);
     }
 }
 
@@ -5199,8 +5399,50 @@ fn bind_let_pattern(
         Pat::Reference { mutable: reference_mutable, pattern: inner, span } => {
             let referent = reference_pattern_referent(*reference_mutable, *span, expected, reporter);
             bind_let_pattern(inner, &referent, mutable, program, context, reporter);
+            report_moves_in_pattern(inner, "it is behind a borrow", program, context, reporter);
         }
         _ => bind_pattern_types(pattern, expected, program, context, reporter),
+    }
+}
+
+/// Reports each name `pattern` has just bound to a value that does not copy,
+/// where the matched value can't be moved out of.
+fn report_moves_in_pattern(
+    pattern: &Pat,
+    reason: &str,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    if let Pat::Ident(name, span) | Pat::Binding { name, span, .. } = pattern
+        && let Some(id) = program.locals.pat(pattern)
+        && let Some(binding) = context.scopes.iter().rev().find_map(|scope| scope.get(&id))
+        && !matches!(binding.ty, Type::Error | Type::Unknown)
+        && !satisfies(&binding.ty, "Copy", program, Some(context))
+    {
+        reporter.push(Diagnostic::error(
+            "PACO-E0504",
+            *span,
+            format!("cannot move out of `{name}`: {reason}; borrow it or `clone()` it"),
+        ));
+        return;
+    }
+    let inner: Vec<&Pat> = match pattern {
+        Pat::Tuple(patterns, _) | Pat::Enum { fields: patterns, .. } => patterns.iter().collect(),
+        // The alternatives bind the same names.
+        Pat::Or(patterns, _) => patterns.first().into_iter().collect(),
+        Pat::Struct { fields, .. } => fields.iter().map(|(_, pattern)| pattern).collect(),
+        Pat::Binding { pattern, .. } => vec![pattern],
+        // An inner `&pat` has reported its own names.
+        Pat::Reference { .. }
+        | Pat::Ident(..)
+        | Pat::Wildcard(_)
+        | Pat::Literal(..)
+        | Pat::Range { .. }
+        | Pat::Splice(..) => Vec::new(),
+    };
+    for pattern in inner {
+        report_moves_in_pattern(pattern, reason, program, context, reporter);
     }
 }
 
@@ -5531,6 +5773,8 @@ fn infer_closure(
 ) -> Type {
     let expected_return = Type::Unknown;
     let mut inner = FunctionContext {
+        captured_scopes: context.scopes.len(),
+        borrows_self: context.borrows_self,
         scopes: context.scopes.clone(),
         expected_return: &expected_return,
         loop_depth: 0,
@@ -5832,15 +6076,11 @@ fn infer_method_call(
     }
     let receiver_ty = infer_expr(receiver, program, context, reporter);
     let method = if method == ast::FOR_ITER_METHOD {
-        match for_iter_method(&receiver_ty, program) {
+        match checked_for_iter_method(&receiver_ty, program) {
             Ok(None) => return receiver_ty,
             Ok(Some(method)) => method,
-            Err(type_name) => {
-                reporter.push(Diagnostic::error(
-                    "PACO-E0314",
-                    span,
-                    format!("method `next` or `iter` not found for `{type_name}`: `for` needs one of them"),
-                ));
+            Err(diagnostic) => {
+                reporter.push(diagnostic(span));
                 return Type::Error;
             }
         }
@@ -5922,10 +6162,23 @@ fn infer_method_call(
     named::open_existentials(result, method, span, program, context)
 }
 
-/// What `for` iterates over a value of type `ty` (see `ast::FOR_ITER_METHOD`):
-/// `Ok(None)` for the value itself, an iterator with `next`; `Ok(Some("iter"))`
-/// for a collection with `iter`; `Err` with the type's name for neither.
-fn for_iter_method(ty: &Type, program: &Program) -> Result<Option<&'static str>, String> {
+/// The method a `for` calls on a collection of type `ty` for its iterator
+/// (spec §3, "Iterating with `for`").
+pub fn for_iter_method(ty: &Type) -> &'static str {
+    match ty {
+        Type::Borrow { mutable: false, .. } => "iter",
+        Type::Borrow { mutable: true, .. } => "iter_mut",
+        _ => "into_iter",
+    }
+}
+
+/// `Ok(None)` when a value of type `ty` is itself an iterator, with `next`;
+/// otherwise the method `for` calls on it, or an error when it has none.
+fn checked_for_iter_method(
+    ty: &Type,
+    program: &Program,
+) -> Result<Option<&'static str>, Box<dyn FnOnce(Span) -> Diagnostic>> {
+    let method = for_iter_method(ty);
     let ty = match ty {
         Type::Borrow { ty, .. } => ty.as_ref(),
         other => other,
@@ -5934,15 +6187,29 @@ fn for_iter_method(ty: &Type, program: &Program) -> Result<Option<&'static str>,
     if matches!(ty, Type::Error | Type::Generic(_)) {
         return Ok(None);
     }
-    let Some(name) = target_type_name(ty) else { return Err(ty.name()) };
-    let has = |method: &str| program.methods.contains_key(&(name.clone(), method.to_string()));
+    let name = target_type_name(ty);
+    let has = |method: &str| {
+        name.as_ref().is_some_and(|name| program.methods.contains_key(&(name.clone(), method.to_string())))
+    };
     if has("next") {
-        Ok(None)
-    } else if has("iter") {
-        Ok(Some("iter"))
-    } else {
-        Err(name)
+        return Ok(None);
     }
+    if has(method) {
+        return Ok(Some(method));
+    }
+    let name = name.clone().unwrap_or_else(|| ty.name());
+    let other_form = [("iter", "&"), ("iter_mut", "&mut "), ("into_iter", "")]
+        .into_iter()
+        .find(|(other, _)| has(other))
+        .map(|(other, form)| format!("it has `{other}`, so write `for x in {form}value`"));
+    Err(Box::new(move |span| {
+        let message = format!("method `next` or `{method}` not found for `{name}`: `for` needs one of them");
+        let diagnostic = Diagnostic::error("PACO-E0314", span, message);
+        match other_form {
+            Some(note) => diagnostic.with_note(note),
+            None => diagnostic,
+        }
+    }))
 }
 
 /// `to_string`, `clone` (a copy), the explicit integer-overflow family, and
@@ -6638,24 +6905,33 @@ fn operator_method_name(op: BinaryOp) -> &'static str {
 fn infer_operator_method(
     call: &Expr,
     method_name: &str,
-    receiver_ty: &Type,
+    operand_ty: &Type,
     arg_ty: Option<&Type>,
     span: Span,
     program: &Program,
     context: &FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Option<Type> {
-    let receiver_ty = match receiver_ty {
+    let receiver_ty = match operand_ty {
         Type::Borrow { ty, .. } => ty.as_ref(),
         other => other,
     };
     let type_name = target_type_name(receiver_ty)?;
     let Some(signature) = program.methods.get(&(type_name.clone(), method_name.to_string())).cloned() else {
-        reporter.push(Diagnostic::error(
+        let diagnostic = Diagnostic::error(
             "PACO-E0334",
             span,
             format!("`{type_name}` has no `{method_name}` method; this operator requires one"),
-        ));
+        );
+        let borrowed_primitive = [Some(operand_ty), arg_ty].into_iter().flatten().any(|ty| {
+            matches!(ty, Type::Borrow { .. })
+                && matches!(strip_borrows(ty), Type::Int(_) | Type::Float(_) | Type::String)
+        });
+        reporter.push(if borrowed_primitive {
+            diagnostic.with_note("read a borrowed operand through its borrow: `*x`")
+        } else {
+            diagnostic
+        });
         return Some(Type::Error);
     };
 
@@ -6874,7 +7150,13 @@ fn infer_binary(
                         span,
                         format!("type mismatch: `+` joins two strings, found string and {}", right_ty.name()),
                     )
-                    .with_note("convert the right operand first: `x.to_string()`"),
+                    .with_note(
+                        if matches!(&right_ty, Type::Borrow { ty, .. } if **ty == Type::String) {
+                            "read the right operand through its borrow: `*x`"
+                        } else {
+                            "convert the right operand first: `x.to_string()`"
+                        },
+                    ),
                 );
                 Type::Error
             } else if let Some(result) = {
@@ -7065,16 +7347,33 @@ fn infer_equality(
             }
         };
     }
-    if compatible(&left_ty, &right_ty) {
-        Type::Bool
-    } else {
-        reporter.push(Diagnostic::error(
-            "PACO-E0301",
-            span,
-            format!("type mismatch: cannot compare {} and {}", left_ty.name(), right_ty.name()),
-        ));
-        Type::Error
+    let is_borrow = |ty: &Type| matches!(ty, Type::Borrow { .. });
+    let borrowed = is_borrow(&left_ty) || is_borrow(&right_ty);
+    // Two borrows of a primitive compare the values they point at.
+    let both_borrow_primitives = is_borrow(&left_ty)
+        && is_borrow(&right_ty)
+        && matches!(
+            strip_borrows(&left_ty),
+            Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::String | Type::Unknown | Type::Error
+        )
+        && compatible(strip_borrows(&left_ty), strip_borrows(&right_ty));
+    if both_borrow_primitives || !borrowed && compatible(&left_ty, &right_ty) {
+        return Type::Bool;
     }
+    if left_ty == Type::Error || right_ty == Type::Error {
+        return Type::Error;
+    }
+    let diagnostic = Diagnostic::error(
+        "PACO-E0301",
+        span,
+        format!("type mismatch: cannot compare {} and {}", left_ty.name(), right_ty.name()),
+    );
+    reporter.push(if borrowed && compatible(strip_borrows(&left_ty), strip_borrows(&right_ty)) {
+        diagnostic.with_note("compare the values, not the borrows: `*x`")
+    } else {
+        diagnostic
+    });
+    Type::Error
 }
 
 fn infer_ordering(
@@ -7986,7 +8285,11 @@ pub fn substitute_generics(ty: &Type, substitutions: &HashMap<String, Type>) -> 
                 return Type::Generic(name.clone());
             };
             // A binding may mention a same-named parameter of another item
-            // (`T` ↦ `Tensor<T, ..>`); it is resolved once, never re-entered.
+            // (`T` ↦ `Tensor<T, ..>`): that inner `T` is the other item's and
+            // stays; any other chain is resolved once, never re-entered.
+            if SUBSTITUTING.with(|stack| stack.borrow().last() == Some(name)) {
+                return ty.clone();
+            }
             if val == ty || SUBSTITUTING.with(|stack| stack.borrow().contains(name)) {
                 return val.clone();
             }

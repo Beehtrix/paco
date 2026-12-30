@@ -1,0 +1,3 @@
+error[PACO-E0501] input.paco:10:11: use of moved value `v`
+  note at input.paco:7:14: value moved here
+

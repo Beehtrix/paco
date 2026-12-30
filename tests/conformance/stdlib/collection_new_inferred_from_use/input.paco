@@ -11,7 +11,7 @@ fn main() {
     print(v.len());
     print(m.len());
     match v.get(0) {
-        Some(x) => print(x + 1),
+        Some(x) => print(*x + 1),
         None => print(0),
     }
     match m.get(&"host") {

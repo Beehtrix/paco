@@ -1,0 +1,14 @@
+fn shrink(v: &mut Vec<i64>) -> i64 {
+    v.clear();
+    print("shrunk");
+    7
+}
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    for i in 0..10 {
+        v.push(i);
+    }
+    v[5] = shrink(&mut v);
+    print("unreachable");
+}

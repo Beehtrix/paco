@@ -1,0 +1,2 @@
+error[PACO-E0382] input.paco:4:5: `#[builtin(detached)]` is reserved for the standard library
+

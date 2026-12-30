@@ -1,0 +1,55 @@
+enum Node {
+    Leaf(i64, string),
+    Empty,
+}
+
+struct Tree {
+    root: Node,
+}
+
+methods Tree {
+    fn grow(&mut self) {
+        match self.root {
+            Node::Leaf(n, name) => {
+                *n += 1;
+                *name = name.clone() + "+";
+            }
+            Node::Empty => self.root = Node::Leaf(0, "new" + ""),
+        }
+    }
+
+    fn show(&self) {
+        match self.root {
+            Node::Leaf(n, name) => {
+                print(*n);
+                print(name);
+            }
+            Node::Empty => print("empty"),
+        }
+    }
+}
+
+fn main() {
+    let mut tree = Tree { root: Node::Empty };
+    tree.show();
+    tree.grow();
+    tree.grow();
+    tree.show();
+
+    let mut pairs: Vec<(i64, Option<string>)> = Vec::new();
+    pairs.push((1, Some("a" + "b")));
+    for (n, name) in &mut pairs {
+        *n += 10;
+        match name {
+            Some(text) => *text = "changed" + "!",
+            None => {}
+        }
+    }
+    for (n, name) in &pairs {
+        print(*n);
+        match name {
+            Some(text) => print(text),
+            None => print("none"),
+        }
+    }
+}

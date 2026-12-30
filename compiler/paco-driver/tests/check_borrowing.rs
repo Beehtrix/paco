@@ -510,7 +510,7 @@ fn main() {
 
     let error = run(cli).unwrap_err();
 
-    assert!(error.contains("borrow"));
+    assert!(error.contains("PACO-E0501"), "{error}");
     assert!(error.contains("box"));
 }
 

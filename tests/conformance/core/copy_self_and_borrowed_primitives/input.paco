@@ -1,0 +1,51 @@
+use stdlib::string;
+
+methods i64 {
+    fn double(&self) -> i64 {
+        self + self
+    }
+
+    fn quadruple(&self) -> i64 {
+        self.double() * 2
+    }
+
+    fn itself(&self) -> i64 {
+        self
+    }
+}
+
+#[derive(Copy)]
+struct Point {
+    x: i64,
+    y: i64,
+
+    fn swapped(&self) -> Point {
+        let point = self;
+        Point { x: point.y, y: point.x }
+    }
+
+    fn itself(&self) -> Point {
+        self
+    }
+}
+
+fn show<T: Display>(value: &T) -> string {
+    "<" + value.display() + ">"
+}
+
+fn main() {
+    let n = 5;
+    let borrowed = &n;
+    print(borrowed.double());
+    print(borrowed.quadruple());
+    print(n.itself());
+    print(show(borrowed));
+    print(show(&true));
+    let point = Point { x: 1, y: 2 };
+    print(point.itself().x);
+    print(point.swapped().x);
+    for c in "né".chars() {
+        let letter = &c;
+        print(letter.display());
+    }
+}

@@ -1023,7 +1023,7 @@ fn compile_statement<M: Module>(
                 return;
             }
             let value = match rvalue {
-                Rvalue::Use(operand) => compile_owned_as(builder, operand, &place_ty(place, cx), cx),
+                Rvalue::Use(operand) => compile_owned_operand(builder, operand, cx),
                 _ => compile_rvalue(module, builder, rvalue, cx, func_ids, profile),
             };
             if matches!(rvalue, Rvalue::Load { .. }) {
@@ -1074,6 +1074,10 @@ fn compile_rvalue<M: Module>(
 ) -> Value {
     match rvalue {
         Rvalue::Use(operand) => compile_owned_operand(builder, operand, cx),
+        Rvalue::Clone(place) => {
+            let value = read_place(builder, place, cx);
+            clone_value(builder, &place_ty(place, cx), value, cx)
+        }
         Rvalue::UnaryOp(op, operand) => {
             let operand_ty = operand_ty(operand, cx);
             let value = compile_operand(builder, operand, cx);
@@ -1209,7 +1213,7 @@ fn compile_aggregate(
                 if matches!(&field_ty, Type::Borrow { ty, .. } if **ty == declared) {
                     field_ty = declared.clone();
                 }
-                let value = compile_owned_as(builder, field, &declared, cx);
+                let value = compile_owned_operand(builder, field, cx);
                 store_field(builder, value, &field_ty, addr, offset as i32, cx.layouts);
             }
             mark_live(builder, ty, addr, cx);
@@ -1363,7 +1367,7 @@ fn clone_value(builder: &mut FunctionBuilder, ty: &Type, value: Value, cx: &Ctx)
 
 /// Evaluates `operand` where its value is consumed into a new owner: a
 /// moved local gives up ownership, a moved field or payload of one is taken
-/// out of it, anything else is cloned.
+/// out of it. The borrow checker rejects a move out of anything else.
 fn compile_owned_operand(builder: &mut FunctionBuilder, operand: &Operand, cx: &Ctx) -> Value {
     let ty = operand_ty(operand, cx);
     if let Operand::Move(place) = operand
@@ -1382,14 +1386,15 @@ fn compile_owned_operand(builder: &mut FunctionBuilder, operand: &Operand, cx: &
             cx.set_flag(builder, *local, false);
             value
         }
-        _ => clone_value(builder, &ty, value, cx),
+        // An owned string made from a literal.
+        Operand::Constant(_) => clone_value(builder, &ty, value, cx),
+        _ => unreachable!("`{operand:?}` moves a `{}` out of a place its reader does not own", ty.name()),
     }
 }
 
 /// Whether `place` is a field or payload of a local this frame owns, reached
 /// through aggregates without a `Drop` of their own: moving it out may take
-/// its bytes, since the local then drops the zeroed hole as nothing. Through
-/// a borrow, an element, a capture or a `Drop` type, a move stays a copy.
+/// its bytes, since the local then drops the zeroed hole as nothing.
 fn owned_projection(place: &Place, cx: &Ctx) -> bool {
     let (Place::Field { base, .. } | Place::VariantField { base, .. }) = place else { return false };
     let base_ty = place_ty(base, cx);
@@ -1427,24 +1432,6 @@ fn take_at(builder: &mut FunctionBuilder, addr: Value, ty: &Type, cx: &Ctx) -> O
         builder.ins().store(MemFlagsData::trusted(), zero_byte, addr, offset as i32);
     }
     Some(value)
-}
-
-/// Like [`compile_owned_operand`], but a borrow of `expected` is copied out
-/// of its referent, which the type checker accepts as an implicit deref.
-fn compile_owned_as(builder: &mut FunctionBuilder, operand: &Operand, expected: &Type, cx: &Ctx) -> Value {
-    if let Type::Borrow { ty: inner, .. } = operand_ty(operand, cx)
-        && *inner == *expected
-    {
-        let pointer = compile_operand(builder, operand, cx);
-        let value = match clif_type(expected) {
-            Some(clif_ty) if !is_real_aggregate(expected, cx.layouts) => {
-                builder.ins().load(clif_ty, MemFlagsData::trusted(), pointer, 0)
-            }
-            _ => pointer,
-        };
-        return clone_value(builder, expected, value, cx);
-    }
-    compile_owned_operand(builder, operand, cx)
 }
 
 /// Drops `local` if it owns a value. A drop that panics unwinds right after
@@ -2041,8 +2028,8 @@ fn compile_direct_call<M: Module>(
         let param_ty = callee_params.and_then(|params| params.get(index));
         let auto_ref =
             matches!(param_ty, Some(Type::Borrow { .. })) && !matches!(operand_ty(arg, cx), Type::Borrow { .. });
-        let value = if let Some(param_ty) = param_ty.filter(|_| !auto_ref) {
-            compile_owned_as(builder, arg, param_ty, cx)
+        let value = if param_ty.is_some() && !auto_ref {
+            compile_owned_operand(builder, arg, cx)
         } else {
             compile_operand(builder, arg, cx)
         };
@@ -2094,6 +2081,10 @@ fn compile_terminator<M: Module>(
             } else if target.0 == "slice_take" {
                 let place = destination.as_ref().expect("`slice_take` always returns a value");
                 compile_slice_take_call(builder, args, place, cx);
+            } else if target.0 == "value_replace" {
+                if let Some(place) = destination {
+                    compile_value_replace_call(builder, args, place, cx);
+                }
             } else if target.0 == "slice_as_ptr" || target.0 == "slice_as_mut_ptr" {
                 let place = destination.as_ref().expect("`slice_as_ptr`/`slice_as_mut_ptr` always return a value");
                 compile_slice_as_ptr_call(builder, args, place, cx);
@@ -2113,7 +2104,7 @@ fn compile_terminator<M: Module>(
                 builder.ins().trap(PACO_TRAP);
             }
             (Some(_), operand) if is_real_aggregate(return_ty, cx.layouts) => {
-                let value = compile_owned_as(builder, operand, return_ty, cx);
+                let value = compile_owned_operand(builder, operand, cx);
                 let sret_addr = cx.sret_addr.expect("aggregate-returning function must have an sret address");
                 let (size, align) = aggregate_layout_size_align(return_ty, cx);
                 builder.emit_small_memory_copy(
@@ -2130,7 +2121,7 @@ fn compile_terminator<M: Module>(
                 builder.ins().return_(&[sret_addr]);
             }
             (Some(_), operand) => {
-                let value = compile_owned_as(builder, operand, return_ty, cx);
+                let value = compile_owned_operand(builder, operand, cx);
                 drop_all_owned(builder, cx);
                 builder.ins().return_(&[value]);
             }
@@ -2579,7 +2570,9 @@ fn rvalue_strings<'a>(rvalue: &'a Rvalue, out: &mut Vec<&'a str>) {
         Rvalue::Aggregate { fields, .. } | Rvalue::Math(_, fields) => {
             fields.iter().for_each(|field| operand_strings(field, out))
         }
-        Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => place_strings(place, out),
+        Rvalue::Clone(place) | Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => {
+            place_strings(place, out)
+        }
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
         | Rvalue::Vtable(_)
@@ -2649,6 +2642,18 @@ fn compile_slice_take_call(builder: &mut FunctionBuilder, args: &[Operand], dest
     let addr = compile_slice_element_address(builder, base_addr, &args[1], &elem_ty, cx);
     if let Some(value) = take_at(builder, addr, &elem_ty, cx) {
         write_place(builder, destination, value, cx);
+    }
+}
+
+/// `value_replace(dest, value)`: takes the value at `dest` out and stores
+/// `value` over it, cloning and dropping neither.
+fn compile_value_replace_call(builder: &mut FunctionBuilder, args: &[Operand], destination: &Place, cx: &Ctx) {
+    let ty = place_ty(destination, cx);
+    let addr = compile_operand(builder, &args[0], cx);
+    let value = compile_owned_operand(builder, &args[1], cx);
+    if let Some(old) = take_at(builder, addr, &ty, cx) {
+        store_field(builder, value, &ty, addr, 0, cx.layouts);
+        write_place(builder, destination, old, cx);
     }
 }
 

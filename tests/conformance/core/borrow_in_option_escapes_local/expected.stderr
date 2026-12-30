@@ -1,0 +1,2 @@
+error[PACO-E0601] input.paco:14:5: borrow of local `bag` cannot outlive its owner
+  note at input.paco:15:1: `bag` is dropped here

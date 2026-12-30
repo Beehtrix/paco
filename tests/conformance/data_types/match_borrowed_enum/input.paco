@@ -27,16 +27,16 @@ fn flip(op: &mut Op) {
 
 fn describe(t: &Token) -> string {
     match t {
-        Token::Word(w) => "word " + w,
-        Token::Num(n) => if n > 0 { "positive" } else { "not positive" },
+        Token::Word(w) => "word " + *w,
+        Token::Num(n) => if *n > 0 { "positive" } else { "not positive" },
         Token::End => "end",
     }
 }
 
 fn retag(t: &mut Token) {
     let next = match t {
-        Token::Word(w) => Token::Word(w + "!"),
-        Token::Num(n) => Token::Num(n + 1),
+        Token::Word(w) => Token::Word(*w + "!"),
+        Token::Num(n) => Token::Num(*n + 1),
         Token::End => Token::End,
     };
     *t = next;
@@ -44,7 +44,7 @@ fn retag(t: &mut Token) {
 
 fn word(t: &Token) -> string {
     if let Token::Word(w) = t {
-        return w;
+        return w.clone();
     }
     "none"
 }
@@ -52,7 +52,7 @@ fn word(t: &Token) -> string {
 fn end_or_word(t: &Token) -> string {
     match t {
         Token::End => "end",
-        other => word(&other),
+        other => word(other),
     }
 }
 

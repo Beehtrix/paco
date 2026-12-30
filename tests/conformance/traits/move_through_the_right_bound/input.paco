@@ -1,0 +1,22 @@
+// Another trait's `act` must not decide how this one takes `text`.
+trait Reading {
+    fn act(&self, text: &string);
+}
+
+trait Consuming {
+    fn act(&self, text: string);
+}
+
+struct Eater {
+    fn act(&self, text: string) {}
+}
+
+fn run<T: Consuming>(eater: &T) {
+    let text = "a" + "b";
+    eater.act(text);
+    print(text);
+}
+
+fn main() {
+    run(&Eater {});
+}

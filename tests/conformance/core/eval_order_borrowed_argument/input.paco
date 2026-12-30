@@ -1,0 +1,16 @@
+fn grow(v: &mut Vec<i64>) -> i64 {
+    v.push(1);
+    7
+}
+
+fn same(a: &i64, b: i64) -> bool {
+    *a == b
+}
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1);
+    print(same(&v[0], grow(&mut v)));
+    let mut m: Map<i64, Vec<i64>> = Map::new();
+    m.get_or_insert(1, Vec::new()).push(m.len());
+}
