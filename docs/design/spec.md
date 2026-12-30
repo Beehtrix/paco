@@ -117,8 +117,10 @@ Decisions:
   line without it.
 - **Named arguments are optional at the call site.** `f(capacity: 8)` and
   `f(8)` are both valid; a named argument must match the parameter's declared
-  name. Naming is a readability choice, not part of the signature — there are no
-  keyword-only parameters and no defaults.
+  name (`PACO-E0384`). Arguments go in the order of the parameters, and a name
+  does not move one. Naming is a readability choice, not part of the signature:
+  there are no keyword-only parameters and no defaults. Built-in functions other
+  than `channel`, enum variants and function values take arguments by position only.
 - **A bare field name in a struct literal is shorthand**: `Linear { w, b }` means
   `Linear { w: w, b: b }`, and the two forms mix (`Linear { w, b: 3 }`).
 - **A struct literal in the header of `if`, `while`, `for` or `match` goes inside
@@ -142,7 +144,8 @@ is evaluated: `f(x, bump(&mut x))` passes the value `x` had before `bump` ran.
 3. `place = value` evaluates the place's sub-expressions (the index in
    `v[i]`), then `value`, then stores. `place op= value` evaluates the place's
    sub-expressions once, then `value`, then reads the place, applies the
-   operator and stores.
+   operator and stores. What a call in the place borrows stays borrowed until
+   the store: in `*f(&mut v) = value`, `value` cannot change `v` (`PACO-E0604`).
 4. A struct, enum or union literal evaluates its field expressions in the
    order written, not declaration order. Tuples and arrays evaluate elements
    left to right; `[value; N]` evaluates `value` once.
@@ -1122,7 +1125,7 @@ none:
 `#[derive(Display)]` shows a value by its variant: `Rectangle { width: 1, height: 2 }`,
 `Circle(1)` or `Point`. `print(e)` of a struct or an enum prints what its
 `display` returns, and is an error when the type has none. `Option` and `Result`
-show their variant, `Some(1)`; `Vec` shows `[1, 2]`, `Map` `{a: 1}`, `Set` `{1, 2}`, a
+show their variant, `Some(1)`; `Vec` and a slice show `[1, 2]`, `Map` `{a: 1}`, `Set` `{1, 2}`, a
 tuple `(1, a)` and a `Box` what it holds, each when its parts satisfy `Display`. There
 is no separate `Debug`: `display` already names the type and its fields.
 
@@ -1524,8 +1527,8 @@ and is masked to the width in release builds, matching the overflow rule of §9.
 
 A compound assignment `place op= value`, for `op` one of `+ - * / % & | ^ << >>`,
 is `place = place op value` with the place evaluated once: the expressions that
-locate it (an index, a call) run first, then the place is read, then `value` runs,
-and the result is written back, so `v[next()] += 1` calls `next` once. It needs
+locate it (an index, a call) run first, then `value`, then the place is read
+and the result is written back (§2, rule 3), so `v[next()] += 1` calls `next` once. It needs
 what `op` needs (`Add` for `+=`, two strings for `+=` on a `string`), a numeric
 literal `value` takes the place's type (`x += 1` on an `i32`), and the place must
 be assignable, as for `=`.

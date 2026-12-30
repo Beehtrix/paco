@@ -446,6 +446,19 @@ impl<'p, 'b> Machine<'p, 'b> {
         self.frame().locals[local.0 as usize]
     }
 
+    /// The address of what `place` holds, for reaching a part of it: a local that
+    /// is a borrow stands for what it points at, wherever the borrow itself is.
+    fn held_address(&mut self, place: &Place) -> Result<(u64, Type), Error> {
+        let (address, ty) = self.place_address(place)?;
+        if let Place::Local(local) = place
+            && !self.is_real_aggregate(&ty)
+            && self.frame().borrowed.contains(&local.0)
+        {
+            return Ok((self.memory.read_u64(address)?, ty));
+        }
+        Ok((address, ty))
+    }
+
     fn place_address(&mut self, place: &Place) -> Result<(u64, Type), Error> {
         match place {
             Place::Local(local) => {
@@ -459,17 +472,17 @@ impl<'p, 'b> Machine<'p, 'b> {
                 Ok((address, ty))
             }
             Place::Field { base, field } => {
-                let (base_address, base_ty) = self.place_address(base)?;
+                let (base_address, base_ty) = self.held_address(base)?;
                 let (ty, offset) = self.field_of(&base_ty, field);
                 Ok((base_address + offset, ty))
             }
             Place::VariantField { base, variant, index } => {
-                let (base_address, base_ty) = self.place_address(base)?;
+                let (base_address, base_ty) = self.held_address(base)?;
                 let (ty, offset) = self.variant_field(&base_ty, variant, *index);
                 Ok((base_address + offset, ty))
             }
             Place::Index { base, index } => {
-                let (base_address, base_ty) = self.place_address(base)?;
+                let (base_address, base_ty) = self.held_address(base)?;
                 let elem = slice_elem(&base_ty);
                 let (data, len) = self.elements_at(base_address, &base_ty)?;
                 let index_ty = self.operand_ty(index);
@@ -1081,7 +1094,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             }
             Rvalue::Subslice { place, start, end } => self.subslice(place, start, end),
             Rvalue::Discriminant(place) => {
-                let (address, ty) = self.place_address(place)?;
+                let (address, ty) = self.held_address(place)?;
                 let width = self.layouts.enum_tag_width(strip_borrow(&ty));
                 let tag = self.memory.read(address, width.bytes() as usize)?;
                 Ok(cast(&tag, &Type::Int(width), &Type::Int(IntWidth::I64)))

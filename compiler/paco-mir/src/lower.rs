@@ -1676,7 +1676,15 @@ impl<'a> Lowerer<'a> {
 
     fn lower_projection_base_at(&mut self, base: &Expr) -> Place {
         let ty = self.type_of(base);
-        let Type::Borrow { ty: referent, .. } = &ty else { return self.lower_place(base) };
+        let Type::Borrow { ty: referent, .. } = &ty else {
+            return match self.borrowed_self(base) {
+                // A closure's environment holds the borrow, so it is followed here too.
+                Some(Captured { place: place @ Place::Deref { .. }, .. }) => {
+                    Place::Deref { address: Box::new(Operand::Copy(place)), ty }
+                }
+                _ => self.lower_place(base),
+            };
+        };
         if matches!(referent.as_ref(), Type::Borrow { .. }) {
             return self.lower_place_through_borrows(base);
         }
@@ -2834,7 +2842,7 @@ impl<'a> Lowerer<'a> {
     /// its `display` returns. `None` for a primitive.
     fn lower_displayed(&mut self, arg: &Expr, call: &Expr) -> Option<Operand> {
         match strip_borrow(&self.type_of(arg)) {
-            Type::Struct(..) | Type::Enum(..) | Type::Array(..) => {
+            Type::Struct(..) | Type::Enum(..) | Type::Array(..) | Type::Slice(_) => {
                 Some(self.lower_method_call_with(arg, "display", &[], call, false, Some(Type::String)))
             }
             Type::Tuple(items) if !items.is_empty() => Some(self.lower_native_display(arg)),
@@ -3798,6 +3806,10 @@ impl<'a> Lowerer<'a> {
     /// that lowering `expr` later finds the element as it is by then.
     /// `effects` says whether anything that runs in between may write.
     fn evaluate_place_operands(&mut self, expr: &Expr, effects: bool) {
+        // The left side of `place op= value` is the place, already evaluated.
+        if self.evaluated_places.contains_key(&std::ptr::from_ref(expr)) {
+            return;
+        }
         match expr {
             Expr::Ident(..) => {}
             Expr::Field { base, .. } => self.evaluate_place_operands(base, effects),

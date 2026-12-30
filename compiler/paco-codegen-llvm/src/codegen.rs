@@ -1029,6 +1029,15 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
+    /// The address of what `place` holds, for reaching a part of it: a local that
+    /// is a borrow stands for what it points at, wherever the borrow itself is.
+    fn held_address(&self, frame: &Frame<'ctx, '_>, place: &Place) -> (PointerValue<'ctx>, Type) {
+        match place {
+            Place::Local(_) => (self.as_ptr(self.read_place(frame, place)), self.place_ty(frame, place)),
+            _ => self.place_address(frame, place),
+        }
+    }
+
     fn place_address(&self, frame: &Frame<'ctx, '_>, place: &Place) -> (PointerValue<'ctx>, Type) {
         match place {
             Place::Local(local) => {
@@ -1042,18 +1051,18 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 (address, ty)
             }
             Place::Field { base, field } => {
-                let (base_address, base_ty) = self.place_address(frame, base);
+                let (base_address, base_ty) = self.held_address(frame, base);
                 let (field_ty, offset) = self.field_of(&base_ty, field);
                 (self.offset(base_address, offset as i64), field_ty)
             }
             Place::VariantField { base, variant, index } => {
-                let (base_address, base_ty) = self.place_address(frame, base);
+                let (base_address, base_ty) = self.held_address(frame, base);
                 let (name, args) = enum_name_of(&base_ty);
                 let (field_ty, offset) = self.layouts.enum_variant_field(&name, &args, variant, *index);
                 (self.offset(base_address, offset as i64), field_ty)
             }
             Place::Index { base, index } => {
-                let (base_address, base_ty) = self.place_address(frame, base);
+                let (base_address, base_ty) = self.held_address(frame, base);
                 let elem_ty = slice_elem_of(&base_ty);
                 let view = self.elements_at(base_address, &base_ty);
                 (self.element_address(frame, view, index, &elem_ty), elem_ty)
@@ -1470,7 +1479,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             }
             Rvalue::Subslice { place, start, end } => self.subslice(frame, place, start, end),
             Rvalue::Discriminant(place) => {
-                let (address, ty) = self.place_address(frame, place);
+                let (address, ty) = self.held_address(frame, place);
                 let width = self.layouts.enum_tag_width(strip_borrow(&ty));
                 let tag = self.load(self.int_type(width).into(), address, 0).into_int_value();
                 if width.is_signed() {

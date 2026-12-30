@@ -23,6 +23,14 @@ pub struct Module {
     pub span: Span,
 }
 
+/// The name in front of a call's argument `index`, as in `f(capacity: 8)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArgName {
+    pub index: usize,
+    pub name: String,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModuleDecl {
     pub name: String,
@@ -510,6 +518,7 @@ pub enum Expr {
         callee: Box<Expr>,
         type_args: Vec<Ty>,
         args: Vec<Expr>,
+        names: Vec<ArgName>,
         span: Span,
     },
     MethodCall {
@@ -517,6 +526,7 @@ pub enum Expr {
         method: String,
         type_args: Vec<Ty>,
         args: Vec<Expr>,
+        names: Vec<ArgName>,
         span: Span,
     },
     /// `T::name(args)`, or the path `T::name` when `called` is false: a unit
@@ -525,6 +535,7 @@ pub enum Expr {
         ty: Ty,
         function: String,
         args: Vec<Expr>,
+        names: Vec<ArgName>,
         called: bool,
         span: Span,
     },
