@@ -7396,9 +7396,11 @@ fn infer_call(
     } else if name == "spawn_blocking" {
         return infer_spawn_blocking(args, span, program, context, reporter);
     } else if name == "panic" && !program.functions.contains_key(name) {
-        for arg in args {
-            infer_expr(arg, program, context, reporter);
+        if args.len() > 1 {
+            let message = format!("panic expects at most 1 argument, found {}", args.len());
+            reporter.push(Diagnostic::error("PACO-E0305", span, message));
         }
+        infer_displayed_args(name, args, span, program, context, reporter);
         return Type::Never;
     }
 
@@ -7410,34 +7412,7 @@ fn infer_call(
                 format!("print expects 1 argument, found {}", args.len()),
             ));
         }
-        for arg in args {
-            let ty = infer_expr(arg, program, context, reporter);
-            // `print` shows a struct or an enum through its `display`.
-            let ty = strip_borrows(&ty);
-            if let Type::Struct(name, _) | Type::Enum(name, _) = ty
-                && !program.methods.contains_key(&(name.clone(), "display".to_string()))
-            {
-                let message = format!("method `display` not found for `{name}`; `print` requires one");
-                let note = if program.is_union(ty) {
-                    "read one field of a union, in an `unsafe` block, and print that".to_string()
-                } else {
-                    format!("`#[derive(Display)]` on `{name}` generates it")
-                };
-                reporter.push(Diagnostic::error("PACO-E0314", span, message).with_note(note));
-            } else if !matches!(
-                ty,
-                Type::Error | Type::Unknown | Type::Never | Type::TypeValue(_) | Type::Code | Type::Float(_)
-            ) && !matches!(ty, Type::Struct(_, args) | Type::Enum(_, args) if args.is_empty())
-                && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
-            {
-                let message = format!("`{}` does not satisfy `Display`; `print` requires it", ty.name());
-                let diagnostic = Diagnostic::error("PACO-E0340", span, message);
-                reporter.push(match reason {
-                    Some(reason) => diagnostic.with_note(reason),
-                    None => diagnostic,
-                });
-            }
-        }
+        infer_displayed_args(name, args, span, program, context, reporter);
         return Type::Unit;
     }
 
@@ -7445,6 +7420,45 @@ fn infer_call(
         return layout_queries::infer(call, name, type_args, args, span, program, context, reporter);
     }
     infer_function_signature_call(call, name, type_args, args, span, program, context, reporter)
+}
+
+/// The arguments of `print` and `panic`, which `callee` shows as text.
+fn infer_displayed_args(
+    callee: &str,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    for arg in args {
+        let ty = infer_expr(arg, program, context, reporter);
+        // A struct or an enum is shown through its `display`.
+        let ty = strip_borrows(&ty);
+        if let Type::Struct(type_name, _) | Type::Enum(type_name, _) = ty
+            && !program.methods.contains_key(&(type_name.clone(), "display".to_string()))
+        {
+            let message = format!("method `display` not found for `{type_name}`; `{callee}` requires one");
+            let note = if program.is_union(ty) {
+                format!("read one field of a union, in an `unsafe` block, and {callee} that")
+            } else {
+                format!("`#[derive(Display)]` on `{type_name}` generates it")
+            };
+            reporter.push(Diagnostic::error("PACO-E0314", span, message).with_note(note));
+        } else if !matches!(
+            ty,
+            Type::Error | Type::Unknown | Type::Never | Type::TypeValue(_) | Type::Code | Type::Float(_)
+        ) && !matches!(ty, Type::Struct(_, args) | Type::Enum(_, args) if args.is_empty())
+            && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
+        {
+            let message = format!("`{}` does not satisfy `Display`; `{callee}` requires it", ty.name());
+            let diagnostic = Diagnostic::error("PACO-E0340", span, message);
+            reporter.push(match reason {
+                Some(reason) => diagnostic.with_note(reason),
+                None => diagnostic,
+            });
+        }
+    }
 }
 
 fn infer_bare_variant_construction(

@@ -1036,7 +1036,8 @@ let cfg = read_file(path).map_err(|e| ConfigError::Io(e))?;
 ```
 
 Decision: **no implicit panics.** `panic` exists, but only for unrecoverable bugs
-(invariant violations), never for normal control flow.
+(invariant violations), never for normal control flow. It takes at most one
+argument, which must satisfy `Display` and is only read, as by `print`.
 
 ### Automatic error conversion (`From<T>`)
 

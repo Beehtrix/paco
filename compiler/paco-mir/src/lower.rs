@@ -2405,7 +2405,7 @@ impl<'a> Lowerer<'a> {
             return value;
         }
         if name == "panic" && self.registry.function(name).is_none() {
-            return self.lower_explicit_panic(args.first());
+            return self.lower_explicit_panic(args.first(), expr);
         }
         if name == "print"
             && let [arg] = args.as_slice()
@@ -2450,9 +2450,12 @@ impl<'a> Lowerer<'a> {
         self.emit_call(target, args, ty)
     }
 
-    fn lower_explicit_panic(&mut self, message: Option<&Expr>) -> Operand {
+    fn lower_explicit_panic(&mut self, message: Option<&Expr>, call: &Expr) -> Operand {
         let message = match message {
-            Some(message) => self.panic_message(message),
+            Some(message) => match self.lower_displayed(message, call) {
+                Some(text) => text,
+                None => self.panic_message(message),
+            },
             None => Operand::Constant(Constant::Str("explicit panic".to_string())),
         };
         self.lower_panic(message);
@@ -2856,7 +2859,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// The text `print` shows for a value that has no text of its own: what
+    /// The text `print` and `panic` show for a value that has no text of its own: what
     /// its `display` returns. `None` for a primitive.
     fn lower_displayed(&mut self, arg: &Expr, call: &Expr) -> Option<Operand> {
         match strip_borrow(&self.type_of(arg)) {

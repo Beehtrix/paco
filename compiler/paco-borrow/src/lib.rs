@@ -2527,7 +2527,8 @@ fn check_call(callee: &Expr, args: &[Expr], program: &Program, state: &mut Owner
         check_result_crossing(work, span, program, reporter);
     }
     let temporaries = check_argument_temporary_borrow_conflicts(args, program, state, reporter);
-    if name == "print" || program.test_asserts.contains(name) {
+    let is_panic = name == "panic" && !program.functions.contains_key(name);
+    if name == "print" || is_panic || program.test_asserts.contains(name) {
         for arg in args {
             check_expr_with_temporary_borrows(arg, &temporaries, program, state, reporter);
         }
