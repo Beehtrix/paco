@@ -106,7 +106,8 @@ Decisions:
   last expression of a block, without `;`, is its value; an expression ending
   in a block (`if`, `match`, `while`, `for`, `loop`, `{ }`) used as a statement
   needs no `;`.
-- **Last expression is the return**, but `return` exists for early exit.
+- **Last expression is the return**, but `return` exists for early exit. Code
+  after it in the same block is checked like the rest, and never runs.
 - **`return`, `break`, `continue` and `panic(..)` are expressions that give no
   value**, so they go where a value of any type is expected: `None => return,` in a
   `match`, or `let n: i64 = panic("not yet");`.
