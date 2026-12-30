@@ -715,7 +715,7 @@ pub(crate) fn infer_intrinsic(
         })),
         _ => {
             if method == "assume_dims" {
-                require_unsafe(reporter, span, context.in_unsafe, "`assume_dims`");
+                require_unsafe(program, reporter, span, context.in_unsafe, "`assume_dims`");
             }
             let hint = take_hint(call, context);
             let target = hint.as_ref().map(|hint| match (method, hint) {

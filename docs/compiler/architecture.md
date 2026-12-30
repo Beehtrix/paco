@@ -291,7 +291,7 @@ The HIR is structurally similar to the AST but with four differences:
    functions, resolved through the type's namespace.
 4. **Attributes are interpreted.** `#[derive(...)]` expands into trait
    satisfactions to check; `#[test]`, `#[bench]`, `#[should_panic]` are recorded for
-   the test harness; `#[allow(lint_code)]` annotates the surrounding scope.
+   the test harness; `#[allow(name)]` silences a lint in the item it is on.
 
 The HIR is where the borrow checker (§12) does its work. Keeping lexical
 structure intact in HIR — rather than lowering straight to MIR — matters because
@@ -995,9 +995,11 @@ deterministic output across runs — important for golden tests (§19).
 ### 17.1 Codes and the lint catalogue
 
 Every diagnostic carries a stable code. Errors use `PACO-Exxxx`; named warnings
-use `PACO-Lxxxx` (`PACO-L0003` for a blocking call on a worker today). Lint
-suppression with `#[allow(...)]` is specified but not implemented yet (#310);
-no emitted diagnostic can currently be silenced.
+use `PACO-Lxxxx` and have a name, which `#[allow(name)]` takes (spec §13, "Lints").
+`paco-types` runs the lints on a module without errors, in `lints.rs`, and drops
+those an `#[allow]` covers before anyone sees them. The `Reporter` ignores the
+lints of the standard library's and other projects' files when a program imports
+them.
 
 ### 17.2 Suggestions
 
@@ -1055,7 +1057,8 @@ A diagnostic:
 It is one line in the output. Lines and columns start at 1 and columns count
 bytes; `start` and `end` are byte offsets. Applying a fix's edits to the
 unchanged source yields the repaired program. `applicability` is always `review`
-until #285.
+until #285. A lint has one more field, `"lint":"unhandled_result"`, the name
+`#[allow]` takes.
 
 Adding a field or a `type` is compatible, so a reader skips what it doesn't know.
 Removing or renaming a field, or changing what one means, raises `schema`.
