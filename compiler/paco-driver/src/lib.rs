@@ -1995,11 +1995,13 @@ fn compile_parsed_module(
     let prelude = load_prelude(&mut sources)?;
     resolve_array_lengths(&mut module, &mut discovered);
     reporter.write_names(unique_names(&mut module, &uses, &mut discovered));
+    let mut comptime_output = lowering::ComptimeOutput::default();
+    expand_imported_derives(&mut discovered, prelude.as_ref(), &mut reporter, &mut comptime_output)
+        .map_err(|_| emit_with_hints(&mut reporter, &sources))?;
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
         imports.push((String::new(), prelude_module));
     }
-    let mut comptime_output = lowering::ComptimeOutput::default();
     let expanded = expand_derives_with_output(&module, &imports, &mut reporter, &mut comptime_output);
     apply_tensor_missing_library_hint(&mut reporter, project.as_ref());
     let (module, _) = expanded.map_err(|_| emit_with_hints(&mut reporter, &sources))?;
@@ -2505,12 +2507,13 @@ fn check_parsed_module(
             Err(()) => return Err(emit(&reporter, &sources)),
         }
     }
+    let mut output = lowering::ComptimeOutput::default();
+    expand_imported_derives(&mut discovered, prelude.as_ref(), &mut reporter, &mut output)
+        .map_err(|_| emit_with_hints(&mut reporter, &sources))?;
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
         imports.push((String::new(), prelude_module));
     }
-
-    let mut output = lowering::ComptimeOutput::default();
     let expanded = expand_derives_with_output(&module, &imports, &mut reporter, &mut output);
     apply_tensor_missing_library_hint(&mut reporter, project.as_ref());
     let (module, tasks) = expanded.map_err(|_| emit_with_hints(&mut reporter, &sources))?;
@@ -2669,6 +2672,62 @@ fn expand_derives_with_output(
     reporter: &mut Reporter,
     output: &mut lowering::ComptimeOutput,
 ) -> Result<(Module, paco_borrow::TaskSummary), GeneratedItemError> {
+    let mut expanded = module.clone();
+    expanded.items.extend(derived_items(module, imports, reporter, output)?);
+    let tasks = run_check_pipeline(&expanded, imports, reporter)?;
+    Ok((expanded, tasks))
+}
+
+/// Adds to each imported module the items its `#[derive(..)]`s generate, before
+/// any module that uses it is checked. A module comes after the ones it imports.
+fn expand_imported_derives(
+    discovered: &mut [DiscoveredFile],
+    prelude: Option<&Module>,
+    reporter: &mut Reporter,
+    output: &mut lowering::ComptimeOutput,
+) -> Result<(), GeneratedItemError> {
+    for index in dependency_order(discovered) {
+        let file = &discovered[index];
+        let mut imports = visible_imports(&file.module, discovered);
+        if file.qualifier != "core"
+            && let Some(prelude) = prelude
+        {
+            imports.push((String::new(), prelude));
+        }
+        let items = derived_items(&file.module, &imports, reporter, output)?;
+        discovered[index].module.items.extend(items);
+    }
+    Ok(())
+}
+
+/// The positions of `discovered`, each after those of the modules it imports.
+fn dependency_order(discovered: &[DiscoveredFile]) -> Vec<usize> {
+    fn visit(index: usize, discovered: &[DiscoveredFile], seen: &mut [bool], order: &mut Vec<usize>) {
+        if std::mem::replace(&mut seen[index], true) {
+            return;
+        }
+        for (_, imported) in direct_imports(&discovered[index].module, discovered) {
+            if let Some(imported) = discovered.iter().position(|file| std::ptr::eq(&file.module, imported)) {
+                visit(imported, discovered, seen, order);
+            }
+        }
+        order.push(index);
+    }
+    let mut order = Vec::with_capacity(discovered.len());
+    let mut seen = vec![false; discovered.len()];
+    for index in 0..discovered.len() {
+        visit(index, discovered, &mut seen, &mut order);
+    }
+    order
+}
+
+/// The items that the `#[derive(..)]`s of `module` generate.
+fn derived_items(
+    module: &Module,
+    imports: &[(String, &Module)],
+    reporter: &mut Reporter,
+    output: &mut lowering::ComptimeOutput,
+) -> Result<Vec<Item>, GeneratedItemError> {
     // `#[derivable(..)]` most often lives on a prelude trait declaration
     // (e.g. `Display`), not the user's own module, so every import's own
     // traits are scanned too, not just `module`'s.
@@ -2729,15 +2788,12 @@ fn expand_derives_with_output(
             }
         }
     }
-    let mut expanded = module.clone();
-    if !requests.is_empty() && !reporter.has_errors() {
-        expanded.items.extend(derive_items(module, imports, &requests, reporter, output)?);
-    }
-    if reporter.has_errors() {
-        return Err(GeneratedItemError);
-    }
-    let tasks = run_check_pipeline(&expanded, imports, reporter)?;
-    Ok((expanded, tasks))
+    let items = if requests.is_empty() || reporter.has_errors() {
+        Vec::new()
+    } else {
+        derive_items(module, imports, &requests, reporter, output)?
+    };
+    if reporter.has_errors() { Err(GeneratedItemError) } else { Ok(items) }
 }
 
 /// Runs each derive function on its type at compile time and returns the
@@ -2765,7 +2821,18 @@ fn derive_items(
         registry,
         drops,
     }];
+    // The prelude's derives run no code of another module, and there may be many.
+    let is_prelude = |function: &str| {
+        imports.iter().any(|(qualifier, imported)| {
+            let prefix = imported.name.as_ref().map_or("core", |decl| decl.name.as_str());
+            qualifier.is_empty() && function.strip_prefix(prefix).is_some_and(|rest| rest.starts_with("::"))
+        })
+    };
+    let only_prelude = requests.iter().all(|request| is_prelude(&request.function));
     for (index, (qualifier, imported)) in imports.iter().enumerate() {
+        if only_prelude && !qualifier.is_empty() {
+            continue;
+        }
         let others: Vec<(String, &Module)> =
             imports.iter().enumerate().filter(|(other, _)| *other != index).map(|(_, import)| import.clone()).collect();
         let others: &[(String, &Module)] = if qualifier.is_empty() { &[] } else { &others };
