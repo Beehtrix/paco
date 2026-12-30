@@ -4510,7 +4510,7 @@ fn infer_expr_uncached(
             infer_try(inner, *span, program, context, reporter)
         }
         Expr::Cast { expr, ty, span } => infer_cast(expr, ty, *span, program, context, reporter),
-        Expr::Index { base, index, span } => infer_index(base, index, *span, program, context, reporter),
+        Expr::Index { base, index, span } => infer_index(base, index, *span, None, program, context, reporter),
         Expr::Closure { params, body, .. } => infer_closure(expr, params, body, program, context, reporter),
         Expr::Spawn { expr, .. } => {
             warn_blocking_calls_on_worker(expr, program, reporter);
@@ -4749,7 +4749,23 @@ fn infer_borrow(
             format!("cannot take a mutable borrow of immutable `{}`", place_name(expr).unwrap_or("place")),
         ));
     }
-    Type::Borrow { mutable, ty: Box::new(infer_expr(expr, program, context, reporter)) }
+    let ty = match expr {
+        Expr::Index { base, index, span } => {
+            let ty = infer_index(base, index, *span, Some(mutable), program, context, reporter);
+            program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
+            ty
+        }
+        _ => infer_expr(expr, program, context, reporter),
+    };
+    Type::Borrow { mutable, ty: Box::new(ty) }
+}
+
+/// The type of the bounds of a prelude `Range`, what `a..b` makes.
+pub fn range_bound(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Struct(name, args) if name == "Range" => args.first(),
+        _ => None,
+    }
 }
 
 fn infer_try(
@@ -6439,10 +6455,15 @@ fn report_private_field(struct_name: &str, field: &str, span: Span, reporter: &m
 /// method, it satisfies `Sink`"), so `Index<Idx>` dispatch is exactly the
 /// same `program.methods` lookup an ordinary `a.method()` call uses,
 /// keyed on the method name `index` instead of a caller-given name.
+///
+/// `borrow` is the mutability of the `&` written right before the index, if
+/// any: only there may a slice be indexed by a range, which gives a `[]T`
+/// place that exists only as the view.
 fn infer_index(
     base: &Expr,
     index: &[Expr],
     span: Span,
+    borrow: Option<bool>,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
@@ -6462,6 +6483,16 @@ fn infer_index(
                 span,
                 format!("`[]T` indexing takes exactly one index, found {}", index_tys.len()),
             ));
+            return Type::Error;
+        }
+        if let Some(bound) = range_bound(&index_tys[0]) {
+            let problem = match borrow {
+                Some(false) if compatible(bound, &Type::Int(IntWidth::I64)) => return receiver_ty,
+                Some(false) => format!("a slice range must be `Range<i64>`, found {}", index_tys[0].name()),
+                Some(true) => "a range of a slice can only be borrowed with `&`, not `&mut`".to_string(),
+                None => "a range of a slice must be borrowed: write `&` before it".to_string(),
+            };
+            reporter.push(Diagnostic::error("PACO-E0331", span, problem));
             return Type::Error;
         }
         if !compatible(&index_tys[0], &Type::Int(IntWidth::I64)) {

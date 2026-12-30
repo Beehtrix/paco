@@ -304,14 +304,9 @@ fn clif_type(ty: &Type) -> Option<types::Type> {
         // struct/enum, a `[]T`-typed local's `Variable` holds the
         // descriptor's own address, not the descriptor itself.
         Type::Slice(_) | Type::String => Some(types::I64),
-        // A borrow is always an address, regardless of what it points at —
-        // including `&[]T`/`&mut []T`: rather than a genuinely two-register
-        // fat pointer, this is a plain pointer *to* the pointee's own
-        // descriptor/storage (the same convention `place_address`'s
-        // `Borrow`-unwrapping already assumes throughout — `struct_name_of`/
-        // `enum_name_of`/`slice_elem_of` all strip exactly one `Borrow`
-        // layer to find the underlying type, never treat a borrow's own
-        // bytes as wider than a pointer).
+        // A borrow is the address of what it points at. `&[]T` is an aggregate
+        // like `[]T` (see `is_real_aggregate`): the address of its own
+        // `[data_ptr, len]` pair. `&mut []T` is the address of its owner's.
         Type::Borrow { .. } | Type::RawPointer { .. } | Type::Fn(..) => Some(types::I64),
         other => panic!("codegen for this type is not implemented yet: {other:?}"),
     }
@@ -516,6 +511,7 @@ fn is_real_aggregate(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
         // today, eventually `slice_of_zeros`'s own codegen — returns an
         // address, matching `Rvalue::Aggregate`'s convention for structs).
         || matches!(ty, Type::Slice(_) | Type::String)
+        || paco_mir::is_shared_view(ty)
 }
 
 pub fn compile_function<M: Module>(
@@ -646,8 +642,9 @@ impl PanicData<'_> {
             ("paco_rt_panic", sig(&[i64_, i64_, i32_, i32_, i64_, i64_])),
             ("paco_rt_panic_str", sig(&[i64_, i64_, i32_, i32_, i64_, i64_])),
             ("paco_rt_panic_bounds", sig(&[i64_, i64_, i64_, i32_, i32_, i64_, i64_])),
+            ("paco_rt_panic_range", sig(&[i64_, i64_, i64_, i64_, i32_, i32_, i64_, i64_])),
         ];
-        let [panic, panic_str, panic_bounds] = signatures.map(|(name, sig)| {
+        let [panic, panic_str, panic_bounds, panic_range] = signatures.map(|(name, sig)| {
             let func_id = module
                 .declare_function(name, Linkage::Import, &sig)
                 .unwrap_or_else(|error| panic!("failed to declare `{name}`: {error}"));
@@ -696,6 +693,7 @@ impl PanicData<'_> {
             panic,
             panic_str,
             panic_bounds,
+            panic_range,
             messages,
             blocks,
             function: own.filter(|_| debug).map(|id| module.declare_func_in_func(id, builder.func)),
@@ -769,6 +767,7 @@ struct PanicSites {
     panic: FuncRef,
     panic_str: FuncRef,
     panic_bounds: FuncRef,
+    panic_range: FuncRef,
     messages: HashMap<&'static str, GlobalValue>,
     blocks: Vec<(Vec<Location>, Location)>,
     function: Option<FuncRef>,
@@ -1116,6 +1115,7 @@ fn compile_rvalue<M: Module>(
             let descriptor = read_place(builder, place, cx);
             builder.ins().load(types::I64, MemFlagsData::trusted(), descriptor, SLICE_LEN_OFFSET)
         }
+        Rvalue::Subslice { place, start, end } => compile_subslice(builder, place, start, end, cx),
         Rvalue::Discriminant(place) => {
             let (addr, ty) = place_address(builder, place, cx);
             let width = cx.layouts.enum_tag_width(strip_borrow(&ty));
@@ -1280,6 +1280,7 @@ fn store_field(
         // that address's 8 bytes into the field, leaving the descriptor's
         // `len` half as uninitialized stack garbage.
         Type::Slice(_) | Type::String => copy_bytes(builder, value, dest_addr, offset, 16),
+        ty if paco_mir::is_shared_view(ty) => copy_bytes(builder, value, dest_addr, offset, 16),
         _ => {
             builder.ins().store(MemFlagsData::trusted(), value, dest_addr, offset);
         }
@@ -1320,7 +1321,7 @@ fn layout_size_align(ty: &Type, layouts: &TypeLayouts<'_>) -> (u64, u64) {
             let layout = layouts.tuple_layout(items);
             (layout.size, layout.align)
         }
-        Type::Slice(_) | Type::String => (16, 8),
+        Type::Slice(_) | Type::String | Type::Borrow { .. } => (16, 8),
         other => panic!("not a real aggregate: {other:?}"),
     }
 }
@@ -1537,6 +1538,30 @@ fn compile_slice_element_address(
     builder.ins().iadd(data_ptr, byte_offset)
 }
 
+/// `&place[start..end]`, bounds-checked in every profile.
+fn compile_subslice(builder: &mut FunctionBuilder, place: &Place, start: &Operand, end: &Operand, cx: &Ctx) -> Value {
+    let descriptor = read_place(builder, place, cx);
+    let elem_size = element_size(&slice_elem_of(&place_ty(place, cx)), cx);
+    let data_ptr = builder.ins().load(types::I64, MemFlagsData::trusted(), descriptor, SLICE_DATA_OFFSET);
+    let len = builder.ins().load(types::I64, MemFlagsData::trusted(), descriptor, SLICE_LEN_OFFSET);
+    let start = compile_operand(builder, start, cx);
+    let end = compile_operand(builder, end, cx);
+    // Unsigned, so that a negative bound is out of range too.
+    let past_end = builder.ins().icmp(IntCC::UnsignedGreaterThan, end, len);
+    let reversed = builder.ins().icmp(IntCC::UnsignedGreaterThan, start, end);
+    let out_of_bounds = builder.ins().bor(past_end, reversed);
+    cx.panics.check_with(builder, out_of_bounds, |sites, builder| {
+        sites.call(builder, sites.panic_range, &[start, end, len])
+    });
+    let byte_offset = builder.ins().imul_imm_s(start, elem_size as i64);
+    let view_data = builder.ins().iadd(data_ptr, byte_offset);
+    let view_len = builder.ins().isub(end, start);
+    let view = allocate_stack_slot(builder, 16, 8);
+    builder.ins().store(MemFlagsData::trusted(), view_data, view, SLICE_DATA_OFFSET);
+    builder.ins().store(MemFlagsData::trusted(), view_len, view, SLICE_LEN_OFFSET);
+    view
+}
+
 fn element_size(elem_ty: &Type, cx: &Ctx) -> u64 {
     match elem_ty {
         Type::Struct(name, args) if cx.layouts.has_struct(name) => cx.layouts.struct_layout(name, args).size,
@@ -1565,7 +1590,7 @@ fn aggregate_layout_size_align(ty: &Type, cx: &Ctx) -> (u64, u64) {
             let layout = cx.layouts.tuple_layout(items);
             (layout.size, layout.align)
         }
-        Type::Slice(_) | Type::String => (16, 8),
+        Type::Slice(_) | Type::String | Type::Borrow { .. } => (16, 8),
         other => panic!("not a real aggregate: {other:?}"),
     }
 }
@@ -1619,6 +1644,7 @@ fn read_place(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
                 // field's own address, not a scalar load through it.
                 Type::Struct(ref name, _) if cx.layouts.has_struct(name) => addr,
                 Type::Enum(_, _) | Type::Tuple(_) | Type::Slice(_) | Type::String => addr,
+                ref ty if paco_mir::is_shared_view(ty) => addr,
                 _ => {
                     let clif_ty = clif_type(&ty).unwrap_or_else(|| panic!("cannot load a unit-typed field: {ty:?}"));
                     builder.ins().load(clif_ty, MemFlagsData::trusted(), addr, 0)
@@ -2580,6 +2606,11 @@ fn rvalue_strings<'a>(rvalue: &'a Rvalue, out: &mut Vec<&'a str>) {
             fields.iter().for_each(|field| operand_strings(field, out))
         }
         Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => place_strings(place, out),
+        Rvalue::Subslice { place, start, end } => {
+            place_strings(place, out);
+            operand_strings(start, out);
+            operand_strings(end, out);
+        }
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
         | Rvalue::Vtable(_)

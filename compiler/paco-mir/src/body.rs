@@ -270,6 +270,13 @@ pub enum Rvalue {
     },
     Discriminant(Place),
     SliceLen(Place),
+    /// `&place[start..end]`: a new `&[]T` over part of a slice or of a view.
+    /// Panics unless `0 <= start <= end <= len`.
+    Subslice {
+        place: Place,
+        start: Operand,
+        end: Operand,
+    },
     Cast {
         operand: Operand,
         target: Type,

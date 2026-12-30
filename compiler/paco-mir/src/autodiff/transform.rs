@@ -726,6 +726,13 @@ impl<'j, 'l, 'a> Job<'j, 'l, 'a> {
                             "a value that carries a derivative is read through a raw address".to_string(),
                         );
                     }
+                    if let Rvalue::Subslice { .. } = rvalue {
+                        self.error(
+                            "PACO-E0811",
+                            span,
+                            "a value that carries a derivative is reached through a view of a range of a slice; borrow the whole slice and index it from the start of the range".to_string(),
+                        );
+                    }
                     if let Rvalue::Cast { operand, target } = rvalue
                         && let Some(source) = operand_place(operand)
                         && matches!(self.ty(source), Type::RawPointer { .. } | Type::Int(_))

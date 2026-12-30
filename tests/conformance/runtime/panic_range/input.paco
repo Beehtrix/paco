@@ -1,0 +1,9 @@
+module main;
+
+fn main() {
+    let values: []i64 = slice_of_zeros<i64>(4);
+    print((&values[4..4]).len());
+    let start: i64 = 1;
+    let view = &values[start..9];
+    print(view.len());
+}

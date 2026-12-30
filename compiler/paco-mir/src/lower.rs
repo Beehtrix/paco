@@ -3474,6 +3474,19 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// `&borrowed` where `borrowed` is a range of a slice, `buf[a..b]`.
+    fn lower_subslice(&mut self, borrowed: &Expr) -> Option<Rvalue> {
+        let Expr::Index { base, index, .. } = borrowed else { return None };
+        let [range] = index.as_slice() else { return None };
+        slice_elem_ty(&self.type_of(base))?;
+        paco_types::range_bound(&self.type_of(range))?;
+        let place = self.lower_place(base);
+        let range = self.lower_place(range);
+        let bound =
+            |field: &str| Operand::Copy(Place::Field { base: Box::new(range.clone()), field: field.to_string() });
+        Some(Rvalue::Subslice { place, start: bound("start"), end: bound("end") })
+    }
+
     /// Copies a `Copy` operand into a fresh local now, so its value is fixed
     /// before a later sibling operand runs.
     fn freeze_copy(&mut self, operand: Operand, ty: &Type) -> Operand {
@@ -3686,6 +3699,9 @@ impl<'a> Lowerer<'a> {
             // `fn index(&self, i: Idx) -> &Output` bodies, which must
             // return one.
             Expr::Borrow { mutable, expr: inner, .. } => {
+                if let Some(view) = self.lower_subslice(inner) {
+                    return view;
+                }
                 let place = self.lower_place(inner);
                 match &place {
                     Place::Local(local)
