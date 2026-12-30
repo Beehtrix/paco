@@ -506,17 +506,6 @@ prints it.
   `Map` or `Mutex`, as the specification says. It crashed the compiler or was
   reported as a mistake in the declaration
   ([#523](https://github.com/pacolang/paco/issues/523)).
-- A module bound to another name (`use n as q`) works everywhere its own name
-  does: a call through it crashed the compiler. Two modules with the same name in
-  different directories are different modules, where the second one used to be
-  taken for the first, and binding one name to two modules is `PACO-E1006`
-  ([#370](https://github.com/pacolang/paco/issues/370),
-  [#419](https://github.com/pacolang/paco/issues/419)).
-- A method that a module adds to another module's type (`methods shapes::Sq { .. }`)
-  or to one of the prelude's can be called from a third module. The call used to
-  crash the compiler ([#461](https://github.com/pacolang/paco/issues/461)). When
-  two imported modules add the same method to one type, calling it is
-  `PACO-E0369` ([#466](https://github.com/pacolang/paco/issues/466)).
 - A struct literal inside parentheses, brackets or braces parses in the header of
   `if`, `while`, `for` and `match`, as in `if f(S { n: 1 }) == 1 {` and
   `match (S { n: 1 }) {`, and anywhere in a `match` guard
