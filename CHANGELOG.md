@@ -484,6 +484,10 @@ prints it.
 - `#[derive(..)]` works on the types of every module of a program. In an imported
   module it generated nothing and said nothing
   ([#412](https://github.com/pacolang/paco/issues/412)).
+- A program can declare a type with the name of a prelude type, such as `Range`,
+  `Map` or `Mutex`, as the specification says. It crashed the compiler or was
+  reported as a mistake in the declaration
+  ([#523](https://github.com/pacolang/paco/issues/523)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be
