@@ -375,6 +375,24 @@ prints it.
   read as the wrong one ([#537](https://github.com/pacolang/paco/issues/537)).
 - A `channel<()>`, and a borrow of any `()`, no longer crash the compiler
   ([#512](https://github.com/pacolang/paco/issues/512)).
+- In a generic function, a value of its type parameter is no longer accepted as
+  any other type in a call or a struct literal, where a string could run as an
+  integer
+  ([#552](https://github.com/pacolang/paco/issues/552)).
+- Two empty collections in one struct literal, tuple or call each take a type of
+  their own from later uses. They were given the same one
+  ([#509](https://github.com/pacolang/paco/issues/509)).
+- A module bound to another name (`use n as q`) works everywhere its own name
+  does: a call through it crashed the compiler. Two modules with the same name in
+  different directories are different modules, where the second one used to be
+  taken for the first, and binding one name to two modules is `PACO-E1006`
+  ([#370](https://github.com/pacolang/paco/issues/370),
+  [#419](https://github.com/pacolang/paco/issues/419)).
+- A method that a module adds to another module's type (`methods shapes::Sq { .. }`)
+  or to one of the prelude's can be called from a third module. The call used to
+  crash the compiler ([#461](https://github.com/pacolang/paco/issues/461)). When
+  two imported modules add the same method to one type, calling it is
+  `PACO-E0369` ([#466](https://github.com/pacolang/paco/issues/466)).
 - `let x = None;` takes its type from a later use, an assignment included, as
   `Vec::new()` does, and is `PACO-E0360` when nothing decides it. It crashed the
   compiler, and `let mut x = None; x = Some(1);` was rejected

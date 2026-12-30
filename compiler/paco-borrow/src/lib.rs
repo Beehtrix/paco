@@ -1425,15 +1425,6 @@ fn extend_place_path(expr: &Expr, unions: &HashSet<*const Expr>, path: &mut Vec<
     }
 }
 
-/// The value `expr` indexes when it isn't a place, `make()` in `make()[0..2]`,
-/// or `expr` itself. A borrow of an element or a range borrows this value.
-fn indexed_value(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Index { base, .. } if place_root(base).is_none() => base,
-        _ => expr,
-    }
-}
-
 /// Whether a place path reads through an index, which makes moving out of it
 /// a move from a collection element rather than from a local.
 fn place_has_index(expr: &Expr) -> bool {

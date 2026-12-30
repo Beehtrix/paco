@@ -268,7 +268,7 @@ fn named_types(ty: &Ty, found: &mut Vec<(String, Span)>) {
             name(path, *span);
             args.iter().for_each(|arg| named_types(arg, found));
         }
-        Ty::Tuple(items, _) | Ty::Array(items, _) => items.iter().for_each(|item| named_types(item, found)),
+        Ty::Tuple(items, _) => items.iter().for_each(|item| named_types(item, found)),
         Ty::Slice(ty, _) | Ty::Borrow { ty, .. } | Ty::RawPointer { ty, .. } | Ty::AssocBinding(_, ty, _) => {
             named_types(ty, found);
         }

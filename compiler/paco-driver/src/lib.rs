@@ -2801,6 +2801,17 @@ fn derived_items(
     if reporter.has_errors() { Err(GeneratedItemError) } else { Ok(items) }
 }
 
+/// Whether every derive is one of the prelude's. Those run no code of another
+/// module, and there may be many.
+fn runs_only_prelude(requests: &[DeriveRequest], imports: &[(String, &Module)]) -> bool {
+    requests.iter().all(|request| {
+        imports.iter().any(|(qualifier, imported)| {
+            let prefix = imported.name.as_ref().map_or("core", |decl| decl.name.as_str());
+            qualifier.is_empty() && request.function.strip_prefix(prefix).is_some_and(|rest| rest.starts_with("::"))
+        })
+    })
+}
+
 /// Runs each derive function on its type at compile time and returns the
 /// items they generate.
 fn derive_items(
@@ -2826,14 +2837,7 @@ fn derive_items(
         registry,
         drops,
     }];
-    // The prelude's derives run no code of another module, and there may be many.
-    let is_prelude = |function: &str| {
-        imports.iter().any(|(qualifier, imported)| {
-            let prefix = imported.name.as_ref().map_or("core", |decl| decl.name.as_str());
-            qualifier.is_empty() && function.strip_prefix(prefix).is_some_and(|rest| rest.starts_with("::"))
-        })
-    };
-    let only_prelude = requests.iter().all(|request| is_prelude(&request.function));
+    let only_prelude = runs_only_prelude(requests, imports);
     for (index, (qualifier, imported)) in imports.iter().enumerate() {
         if only_prelude && !qualifier.is_empty() {
             continue;

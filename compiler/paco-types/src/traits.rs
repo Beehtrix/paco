@@ -711,16 +711,20 @@ impl Program {
         let mut conflicts: Vec<(String, Type, Type)> = Vec::new();
         for (param, bounds) in bounds {
             let ty = match substitutions.get(param) {
-                Some(Type::Generic(own)) if own == param && !context.bounds.contains_key(param) => continue,
+                Some(Type::Generic(own))
+                    if own.contains('#') || (own == param && !context.bounds.contains_key(param)) =>
+                {
+                    continue;
+                }
                 Some(ty) => ty.clone(),
                 None => continue,
             };
-            for bound in bounds {
-                let Some(head) = self.trait_heads.get(&bound.id) else { continue };
+            for declared in bounds {
+                let Some(head) = self.trait_heads.get(&declared.id) else { continue };
                 for assoc in &head.assoc {
-                    let bound = bound.substituted(substitutions);
+                    let bound = declared.substituted(substitutions);
                     let Some(actual) = self.assoc_type(&ty, &bound, assoc, Some(context)) else { continue };
-                    if let Some((_, fixed)) = bound.assoc.iter().find(|(name, _)| name == assoc) {
+                    if let Some((_, fixed)) = declared.assoc.iter().find(|(name, _)| name == assoc) {
                         super::unify_type(fixed, &actual, substitutions);
                         super::take_unproved();
                     }

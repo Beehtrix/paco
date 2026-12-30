@@ -8,10 +8,10 @@ use paco_span::Span;
 use crate::{
     ast::{
         ArgName, AssocTypeDecl, Attribute, AttributeArg, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl,
-        EnumVariant, Expr, ExternBlock, FOR_CURSOR_PREFIX, FOR_ITER_METHOD, FieldDecl, FnDecl, FnSignature, GenericParam,
-        GenericParamKind, Item, LetStmt, Literal, MatchArm, MethodsBlock, Module, OFFSET_OF, Param, Pat, QuoteBody,
-        RANGE_INCLUSIVE_TYPE, RANGE_TYPE, SPLICED_LIST, SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl,
-        TraitDecl, Ty, UnaryOp, UseDecl, UsePathKind, VariantFields,
+        EnumVariant, Expr, ExternBlock, FOR_CURSOR_PREFIX, FOR_ITER_METHOD, FieldDecl, FnDecl, FnSignature,
+        GenericParam, GenericParamKind, Item, LetStmt, Literal, MatchArm, MethodsBlock, Module, OFFSET_OF, Param, Pat,
+        QuoteBody, RANGE_INCLUSIVE_TYPE, RANGE_TYPE, SPLICED_LIST, SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt,
+        StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, UsePathKind, VariantFields,
     },
     escape::literal_chars,
     lex::{Token, TokenKind},

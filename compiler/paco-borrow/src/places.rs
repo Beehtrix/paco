@@ -106,7 +106,7 @@ pub(super) fn read_origins(expr: &Expr, program: &Program, state: &OwnershipStat
         references += usize::from(is_reference(root, program, state));
     }
     let mut path = Vec::new();
-    let exact = extend_place_path(expr, &mut path);
+    let exact = extend_place_path(expr, &program.union_bases, &mut path);
     let mut origins: Vec<BorrowOrigin> = borrow_origins_from_expr(root, program, state)
         .into_iter()
         .filter_map(|mut origin| {

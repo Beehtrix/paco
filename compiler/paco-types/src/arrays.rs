@@ -25,6 +25,7 @@ pub(crate) const ZEROED: &str = "array_of_zeros";
 pub(crate) fn zeroed_signature() -> FunctionSig {
     FunctionSig {
         generics: vec!["T".to_string(), "N".to_string()],
+        param_names: std::rc::Rc::from([]),
         params: Vec::new(),
         body_params: Vec::new(),
         return_ty: Type::array(Type::Generic("T".to_string()), Type::Generic("N".to_string())),
