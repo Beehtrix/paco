@@ -324,7 +324,7 @@ impl<'a> ImplTable<'a> {
 
     /// `ty` with `bound` applied, and with each `P::Name` in it, an
     /// associated type of one of `bound`'s own types, looked up in turn.
-    fn resolved(&self, ty: &Type, mut bound: HashMap<String, Type>) -> Type {
+    pub(crate) fn resolved(&self, ty: &Type, mut bound: HashMap<String, Type>) -> Type {
         let mut names = Vec::new();
         projections_in(ty, &mut names);
         for name in names {

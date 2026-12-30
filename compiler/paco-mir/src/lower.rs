@@ -261,6 +261,10 @@ impl<'a> TypeRegistry<'a> {
         self.impls.as_deref()
     }
 
+    pub fn shared_impls(&self) -> Option<std::rc::Rc<ImplTable<'a>>> {
+        self.impls.clone()
+    }
+
     pub fn with_global_symbols(mut self, symbols: HashMap<String, String>) -> Self {
         self.global_symbols = symbols;
         self
@@ -350,9 +354,8 @@ impl<'a> TypeRegistry<'a> {
     /// arguments.
     fn resolve_ty_identity_with_generics(&self, ty: &Ty, generics: &[String]) -> Type {
         match ty {
-            Ty::Path(path, _) if path.len() == 1 && generics.iter().any(|g| g == &path[0]) => {
-                Type::Generic(path[0].clone())
-            }
+            // `T`, or `I::Item`, which `instantiated` resolves.
+            Ty::Path(path, _) if generics.contains(&path[0]) => Type::Generic(path.join("::")),
             Ty::Path(path, _) if path.len() == 1 => match path[0].as_str() {
                 "i8" => Type::Int(IntWidth::I8),
                 "i16" => Type::Int(IntWidth::I16),
@@ -461,6 +464,14 @@ impl<'a> TypeRegistry<'a> {
         }
     }
 
+    /// A field's type for the type arguments in `bound`.
+    fn instantiated(&self, template: &Type, bound: HashMap<String, Type>) -> Type {
+        match &self.impls {
+            Some(impls) => impls.resolved(template, bound),
+            None => paco_types::substitute_generics(template, &bound),
+        }
+    }
+
     fn enum_variant_field_ty(&self, enum_name: &str, type_args: &[Type], variant_name: &str, index: usize) -> Type {
         let Some(decl) = self.enums.get(enum_name) else {
             return Type::Unknown;
@@ -477,7 +488,7 @@ impl<'a> TypeRegistry<'a> {
         }
         let substitutions: HashMap<String, Type> =
             generic_names(&decl.generics).into_iter().zip(type_args.iter().cloned()).collect();
-        paco_types::substitute_generics(&template, &substitutions)
+        self.instantiated(&template, substitutions)
     }
 
     fn struct_field_ty(&self, struct_name: &str, type_args: &[Type], field_name: &str) -> Type {
@@ -493,7 +504,7 @@ impl<'a> TypeRegistry<'a> {
         }
         let substitutions: HashMap<String, Type> =
             generic_names(&decl.generics).into_iter().zip(type_args.iter().cloned()).collect();
-        paco_types::substitute_generics(&template, &substitutions)
+        self.instantiated(&template, substitutions)
     }
 
     fn struct_field_order(&self, struct_name: &str) -> Option<Vec<&str>> {

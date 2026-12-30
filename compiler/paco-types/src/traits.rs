@@ -1143,7 +1143,7 @@ impl Program {
     /// `P::Name` its `bounds` let it name.
     pub(crate) fn bind_projections(
         &self,
-        bounds: &Bounds,
+        bounds: &[(String, Vec<Bound>)],
         bindings: &mut HashMap<String, Type>,
         scope: Option<&HashMap<String, Vec<Bound>>>,
     ) {

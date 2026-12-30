@@ -1016,7 +1016,8 @@ struct Program {
     instantiations: RefCell<Vec<InstantiationEdge>>,
     instantiation_limits: HashMap<String, usize>,
     bounds: HashMap<String, Bounds>,
-    struct_bounds: HashMap<String, Bounds>,
+    /// The bounds of each struct's and enum's parameters.
+    type_bounds: HashMap<String, Bounds>,
     /// While an imported module's signatures are resolved, its own bare
     /// type names mean its qualified types.
     import_qualifier: RefCell<Option<String>>,
@@ -1153,6 +1154,10 @@ fn check_bounds(
             }
         }
     }
+    // A bound may name another parameter's type, as in `B: Iter<Item = A::Item>`.
+    let mut substitutions = substitutions.clone();
+    program.bind_projections(bounds, &mut substitutions, context.map(|context| &context.bounds));
+    let substitutions = &substitutions;
     // `Self::<Iter>::max` is how a trait's default method is stored.
     let what = what.rsplit_once("Self::<").map_or(what.to_string(), |(_, method)| method.replacen('>', "", 1));
     for (param, bounds) in bounds {
@@ -1165,7 +1170,11 @@ fn check_bounds(
             continue;
         }
         for bound in bounds {
-            let bound = bound.substituted(substitutions);
+            let mut bound = bound.substituted(substitutions);
+            // What a signature's own parameter has as `A::Item` is only known where it is called.
+            if context.is_none() {
+                bound.assoc.retain(|(_, ty)| !type_has_foreign_generic(ty, &HashMap::new()));
+            }
             let Err(note) = program.unmet(ty, &bound, context) else { continue };
             let diagnostic = Diagnostic::error(
                 "PACO-E0340",
@@ -1291,7 +1300,7 @@ impl Program {
         // Before the functions, whose signatures may name a trait.
         program.import_traits(imports);
         for (qualifier, imported_module) in imports {
-            program.import_struct_bounds(imported_module, qualifier);
+            program.import_type_bounds(imported_module, qualifier);
         }
         for (qualifier, imported_module) in imports {
             *program.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.clone());
@@ -1300,7 +1309,7 @@ impl Program {
         *program.import_qualifier.borrow_mut() = None;
         program.collect_types(module, &imported_shapes, reporter);
         *program.deferred_bounds.borrow_mut() = DeferredBounds::Pending(Vec::new());
-        program.collect_struct_bounds(module);
+        program.collect_type_bounds(module);
         program.collect_traits(module, reporter);
         program.check_generic_bounds_declared(module, reporter);
         // Only the prelude is checked without a prelude among its imports.
@@ -1408,30 +1417,54 @@ impl Program {
         }
     }
 
-    /// The bounds of an imported module's structs, which may name any type.
-    fn import_struct_bounds(&mut self, module: &Module, qualifier: &str) {
+    /// The names of the parameters of the struct or enum `key`.
+    fn type_generics(&self, key: &str) -> Option<&[String]> {
+        let of_struct = self.structs.get(key).map(|info| info.generics.as_slice());
+        of_struct.or_else(|| self.enums.get(key).map(|info| info.generics.as_slice()))
+    }
+
+    /// The bounds on the parameters that `ty`, a type being built, leaves open,
+    /// by the names they have in `ty`.
+    fn open_type_bounds(&self, ty: &Type) -> Bounds {
+        let (Type::Struct(key, args) | Type::Enum(key, args)) = ty else { return Vec::new() };
+        let (Some(bounds), Some(names)) = (self.type_bounds.get(key), self.type_generics(key)) else {
+            return Vec::new();
+        };
+        let mut named: HashMap<String, Type> = names.iter().cloned().zip(args.iter().cloned()).collect();
+        self.bind_projections(bounds, &mut named, None);
+        let open = bounds.iter().filter_map(|(param, bounds)| {
+            let Some(Type::Generic(own)) = named.get(param) else { return None };
+            Some((own.clone(), bounds.iter().map(|bound| bound.substituted(&named)).collect()))
+        });
+        open.collect()
+    }
+
+    /// The bounds of an imported module's types, which may name any type.
+    fn import_type_bounds(&mut self, module: &Module, qualifier: &str) {
         *self.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.to_string());
         for item in &module.items {
-            let Item::Struct(decl) = item else { continue };
-            if !decl.is_pub {
+            let (Item::Struct(StructDecl { is_pub: true, name, generics, .. })
+            | Item::Enum(EnumDecl { is_pub: true, name, generics, .. })) = item
+            else {
                 continue;
-            }
-            let bounds =
-                self.resolve_bounds(&decl.generics, &generic_substitutions(&ast::generic_names(&decl.generics)));
+            };
+            let bounds = self.resolve_bounds(generics, &generic_substitutions(&ast::generic_names(generics)));
             if !qualifier.is_empty() {
-                self.struct_bounds.entry(format!("{qualifier}::{}", decl.name)).or_insert_with(|| bounds.clone());
+                self.type_bounds.entry(format!("{qualifier}::{name}")).or_insert_with(|| bounds.clone());
             }
-            self.struct_bounds.entry(decl.name.clone()).or_insert(bounds);
+            self.type_bounds.entry(name.clone()).or_insert(bounds);
         }
         *self.import_qualifier.borrow_mut() = None;
     }
 
-    fn collect_struct_bounds(&mut self, module: &Module) {
+    fn collect_type_bounds(&mut self, module: &Module) {
         for item in &module.items {
-            let Item::Struct(decl) = item else { continue };
-            let bounds =
-                self.resolve_bounds(&decl.generics, &generic_substitutions(&ast::generic_names(&decl.generics)));
-            self.struct_bounds.insert(decl.name.clone(), bounds);
+            let (Item::Struct(StructDecl { name, generics, .. }) | Item::Enum(EnumDecl { name, generics, .. })) = item
+            else {
+                continue;
+            };
+            let bounds = self.resolve_bounds(generics, &generic_substitutions(&ast::generic_names(generics)));
+            self.type_bounds.insert(name.clone(), bounds);
         }
     }
 
@@ -3577,8 +3610,8 @@ impl Program {
         if let Some(diagnostic) = self.cell_content_error(key, &out, span) {
             reporter.push(diagnostic);
         }
-        if let (Some(bounds), Some(info)) = (self.struct_bounds.get(key), self.structs.get(key)) {
-            let substitutions: HashMap<String, Type> = info.generics.iter().cloned().zip(out.iter().cloned()).collect();
+        if let (Some(bounds), Some(names)) = (self.type_bounds.get(key), self.type_generics(key)) {
+            let substitutions: HashMap<String, Type> = names.iter().cloned().zip(out.iter().cloned()).collect();
             check_bounds(bounds, &substitutions, key, span, self, None, reporter);
         }
         if has_pack {
@@ -6819,7 +6852,9 @@ fn infer_bare_variant_construction(
     }
     let enum_ty = substitute_generics(&target_ty, &substitutions);
     check_variant_args(&variant, args, &enum_ty, span, program, context, reporter, &mut substitutions);
-    substitute_generics(&enum_ty, &substitutions)
+    let built = substitute_generics(&enum_ty, &substitutions);
+    check_built_bounds(&built, span, program, context, reporter);
+    built
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7945,7 +7980,9 @@ fn infer_variant_call(
     }
     let enum_ty = substitute_generics(target_ty, &substitutions);
     check_variant_args(variant, args, &enum_ty, span, program, context, reporter, &mut substitutions);
-    substitute_generics(&enum_ty, &substitutions)
+    let built = substitute_generics(&enum_ty, &substitutions);
+    check_built_bounds(&built, span, program, context, reporter);
+    built
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8172,31 +8209,8 @@ fn infer_struct_literal(
         ));
         return Type::Error;
     }
-    let variant = match variant_literal_target(ty, span, program, context, reporter) {
-        Some(Err(())) => {
-            for (_, value) in fields {
-                infer_expr(value, program, context, reporter);
-            }
-            return Type::Error;
-        }
-        Some(Ok(target)) => Some(target),
-        None => None,
-    };
-    let (struct_ty, name, expected_fields) = if let Some((enum_ty, variant)) = variant {
-        let types = variant_field_types(variant, &enum_ty, program, reporter);
-        let fields = variant.fields.names().into_iter().map(str::to_string).zip(types).collect();
-        (enum_ty, variant.name.clone(), fields)
-    } else {
-        let struct_ty = program.ty_from_ast_omitted(ty, &context.generics, true, reporter);
-        let Type::Struct(name, _) = &struct_ty else {
-            reporter.push(Diagnostic::error("PACO-E0311", span, "struct literal target must be a struct type"));
-            return Type::Error;
-        };
-        let name = name.clone();
-        let Some(fields) = instantiated_struct_fields(&struct_ty, program, reporter) else {
-            return Type::Error;
-        };
-        (struct_ty, name, fields)
+    let Some((struct_ty, name, expected_fields)) = literal_target(ty, fields, span, program, context, reporter) else {
+        return Type::Error;
     };
     let name = name.as_str();
     let is_struct = matches!(struct_ty, Type::Struct(..));
@@ -8209,7 +8223,11 @@ fn infer_struct_literal(
         unify_type(&struct_ty, &hint, &mut substitutions);
     }
     let mut provided = HashSet::new();
+    let bounds = program.open_type_bounds(&struct_ty);
+    let mut conflicts = Vec::new();
+    let mut inferred = Vec::new();
     for (field_name, value) in fields {
+        conflicts.extend(program.solve_projections(&bounds, &mut substitutions, context));
         if !provided.insert(field_name.clone()) {
             reporter.push(Diagnostic::error("PACO-E0311", span, format!("duplicate field `{field_name}`")));
         }
@@ -8260,13 +8278,88 @@ fn infer_struct_literal(
         if !program.coercions.borrow().contains_key(&std::ptr::from_ref(value)) {
             recache(program, value, &resolved_ty);
         }
+        inferred.push((value, expected_ty, resolved_ty));
+    }
+    conflicts.extend(program.solve_projections(&bounds, &mut substitutions, context));
+    report_projection_conflict(span, &conflicts, reporter);
+    // A field after `value` may have said what its `I::Item` is.
+    for (value, expected_ty, ty) in inferred {
+        if !program.coercions.borrow().contains_key(&std::ptr::from_ref(value)) {
+            recache_resolved_arg(value, expected_ty, &ty, program, context, &substitutions);
+        }
     }
     let mut missing: Vec<&String> = expected_fields.keys().filter(|field| !provided.contains(*field)).collect();
     missing.sort();
     for field_name in missing {
         reporter.push(Diagnostic::error("PACO-E0311", span, format!("missing field `{field_name}` for `{name}`")));
     }
-    substitute_generics(&struct_ty, &substitutions)
+    let built = substitute_generics(&struct_ty, &substitutions);
+    check_built_bounds(&built, span, program, context, reporter);
+    built
+}
+
+/// The type a literal builds, with its own parameters open, what to call it, and
+/// the type of each of its fields; `None` when the error is already reported.
+fn literal_target(
+    ty: &Ty,
+    fields: &[(String, Expr)],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Option<(Type, String, HashMap<String, Type>)> {
+    let variant = match variant_literal_target(ty, span, program, context, reporter) {
+        Some(Err(())) => {
+            for (_, value) in fields {
+                infer_expr(value, program, context, reporter);
+            }
+            return None;
+        }
+        Some(Ok(target)) => Some(target),
+        None => None,
+    };
+    if let Some((enum_ty, variant)) = variant {
+        let types = variant_field_types(variant, &enum_ty, program, reporter);
+        let fields = variant.fields.names().into_iter().map(str::to_string).zip(types).collect();
+        Some((enum_ty, variant.name.clone(), fields))
+    } else {
+        let struct_ty = program.ty_from_ast_omitted(ty, &context.generics, true, reporter);
+        let Type::Struct(name, _) = &struct_ty else {
+            reporter.push(Diagnostic::error("PACO-E0311", span, "struct literal target must be a struct type"));
+            return None;
+        };
+        let name = name.clone();
+        let fields = instantiated_struct_fields(&struct_ty, program, reporter)?;
+        Some((struct_ty, name, fields))
+    }
+}
+
+/// Checks the arguments a value's fields gave `ty` against its bounds.
+fn check_built_bounds(
+    ty: &Type,
+    span: Span,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) {
+    let (Type::Struct(key, args) | Type::Enum(key, args)) = ty else { return };
+    let (Some(bounds), Some(names)) = (program.type_bounds.get(key), program.type_generics(key)) else { return };
+    let known = names.iter().cloned().zip(args.iter().cloned());
+    let known = known.filter(|(_, arg)| !type_has_foreign_generic(arg, &context.generics)).collect();
+    check_bounds(bounds, &known, key, span, program, Some(context), reporter);
+}
+
+/// Reports the first `P::Name` that one argument or field gave another type
+/// than the one `P` has.
+fn report_projection_conflict(span: Span, conflicts: &[(String, Type, Type)], reporter: &mut Reporter) {
+    let Some((name, projected, found)) = conflicts.first() else { return };
+    // An enum's own parameter is `I#Enum` while a value of it is built.
+    let (param, assoc) = name.split_once("::").unwrap_or((name, ""));
+    let param = param.split('#').next().unwrap_or(param);
+    reporter.push(
+        mismatch_diagnostic(span, "", projected, found)
+            .with_note(format!("`{param}::{assoc}` is `{}` here", projected.name())),
+    );
 }
 
 /// The enum and the variant that a literal `Enum::Variant { .. }` builds, `None`
@@ -9392,12 +9485,7 @@ fn check_args_with_secondary(
         }
     }
     conflicts.extend(program.solve_projections(bounds, substitutions, context));
-    if let Some((name, projected, found)) = conflicts.first() {
-        reporter.push(
-            mismatch_diagnostic(span, "", projected, found)
-                .with_note(format!("`{name}` is `{}` here", projected.name())),
-        );
-    }
+    report_projection_conflict(span, &conflicts, reporter);
 }
 
 fn recache_resolved_arg(
@@ -9534,7 +9622,7 @@ fn check_variant_args(
         substitutions,
         None,
         Some(variant.span),
-        &[],
+        &program.open_type_bounds(enum_ty),
     );
 }
 
@@ -9795,7 +9883,7 @@ fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Repor
         _ => (HashMap::new(), None),
     };
     // `I::Item`, where the struct's `I: Iter` is a type that says what it is.
-    if let Some(bounds) = owner_name.and_then(|name| program.struct_bounds.get(name)) {
+    if let Some(bounds) = owner_name.and_then(|name| program.type_bounds.get(name)) {
         program.bind_projections(bounds, &mut env, None);
     }
     // `ty` names types the way `owner`'s own module spells them (bare,
