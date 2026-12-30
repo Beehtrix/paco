@@ -514,6 +514,15 @@ Types:
     across iterations of a loop whose body wrote it (`PACO-E0602`; the fix is
     `move`).
 
+Leaving early:
+
+- `return` and `?` leave the closure, not the function that wrote it. Where the place
+  the closure is written says what it returns, as a parameter does, they follow the
+  rules of a function that returns that type.
+- Anywhere else, a closure returns the type of its body and of its `return`s, which
+  have to agree (`PACO-E0302`). `|x| { if x < 0 { return None; } Some(x) }` returns an
+  `Option`. `?` then doesn't convert an error: another type is `PACO-E0324`.
+
 Calls:
 
 11. Calling a `fn` value needs exclusive access to it: the callee is an owned

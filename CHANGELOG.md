@@ -313,6 +313,9 @@ prints it.
 
 ### Fixed
 
+- `return` and `?` in a closure follow the type it returns. `?` was always rejected,
+  `return None` crashed the compiler, and a `return` of another type was accepted and
+  read as the wrong one ([#537](https://github.com/pacolang/paco/issues/537)).
 - A `channel<()>`, and a borrow of any `()`, no longer crash the compiler
   ([#512](https://github.com/pacolang/paco/issues/512)).
 - `let x = None;` takes its type from a later use, an assignment included, as
