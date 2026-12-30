@@ -28,7 +28,7 @@ pub struct Vec<T> {
     /// element down one place. Panics unless `0 <= i < len()`.
     pub fn remove(&mut self, i: i64) -> T {
         if i < 0 || i >= self.len {
-            panic("index " + i.to_string() + " out of bounds for length " + self.len.to_string());
+            index_out_of_bounds(i, self.len);
         }
         let value = slice_take(&mut self.data, i);
         for j in i..(self.len - 1) {
@@ -42,7 +42,7 @@ pub struct Vec<T> {
     /// `i == len()` appends. Panics unless `0 <= i <= len()`.
     pub fn insert(&mut self, i: i64, value: T) {
         if i < 0 || i > self.len {
-            panic("index " + i.to_string() + " out of bounds for length " + self.len.to_string());
+            index_out_of_bounds(i, self.len);
         }
         self.reserve_one();
         let mut j = self.len;
@@ -93,14 +93,23 @@ pub struct Vec<T> {
     }
 
     pub fn index(&self, i: i64) -> &T {
+        if i < 0 || i >= self.len {
+            index_out_of_bounds(i, self.len);
+        }
         &self.data[i]
     }
 
     pub fn index_mut(&mut self, i: i64) -> &mut T {
+        if i < 0 || i >= self.len {
+            index_out_of_bounds(i, self.len);
+        }
         &mut self.data[i]
     }
 
     pub fn set(&mut self, i: i64, value: T) {
+        if i < 0 || i >= self.len {
+            index_out_of_bounds(i, self.len);
+        }
         self.data[i] = value
     }
 
@@ -123,6 +132,12 @@ pub struct Vec<T> {
             self.cap = new_cap
         }
     }
+}
+
+/// The panic of a `Vec` access outside `0..len`. The buffer's own bounds check
+/// is not enough: the buffer is longer than the `Vec` by its spare capacity.
+fn index_out_of_bounds(i: i64, len: i64) {
+    panic("index " + i.to_string() + " out of bounds for length " + len.to_string());
 }
 
 /// What a collection's `iter` returns: a copy of its elements, walked in order.
