@@ -2162,7 +2162,8 @@ fn module_contexts<'a>(
     let typed = paco_types::infer_module_with_imports(module, imports, reporter).map_err(|_| ())?;
     let drops = paco_borrow::analyze_typed_module(module, imports, Some(&typed), reporter).map_err(|_| ())?;
     let root_symbol = module.name.as_ref().map(|decl| decl.name.clone()).unwrap_or_else(|| "root".to_string());
-    let global_symbols = paco_mir::collect_symbols(module, &root_symbol);
+    let others = discovered.iter().map(|file| (&file.module, file.qualifier.as_str()));
+    let global_symbols = paco_mir::program_symbols((module, &root_symbol), others);
     let registry = paco_mir::TypeRegistry::from_module_with_imports(module, imports)
         .with_own_qualifier(&root_symbol)
         .with_global_symbols(global_symbols.clone());
