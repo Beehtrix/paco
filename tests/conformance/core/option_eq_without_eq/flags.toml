@@ -1,0 +1,4 @@
+kind = "fail"
+feature_min = 2
+build = true
+stderr = "contains"

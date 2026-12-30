@@ -38,6 +38,9 @@ prints it.
   are `Clone`, so a borrowed config field or a value used twice can be copied
   without a sentinel
   ([#257](https://github.com/pacolang/paco/issues/257)).
+- `==` and `!=` compare `Option<T>` and `Result<T, E>` values whose contents are
+  `Eq`, so `#[derive(Eq)]` works on a type that holds one
+  ([#374](https://github.com/pacolang/paco/issues/374)).
 - `%` works on floats, at compile time and on both backends: the result is C
   `fmod`, and gradients flow through it. Integers have the `wrapping_`,
   `saturating_`, `checked_` and `overflowing_` forms of `div` and `rem`, and

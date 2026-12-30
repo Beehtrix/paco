@@ -1,0 +1,42 @@
+use stdlib::test;
+
+// `Option::None`, `Result::Ok(1)` and `Vec::new()` say only part of their
+// type; the other operand of a comparison says the rest.
+fn is_none<T: Eq>(x: Option<T>) -> bool {
+    x == Option::None
+}
+
+fn main() {
+    let none: Option<i64> = Option::None;
+    print(none == Option::None);
+    print(Option::None == none);
+    print(none != None);
+    print(None == none);
+    print(none == if none.is_some() { Option::None } else { Option::Some(2) });
+    print(is_none(Option::Some(3)));
+
+    let ok: Result<i64, string> = Result::Ok(1);
+    print(ok == Result::Ok(1));
+    print(Result::Err("x") == ok);
+    print(Result::Ok(1) == Result::Err("x"));
+
+    let deep: Option<Option<i64>> = Option::Some(Option::None);
+    print(deep == Option::None);
+    print(deep == Option::Some(Option::None));
+    print(Option::Some(Option::None) == deep);
+
+    let empty: Vec<i64> = Vec::new();
+    print(empty == Vec::new());
+    print(Vec::new() == empty);
+    let mut later = Vec::new();
+    print(later == Vec::new());
+    later.push(1);
+    print(later == empty);
+
+    let small: u8 = 1;
+    print(Option::Some(small) == Option::Some(1));
+
+    test::assert_eq(none, Option::None);
+    test::assert_ne(Option::None, Option::Some(1));
+    print("asserts passed");
+}
