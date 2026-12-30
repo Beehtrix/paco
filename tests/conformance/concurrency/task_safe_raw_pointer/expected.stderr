@@ -1,0 +1,6 @@
+error[PACO-E0505] input.paco:19:19: `p` cannot cross into another task: it holds a raw pointer
+  note at input.paco:19:5: crosses into this task
+  note: wrap the pointer in a struct marked `#[task_safe]` if any thread may use what it points to
+error[PACO-E0505] input.paco:20:22: `Handle { raw: p }` cannot cross into another task: it holds a raw pointer
+  note at input.paco:6:5: `raw` keeps the type in one task
+  note: wrap the pointer in a struct marked `#[task_safe]` if any thread may use what it points to

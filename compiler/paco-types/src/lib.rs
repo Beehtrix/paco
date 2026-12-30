@@ -8,11 +8,13 @@ mod dims;
 mod floats;
 mod named;
 mod repr;
+mod task_safe;
 
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::parse::expr_span;
 pub use repr::{Consts, EnumRepr, Repr, enum_repr, module_consts, struct_repr};
+pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
 
 use paco_diag::{Diagnostic, Reporter};
 use paco_match::{Constructor, Shape, Signature, analyze_match};
@@ -255,6 +257,8 @@ pub struct TypedModule<'a> {
     atoms: HashMap<String, AtomInfo>,
     atoms_by_local: HashMap<LocalId, Vec<String>>,
     shapes: Vec<ShapeRow>,
+    task_types: TaskTypes,
+    generic_calls: Vec<GenericCall>,
     _module: PhantomData<&'a Module>,
 }
 
@@ -319,6 +323,16 @@ impl<'a> TypedModule<'a> {
     /// so the match reads the referent and moves nothing.
     pub fn referent_matches(&self) -> &HashSet<*const Expr> {
         &self.referent_matches
+    }
+
+    /// Which types may cross into another task, by the names this module uses.
+    pub fn task_types(&self) -> &TaskTypes {
+        &self.task_types
+    }
+
+    /// Every call that fixes a type parameter of what it calls.
+    pub fn generic_calls(&self) -> &[GenericCall] {
+        &self.generic_calls
     }
 
     pub fn locals(&self) -> &paco_resolve::Locals {
@@ -437,6 +451,8 @@ pub fn infer_module_with_imports<'a>(
         }
         let mut shapes = program.shapes.into_inner();
         shapes.sort_by_key(|row| (row.span.file_id(), row.span.start()));
+        let mut generic_calls: Vec<GenericCall> = program.generic_calls.into_inner().into_values().collect();
+        generic_calls.sort_by_key(|call| (call.span.file_id(), call.span.start(), call.span.end()));
         Ok(TypedModule {
             atoms,
             atoms_by_local,
@@ -452,6 +468,8 @@ pub fn infer_module_with_imports<'a>(
             referent_matches: program.referent_matches.into_inner(),
             borrowed_matches: program.borrowed_matches.into_inner(),
             locals: program.locals,
+            task_types: TaskTypes::new(module, imports),
+            generic_calls,
             _module: PhantomData,
         })
     }
@@ -612,13 +630,32 @@ fn record_call_generics(call: &Expr, generics: &[String], substitutions: &HashMa
     program.call_generics.borrow_mut().insert(call as *const Expr, bound);
 }
 
+fn record_generic_call(
+    call: &Expr,
+    callee: Callee,
+    substitutions: Vec<(String, Type)>,
+    span: Span,
+    program: &Program,
+    context: &FunctionContext<'_>,
+) {
+    let key = (call as *const Expr, matches!(callee, Callee::Methods { .. }));
+    let call_site = GenericCall { caller: context.item.clone(), callee, substitutions, span };
+    program.generic_calls.borrow_mut().insert(key, call_site);
+}
+
 fn record_instantiation(
+    call: &Expr,
     callee: &str,
     substitutions: &HashMap<String, Type>,
     span: Span,
     program: &Program,
     context: &FunctionContext<'_>,
 ) {
+    let bound = substitutions.iter().filter(|(name, _)| name.as_str() != "Self");
+    let bound: Vec<_> = bound.map(|(name, ty)| (name.clone(), ty.clone())).collect();
+    if !bound.is_empty() {
+        record_generic_call(call, Callee::Item(callee.to_string()), bound, span, program, context);
+    }
     let owner = callee.rsplit_once("::").and_then(|(owner, _)| program.structs.get(owner));
     let is_dim = |name: &str| {
         owner.is_some_and(|info| {
@@ -778,6 +815,7 @@ struct Program {
     return_types: RefCell<HashMap<*const FnDecl, Type>>,
     call_generics: RefCell<HashMap<*const Expr, Vec<Type>>>,
     call_targets: RefCell<HashMap<*const Expr, Type>>,
+    generic_calls: RefCell<task_safe::GenericCalls>,
     /// Each `&T` expression coerced to `&dyn Trait`, with the trait.
     coercions: RefCell<HashMap<*const Expr, String>>,
     self_types: RefCell<HashMap<*const FnDecl, Type>>,
@@ -957,6 +995,20 @@ fn compares_by_value(ty: &Type, type_name: &str, trait_name: &str, program: &Pro
         .and_then(|signature| signature.params.first())
         .is_some_and(|other| !matches!(other, Type::Borrow { .. }));
     by_value && !is_copy(ty, &program.copy_types)
+}
+
+/// `#[task_safe]` where it vouches for nothing.
+fn report_idle_task_safe(name: &str, attrs: &[ast::Attribute], reporter: &mut Reporter) {
+    if let Some(attr) = attrs.iter().find(|attr| attr.name == "task_safe") {
+        reporter.push(
+            Diagnostic::error(
+                "PACO-E0380",
+                attr.span,
+                format!("`#[task_safe]` on `{name}` has no effect: only a struct with a raw-pointer field needs it"),
+            )
+            .with_note("the compiler works out by itself which other types may cross into a task"),
+        );
+    }
 }
 
 fn mutable_witness(name: &str, span: Span) -> Diagnostic {
@@ -2753,6 +2805,9 @@ impl Program {
                         .map(|field| (field.name.clone(), self.ty_from_ast(&field.ty, &env, reporter), field.span))
                         .collect();
                     self.check_derived_copy(&decl.attrs, &decl.generics, &fields, reporter);
+                    if !decl.fields.iter().any(|field| task_safe::names_raw_pointer(&field.ty)) {
+                        report_idle_task_safe(&decl.name, &decl.attrs, reporter);
+                    }
                     self.check_struct_repr(decl, &fields, reporter);
                     self.check_repr_has_no_drop(&decl.name, &decl.methods, reporter);
                 }
@@ -2777,6 +2832,7 @@ impl Program {
                         }
                     }
                     self.check_derived_copy(&decl.attrs, &decl.generics, &payloads, reporter);
+                    report_idle_task_safe(&decl.name, &decl.attrs, reporter);
                     if let Err(diagnostic) = enum_repr(decl, &consts) {
                         reporter.push(*diagnostic);
                     }
@@ -4198,7 +4254,7 @@ fn check_function_body(
         let mut actual = resolve_against_expected(&return_ty, actual, &context);
         if let Some(tail) = &function.body.tail {
             recache(program, tail, &actual);
-            actual = coerce_to_dyn(tail, &return_ty, actual, program, reporter);
+            actual = coerce_to_dyn(tail, &return_ty, actual, program, &context, reporter);
         }
         named::check_return(
             function.span,
@@ -4449,7 +4505,7 @@ fn check_let(statement: &LetStmt, program: &Program, context: &mut FunctionConte
         value_ty = resolve_against_expected(declared_ty, value_ty, context);
         if let Some(value) = &statement.value {
             recache(program, value, &value_ty);
-            value_ty = coerce_to_dyn(value, declared_ty, value_ty, program, reporter);
+            value_ty = coerce_to_dyn(value, declared_ty, value_ty, program, context, reporter);
         }
     }
 
@@ -4707,7 +4763,7 @@ fn infer_return(
     let mut actual = resolve_against_expected(context.expected_return, actual, context);
     if let Some(value) = value {
         recache(program, value, &actual);
-        actual = coerce_to_dyn(value, context.expected_return, actual, program, reporter);
+        actual = coerce_to_dyn(value, context.expected_return, actual, program, context, reporter);
     }
     named::check_return(span, value, context.expected_return, &actual, program, context, reporter);
     Type::Never
@@ -5914,6 +5970,7 @@ fn infer_call(
     };
     if let Some(binding) = lookup(program, &context.scopes, callee) {
         if matches!(binding.ty, Type::Fn(..)) {
+            program.types.borrow_mut().insert(callee as *const Expr, binding.ty.clone());
             return infer_closure_call(&binding, args, span, program, context, reporter);
         }
         if !matches!(binding.ty, Type::Unknown | Type::Error) {
@@ -6050,7 +6107,7 @@ fn infer_function_signature_call(
     );
     named::solve_from_hint(call, name, &signature.return_ty, &mut substitutions, program, context);
     named::check_const_params(name, &substitutions, span, program, reporter);
-    record_instantiation(name, &substitutions, span, program, context);
+    record_instantiation(call, name, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
     if let Some(bounds) = program.bounds.get(name) {
         check_bounds(bounds, &substitutions, name, span, program, Some(context), reporter);
@@ -6108,6 +6165,9 @@ fn infer_method_call(
     }
     let Some(type_name) = target_type_name(&receiver_ty) else {
         if let Type::Generic(name) = &receiver_ty {
+            let on = Type::Generic(name.clone());
+            let callee = Callee::Methods { on, names: vec![method.to_string()] };
+            record_generic_call(call, callee, Vec::new(), span, program, context);
             return infer_bound_method_call(
                 name,
                 method,
@@ -6153,7 +6213,7 @@ fn infer_method_call(
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
     named::check_const_params(&callee, &substitutions, span, program, reporter);
     named::check_broadcast(&callee, receiver, &substitutions, span, method, program, reporter);
-    record_instantiation(&callee, &substitutions, span, program, context);
+    record_instantiation(call, &callee, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
     if let Some(bounds) = program.bounds.get(&callee) {
         check_bounds(bounds, &substitutions, &callee, span, program, Some(context), reporter);
@@ -6527,7 +6587,7 @@ fn infer_associated_call(
     check_args(args, &signature.params, span, program, context, reporter, &mut substitutions, None);
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
     named::check_const_params(&callee, &substitutions, span, program, reporter);
-    record_instantiation(&callee, &substitutions, span, program, context);
+    record_instantiation(call, &callee, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
     if matches!(ty, Ty::Generic { .. }) {
         program.call_targets.borrow_mut().insert(call as *const Expr, target_ty.clone());
@@ -6990,7 +7050,7 @@ fn infer_operator_method(
     }
 
     let callee = format!("{type_name}::{method_name}");
-    record_instantiation(&callee, &substitutions, span, program, context);
+    record_instantiation(call, &callee, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
     if let Some(bounds) = program.bounds.get(&callee) {
         let mut bound_errors = Reporter::new();
@@ -7614,7 +7674,8 @@ fn check_args_with_secondary(
             infer_expr(arg, program, context, reporter)
         };
         let actual = named::subsume_dyn(expected, actual, program);
-        let actual = coerce_to_dyn(arg, &substitute_generics(expected, substitutions), actual, program, reporter);
+        let actual =
+            coerce_to_dyn(arg, &substitute_generics(expected, substitutions), actual, program, context, reporter);
         take_unproved();
         if !unify_type(expected, &actual, substitutions) {
             if matches!(arg, Expr::Closure { .. }) && matches!(expected, Type::Fn(_, _, Some(_), _)) {
@@ -8554,7 +8615,14 @@ fn bind_local(pattern: &Pat, ty: Type, mutable: bool, program: &Program, context
 /// borrow of a type that satisfies the trait coerces to it, and `expr` is
 /// recorded for code generation to attach the vtable. Anything else comes
 /// back unchanged, for the caller's own mismatch check.
-fn coerce_to_dyn(expr: &Expr, expected: &Type, actual: Type, program: &Program, reporter: &mut Reporter) -> Type {
+fn coerce_to_dyn(
+    expr: &Expr,
+    expected: &Type,
+    actual: Type,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
     let (Type::Borrow { mutable, ty: target }, Type::Borrow { mutable: actual_mutable, ty: pointee }) =
         (expected, &actual)
     else {
@@ -8599,6 +8667,9 @@ fn coerce_to_dyn(expr: &Expr, expected: &Type, actual: Type, program: &Program, 
         return expected.clone();
     }
     program.coercions.borrow_mut().insert(expr as *const Expr, trait_name.clone());
+    let names = program.traits.get(trait_name).map(|info| info.method_order.clone()).unwrap_or_default();
+    let callee = Callee::Methods { on: pointee.as_ref().clone(), names };
+    record_generic_call(expr, callee, Vec::new(), paco_syntax::parse::expr_span(expr), program, context);
     expected.clone()
 }
 

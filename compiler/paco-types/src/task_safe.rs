@@ -1,0 +1,310 @@
+//! Which types may cross from one task into another (spec §3, "What may
+//! cross into a task").
+
+use std::collections::{HashMap, HashSet};
+
+use paco_span::Span;
+use paco_syntax::ast::{self, Expr, FieldDecl, Item, Module, Ty, VariantFields};
+
+use crate::Type;
+
+/// Why a type cannot cross into another task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnsafeKind {
+    /// `Rc`, `Cell` or `RefCell`.
+    SharedCell,
+    /// A Paco function value; an `extern "C"` one is a plain address.
+    Function,
+    Dyn,
+    Generator,
+    RawPointer,
+}
+
+/// The part of a type that keeps it out of other tasks. `member` is the field
+/// or variant payload whose declaration names it, or `None` when the type
+/// itself, or one of its generic arguments, does.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnsafePath {
+    pub kind: UnsafeKind,
+    pub member: Option<(String, Span)>,
+}
+
+/// What the declaration of a struct or enum says, whatever its type arguments:
+/// those are checked where the type is written.
+#[derive(Clone, Debug, Default)]
+struct Decl {
+    unsafe_member: Option<UnsafePath>,
+    holds_borrow: bool,
+    /// The declarations its fields name, by index.
+    fields: Vec<usize>,
+}
+
+/// The structs and enums a module can reach, private ones of its imports
+/// included.
+#[derive(Clone, Debug, Default)]
+pub struct TaskTypes {
+    decls: Vec<Decl>,
+    /// Every spelling of a type in the module being checked.
+    names: HashMap<String, usize>,
+}
+
+/// A call that fixes type parameters of `callee`.
+#[derive(Clone, Debug)]
+pub struct GenericCall {
+    pub caller: String,
+    pub callee: Callee,
+    pub substitutions: Vec<(String, Type)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Callee {
+    /// A function, or `Type::method`.
+    Item(String),
+    /// These methods of whatever type `on` turns out to be.
+    Methods { on: Type, names: Vec<String> },
+}
+
+fn builtin_kind(name: &str) -> Option<UnsafeKind> {
+    match name.strip_prefix("core::").unwrap_or(name) {
+        "Rc" | "Cell" | "RefCell" => Some(UnsafeKind::SharedCell),
+        "Generator" | "LendingGenerator" => Some(UnsafeKind::Generator),
+        _ => None,
+    }
+}
+
+/// Whether the type written `ty` has a raw pointer in it.
+pub(crate) fn names_raw_pointer(ty: &Ty) -> bool {
+    match ty {
+        Ty::RawPointer { .. } => true,
+        Ty::Borrow { ty, .. } | Ty::Slice(ty, _) => names_raw_pointer(ty),
+        Ty::Tuple(items, _) | Ty::Generic { args: items, .. } => items.iter().any(names_raw_pointer),
+        _ => false,
+    }
+}
+
+/// The names one module's source can write, resolved to declarations.
+struct Scope<'a> {
+    own: HashMap<&'a str, usize>,
+    /// Each name a `use` binds, with the modules it may mean.
+    uses: HashMap<&'a str, usize>,
+}
+
+struct Builder<'a> {
+    scopes: Vec<Scope<'a>>,
+    prelude: Option<usize>,
+    decls: Vec<Decl>,
+}
+
+impl<'a> Builder<'a> {
+    fn resolve(&self, path: &[String], home: usize) -> Option<usize> {
+        let (name, qualifier) = path.split_last()?;
+        let in_prelude = || self.prelude.and_then(|prelude| self.scopes[prelude].own.get(name.as_str()).copied());
+        match qualifier.last() {
+            None => self.scopes[home].own.get(name.as_str()).copied().or_else(in_prelude),
+            Some(module) => match self.scopes[home].uses.get(module.as_str()) {
+                Some(module) => self.scopes[*module].own.get(name.as_str()).copied(),
+                None if module == "core" => in_prelude(),
+                None => None,
+            },
+        }
+    }
+
+    /// Adds what the member type `ty` brings to `decl`.
+    fn read(&self, ty: &Ty, member: &(String, Span), home: usize, pointers_vouched: bool, decl: &mut Decl) {
+        let mut found = |kind| {
+            decl.unsafe_member.get_or_insert_with(|| UnsafePath { kind, member: Some(member.clone()) });
+        };
+        match ty {
+            Ty::Path(path, _) | Ty::Generic { path, .. } => {
+                match self.resolve(path, home) {
+                    Some(index) => decl.fields.push(index),
+                    None => {
+                        if let Some(kind) = builtin_kind(&path.join("::")) {
+                            found(kind);
+                        }
+                    }
+                }
+                if let Ty::Generic { args, .. } = ty {
+                    for arg in args {
+                        self.read(arg, member, home, pointers_vouched, decl);
+                    }
+                }
+            }
+            Ty::Tuple(items, _) => {
+                for item in items {
+                    self.read(item, member, home, pointers_vouched, decl);
+                }
+            }
+            Ty::Slice(item, _) => self.read(item, member, home, pointers_vouched, decl),
+            Ty::Borrow { ty, .. } => {
+                decl.holds_borrow = true;
+                self.read(ty, member, home, pointers_vouched, decl);
+            }
+            Ty::RawPointer { .. } if !pointers_vouched => found(UnsafeKind::RawPointer),
+            Ty::Dyn { .. } => found(UnsafeKind::Dyn),
+            Ty::Fn { extern_abi: None, .. } => found(UnsafeKind::Function),
+            _ => {}
+        }
+    }
+}
+
+fn read_fields(fields: &[FieldDecl]) -> Vec<(&Ty, (String, Span))> {
+    fields.iter().map(|field| (&field.ty, (field.name.clone(), field.span))).collect()
+}
+
+impl TaskTypes {
+    pub(crate) fn new(module: &Module, imports: &[(String, &Module)]) -> Self {
+        let modules: Vec<&Module> = std::iter::once(module).chain(imports.iter().map(|(_, module)| *module)).collect();
+        let mut declared = Vec::new();
+        let mut scopes = Vec::new();
+        for (home, module) in modules.iter().enumerate() {
+            let mut own = HashMap::new();
+            for item in &module.items {
+                let name = match item {
+                    Item::Struct(decl) => decl.name.as_str(),
+                    Item::Enum(decl) => decl.name.as_str(),
+                    _ => continue,
+                };
+                own.insert(name, declared.len());
+                declared.push((home, item));
+            }
+            let mut uses = HashMap::new();
+            if home == 0 {
+                uses.extend(imports.iter().enumerate().map(|(index, (name, _))| (name.as_str(), index + 1)));
+            }
+            for item in &module.items {
+                let Item::Use(decl) = item else { continue };
+                let Some(last) = decl.path.last() else { continue };
+                let target = imports.iter().position(|(name, imported)| {
+                    name == last || imported.name.as_ref().is_some_and(|module| &module.name == last)
+                });
+                if let Some(target) = target {
+                    uses.entry(decl.alias.as_ref().unwrap_or(last).as_str()).or_insert(target + 1);
+                }
+            }
+            scopes.push(Scope { own, uses });
+        }
+        let prelude = imports.iter().position(|(name, _)| name.is_empty()).map(|index| index + 1);
+        let mut builder = Builder { scopes, prelude, decls: Vec::new() };
+        for (home, item) in &declared {
+            let mut decl = Decl::default();
+            let (members, vouched) = match item {
+                Item::Struct(item) => (read_fields(&item.fields), is_marked(&item.attrs)),
+                Item::Enum(item) => {
+                    let members = item.variants.iter().flat_map(|variant| match &variant.fields {
+                        VariantFields::Unit => Vec::new(),
+                        VariantFields::Tuple(types) => {
+                            types.iter().map(|ty| (ty, (variant.name.clone(), variant.span))).collect()
+                        }
+                        VariantFields::Struct(fields) => read_fields(fields),
+                    });
+                    (members.collect(), false)
+                }
+                _ => continue,
+            };
+            for (ty, member) in members {
+                builder.read(ty, &member, *home, vouched, &mut decl);
+            }
+            builder.decls.push(decl);
+        }
+        // The spellings `Type` uses: a bare name of this module or the
+        // prelude, `module::Name`, and a bare name an import's signature
+        // brought along, which loses to every other meaning.
+        let mut names: HashMap<String, usize> = HashMap::new();
+        for (name, index) in &builder.scopes[0].own {
+            names.insert(name.to_string(), *index);
+        }
+        for (position, (qualifier, _)) in imports.iter().enumerate() {
+            for (name, index) in &builder.scopes[position + 1].own {
+                let key = if qualifier.is_empty() { name.to_string() } else { format!("{qualifier}::{name}") };
+                names.entry(key).or_insert(*index);
+            }
+        }
+        for (position, _) in imports.iter().enumerate() {
+            for (name, index) in &builder.scopes[position + 1].own {
+                if builtin_kind(name).is_none() {
+                    names.entry(name.to_string()).or_insert(*index);
+                }
+            }
+        }
+        Self { decls: builder.decls, names }
+    }
+
+    /// Whether a value of `ty` may be used from another task. Each type
+    /// parameter `ty` depends on is added to `params`: the answer holds only if
+    /// they are task-safe too.
+    pub fn is_task_safe(&self, ty: &Type, params: &mut HashSet<String>) -> Result<(), UnsafePath> {
+        let unsafe_here = |kind| Err(UnsafePath { kind, member: None });
+        match ty {
+            Type::Generic(name) => {
+                params.insert(name.clone());
+                Ok(())
+            }
+            Type::Struct(name, args) | Type::Enum(name, args) => {
+                match self.names.get(name) {
+                    Some(index) => {
+                        if let Some(path) =
+                            self.reachable(*index).find_map(|decl| self.decls[decl].unsafe_member.as_ref())
+                        {
+                            return Err(path.clone());
+                        }
+                    }
+                    None => {
+                        if let Some(kind) = builtin_kind(name) {
+                            return unsafe_here(kind);
+                        }
+                    }
+                }
+                args.iter().try_for_each(|arg| self.is_task_safe(arg, params))
+            }
+            Type::Borrow { ty, .. } | Type::Slice(ty) => self.is_task_safe(ty, params),
+            Type::Tuple(items) => items.iter().try_for_each(|item| self.is_task_safe(item, params)),
+            Type::Dyn(_) => unsafe_here(UnsafeKind::Dyn),
+            Type::RawPointer { .. } => unsafe_here(UnsafeKind::RawPointer),
+            Type::Fn(_, _, None, _) => unsafe_here(UnsafeKind::Function),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `ty` is a borrow or holds one. Its type parameters go to
+    /// `params`, as in [`TaskTypes::is_task_safe`].
+    pub fn holds_borrow(&self, ty: &Type, params: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Generic(name) => {
+                params.insert(name.clone());
+                false
+            }
+            Type::Borrow { .. } => true,
+            Type::Struct(name, args) | Type::Enum(name, args) => {
+                self.names
+                    .get(name)
+                    .is_some_and(|index| self.reachable(*index).any(|decl| self.decls[decl].holds_borrow))
+                    || args.iter().any(|arg| self.holds_borrow(arg, params))
+            }
+            Type::Slice(ty) => self.holds_borrow(ty, params),
+            Type::Tuple(items) => items.iter().any(|item| self.holds_borrow(item, params)),
+            _ => false,
+        }
+    }
+
+    /// `root` and every declaration its fields lead to.
+    fn reachable(&self, root: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut seen = HashSet::from([root]);
+        let mut pending = vec![root];
+        std::iter::from_fn(move || {
+            let next = pending.pop()?;
+            pending.extend(self.decls[next].fields.iter().rev().filter(|field| seen.insert(**field)));
+            Some(next)
+        })
+    }
+}
+
+pub(crate) fn is_marked(attrs: &[ast::Attribute]) -> bool {
+    attrs.iter().any(|attr| attr.name == "task_safe")
+}
+
+/// The generic calls of a module, by call expression: a function whose body is
+/// inferred twice records its calls again. The flag tells a call from the
+/// coercion of its result to `&dyn Trait`.
+pub(crate) type GenericCalls = HashMap<(*const Expr, bool), GenericCall>;

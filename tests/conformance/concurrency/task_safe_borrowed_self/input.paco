@@ -1,0 +1,11 @@
+struct Counter {
+    n: i64,
+
+    fn report(&self) {
+        spawn { print(self.n) };
+    }
+}
+
+fn main() {
+    Counter { n: 1 }.report();
+}

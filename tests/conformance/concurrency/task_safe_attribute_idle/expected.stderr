@@ -1,0 +1,2 @@
+error[PACO-E0380] input.paco:1:1: `#[task_safe]` on `Plain` has no effect: only a struct with a raw-pointer field needs it
+  note: the compiler works out by itself which other types may cross into a task

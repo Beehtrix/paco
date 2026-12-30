@@ -1,0 +1,69 @@
+extern "C" {
+    fn malloc(size: u64) -> *mut u8;
+    fn free(block: *mut u8);
+}
+
+struct Wrap {
+    id: i64,
+    inner: Option<Vec<Mutex<i64>>>,
+}
+
+// malloc and free may be called from any thread.
+#[task_safe]
+struct Block {
+    raw: *mut u8,
+
+    fn drop(&mut self) {
+        unsafe { free(self.raw) }
+    }
+}
+
+fn read(n: Arc<i64>) -> i64 {
+    n.get()
+}
+
+fn id(w: Wrap) -> i64 {
+    w.id
+}
+
+fn make() -> Arc<i64> {
+    Arc::new(4)
+}
+
+fn hold(b: Block) -> i64 {
+    6
+}
+
+fn take<T>(v: T) -> i64 {
+    7
+}
+
+fn run<T>(v: T) {
+    show(spawn take(v));
+}
+
+fn show(h: JoinHandle<i64>) {
+    match h.join() {
+        Ok(n) => print(n),
+        Err(p) => print(p.message()),
+    }
+}
+
+fn main() {
+    show(spawn read(Arc::new(1)));
+    show(spawn id(Wrap { id: 2, inner: None }));
+    let (tx, rx) = channel<Arc<i64>>(capacity: 1);
+    let _ = tx.send(Arc::new(3));
+    match rx.recv() {
+        Ok(n) => print(n.get()),
+        Err(_) => print("closed"),
+    }
+    match (spawn make()).join() {
+        Ok(n) => print(n.get()),
+        Err(p) => print(p.message()),
+    }
+    let count = Arc::new(Mutex::new(5));
+    show(spawn_blocking(|| count.get().lock()));
+    show(spawn hold(Block { raw: unsafe { malloc(8 as u64) } }));
+    run(Arc::new(Mutex::new(1)));
+}
