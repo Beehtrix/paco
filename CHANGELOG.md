@@ -178,6 +178,9 @@ prints it.
 
 ### Fixed
 
+- `self` in a tuple is the borrow the method declares, so `match (self, other)`
+  binds borrows on both sides instead of the values inside `self`
+  ([#378](https://github.com/pacolang/paco/issues/378)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran
