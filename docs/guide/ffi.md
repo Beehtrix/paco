@@ -69,7 +69,8 @@ Use `i32` for a C `int`, `u64` for `size_t`, `f64` for `double`, `*const u8` for
 `const char *`, and `*mut u8` for `void *`. A Paco `string` doesn't end in a zero byte:
 add one to its bytes before passing it.
 
-A struct or an enum that C sees needs `#[repr(C)]`, and crosses by pointer:
+A struct or an enum that C sees needs `#[repr(C)]`. It crosses by pointer or by value, as the
+C function declares it:
 
 ```paco
 module main;
@@ -99,7 +100,8 @@ fn main() {
 }
 ```
 
-- A struct passed by value is `PACO-E0371`.
+- `fn scale(p: Point) -> Point;` passes and returns a `#[repr(C)]` struct or union by value. One
+  that is `packed`, has an `align(N)`, or holds something C can't take is `PACO-E0371`.
 - A field `[T; N]` is C's `T name[N]`. An array isn't passed by value (`PACO-E0370`): take
   `*const T` and pass `a.as_ptr()`, or `*mut T` and `a.as_mut_ptr()`.
 - `#[repr(align(N))]` raises the alignment and `#[repr(packed)]` removes the padding;

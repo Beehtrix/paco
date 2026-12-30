@@ -1,5 +1,6 @@
 //! Cranelift dev codegen backend: lowers `paco-mir::Body` to Cranelift IR.
 
+mod c_struct;
 mod debug;
 mod drop;
 mod memory;
@@ -15,7 +16,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::isa::{TargetFrontendConfig, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
-use cranelift_module::{DataDescription, FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 
 use drop::Glue;
 use paco_mir::glue::{
@@ -25,7 +26,7 @@ use paco_mir::glue::{
 };
 
 use paco_mir::{
-    ALLOCATOR_ALIGN, BOX_NEW, BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, Statement,
+    ALLOCATOR_ALIGN, BOX_NEW, BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, SigAbi, Statement,
     Terminator, TypeLayouts, UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
@@ -96,8 +97,12 @@ impl paco_mir::Backend for CraneliftBackend<'_> {
     fn finish(self, target: &paco_mir::Target) -> Result<paco_mir::ObjectFile, String> {
         let debug = target.profile == Profile::Debug;
         let isa = target_isa_with(target.triple.as_deref(), debug, if debug { "none" } else { "speed" })?;
-        let builder = cranelift_object::ObjectBuilder::new(isa, "paco", cranelift_module::default_libcall_names())
+        // A section per function lets `--gc-sections` drop the ones nothing
+        // calls, and the parts of the runtime only they use.
+        let elf = isa.triple().binary_format == target_lexicon::BinaryFormat::Elf;
+        let mut builder = cranelift_object::ObjectBuilder::new(isa, "paco", cranelift_module::default_libcall_names())
             .map_err(|error| error.to_string())?;
+        builder.per_function_section(elf);
         let mut module = cranelift_object::ObjectModule::new(builder);
         let locator = self.sources.map(paco_mir::SourceLocator::new);
         let mut panic_data = PanicData { locator: locator.as_ref(), debug, ..PanicData::default() };
@@ -176,17 +181,16 @@ fn declare_ffi_functions<M: Module>(module: &mut M) -> HashMap<String, FuncId> {
 fn declare_extern_functions<M: Module>(
     module: &mut M,
     externs: &[(String, Vec<Type>, Type)],
+    c_abis: &HashMap<String, SigAbi>,
 ) -> HashMap<String, FuncId> {
     let mut func_ids = HashMap::new();
     for (name, params, return_ty) in externs {
         let mut sig = module.make_signature();
-        for param in params {
-            if let Some(ty) = clif_type(param) {
-                sig.params.push(AbiParam::new(ty));
-            }
-        }
-        if let Some(ty) = clif_type(return_ty) {
-            sig.returns.push(AbiParam::new(ty));
+        if let Some(abi) = c_abis.get(name) {
+            c_struct::declare(&mut sig, abi, params, return_ty);
+        } else {
+            sig.params.extend(params.iter().filter_map(clif_type).map(AbiParam::new));
+            sig.returns.extend(clif_type(return_ty).map(AbiParam::new));
         }
         let func_id = module
             .declare_function(name, Linkage::Import, &sig)
@@ -225,7 +229,8 @@ fn define_all<M: Module>(
     panic_data: &mut PanicData<'_>,
 ) -> Result<HashMap<String, FuncId>, String> {
     let mut func_ids = declare_ffi_functions(module);
-    func_ids.extend(declare_extern_functions(module, externs));
+    let c_abis = c_struct::signatures(module, bodies.iter().chain(imports), externs, layouts);
+    func_ids.extend(declare_extern_functions(module, externs, &c_abis));
     if let Some((_, entry)) = bodies.iter().find(|(name, _)| name == paco_mir::ENTRY_SYMBOL) {
         let data_id = module
             .declare_data(paco_mir::ENTRY_RETURNS_VALUE_SYMBOL, Linkage::Export, false, false)
@@ -235,14 +240,14 @@ fn define_all<M: Module>(
         module.define_data(data_id, &description).map_err(|error| error.to_string())?;
     }
     for (name, body) in imports {
-        let sig = make_signature(module, body, layouts);
+        let sig = make_signature(module, body, layouts, c_abis.get(name));
         let func_id = module
             .declare_function(name, Linkage::Import, &sig)
             .map_err(|error| format!("failed to declare `{name}`: {error}"))?;
         func_ids.insert(name.clone(), func_id);
     }
     for (name, body) in bodies {
-        let sig = make_signature(module, body, layouts);
+        let sig = make_signature(module, body, layouts, c_abis.get(name));
         let func_id = module
             .declare_function(name, Linkage::Export, &sig)
             .map_err(|error| format!("failed to declare `{name}`: {error}"))?;
@@ -267,7 +272,7 @@ fn define_all<M: Module>(
     let mut fb_ctx = FunctionBuilderContext::new();
     for (name, body) in bodies {
         let func_id = func_ids[name];
-        ctx.func.signature = make_signature(module, body, layouts);
+        ctx.func.signature = make_signature(module, body, layouts, c_abis.get(name));
         ctx.func.name = UserFuncName::user(0, func_id.as_u32());
         compile_function_with(
             module,
@@ -277,9 +282,9 @@ fn define_all<M: Module>(
             &func_ids,
             layouts,
             &glue,
-            &params,
+            Callees { params: &params, c_abis: &c_abis },
             panic_data,
-            Some(func_id),
+            Some((name, func_id)),
         );
         module.define_function(func_id, &mut ctx).map_err(|error| format!("failed to define `{name}`: {error}"))?;
         if panic_data.debug
@@ -440,8 +445,13 @@ fn compile_float_rem<M: Module>(
     f64_to_float(module, builder, result, width)
 }
 
-fn make_signature<M: Module>(module: &M, body: &Body, layouts: &TypeLayouts<'_>) -> Signature {
+fn make_signature<M: Module>(module: &M, body: &Body, layouts: &TypeLayouts<'_>, c_abi: Option<&SigAbi>) -> Signature {
     let mut sig = module.make_signature();
+    if let Some(abi) = c_abi {
+        let params: Vec<Type> = body.locals[..body.param_count].iter().map(|local| local.ty.clone()).collect();
+        c_struct::declare(&mut sig, abi, &params, &body.return_ty);
+        return sig;
+    }
     if is_real_aggregate(&body.return_ty, layouts) {
         sig.params.push(AbiParam::new(types::I64));
     }
@@ -478,6 +488,13 @@ enum LocalStorage {
     Aggregate(cranelift_codegen::ir::StackSlot, u64, u64),
 }
 
+/// What a call needs to know about the function it names.
+#[derive(Clone, Copy)]
+struct Callees<'a> {
+    params: &'a HashMap<String, Vec<Type>>,
+    c_abis: &'a HashMap<String, SigAbi>,
+}
+
 /// Bundles the read-only, per-function context every codegen helper needs,
 /// so functions taking it don't each spell out `locals`/`body`/`layouts`.
 struct Ctx<'a> {
@@ -494,7 +511,9 @@ struct Ctx<'a> {
     glue_refs: HashMap<Type, (FuncRef, FuncRef)>,
     /// Set while a local owns a value that still has to be dropped.
     flags: Vec<Option<Flag>>,
-    params: &'a HashMap<String, Vec<Type>>,
+    callees: Callees<'a>,
+    /// How this function crosses the C boundary, if structs do so by value.
+    c_abi: Option<&'a SigAbi>,
     panics: PanicSites,
     config: TargetFrontendConfig,
 }
@@ -589,7 +608,7 @@ pub fn compile_function<M: Module>(
         func_ids,
         layouts,
         &Glue::default(),
-        &HashMap::new(),
+        Callees { params: &HashMap::new(), c_abis: &HashMap::new() },
         &mut PanicData::default(),
         None,
     );
@@ -613,7 +632,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 65] = [
+const RUNTIME_INTRINSICS: [&str; 69] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -650,11 +669,15 @@ const RUNTIME_INTRINSICS: [&str; 65] = [
     "rt_exit",
     "rt_tcp_listen",
     "rt_tcp_port",
+    "rt_tcp_stop_listening",
     "rt_tcp_connect",
     "rt_tcp_accept",
     "rt_tcp_read",
     "rt_tcp_read_string",
     "rt_tcp_write",
+    "rt_tcp_set_deadline",
+    "rt_tcp_close",
+    "rt_tls_start",
     "rt_fs_read",
     "rt_fs_write",
     "rt_fs_list",
@@ -969,32 +992,18 @@ fn compile_function_with<M: Module>(
     func_ids: &HashMap<String, FuncId>,
     layouts: &TypeLayouts<'_>,
     glue: &Glue,
-    params: &HashMap<String, Vec<Type>>,
+    callees: Callees<'_>,
     panic_data: &mut PanicData<'_>,
-    own: Option<FuncId>,
+    own: Option<(&str, FuncId)>,
 ) {
     let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-    let panics = panic_data.sites(module, &mut builder, body, own);
+    let panics = panic_data.sites(module, &mut builder, body, own.map(|(_, id)| id));
     builder.set_srcloc(panics.here.get().3);
 
     let clif_blocks: Vec<_> = body.blocks.iter().map(|_| builder.create_block()).collect();
 
     let locals = local_storage(&mut builder, body, layouts);
-    let mut strings = HashMap::new();
-    for text in body_strings(body) {
-        if strings.contains_key(text) {
-            continue;
-        }
-        let data_id = module
-            .declare_anonymous_data(false, false)
-            .unwrap_or_else(|error| panic!("failed to declare a string constant: {error}"));
-        let mut description = DataDescription::new();
-        description.define(text.as_bytes().to_vec().into_boxed_slice());
-        module
-            .define_data(data_id, &description)
-            .unwrap_or_else(|error| panic!("failed to define a string constant: {error}"));
-        strings.insert(text.to_string(), module.declare_data_in_func(data_id, builder.func));
-    }
+    let strings = declare_strings(module, &mut builder, body);
     let flags = ownership_flags(&mut builder, body, glue);
     let glue_refs = glue
         .all()
@@ -1013,7 +1022,8 @@ fn compile_function_with<M: Module>(
         glue,
         glue_refs,
         flags,
-        params,
+        callees,
+        c_abi: own.and_then(|(name, _)| callees.c_abis.get(name)),
         panics,
         config: module.target_config(),
     };
@@ -1023,7 +1033,9 @@ fn compile_function_with<M: Module>(
         if index == 0 {
             builder.append_block_params_for_function_params(*clif_block);
             let mut params: Vec<Value> = builder.block_params(*clif_block).to_vec();
-            if is_real_aggregate(&body.return_ty, layouts) {
+            if let Some(abi) = cx.c_abi {
+                (cx.sret_addr, params) = c_struct::receive(&mut builder, abi, &params, body);
+            } else if is_real_aggregate(&body.return_ty, layouts) {
                 cx.sret_addr = Some(params.remove(0));
             }
             for flag in cx.flags.iter().flatten() {
@@ -1091,17 +1103,44 @@ fn compile_unwind_block(builder: &mut FunctionBuilder, cx: &Ctx) {
     builder.ins().call(unwinding.end, &[]);
     // The caller is unwinding too, and never reads what this returns.
     match (cx.sret_addr, clif_type(&cx.body.return_ty)) {
-        (Some(sret_addr), _) => builder.ins().return_(&[sret_addr]),
-        (None, None) => builder.ins().return_(&[]),
+        (Some(sret_addr), _) => return_aggregate(builder, sret_addr, cx),
+        (None, None) => {
+            builder.ins().return_(&[]);
+        }
         (None, Some(ty)) => {
             let placeholder = match ty {
                 types::F32 => builder.ins().f32const(0.0),
                 types::F64 => builder.ins().f64const(0.0),
                 _ => builder.ins().iconst(ty, 0),
             };
-            builder.ins().return_(&[placeholder])
+            builder.ins().return_(&[placeholder]);
         }
+    }
+}
+
+/// Returns the aggregate stored at `address`, where the caller expects it.
+fn return_aggregate(builder: &mut FunctionBuilder, address: Value, cx: &Ctx) {
+    let values = match cx.c_abi {
+        Some(abi) => c_struct::returned(builder, &abi.ret, address),
+        None => vec![address],
     };
+    builder.ins().return_(&values);
+}
+
+/// The data of each string constant in `body`.
+fn declare_strings<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    body: &Body,
+) -> HashMap<String, GlobalValue> {
+    let mut strings = HashMap::new();
+    for text in body_strings(body) {
+        if !strings.contains_key(text) {
+            let descriptor = string_constant(module, text);
+            strings.insert(text.to_string(), module.declare_data_in_func(descriptor, builder.func));
+        }
+    }
+    strings
 }
 
 /// A flag for each of `body`'s locals whose type needs a drop.
@@ -1209,7 +1248,7 @@ fn place_is_unit(place: &Place, body: &Body) -> bool {
 
 /// The tag of the enum at `place`, widened to 64 bits.
 fn compile_discriminant(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
-    let (addr, ty) = place_address(builder, place, cx);
+    let (addr, ty) = held_address(builder, place, cx);
     let width = cx.layouts.enum_tag_width(strip_borrow(&ty));
     let tag_ty = clif_type(&Type::Int(width)).expect("an integer has a type");
     let tag = builder.ins().load(tag_ty, MEMORY, addr, 0);
@@ -1692,6 +1731,15 @@ pub(crate) fn zeroed_block<M: Module>(
     call_runtime(module, builder, "paco_calloc_aligned", &[types::I64; 4], types::I64, &args)
 }
 
+/// The address of what `place` holds, for reaching a part of it: a local that
+/// is a borrow stands for what it points at, wherever the borrow itself is.
+fn held_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Value, Type) {
+    match place {
+        Place::Local(_) => (read_place(builder, place, cx), place_ty(place, cx)),
+        _ => place_address(builder, place, cx),
+    }
+}
+
 fn place_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Value, Type) {
     match place {
         Place::Local(local) => {
@@ -1707,18 +1755,18 @@ fn place_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Val
             (addr, ty)
         }
         Place::Field { base, field } => {
-            let (base_addr, base_ty) = place_address(builder, base, cx);
+            let (base_addr, base_ty) = held_address(builder, base, cx);
             let (field_ty, offset) = field_of(&base_ty, field, cx);
             (builder.ins().iadd_imm_s(base_addr, offset as i64), field_ty)
         }
         Place::VariantField { base, variant, index } => {
-            let (base_addr, base_ty) = place_address(builder, base, cx);
+            let (base_addr, base_ty) = held_address(builder, base, cx);
             let (enum_name, args) = enum_name_of(&base_ty);
             let (field_ty, offset) = cx.layouts.enum_variant_field(&enum_name, &args, variant, *index);
             (builder.ins().iadd_imm_s(base_addr, offset as i64), field_ty)
         }
         Place::Index { base, index } => {
-            let (base_addr, base_ty) = place_address(builder, base, cx);
+            let (base_addr, base_ty) = held_address(builder, base, cx);
             let elem_ty = slice_elem_of(&base_ty);
             let view = elements_at(builder, base_addr, &base_ty);
             let addr = compile_element_address(builder, view, index, &elem_ty, cx);
@@ -1995,14 +2043,7 @@ fn compile_operand(builder: &mut FunctionBuilder, operand: &Operand, cx: &Ctx) -
             },
             paco_mir::Constant::Bool(value) => builder.ins().iconst(types::I8, i64::from(*value)),
             paco_mir::Constant::Char(value) => builder.ins().iconst(types::I32, i64::from(u32::from(*value))),
-            paco_mir::Constant::Str(text) => {
-                let data = builder.ins().symbol_value(types::I64, cx.strings[text]);
-                let len = builder.ins().iconst(types::I64, text.len() as i64);
-                let descriptor = allocate_stack_slot(builder, 16, 8);
-                builder.ins().store(MEMORY, data, descriptor, SLICE_DATA_OFFSET);
-                builder.ins().store(MEMORY, len, descriptor, SLICE_LEN_OFFSET);
-                descriptor
-            }
+            paco_mir::Constant::Str(text) => builder.ins().symbol_value(types::I64, cx.strings[text]),
             paco_mir::Constant::Unit => panic!("a unit value has no runtime representation"),
             paco_mir::Constant::Type(_) => panic!("a `type` value has no runtime representation"),
         },
@@ -2333,15 +2374,16 @@ fn compile_direct_call<M: Module>(
 ) {
     let func_id = *func_ids.get(name).unwrap_or_else(|| panic!("undeclared function `{name}`"));
     let func_ref = module.declare_func_in_func(func_id, builder.func);
+    let c_abi = cx.callees.c_abis.get(name);
     let mut arg_values: Vec<Value> = Vec::with_capacity(args.len() + 1);
-    if let Some(place) = destination {
+    if let (Some(place), None) = (destination, c_abi) {
         let result_ty = place_ty(place, cx);
         if is_real_aggregate(&result_ty, cx.layouts) {
             let (size, align) = aggregate_layout_size_align(&result_ty, cx);
             arg_values.push(allocate_stack_slot(builder, size, align));
         }
     }
-    let callee_params = cx.params.get(name);
+    let callee_params = cx.callees.params.get(name);
     for (index, arg) in args.iter().enumerate() {
         let param_ty = callee_params.and_then(|params| params.get(index));
         let auto_ref =
@@ -2352,6 +2394,11 @@ fn compile_direct_call<M: Module>(
             compile_operand(builder, arg, cx)
         };
         arg_values.push(value);
+    }
+    if let Some(abi) = c_abi {
+        let types = args.iter().map(|arg| operand_ty(arg, cx)).collect::<Vec<_>>();
+        c_struct::call(builder, c_struct::Callee::Function(func_ref), abi, (&types, &arg_values), destination, cx);
+        return;
     }
     let call = builder.ins().call(func_ref, &arg_values);
     cx.panics.check_unwinding(builder);
@@ -2411,8 +2458,21 @@ fn compile_terminator<M: Module>(
             }
             builder.ins().jump(clif_blocks[block_index(*resume)], &[]);
         }
-        Terminator::CallIndirect { callee, args, destination, resume } => {
-            compile_call_indirect(module, builder, callee, args, destination, cx);
+        Terminator::CallIndirect { callee, args, destination, resume, c_signature } => {
+            let c_abi = c_signature.as_deref().and_then(|(params, ret)| {
+                let abi = paco_mir::struct_signature(params, ret, cx.layouts, c_struct::convention(module))?;
+                Some((params, ret, abi))
+            });
+            if let Some((params, ret, abi)) = c_abi {
+                let mut sig = module.make_signature();
+                c_struct::declare(&mut sig, &abi, params, ret);
+                let callee = compile_operand(builder, callee, cx);
+                let values: Vec<Value> = args.iter().map(|arg| compile_operand(builder, arg, cx)).collect();
+                let callee = c_struct::Callee::Pointer(builder.import_signature(sig), callee);
+                c_struct::call(builder, callee, &abi, (params, &values), destination.as_ref(), cx);
+            } else {
+                compile_call_indirect(module, builder, callee, args, destination, cx);
+            }
             builder.ins().jump(clif_blocks[block_index(*resume)], &[]);
         }
         Terminator::Return(operand) => match (clif_type(return_ty), operand) {
@@ -2436,7 +2496,7 @@ fn compile_terminator<M: Module>(
                     MEMORY,
                 );
                 drop_all_owned(builder, cx);
-                builder.ins().return_(&[sret_addr]);
+                return_aggregate(builder, sret_addr, cx);
             }
             (Some(_), operand) => {
                 let value = compile_owned_operand(builder, operand, cx);
@@ -2670,14 +2730,20 @@ fn compile_builtin_call<M: Module>(
         }
         "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
         | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
-        | "rt_tcp_write" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir" | "rt_env_current_exe"
-        | "rt_path_part" => {
+        | "rt_tcp_write" | "rt_tls_start" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir"
+        | "rt_env_current_exe" | "rt_path_part" => {
             compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
         }
         _ if name.starts_with("rt_fs_") => {
             compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
         }
-        "stderr_write" | "slice_sort" | "rt_sleep_ns" | "rt_exit" => call_void(module, builder, &runtime_name, &values),
+        "stderr_write"
+        | "slice_sort"
+        | "rt_sleep_ns"
+        | "rt_exit"
+        | "rt_tcp_stop_listening"
+        | "rt_tcp_set_deadline"
+        | "rt_tcp_close" => call_void(module, builder, &runtime_name, &values),
         _ => {
             let out = allocate_stack_slot(builder, 16, 8);
             values.push(out);
@@ -2933,6 +2999,31 @@ fn compile_cell_access<M: Module>(
     }
 }
 
+/// The descriptor of the string literal `text`. It outlives every frame, as
+/// a borrow of a literal may.
+fn string_constant<M: Module>(module: &mut M, text: &str) -> DataId {
+    let define = |module: &mut M, description: &DataDescription| {
+        let id = module
+            .declare_anonymous_data(false, false)
+            .unwrap_or_else(|error| panic!("failed to declare a string constant: {error}"));
+        module
+            .define_data(id, description)
+            .unwrap_or_else(|error| panic!("failed to define a string constant: {error}"));
+        id
+    };
+    let mut bytes = DataDescription::new();
+    bytes.define(text.as_bytes().to_vec().into_boxed_slice());
+    let bytes = define(module, &bytes);
+    let mut descriptor = DataDescription::new();
+    let mut words = [0; 16];
+    words[SLICE_LEN_OFFSET as usize..].copy_from_slice(&(text.len() as u64).to_le_bytes());
+    descriptor.define(Box::new(words));
+    descriptor.set_align(8);
+    let data = module.declare_data_in_data(bytes, &mut descriptor);
+    descriptor.write_data_addr(SLICE_DATA_OFFSET as u32, data, 0);
+    define(module, &descriptor)
+}
+
 fn body_strings(body: &Body) -> Vec<&str> {
     let mut out = Vec::new();
     for block in &body.blocks {
@@ -3139,7 +3230,7 @@ mod tests {
         let (body, module_ast) =
             lower_main("struct Point { x: i64, y: i64 } fn main() -> Point { Point { x: 1, y: 2 } }");
         let layouts = TypeLayouts::from_module(&module_ast);
-        let sig = make_signature(&host_module(), &body, &layouts);
+        let sig = make_signature(&host_module(), &body, &layouts, None);
         assert_eq!(sig.params.len(), 1, "expected exactly one leading sret param: {sig:?}");
         assert_eq!(sig.params[0].value_type, types::I64);
         assert_eq!(sig.returns.len(), 1);
@@ -3149,7 +3240,7 @@ mod tests {
     fn a_scalar_returning_function_gets_no_sret_param() {
         let (body, module_ast) = lower_main("fn main() -> i64 { 1 }");
         let layouts = TypeLayouts::from_module(&module_ast);
-        let sig = make_signature(&host_module(), &body, &layouts);
+        let sig = make_signature(&host_module(), &body, &layouts, None);
         assert_eq!(sig.params.len(), 0, "expected no leading sret param: {sig:?}");
     }
 }

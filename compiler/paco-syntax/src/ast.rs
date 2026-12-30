@@ -16,10 +16,21 @@ pub const CALL_METHOD: &str = "call";
 pub const RANGE_TYPE: &str = "Range";
 pub const RANGE_INCLUSIVE_TYPE: &str = "RangeInclusive";
 
+/// Begins the name of the iterator that a `for` loop steps through.
+pub const FOR_CURSOR_PREFIX: &str = "$paco_for_iter_";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Module {
     pub name: Option<ModuleDecl>,
     pub items: Vec<Item>,
+    pub span: Span,
+}
+
+/// The name in front of a call's argument `index`, as in `f(capacity: 8)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArgName {
+    pub index: usize,
+    pub name: String,
     pub span: Span,
 }
 
@@ -510,6 +521,7 @@ pub enum Expr {
         callee: Box<Expr>,
         type_args: Vec<Ty>,
         args: Vec<Expr>,
+        names: Vec<ArgName>,
         span: Span,
     },
     MethodCall {
@@ -517,6 +529,7 @@ pub enum Expr {
         method: String,
         type_args: Vec<Ty>,
         args: Vec<Expr>,
+        names: Vec<ArgName>,
         span: Span,
     },
     /// `T::name(args)`, or the path `T::name` when `called` is false: a unit
@@ -525,6 +538,7 @@ pub enum Expr {
         ty: Ty,
         function: String,
         args: Vec<Expr>,
+        names: Vec<ArgName>,
         called: bool,
         span: Span,
     },

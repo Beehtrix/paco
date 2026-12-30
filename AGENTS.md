@@ -154,7 +154,9 @@ Ownership and borrowing (`paco-borrow`):
 - `PACO-E0601` — a borrow that outlives its owner.
 - `PACO-E0602` — a borrow stored in a holder that outlives its owner, or in the
   value it borrows from through a reference parameter.
-- `PACO-E0603` — an ambiguous returned reference lifetime; name it with `'a`.
+- `PACO-E0603` — a returned borrow whose lifetime is ambiguous, or that the
+  signature doesn't name; write `'a` on the parameter and on the return type. A
+  method's result follows `self` when nothing is written.
 - `PACO-E0604` — a borrow that conflicts with a live borrow of the same place, of
   one that contains it or of one inside it.
 - `PACO-E0605` — one call passing two conflicting borrows of one place.

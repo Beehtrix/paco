@@ -38,6 +38,42 @@ impl Body {
         self.spans.get(block).and_then(|spans| spans.terminator).unwrap_or(self.span)
     }
 
+    /// For each block, whether control can get to it from the entry.
+    pub fn reached(&self) -> Vec<bool> {
+        let mut reached = vec![false; self.blocks.len()];
+        let mut pending = vec![0];
+        while let Some(index) = pending.pop() {
+            if std::mem::replace(&mut reached[index], true) {
+                continue;
+            }
+            match &self.blocks[index].terminator {
+                Terminator::Goto(target) => pending.push(target.0 as usize),
+                Terminator::SwitchInt { targets, otherwise, .. } => {
+                    pending.extend(targets.iter().map(|(_, target)| target).chain([otherwise]).map(|id| id.0 as usize));
+                }
+                Terminator::Call { resume, .. } | Terminator::CallIndirect { resume, .. } => {
+                    pending.push(resume.0 as usize);
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        }
+        reached
+    }
+
+    /// Empties the blocks control never gets to. What follows `panic(..)` or
+    /// `return` in an expression is lowered as if there were a value, and
+    /// there is none to generate code from.
+    pub fn clear_unreached(&mut self) {
+        for (index, reached) in self.reached().into_iter().enumerate() {
+            if !reached {
+                self.blocks[index] = BasicBlock { statements: Vec::new(), terminator: Terminator::Unreachable };
+                if let Some(spans) = self.spans.get_mut(index) {
+                    spans.statements.clear();
+                }
+            }
+        }
+    }
+
     /// Whether `local` only views memory owned elsewhere: it is assigned an
     /// `Rvalue::Load` (a closure's or a task's capture), which codegen writes
     /// without taking ownership, so nothing may be moved out of it.
@@ -384,9 +420,26 @@ pub struct CallTarget(pub String);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Terminator {
     Goto(BasicBlockId),
-    SwitchInt { discriminant: Operand, targets: Vec<(i128, BasicBlockId)>, otherwise: BasicBlockId },
-    Call { target: CallTarget, args: Vec<Operand>, destination: Option<Place>, resume: BasicBlockId },
-    CallIndirect { callee: Operand, args: Vec<Operand>, destination: Option<Place>, resume: BasicBlockId },
+    SwitchInt {
+        discriminant: Operand,
+        targets: Vec<(i128, BasicBlockId)>,
+        otherwise: BasicBlockId,
+    },
+    Call {
+        target: CallTarget,
+        args: Vec<Operand>,
+        destination: Option<Place>,
+        resume: BasicBlockId,
+    },
+    CallIndirect {
+        callee: Operand,
+        args: Vec<Operand>,
+        destination: Option<Place>,
+        resume: BasicBlockId,
+        /// The parameters and result of a C function pointer; `None` for a
+        /// Paco function value.
+        c_signature: Option<Box<(Vec<Type>, Type)>>,
+    },
     Return(Operand),
     Unreachable,
 }

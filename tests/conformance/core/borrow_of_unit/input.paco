@@ -5,6 +5,8 @@ fn see(nothing: &()) -> i64 {
 fn main() {
     let nothing = ();
     print(see(&nothing));
+    print(see(&print("printed first")));
+    print(*&size_of<i64>());
 
     // A channel that only says something happened.
     let (tx, rx) = channel<()>(capacity: 1);

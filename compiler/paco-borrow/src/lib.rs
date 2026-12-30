@@ -15,6 +15,8 @@ use paco_syntax::ast::{
 };
 
 mod closures;
+mod lenders;
+mod places;
 mod tasks;
 
 use closures::{
@@ -137,10 +139,12 @@ fn run_checks(
         program.coerced = Rc::new(typed.coerced().collect());
         program.seen_through = Rc::new(typed.seen_through().clone());
         program.union_bases = Rc::new(typed.union_bases().clone());
-        let mut calls = TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new() };
+        let mut calls =
+            TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new(), string_consts: HashSet::new() };
         calls.visit_module(module);
         program.trait_calls = Rc::new(calls.resolved);
         program.trait_paths = Rc::new(calls.trait_paths);
+        program.string_consts = Rc::new(calls.string_consts);
         program.captures = Rc::new(typed.captures().clone());
         program.opened = Rc::new(typed.opened().clone());
         program.tasks = RefCell::new(TaskSummary::new(module, typed));
@@ -173,6 +177,9 @@ fn run_checks(
                 check_constants(&block.consts, &program, reporter);
                 for method in &block.methods {
                     check_function(method, type_name(&block.target).as_deref(), &block.generics, reporter);
+                    if let Some(trait_ref) = &block.trait_ref {
+                        lenders::check_trait_method(method, trait_ref, &program, reporter);
+                    }
                 }
             }
             Item::Const(decl) => check_constants(std::slice::from_ref(decl), &program, reporter),
@@ -188,10 +195,15 @@ struct TraitCalls<'t> {
     typed: &'t paco_types::TypedModule<'t>,
     resolved: HashMap<*const (), paco_types::TraitCall>,
     trait_paths: HashSet<*const Ty>,
+    /// The paths to a constant that is a `string`.
+    string_consts: HashSet<*const Expr>,
 }
 
 impl Visit for TraitCalls<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
+        if self.typed.const_path(expr).is_some() && self.typed.type_of(expr) == Some(&paco_types::Type::String) {
+            self.string_consts.insert(expr);
+        }
         if let Some(call) = self.typed.trait_call(expr) {
             let key: Option<*const ()> = match expr {
                 Expr::MethodCall { receiver, .. } | Expr::Call { callee: receiver, .. } => {
@@ -228,6 +240,8 @@ struct Program {
     /// The module declares a `Box` of its own.
     own_box: bool,
     trait_paths: Rc<HashSet<*const Ty>>,
+    /// See [`TraitCalls`].
+    string_consts: Rc<HashSet<*const Expr>>,
     fields: HashMap<(String, String), Ty>,
     /// The field names of each variant that names its fields, in the order of
     /// `variants`.
@@ -713,20 +727,19 @@ impl Program {
             },
         );
         self.register_comptime_builtins(root);
-        for (name, mutable) in [("slice_as_ptr", false), ("slice_as_mut_ptr", true)] {
-            self.functions.insert(
-                name.to_string(),
-                FunctionSignature {
-                    generics: vec!["T".to_string()],
-                    params: vec![Ty::Borrow {
-                        mutable,
-                        lifetime: None,
-                        ty: Box::new(Ty::Slice(Box::new(t()), root)),
-                        span: root,
-                    }],
-                    return_ty: Some(Ty::RawPointer { mutable, ty: Box::new(t()), span: root }),
-                },
-            );
+        for (name, method, mutable) in [("slice_as_ptr", "as_ptr", false), ("slice_as_mut_ptr", "as_mut_ptr", true)] {
+            let signature = FunctionSignature {
+                generics: vec!["T".to_string()],
+                params: vec![Ty::Borrow {
+                    mutable,
+                    lifetime: None,
+                    ty: Box::new(Ty::Slice(Box::new(t()), root)),
+                    span: root,
+                }],
+                return_ty: Some(Ty::RawPointer { mutable, ty: Box::new(t()), span: root }),
+            };
+            self.functions.insert(name.to_string(), signature.clone());
+            self.methods.insert((paco_types::SLICE_TYPE_NAME.to_string(), method.to_string()), signature);
         }
         self.register_shared_cells(root, &self_ref);
         if !self.own_box {
@@ -1060,6 +1073,7 @@ struct OwnershipState {
     bounds: Rc<HashMap<String, Vec<String>>>,
     /// The closure whose body this is, if any.
     closure: Option<Rc<ClosureFrame>>,
+    withheld: Rc<lenders::Withheld>,
 }
 
 impl OwnershipState {
@@ -1081,6 +1095,7 @@ impl OwnershipState {
             loop_exits: Vec::new(),
             return_body: None,
             closure: None,
+            withheld: Rc::default(),
         }
     }
 }
@@ -1221,11 +1236,10 @@ fn check_function(
     for param in &function.params {
         keep_until_drop(&param.pattern, None, after_span(function.body.span), program, &mut state);
     }
-    let reported = check_lifetime_signature(function, program, reporter);
-    if function.return_ty.is_some() && !reported {
-        state.return_body = Some(&function.body as *const Block);
-    }
+    check_lifetime_signature(function, reporter);
+    state.withheld = Rc::new(lenders::Withheld::of(function, program));
     if function.return_ty.is_some() {
+        state.return_body = Some(&function.body as *const Block);
         consume_block(&function.body, program, &mut state, reporter);
     } else {
         check_block(&function.body, program, &mut state, reporter);
@@ -1243,30 +1257,12 @@ fn check_constants(constants: &[ast::ConstDecl], program: &Program, reporter: &m
     }
 }
 
-fn check_lifetime_signature(function: &FnDecl, program: &Program, reporter: &mut Reporter) -> bool {
-    let Some(Ty::Borrow { lifetime, span, .. }) = &function.return_ty else {
-        return false;
-    };
-    let local_owner_types = owned_param_types(function, program);
-    let local_owners: HashMap<LocalId, String> = function
-        .params
-        .iter()
-        .filter_map(|param| match &param.pattern {
-            Pat::Ident(name, _) => Some((program.locals.pat(&param.pattern)?, name.clone())),
-            _ => None,
-        })
-        .filter(|(id, _)| local_owner_types.contains_key(id))
-        .collect();
-    let escape = EscapeScope { names: local_owners, types: local_owner_types, origins: HashMap::new() };
-    if let Some(owner) = returned_local_borrow_owner(&function.body, program, &escape) {
-        reporter.push(escaped_borrow(&owner.name, *span, Some(end_of_span(function.body.span))));
-        return true;
-    }
-    if lifetime.is_some() {
-        return false;
-    }
+fn check_lifetime_signature(function: &FnDecl, reporter: &mut Reporter) {
+    let Some(Ty::Borrow { lifetime: None, span, .. }) = &function.return_ty else { return };
     let borrowed_params = function.params.iter().filter(|param| matches!(param.ty, Ty::Borrow { .. })).count();
-    if borrowed_params > 1 {
+    // What a method returns follows `self` when it borrows it.
+    let follows_self = lenders::has_self(function) && matches!(function.params[0].ty, Ty::Borrow { .. });
+    if borrowed_params > 1 && !follows_self {
         reporter.push(Diagnostic::error(
             "PACO-E0603",
             *span,
@@ -1276,267 +1272,6 @@ fn check_lifetime_signature(function: &FnDecl, program: &Program, reporter: &mut
             ),
         ));
     }
-    false
-}
-
-fn owned_param_types(function: &FnDecl, program: &Program) -> HashMap<LocalId, Ty> {
-    function
-        .params
-        .iter()
-        .filter(|param| !matches!(param.ty, Ty::Borrow { .. }))
-        .filter_map(|param| match &param.pattern {
-            Pat::Ident(..) => Some((program.locals.pat(&param.pattern)?, param.ty.clone())),
-            _ => None,
-        })
-        .collect()
-}
-
-/// What the syntactic returned-borrow analysis knows about the locals in
-/// scope: which ones own their value, their types, and which owner a
-/// reference-holding local borrows from.
-#[derive(Clone, Default)]
-struct EscapeScope {
-    names: HashMap<LocalId, String>,
-    types: HashMap<LocalId, Ty>,
-    origins: HashMap<LocalId, Owner>,
-}
-
-fn returned_local_borrow_owner(block: &Block, program: &Program, outer: &EscapeScope) -> Option<Owner> {
-    let mut scope = outer.clone();
-    for statement in &block.stmts {
-        let Stmt::Let(statement) = statement else {
-            continue;
-        };
-        let owner = statement.value.as_ref().and_then(|value| local_borrow_owner_from_expr(value, &scope, program));
-        let ty = local_binding_ty(statement, &scope, program);
-        let mut ids = HashSet::new();
-        collect_pattern_ids(&statement.pattern, &program.locals, &mut ids);
-        for id in &ids {
-            scope.types.remove(id);
-            scope.origins.remove(id);
-        }
-        let (Pat::Ident(name, _), Some(id)) = (&statement.pattern, program.locals.pat(&statement.pattern)) else {
-            continue;
-        };
-        scope.names.insert(id, name.clone());
-        if let Some(ty) = ty {
-            scope.types.insert(id, ty);
-        }
-        if let Some(owner) = owner {
-            scope.origins.insert(id, owner);
-        }
-    }
-    block.tail.as_deref().and_then(|tail| local_borrow_owner_from_expr(tail, &scope, program))
-}
-
-fn local_binding_ty(statement: &LetStmt, scope: &EscapeScope, program: &Program) -> Option<Ty> {
-    statement.ty.clone().or_else(|| escape_expr_ty(statement.value.as_ref()?, scope, program))
-}
-
-fn escape_expr_ty(expr: &Expr, scope: &EscapeScope, program: &Program) -> Option<Ty> {
-    match expr {
-        Expr::Ident(..) => scope.types.get(&program.locals.expr(expr)?).cloned(),
-        Expr::StructLiteral { ty, .. } => Some(built_ty(ty, program)),
-        Expr::Borrow { mutable, expr, span } => Some(Ty::Borrow {
-            mutable: *mutable,
-            lifetime: None,
-            ty: Box::new(escape_expr_ty(expr, scope, program)?),
-            span: *span,
-        }),
-        Expr::Call { callee, .. } if program.calls_value(expr) => {
-            local_method_signature(callee, ast::CALL_METHOD, scope, program)?.return_ty.clone()
-        }
-        Expr::Call { callee, .. } => {
-            let Expr::Ident(function_name, _) = callee.as_ref() else {
-                return None;
-            };
-            program.functions.get(function_name).and_then(|signature| signature.return_ty.clone())
-        }
-        Expr::AssociatedCall { ty, function, args, .. } if program.trait_path_receiver(ty, args).is_some() => {
-            let (receiver, _) = program.trait_path_receiver(ty, args)?;
-            local_method_signature(receiver, function, scope, program)?.return_ty.clone()
-        }
-        Expr::AssociatedCall { ty, function, .. } => program
-            .associated(ty, function)
-            .and_then(|signature| signature.return_ty.clone())
-            .or_else(|| Some(ty.clone())),
-        Expr::MethodCall { receiver, method, .. } => {
-            let receiver_ty = receiver_type_name_from_expr(receiver, scope, program)?;
-            program
-                .method(&receiver_ty, method, std::ptr::from_ref(receiver.as_ref()).cast())
-                .and_then(|signature| signature.return_ty.clone())
-        }
-        Expr::Block(block) => block.tail.as_deref().and_then(|tail| escape_expr_ty(tail, scope, program)),
-        _ => None,
-    }
-}
-
-fn receiver_type_name_from_expr(receiver: &Expr, scope: &EscapeScope, program: &Program) -> Option<String> {
-    if let Expr::Ident(..) = receiver {
-        return scope.types.get(&program.locals.expr(receiver)?).and_then(method_receiver_type_name);
-    }
-    let receiver_ty = escape_expr_ty(receiver, scope, program)?;
-    method_receiver_type_name(&receiver_ty)
-}
-
-fn local_borrow_owner_from_expr(expr: &Expr, scope: &EscapeScope, program: &Program) -> Option<Owner> {
-    match expr {
-        Expr::Borrow { expr, .. } => local_borrow_owner_from_place(expr, scope, program).or_else(|| {
-            let value = indexed_value(expr);
-            match escape_expr_ty(value, scope, program)? {
-                Ty::Borrow { .. } if !std::ptr::eq(value, expr.as_ref()) => {
-                    local_borrow_owner_from_expr(value, scope, program)
-                }
-                _ => Some(Owner::temporary()),
-            }
-        }),
-        Expr::Ident(..) => scope.origins.get(&program.locals.expr(expr)?).cloned(),
-        Expr::Call { callee, args, .. } if program.calls_value(expr) => {
-            local_borrow_owner_from_method_call(callee, ast::CALL_METHOD, args, scope, program)
-        }
-        Expr::Call { callee, args, .. } => {
-            let Expr::Ident(function_name, _) = callee.as_ref() else {
-                return None;
-            };
-            let signature = program.functions.get(function_name)?;
-            let Some(Ty::Borrow { lifetime: return_lifetime, .. }) = &signature.return_ty else {
-                return None;
-            };
-            local_borrow_owner_from_call_args(&signature.params, args, return_lifetime.as_ref(), scope, program)
-        }
-        Expr::MethodCall { receiver, method, args, .. } => {
-            local_borrow_owner_from_method_call(receiver, method, args, scope, program)
-        }
-        Expr::AssociatedCall { ty, function, args, .. } => {
-            let (receiver, args) = program.trait_path_receiver(ty, args)?;
-            local_borrow_owner_from_method_call(receiver, function, args, scope, program)
-        }
-        Expr::Block(block) => returned_local_borrow_owner(block, program, scope),
-        Expr::If { then_branch, else_branch, .. } => returned_local_borrow_owner(then_branch, program, scope)
-            .or_else(|| else_branch.as_deref().and_then(|expr| local_borrow_owner_from_expr(expr, scope, program))),
-        Expr::Match { arms, .. } => arms.iter().find_map(|arm| local_borrow_owner_from_expr(&arm.body, scope, program)),
-        _ => None,
-    }
-}
-
-fn local_borrow_owner_from_call_args(
-    params: &[Ty],
-    args: &[Expr],
-    return_lifetime: Option<&String>,
-    scope: &EscapeScope,
-    program: &Program,
-) -> Option<Owner> {
-    let mut origins = Vec::new();
-    for (param, arg) in params.iter().zip(args) {
-        let Ty::Borrow { lifetime: param_lifetime, .. } = param else {
-            continue;
-        };
-        if let Some(return_lifetime) = return_lifetime
-            && param_lifetime.as_ref() != Some(return_lifetime)
-        {
-            continue;
-        }
-        if let Some(origin) = local_borrow_owner_from_expr(arg, scope, program) {
-            origins.push(origin);
-        }
-    }
-    if return_lifetime.is_some() || origins.len() == 1 { origins.into_iter().next() } else { None }
-}
-
-fn local_borrow_owner_from_method_call(
-    receiver: &Expr,
-    method: &str,
-    args: &[Expr],
-    scope: &EscapeScope,
-    program: &Program,
-) -> Option<Owner> {
-    let signature = local_method_signature(receiver, method, scope, program)?;
-    let Some(Ty::Borrow { lifetime: return_lifetime, .. }) = &signature.return_ty else {
-        return None;
-    };
-    let mut origins = Vec::new();
-    for (index, param_ty) in signature.params.iter().enumerate() {
-        let Ty::Borrow { lifetime: param_lifetime, .. } = param_ty else {
-            continue;
-        };
-        if let Some(return_lifetime) = return_lifetime
-            && param_lifetime.as_ref() != Some(return_lifetime)
-        {
-            continue;
-        }
-        let origin = if index == 0 {
-            local_borrow_owner_from_receiver(receiver, scope, program)
-        } else {
-            args.get(index - 1).and_then(|arg| local_borrow_owner_from_expr(arg, scope, program))
-        };
-        if let Some(origin) = origin {
-            origins.push(origin);
-        }
-    }
-    if return_lifetime.is_some() || origins.len() == 1 { origins.into_iter().next() } else { None }
-}
-
-fn local_borrow_owner_from_receiver(receiver: &Expr, scope: &EscapeScope, program: &Program) -> Option<Owner> {
-    local_borrow_owner_from_place(receiver, scope, program)
-        .or_else(|| receiver_type_name_for_escape(receiver, scope, program).map(|_| Owner::temporary()))
-}
-
-fn local_method_signature<'a>(
-    receiver: &Expr,
-    method: &str,
-    scope: &EscapeScope,
-    program: &'a Program,
-) -> Option<&'a FunctionSignature> {
-    let receiver_ty = match shared_value(receiver, program) {
-        Some(ty) => paco_types::target_type_name(ty)?,
-        None => receiver_type_name_for_escape(receiver, scope, program)?,
-    };
-    program.method(&receiver_ty, method, std::ptr::from_ref(receiver).cast())
-}
-
-fn receiver_type_name_for_escape(receiver: &Expr, scope: &EscapeScope, program: &Program) -> Option<String> {
-    if let Some(id) = program.locals.expr(receiver)
-        && let Some(receiver_ty) = scope
-            .types
-            .get(&id)
-            .or_else(|| scope.origins.get(&id).and_then(|origin| scope.types.get(&origin.id?)))
-            .and_then(method_receiver_type_name)
-    {
-        return Some(receiver_ty);
-    }
-    receiver_type_name_from_expr(receiver, scope, program)
-}
-
-fn method_receiver_type_name(ty: &Ty) -> Option<String> {
-    match ty {
-        Ty::Borrow { ty, .. } => method_receiver_type_name(ty),
-        _ => type_name(ty),
-    }
-}
-
-fn local_borrow_owner_from_place(expr: &Expr, scope: &EscapeScope, program: &Program) -> Option<Owner> {
-    match expr {
-        Expr::Ident(..) => {
-            let id = program.locals.expr(expr)?;
-            match scope.names.get(&id) {
-                Some(name) => Some(Owner::local(Some(id), name.clone())),
-                None => scope.origins.get(&id).cloned(),
-            }
-        }
-        Expr::Field { base, .. } => local_borrow_owner_from_place(base, scope, program),
-        _ => None,
-    }
-}
-
-fn check_block_borrow_escape(expr: &Expr, program: &Program, reporter: &mut Reporter) -> bool {
-    let Expr::Block(block) = expr else {
-        return false;
-    };
-    if let Some(owner) = returned_local_borrow_owner(block, program, &EscapeScope::default()) {
-        reporter.push(escaped_borrow(&owner.name, block.span, Some(end_of_span(block.span))));
-        return true;
-    }
-    false
 }
 
 /// A borrow that escapes its owner (`PACO-E0601`), with a label at the place
@@ -1573,12 +1308,23 @@ fn check_return_borrow_escape(value: &Expr, program: &Program, state: &Ownership
         check_closure_result(frame, value, program, state, reporter);
         return;
     }
-    for origin in borrow_origins_from_expr(value, program, state) {
-        if origin_is_local(&origin, state) {
+    let origins = borrow_origins_from_expr(value, program, state);
+    for origin in &origins {
+        if origin_is_local(origin, state) {
             let drop_span = state.binding_scope_span(origin.owner.id).map(end_of_span);
-            reporter.push(escaped_origin(&origin, expr_span(value), drop_span));
+            reporter.push(escaped_origin(origin, expr_span(value), drop_span));
             return;
         }
+    }
+    lenders::check_returned(&origins, value, state, reporter);
+}
+
+/// `result?` returns the error, which may hold a borrow of its own.
+fn check_returned_error(result: &Expr, program: &Program, state: &OwnershipState, reporter: &mut Reporter) {
+    if let Some(paco_types::Type::Enum(_, args)) = program.expr_types.get(&std::ptr::from_ref(result))
+        && args.get(1).is_some_and(|error| program.type_holds(error))
+    {
+        check_return_borrow_escape(result, program, state, reporter);
     }
 }
 
@@ -1679,15 +1425,6 @@ fn extend_place_path(expr: &Expr, unions: &HashSet<*const Expr>, path: &mut Vec<
     }
 }
 
-/// The value `expr` indexes when it isn't a place, `make()` in `make()[0..2]`,
-/// or `expr` itself. A borrow of an element or a range borrows this value.
-fn indexed_value(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Index { base, .. } if place_root(base).is_none() => base,
-        _ => expr,
-    }
-}
-
 /// Whether a place path reads through an index, which makes moving out of it
 /// a move from a collection element rather than from a local.
 fn place_has_index(expr: &Expr) -> bool {
@@ -1712,7 +1449,8 @@ fn ty_has_drop(ty: &Ty, program: &Program) -> bool {
 }
 
 /// Whether dropping a value of type `ty` runs a `drop` method that can reach a
-/// borrow the value holds.
+/// borrow the value holds. Dropping a generator may: it drops the locals of its
+/// body, which its type doesn't show.
 fn drop_uses_borrow(ty: &Ty, program: &Program) -> bool {
     match ty {
         Ty::Path(path, _) => program.tasks.borrow().types.drop_reaches_borrow(&path.join("::"), false),
@@ -1830,7 +1568,11 @@ fn store_borrows(
             if origin.owner.is_referent() && origin.owner == holder && holder.id != Some(root_id) {
                 continue;
             }
-            if external && origin.owner.id == holder.id && !behind_shared_borrow(&origin.owner, program, state) {
+            if external
+                && origin.owner.id.is_some()
+                && origin.owner.id == holder.id
+                && !behind_shared_borrow(&origin.owner, program, state)
+            {
                 reporter.push(stored_in_itself(origin, &holder.name, span));
                 return;
             }
@@ -1940,7 +1682,19 @@ fn store_argument_borrows(
 }
 
 fn ty_may_hold_borrow(ty: &Ty, program: &Program) -> bool {
-    ty_reaches(ty, program, &|ty| matches!(ty, Ty::Borrow { .. } | Ty::Fn { extern_abi: None, is_move: false, .. }))
+    ty_reaches(ty, program, &|ty| {
+        matches!(ty, Ty::Borrow { .. } | Ty::Fn { extern_abi: None, is_move: false, .. })
+            || ty_is_generator(ty, program)
+    })
+}
+
+fn ty_is_generator(ty: &Ty, program: &Program) -> bool {
+    matches!(ty, Ty::Path(path, _) | Ty::Generic { path, .. } if names_generator(&path.join("::"), program))
+}
+
+/// Whether `name` is the built-in generator, and not a type of the program.
+fn names_generator(name: &str, program: &Program) -> bool {
+    paco_types::is_generator(name) && !program.type_params.contains_key(name)
 }
 
 fn ty_may_hold_mutable_borrow(ty: &Ty, program: &Program) -> bool {
@@ -2175,6 +1929,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         }
         Expr::Yield(expr, _) => consume_expr(expr, program, state, reporter),
         Expr::Try { expr: inner_expr, .. } => {
+            check_returned_error(inner_expr, program, state, reporter);
             consume_expr(inner_expr, program, state, reporter);
             if let Some(frame) = state.closure.clone() {
                 check_closure_stores(&frame, state, reporter);
@@ -2321,25 +2076,47 @@ fn check_assign(
         let attach_to_root = !matches!(target, Expr::Field { .. });
         store_borrows(target, &origins, attach_to_root, span, program, state, reporter);
     }
+    // The call that gives the place runs before `value`, and its borrow lasts until the store.
+    let held = place_source(target).map_or_else(Vec::new, |source| temporary_borrows_for_expr(source, program, state));
+    let held_from = state.temporary_borrows.len();
+    let native = |op: paco_syntax::ast::BinaryOp, left: &Expr| {
+        operator_method(op).is_none_or(|method| method_signature(left, method, program, state).is_none())
+    };
     match value {
+        // A place that a call gives, `*map.get_or_insert(key, 0) op= value`, is evaluated once, before `value`.
+        Expr::Binary { op, left, right, .. } if compound && root_place_name(target).is_none() => {
+            let native = native(*op, left);
+            check_assignment_while_borrowed(target, span, state, reporter);
+            check_expr(target, program, state, reporter);
+            push_temporary_borrows_except(state, &held, &[]);
+            if native {
+                check_expr(right, program, state, reporter);
+            } else {
+                consume_expr(right, program, state, reporter);
+            }
+            state.temporary_borrows.truncate(held_from);
+            return;
+        }
         // `place op= value` reads the place only after `value` has run.
-        Expr::Binary { op, left, right, .. }
-            if compound
-                && operator_method(*op)
-                    .is_none_or(|method| method_signature(left, method, program, state).is_none()) =>
-        {
+        Expr::Binary { op, left, right, .. } if compound && native(*op, left) => {
             check_expr(right, program, state, reporter);
-            match root_place_name(left) {
-                // The assignment itself reports a conflict with a borrow.
-                Some(root) => check_ident_use(root, state, reporter),
-                None => check_expr(left, program, state, reporter),
+            // The assignment itself reports a conflict with a borrow.
+            if let Some(root) = root_place_name(left) {
+                check_ident_use(root, state, reporter);
             }
         }
-        _ => consume_expr(value, program, state, reporter),
+        _ => {
+            push_temporary_borrows_except(state, &held, &[]);
+            consume_expr(value, program, state, reporter);
+            state.temporary_borrows.truncate(held_from);
+        }
     }
     match target {
         Expr::Ident(_, span) => {
             check_assignment_while_borrowed(target, *span, state, reporter);
+            if assigned_borrows.iter().flatten().any(|borrow| borrow.owner.is_temporary()) {
+                reporter.push(escaped_borrow(TEMPORARY_BORROW_OWNER, *span, None));
+            }
             if let Some(binding) = state.get_mut(target) {
                 binding.moved_at = None;
                 binding.maybe_kept = false;
@@ -3217,16 +2994,7 @@ fn match_origins(scrutinee: &Expr, program: &Program, state: &OwnershipState) ->
     let Some(&mutable) = program.borrowed_matches.get(&std::ptr::from_ref(scrutinee)) else {
         return borrow_origins_from_expr(scrutinee, program, state);
     };
-    borrow_owners_or_temporary(scrutinee, mutable, program, state)
-        .into_iter()
-        .map(|(owner, mutable)| BorrowOrigin {
-            owner,
-            mutable,
-            created_at: expr_span(scrutinee),
-            local_escape: false,
-            field_path: None,
-        })
-        .collect()
+    places::place_borrow_origins(scrutinee, mutable, expr_span(scrutinee), program, state)
 }
 
 fn pattern_names_value(pattern: &Pat, program: &Program) -> bool {
@@ -3524,7 +3292,7 @@ fn check_let(
     reporter: &mut Reporter,
 ) {
     let value = statement.value.as_ref().map(|value| for_iter_value(value, program, state));
-    let binding_ty = statement.ty.clone().or_else(|| value.and_then(|expr| expr_ty(expr, program, state)));
+    let binding_ty = statement.ty.clone().or_else(|| value.and_then(|expr| value_ty(expr, program, state)));
     let typed = statement.ty.is_none().then(|| value.and_then(|value| typed_copy(value, program, state))).flatten();
     let copy = typed.unwrap_or_else(|| {
         binding_ty.as_ref().map_or_else(
@@ -3532,18 +3300,19 @@ fn check_let(
             |ty| ty_is_copy(ty, &state.copy_names),
         )
     });
-    let mut escape_reported = false;
     if let Some(value) = value {
         if copy {
             check_expr(value, program, state, reporter);
         } else {
             consume_expr(value, program, state, reporter);
         }
-        escape_reported = check_block_borrow_escape(value, program, reporter);
     }
     let mut borrows = borrow_bindings(value, &statement.pattern, last_uses, program, state);
-    if escape_reported {
-        borrows.retain(|borrow| !borrow.local_escape && !borrow.owner.is_temporary());
+    if let Some(Expr::Block(block)) = value
+        && let Some(escaped) = borrows.iter().find(|borrow| borrow.local_escape)
+    {
+        reporter.push(escaped_borrow(&escaped.owner.name, block.span, Some(end_of_span(block.span))));
+        borrows.retain(|borrow| !borrow.local_escape);
     }
     define_let_pattern(
         &statement.pattern,
@@ -3870,6 +3639,10 @@ fn define_let_pattern(
             if borrow.owner.is_temporary() || borrow.local_escape {
                 let drop_span = state.binding_scope_span(borrow.owner.id).map(end_of_span);
                 reporter.push(escaped_borrow(&borrow.owner.name, *span, drop_span));
+                // One value may borrow several temporaries: say it once.
+                if borrow.owner.is_temporary() {
+                    break;
+                }
             } else if !borrow_checked_at_value && borrow.created_at.start() >= state.current_statement {
                 check_borrow_conflict(*span, borrow, state, reporter);
             }
@@ -3877,6 +3650,14 @@ fn define_let_pattern(
         state.define_with_borrows(pattern, copy, ty, borrows);
     } else {
         bind_destructuring_pattern(pattern, copy, ty, borrows, program, state);
+        let mut ids = HashSet::new();
+        collect_pattern_ids(pattern, &program.locals, &mut ids);
+        let bound = ids.into_iter().filter_map(|id| state.binding_by_id(Some(id)));
+        let mut held = bound.filter(|binding| binding.ty.as_ref().is_some_and(|ty| ty_may_hold_borrow(ty, program)));
+        let temporary = held.find_map(|binding| binding.borrows.iter().find(|borrow| borrow.owner.is_temporary()));
+        if let Some(borrow) = temporary {
+            reporter.push(escaped_borrow(TEMPORARY_BORROW_OWNER, borrow.created_at, None));
+        }
     }
 }
 
@@ -3953,7 +3734,7 @@ struct BorrowOrigin {
 
 fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
     match expr {
-        Expr::Borrow { mutable, expr, span } => borrow_expr_origins(expr, *mutable, *span, program, state),
+        Expr::Borrow { mutable, expr, span } => places::place_borrow_origins(expr, *mutable, *span, program, state),
         Expr::Ident(..) => state
             .get(expr)
             .filter(|binding| {
@@ -3964,17 +3745,14 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
                         .is_none_or(|ty| *ty == paco_types::Type::Unknown || program.type_may_hold(ty))
             })
             .map(|binding| {
-                binding
-                    .borrows
-                    .iter()
-                    .map(|borrow| BorrowOrigin {
-                        owner: borrow.owner.clone(),
-                        mutable: borrow.mutable,
-                        created_at: borrow.created_at,
-                        local_escape: borrow.local_escape,
-                        field_path: borrow.field_path.clone(),
-                    })
-                    .collect()
+                let held = binding.borrows.iter().map(|borrow| BorrowOrigin {
+                    owner: borrow.owner.clone(),
+                    mutable: borrow.mutable,
+                    created_at: borrow.created_at,
+                    local_escape: borrow.local_escape,
+                    field_path: borrow.field_path.clone(),
+                });
+                held.chain(lenders::given_origin(binding, expr_span(expr), program, state)).collect()
             })
             .unwrap_or_default(),
         Expr::Call { callee, args, .. } if program.calls_value(expr) => {
@@ -3984,13 +3762,17 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
         Expr::MethodCall { receiver, method, args, .. } => {
             method_call_borrow_origins(expr, receiver, method, args, program, state)
         }
-        Expr::Block(block) => borrow_origins_from_block(block, program, state),
-        Expr::Field { .. } => {
-            if matches!(expr_ty(expr, program, state), Some(Ty::Borrow { .. })) {
-                field_borrow_origins(expr, state)
-            } else {
-                Vec::new()
-            }
+        Expr::Block(block) | Expr::Unsafe(block, _) => borrow_origins_from_block(block, program, state),
+        Expr::Try { expr: inner, .. } => try_origins(expr, inner, program, state),
+        Expr::Select { arms, default, .. } => arms
+            .iter()
+            .map(|arm| &arm.body)
+            .chain(default)
+            .flat_map(|body| borrow_origins_from_block(body, program, state))
+            .collect(),
+        Expr::Binary { op, left, right, .. } => operator_origins(expr, *op, left, right, program, state),
+        Expr::Field { .. } | Expr::Index { .. } | Expr::Unary { op: UnaryOp::Deref, .. } => {
+            places::read_origins(expr, program, state)
         }
         Expr::StructLiteral { fields, .. } => fields
             .iter()
@@ -4023,10 +3805,8 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
                 return args.iter().flat_map(|arg| borrow_origins_from_expr(arg, program, state)).collect();
             }
             match program.associated(ty, function) {
-                Some(signature) if !matches!(signature.return_ty, Some(Ty::Borrow { .. })) => {
-                    held_borrow_origins(expr, None, signature, args, program, state)
-                }
-                _ => Vec::new(),
+                Some(signature) => signature_borrow_origins(expr, None, signature, args, program, state),
+                None => Vec::new(),
             }
         }
         Expr::Match { scrutinee, arms, .. } => {
@@ -4052,30 +3832,23 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
     }
 }
 
-/// The origins of `&expr` or `&mut expr`.
-fn borrow_expr_origins(
+/// What `inner?` takes out holds what the `Result` or `Option` did.
+fn try_origins(expr: &Expr, inner: &Expr, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
+    let holds = program.expr_types.get(&std::ptr::from_ref(expr)).is_none_or(|ty| program.type_may_hold(ty));
+    if holds { borrow_origins_from_expr(inner, program, state) } else { Vec::new() }
+}
+
+/// An overloaded operator gives what its method returns.
+fn operator_origins(
     expr: &Expr,
-    mutable: bool,
-    span: Span,
+    op: paco_syntax::ast::BinaryOp,
+    left: &Expr,
+    right: &Expr,
     program: &Program,
     state: &OwnershipState,
 ) -> Vec<BorrowOrigin> {
-    // An element or a range of what a call returned as a borrow is borrowed
-    // from the call's own origins: `&view(&buf)[0..2]` borrows `buf`.
-    let value = indexed_value(expr);
-    if !std::ptr::eq(value, expr) && matches!(expr_ty(value, program, state), Some(Ty::Borrow { .. })) {
-        return borrow_origins_from_expr(value, program, state);
-    }
-    borrow_owners_or_temporary(expr, mutable, program, state)
-        .into_iter()
-        .map(|(owner, mutable)| BorrowOrigin {
-            owner,
-            mutable,
-            created_at: span,
-            local_escape: false,
-            field_path: None,
-        })
-        .collect()
+    let Some(method) = operator_method(op) else { return Vec::new() };
+    method_call_borrow_origins(expr, left, method, std::slice::from_ref(right), program, state)
 }
 
 fn call_borrow_origins(
@@ -4097,10 +3870,7 @@ fn call_borrow_origins(
     let Some(signature) = program.functions.get(function_name) else {
         return Vec::new();
     };
-    let Some(Ty::Borrow { mutable, lifetime: return_lifetime, .. }) = &signature.return_ty else {
-        return held_borrow_origins(expr, None, signature, args, program, state);
-    };
-    borrow_origins_from_params(&signature.params, args, None, *mutable, return_lifetime.as_ref(), program, state)
+    signature_borrow_origins(expr, None, signature, args, program, state)
 }
 
 fn method_call_borrow_origins(
@@ -4119,24 +3889,41 @@ fn method_call_borrow_origins(
             Vec::new()
         };
     };
-    let Some(Ty::Borrow { mutable, lifetime: return_lifetime, .. }) = &signature.return_ty else {
-        return held_borrow_origins(expr, Some((receiver, method)), signature, args, program, state);
-    };
-    borrow_origins_from_params(
-        &signature.params,
-        args,
-        Some(receiver),
-        *mutable,
-        return_lifetime.as_ref(),
-        program,
-        state,
-    )
+    signature_borrow_origins(expr, Some((receiver, method)), signature, args, program, state)
+}
+
+/// What the result of `call` borrows, by the signature of what it calls.
+fn signature_borrow_origins(
+    call: &Expr,
+    receiver: Option<(&Expr, &str)>,
+    signature: &FunctionSignature,
+    args: &[Expr],
+    program: &Program,
+    state: &OwnershipState,
+) -> Vec<BorrowOrigin> {
+    let Some(return_ty) = &signature.return_ty else { return Vec::new() };
+    let mut lenders = lenders::lenders(&signature.params, return_ty, receiver.is_some(), program);
+    match return_ty {
+        Ty::Borrow { mutable, .. } => {
+            let receiver = receiver.map(|(receiver, _)| receiver);
+            borrow_origins_from_params(&signature.params, &lenders, args, receiver, *mutable, program, state)
+        }
+        _ => {
+            // A generator keeps all its `iter fn` was given, whatever its items
+            // borrow.
+            if expr_ty(call, program, state).is_some_and(|ty| ty_is_generator(&ty, program)) {
+                lenders.fill(true);
+            }
+            held_borrow_origins(call, receiver, signature, &lenders, args, program, state)
+        }
+    }
 }
 
 fn held_borrow_origins(
     call: &Expr,
     receiver: Option<(&Expr, &str)>,
     signature: &FunctionSignature,
+    lenders: &[bool],
     args: &[Expr],
     program: &Program,
     state: &OwnershipState,
@@ -4151,7 +3938,8 @@ fn held_borrow_origins(
     if !may_hold {
         return Vec::new();
     }
-    let mut origins = receiver.map_or_else(Vec::new, |(receiver, method)| {
+    let lent_self = receiver.filter(|_| lenders.first() == Some(&true));
+    let mut origins = lent_self.map_or_else(Vec::new, |(receiver, method)| {
         // A method that takes `self` keeps a `&mut` receiver as an argument is.
         let mut origins = if program.takes_borrow_as_self(receiver, method) {
             kept_origins(receiver, program, state)
@@ -4161,12 +3949,8 @@ fn held_borrow_origins(
         origins.extend(lent_by_receiver(receiver, method, signature, program, state));
         origins
     });
-    let params = &signature.params;
-    let arg_params = if receiver.is_some() { params.get(1..).unwrap_or_default() } else { params };
-    for (param, arg) in arg_params.iter().zip(args) {
-        if receiver.is_some() && matches!(param, Ty::Borrow { .. }) {
-            continue;
-        }
+    let arg_lenders = lenders.get(usize::from(receiver.is_some())..).unwrap_or_default();
+    for (_, arg) in arg_lenders.iter().zip(args).filter(|(lent, _)| **lent) {
         origins.extend(kept_origins(arg, program, state));
     }
     origins
@@ -4199,9 +3983,14 @@ fn lent_by_receiver(
     {
         return Vec::new();
     }
-    let mutable = ty_may_hold_mutable_borrow(return_ty, program);
+    if let Some(origins) = places::origins_behind_receiver(receiver, program, state) {
+        return origins;
+    }
+    // A generator holds the receiver as its method took it.
+    let takes_mut = matches!(signature.params.first(), Some(Ty::Borrow { mutable: true, .. }));
+    let mutable = ty_may_hold_mutable_borrow(return_ty, program)
+        || takes_mut && ty_reaches(return_ty, program, &|ty| ty_is_generator(ty, program));
     let owners = match (place_root(receiver), receiver_ty) {
-        (None, Some(Ty::Borrow { .. })) => Vec::new(),
         // `for x in &xs` is `(&xs).iter()`: a borrow even where the type of
         // `xs` is not known here.
         (None, _) if matches!(receiver, Expr::Borrow { expr, .. } if place_root(expr).is_some()) => Vec::new(),
@@ -4238,7 +4027,7 @@ fn borrow_origins_from_block(block: &Block, program: &Program, state: &Ownership
         let binding_ty = statement
             .ty
             .clone()
-            .or_else(|| statement.value.as_ref().and_then(|expr| expr_ty(expr, program, &local_state)));
+            .or_else(|| statement.value.as_ref().and_then(|expr| value_ty(expr, program, &local_state)));
         let copy = binding_ty.as_ref().map_or_else(
             || statement.value.as_ref().is_some_and(|expr| expr_is_copy(expr, program, &local_state)),
             |ty| ty_is_copy(ty, &local_state.copy_names),
@@ -4280,63 +4069,47 @@ fn define_pattern_for_origin(
 
 fn borrow_origins_from_params(
     params: &[Ty],
+    lenders: &[bool],
     args: &[Expr],
     receiver: Option<&Expr>,
     returned_mutable: bool,
-    return_lifetime: Option<&String>,
     program: &Program,
     state: &OwnershipState,
 ) -> Vec<BorrowOrigin> {
     let mut origins = Vec::new();
-    let mut contributing_params = 0;
-    for (index, param_ty) in params.iter().enumerate() {
-        let Ty::Borrow { lifetime: param_lifetime, .. } = param_ty else {
-            continue;
-        };
-        if let Some(return_lifetime) = return_lifetime
-            && param_lifetime.as_ref() != Some(return_lifetime)
-        {
-            continue;
-        }
-        let param_origins = if index == 0 && receiver.is_some() {
+    for (index, param_ty) in params.iter().enumerate().filter(|(index, _)| lenders[*index]) {
+        let borrows_receiver = index == 0 && matches!(param_ty, Ty::Borrow { .. });
+        let param_origins = if borrows_receiver && receiver.is_some() {
             receiver
                 .map(|receiver| {
-                    borrow_owners_or_temporary(receiver, returned_mutable, program, state)
-                        .into_iter()
-                        .map(|(owner, mutable)| BorrowOrigin {
-                            owner,
-                            mutable,
-                            created_at: expr_span(receiver),
-                            local_escape: false,
-                            field_path: None,
-                        })
-                        .collect::<Vec<_>>()
+                    let span = expr_span(receiver);
+                    places::receiver_borrow_origins(receiver, returned_mutable, span, program, state)
                 })
                 .unwrap_or_default()
         } else {
-            let arg_index = if receiver.is_some() { index - 1 } else { index };
-            args.get(arg_index)
-                .map(|arg| {
-                    borrow_origins_from_expr(arg, program, state)
-                        .into_iter()
-                        .chain(lent_referent(arg, returned_mutable, program, state))
-                        .map(|origin| BorrowOrigin {
-                            owner: origin.owner,
-                            mutable: returned_mutable,
-                            created_at: origin.created_at,
-                            local_escape: origin.local_escape,
-                            field_path: None,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+            let arg = match receiver {
+                Some(receiver) if index == 0 => Some(receiver),
+                Some(_) => args.get(index - 1),
+                None => args.get(index),
+            };
+            arg.map(|arg| {
+                borrow_origins_from_expr(arg, program, state)
+                    .into_iter()
+                    .chain(lent_referent(arg, returned_mutable, program, state))
+                    .map(|origin| BorrowOrigin {
+                        owner: origin.owner,
+                        mutable: returned_mutable,
+                        created_at: origin.created_at,
+                        local_escape: origin.local_escape,
+                        field_path: None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
         };
-        if !param_origins.is_empty() {
-            contributing_params += 1;
-            origins.extend(param_origins);
-        }
+        origins.extend(param_origins);
     }
-    if return_lifetime.is_some() || contributing_params == 1 { origins } else { Vec::new() }
+    origins
 }
 
 fn temporary_borrow_bindings(mutable: bool, expr: &Expr, span: Span, state: &OwnershipState) -> Vec<BorrowBinding> {
@@ -4353,35 +4126,6 @@ fn temporary_borrow_bindings(mutable: bool, expr: &Expr, span: Span, state: &Own
         .collect()
 }
 
-fn field_borrow_origins(expr: &Expr, state: &OwnershipState) -> Vec<BorrowOrigin> {
-    let Expr::Field { .. } = expr else {
-        return Vec::new();
-    };
-    let Some(root) = root_place_name(expr) else {
-        return Vec::new();
-    };
-    let Some(field_path) = place_field_path(expr) else {
-        return Vec::new();
-    };
-    state
-        .get(root)
-        .map(|binding| {
-            binding
-                .borrows
-                .iter()
-                .filter(|borrow| borrow.field_path.as_ref() == Some(&field_path))
-                .map(|borrow| BorrowOrigin {
-                    owner: borrow.owner.clone(),
-                    mutable: borrow.mutable,
-                    created_at: borrow.created_at,
-                    local_escape: borrow.local_escape,
-                    field_path: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn borrow_owners_or_temporary(
     expr: &Expr,
     mutable: bool,
@@ -4389,12 +4133,31 @@ fn borrow_owners_or_temporary(
     state: &OwnershipState,
 ) -> Vec<(Owner, bool)> {
     let owners = borrow_owners(expr, mutable, state);
-    if !owners.is_empty() {
+    // A constant is written like a local, but each use makes a new value.
+    let is_const = place_root(expr).is_some_and(|root| {
+        state.id(root).is_none()
+            && !matches!(program.expr_types.get(&std::ptr::from_ref(root)), None | Some(paco_types::Type::Fn(..)))
+    });
+    if !owners.is_empty() && !is_const {
         owners
-    } else if !matches!(expr, Expr::Literal(..)) && expr_ty(indexed_value(expr), program, state).is_some() {
-        vec![(Owner::temporary(), mutable)]
-    } else {
+    } else if place_root(expr).is_some_and(|root| state.get(root).is_some())
+        || !mutable && is_static_string(expr, program, state)
+        || matches!(program.expr_types.get(&std::ptr::from_ref(expr)), Some(paco_types::Type::Never))
+    {
         Vec::new()
+    } else {
+        vec![(Owner::temporary(), mutable)]
+    }
+}
+
+/// Whether `expr` is a string literal or a constant that is one, which lives
+/// as long as the program.
+fn is_static_string(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    let is_string = || matches!(program.expr_types.get(&std::ptr::from_ref(expr)), Some(paco_types::Type::String));
+    match expr {
+        Expr::Literal(Literal::String(_), _) => true,
+        Expr::Ident(..) => state.get(expr).is_none() && is_string(),
+        _ => program.string_consts.contains(&std::ptr::from_ref(expr)),
     }
 }
 
@@ -4601,6 +4364,16 @@ fn root_place_name(expr: &Expr) -> Option<&Expr> {
     match expr {
         Expr::Ident(..) => Some(expr),
         Expr::Field { base, .. } => root_place_name(base),
+        _ => None,
+    }
+}
+
+/// The call that `expr`, a place such as `*f(x)` or `f(x).field[i]`, starts from.
+fn place_source(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Field { base, .. } | Expr::Index { base, .. } => place_source(base),
+        Expr::Unary { op: paco_syntax::ast::UnaryOp::Deref, expr, .. } => place_source(expr),
+        Expr::Call { .. } | Expr::MethodCall { .. } | Expr::AssociatedCall { .. } => Some(expr),
         _ => None,
     }
 }
@@ -4922,6 +4695,23 @@ fn used_type<'p>(expr: &Expr, program: &'p Program) -> Option<&'p paco_types::Ty
     shared_value(expr, program).or_else(|| program.expr_types.get(&std::ptr::from_ref(expr)))
 }
 
+/// The type of a variable that starts as `value`. `Vec::new()` doesn't say what
+/// the `Vec` holds, and the checked type does.
+fn value_ty(value: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty> {
+    let ty = expr_ty(value, program, state)?;
+    if !omits_arguments(&ty, program) {
+        return Some(ty);
+    }
+    let checked = program.expr_types.get(&std::ptr::from_ref(value));
+    Some(checked.and_then(|checked| type_to_ty(checked, expr_span(value))).unwrap_or(ty))
+}
+
+/// Whether `ty` names a generic type without its arguments.
+fn omits_arguments(ty: &Ty, program: &Program) -> bool {
+    matches!(ty, Ty::Path(path, _)
+        if program.type_params.get(&path.join("::")).is_some_and(|params| !params.is_empty()))
+}
+
 fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty> {
     let typed = || type_to_ty(program.expr_types.get(&std::ptr::from_ref(expr))?, expr_span(expr));
     if program.opened.contains_key(&std::ptr::from_ref(expr)) {
@@ -4948,7 +4738,8 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
         }
         Expr::Literal(literal, span) => Some(literal_ty(literal, *span)),
         Expr::Ident(..) => state.get(expr).and_then(|binding| binding.ty.clone()),
-        Expr::Block(block) => block_ty(block, program, state),
+        Expr::Block(block) | Expr::Unsafe(block, _) => block_ty(block, program, state),
+        Expr::Try { .. } | Expr::Select { .. } => typed(),
         Expr::If { then_branch, else_branch, .. } => {
             let then_ty = block_ty(then_branch, program, state)?;
             let else_ty = else_branch.as_ref().and_then(|branch| expr_ty(branch, program, state))?;
@@ -5083,7 +4874,7 @@ fn block_ty(block: &Block, program: &Program, state: &OwnershipState) -> Option<
             let binding_ty = statement
                 .ty
                 .clone()
-                .or_else(|| statement.value.as_ref().and_then(|expr| expr_ty(expr, program, &local_state)));
+                .or_else(|| statement.value.as_ref().and_then(|expr| value_ty(expr, program, &local_state)));
             let copy = binding_ty.as_ref().map_or_else(
                 || statement.value.as_ref().is_some_and(|expr| expr_is_copy(expr, program, &local_state)),
                 |ty| ty_is_copy(ty, &local_state.copy_names),

@@ -23,15 +23,14 @@ pub use body::{
     BasicBlock, BasicBlockId, BinOp, BlockSpans, Body, CallTarget, Constant, Local, LocalDecl, MathOp, Operand, Place,
     Profile, QuoteTemplate, Rvalue, Statement, Terminator, UnOp,
 };
-pub use c_abi::lower_c_abi;
+pub use c_abi::{AbiReg, CAbi, PassMode, SigAbi, classify_signature, lower_c_abi, struct_signature};
 pub use comptime::{ComptimeKey, ComptimeValue, splice_sites};
 pub use exits::share_exits;
 pub use impls::ImplTable;
 pub use layout::{ALLOCATOR_ALIGN, FieldLayout, Layout, is_slice_view, scalar_layout, struct_layout};
 pub use lower::{
-    BOX_NEW, ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, collect_symbols,
-    const_symbol, is_comptime_only, is_primitive_type_name, lower_const_body, lower_function,
-    lower_function_with_substitutions, lower_instance, lower_iter_fn, lower_iter_fn_with_substitutions, mangled_name,
-    module_constants,
+    BOX_NEW, ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, const_symbol,
+    is_comptime_only, is_primitive_type_name, lower_const_body, lower_function, lower_function_with_substitutions,
+    lower_instance, lower_iter_fn, lower_iter_fn_with_substitutions, mangled_name, module_constants, program_symbols,
 };
 pub use type_layout::TypeLayouts;

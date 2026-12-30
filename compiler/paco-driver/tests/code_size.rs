@@ -142,3 +142,28 @@ fn symbols_without_release_is_a_usage_error() {
     assert_eq!(build.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&build.stderr).contains("--release"));
 }
+
+/// The TLS library is about a megabyte or more, by architecture: only a program that calls
+/// `start_tls` has it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_that_uses_no_tls_links_no_cryptography() {
+    let source = |tls: &str| {
+        format!(
+            "use stdlib::net;\n\nfn main() {{\n    let stream = net::connect(&\"127.0.0.1\", 1).unwrap();\n    \
+             {tls}stream.write_string(&\"hello\").unwrap();\n}}\n"
+        )
+    };
+    let plain = write_temp_paco("no-tls", &source(""));
+    let encrypted = write_temp_paco("tls", &source("stream.start_tls(&\"localhost\").unwrap();\n    "));
+    for &backend in crate::backends() {
+        for flags in [&["--backend", backend][..], &["--release", "--backend", backend]] {
+            let size = |binary: &object::File| -> u64 {
+                let loaded = |kind| matches!(kind, SectionKind::Text | SectionKind::ReadOnlyData);
+                binary.sections().filter(|section| loaded(section.kind())).map(|section| section.size()).sum()
+            };
+            let [plain, encrypted] = [&plain, &encrypted].map(|input| inspect(input, flags, size));
+            assert!(plain + 500_000 < encrypted, "{flags:?}: {plain} bytes without TLS, {encrypted} with it");
+        }
+    }
+}
