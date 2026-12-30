@@ -20,6 +20,8 @@ pub struct FieldIter {
 pub struct VariantInfo {
     pub name: string,
     pub fields: Vec<FieldInfo>,
+    // Whether the variant names its fields; otherwise each is named by its position.
+    pub named: bool,
 }
 
 pub struct VariantIter {

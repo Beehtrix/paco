@@ -67,6 +67,11 @@ pub const SPLICED_NAME: &str = "#";
 /// this, whose pattern is the `Pat::Splice` (`match e { #(arms) }`).
 pub const SPLICED_LIST: &str = "#..";
 
+/// Inside a `quote` template, the first field of a struct literal that builds a
+/// variant of a spliced type (`#(t)::Rect { .. }`, `#(t)::#(name) { .. }`). Its
+/// value is the variant's name: a string literal, or the `Expr::Splice`.
+pub const SPLICED_VARIANT: &str = "#::";
+
 /// `#[derive(Display, Serialize)]` (grammar.ebnf's `OuterAttribute`).
 /// `name` is the bare identifier (`derive`); `args` is empty for a
 /// bare `#[name]` with no parenthesized argument list at all (`()` with
@@ -271,6 +276,38 @@ pub enum VariantFields {
     Unit,
     Tuple(Vec<Ty>),
     Struct(Vec<FieldDecl>),
+}
+
+impl Ty {
+    /// This named type under another path, keeping its arguments; any other type
+    /// as it is.
+    pub fn with_path(&self, path: Vec<String>) -> Ty {
+        match self {
+            Self::Path(_, span) => Self::Path(path, *span),
+            Self::Generic { args, span, .. } => Self::Generic { path, args: args.clone(), span: *span },
+            other => other.clone(),
+        }
+    }
+}
+
+impl VariantFields {
+    /// The payload's types in declaration order, named or not.
+    pub fn types(&self) -> Vec<&Ty> {
+        match self {
+            Self::Unit => Vec::new(),
+            Self::Tuple(types) => types.iter().collect(),
+            Self::Struct(fields) => fields.iter().map(|field| &field.ty).collect(),
+        }
+    }
+
+    /// The payload's field names in declaration order; empty unless the
+    /// variant names them.
+    pub fn names(&self) -> Vec<&str> {
+        match self {
+            Self::Unit | Self::Tuple(_) => Vec::new(),
+            Self::Struct(fields) => fields.iter().map(|field| field.name.as_str()).collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

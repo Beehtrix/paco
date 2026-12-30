@@ -43,6 +43,8 @@ pub struct Constructor<T> {
     pub name: String,
     /// The types of its fields, in order.
     pub fields: Vec<T>,
+    /// Their names, in the same order; empty when they have none.
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,6 +87,12 @@ pub fn analyze_match<S: Signature>(arms: &[MatchArm], scrutinee: &S::Ty, signatu
     UsefulnessReport { unreachable_arms, missing_witness }
 }
 
+impl<T> Constructor<T> {
+    fn applied_to(&self, fields: Vec<Pt>) -> Pt {
+        Pt::Con { name: self.name.clone(), fields, names: self.names.clone() }
+    }
+}
+
 /// A pattern lowered against the type it is matched with.
 #[derive(Clone, Debug)]
 enum Pt {
@@ -93,6 +101,8 @@ enum Pt {
     Con {
         name: String,
         fields: Vec<Pt>,
+        /// The fields' names, empty when they have none.
+        names: Vec<String>,
     },
     /// A literal of an open type, by its key.
     Value(String),
@@ -119,7 +129,7 @@ impl<S: Signature> Check<'_, S> {
                 let pattern = [std::slice::from_ref(alternative), pattern_rest].concat();
                 self.useful(&rows, &pattern, types)
             }),
-            Pt::Con { name, fields } => {
+            Pt::Con { name, fields, .. } => {
                 let Shape::Closed(constructors) = self.signature.shape(ty) else {
                     return true;
                 };
@@ -170,7 +180,7 @@ impl<S: Signature> Check<'_, S> {
                 let specialized = specialize(&rows, &constructor.name, arity);
                 self.missing(&specialized, &[constructor.fields.as_slice(), types_rest].concat()).map(|mut witness| {
                     let rest = witness.split_off(arity);
-                    let head = Pt::Con { name: constructor.name.clone(), fields: witness };
+                    let head = constructor.applied_to(witness);
                     [vec![head], rest].concat()
                 })
             } else {
@@ -178,7 +188,7 @@ impl<S: Signature> Check<'_, S> {
                 // its fields are not looked at, which is what keeps a
                 // recursive type finite.
                 self.missing(&default_rows(&rows), types_rest).map(|rest| {
-                    let head = Pt::Con { name: constructor.name.clone(), fields: vec![Pt::Wild; arity] };
+                    let head = constructor.applied_to(vec![Pt::Wild; arity]);
                     [vec![head], rest].concat()
                 })
             };
@@ -233,7 +243,7 @@ fn specialize(rows: &[Row], name: &str, arity: usize) -> Vec<Row> {
     rows.iter()
         .filter_map(|row| match &row[0] {
             Pt::Wild => Some([vec![Pt::Wild; arity], row[1..].to_vec()].concat()),
-            Pt::Con { name: head, fields } if head == name => Some([fields.clone(), row[1..].to_vec()].concat()),
+            Pt::Con { name: head, fields, .. } if head == name => Some([fields.clone(), row[1..].to_vec()].concat()),
             _ => None,
         })
         .collect()
@@ -260,8 +270,21 @@ fn render(pattern: &Pt) -> String {
     let list = |patterns: &[Pt], separator: &str| patterns.iter().map(render).collect::<Vec<_>>().join(separator);
     match pattern {
         Pt::Wild => "_".to_string(),
-        Pt::Con { name, fields } if fields.is_empty() && !name.is_empty() => name.clone(),
-        Pt::Con { name, fields } => format!("{name}({})", list(fields, ", ")),
+        Pt::Con { name, fields, .. } if fields.is_empty() && !name.is_empty() => name.clone(),
+        Pt::Con { name, fields, names } if !names.is_empty() => {
+            // A field that may hold anything says nothing about the witness.
+            let mut shown: Vec<String> = names
+                .iter()
+                .zip(fields)
+                .filter(|(_, field)| !matches!(field, Pt::Wild))
+                .map(|(name, field)| format!("{name}: {}", render(field)))
+                .collect();
+            if shown.len() < names.len() {
+                shown.push("..".to_string());
+            }
+            format!("{name} {{ {} }}", shown.join(", "))
+        }
+        Pt::Con { name, fields, .. } => format!("{name}({})", list(fields, ", ")),
         Pt::Value(key) => key.clone(),
         Pt::Range(range) => range.display(),
         Pt::Or(alternatives) => list(alternatives, " | "),
@@ -280,7 +303,7 @@ fn lower<S: Signature>(pattern: &Pat, ty: &S::Ty, signature: &S) -> Option<Pt> {
             Shape::Closed(constructors) => constructors
                 .iter()
                 .find(|constructor| constructor.fields.is_empty() && short_name(&constructor.name) == name)
-                .map_or(Pt::Wild, |constructor| Pt::Con { name: constructor.name.clone(), fields: Vec::new() }),
+                .map_or(Pt::Wild, |constructor| constructor.applied_to(Vec::new())),
             _ => Pt::Wild,
         }),
         Pat::Binding { pattern, .. } | Pat::Reference { pattern, .. } => lower(pattern, ty, signature),
@@ -290,7 +313,7 @@ fn lower<S: Signature>(pattern: &Pat, ty: &S::Ty, signature: &S) -> Option<Pt> {
                 Shape::Closed(constructors) => constructors
                     .iter()
                     .any(|constructor| constructor.name == key && constructor.fields.is_empty())
-                    .then(|| Pt::Con { name: key, fields: Vec::new() }),
+                    .then(|| Pt::Con { name: key, fields: Vec::new(), names: Vec::new() }),
                 Shape::Open => Some(Pt::Value(key)),
                 Shape::Unknown => None,
             }
@@ -308,7 +331,7 @@ fn lower<S: Signature>(pattern: &Pat, ty: &S::Ty, signature: &S) -> Option<Pt> {
             let name = path.last()?;
             let constructor = constructors.iter().find(|constructor| short_name(&constructor.name) == name)?;
             let fields = lower_fields(fields, &constructor.fields, signature)?;
-            Some(Pt::Con { name: constructor.name.clone(), fields })
+            Some(constructor.applied_to(fields))
         }
         Pat::Tuple(elements, _) => {
             let Shape::Closed(constructors) = shape else {
@@ -318,12 +341,30 @@ fn lower<S: Signature>(pattern: &Pat, ty: &S::Ty, signature: &S) -> Option<Pt> {
                 return None;
             };
             let fields = lower_fields(elements, &constructor.fields, signature)?;
-            Some(Pt::Con { name: constructor.name.clone(), fields })
+            Some(constructor.applied_to(fields))
         }
         Pat::Or(alternatives, _) => {
             alternatives.iter().map(|alternative| lower(alternative, ty, signature)).collect::<Option<_>>().map(Pt::Or)
         }
-        Pat::Struct { .. } => is_irrefutable_pattern(pattern).then_some(Pt::Wild),
+        Pat::Struct { path, fields, .. } => {
+            let variant = match &shape {
+                Shape::Closed(constructors) => constructors
+                    .iter()
+                    .find(|constructor| Some(short_name(&constructor.name)) == path.last().map(String::as_str)),
+                _ => None,
+            };
+            let Some(constructor) = variant else {
+                return is_irrefutable_pattern(pattern).then_some(Pt::Wild);
+            };
+            // A field the pattern leaves out (`..`) matches anything.
+            let fields = constructor.names.iter().zip(&constructor.fields).map(|(name, ty)| {
+                match fields.iter().find(|(field, _)| field == name) {
+                    Some((_, pattern)) => lower(pattern, ty, signature),
+                    None => Some(Pt::Wild),
+                }
+            });
+            Some(constructor.applied_to(fields.collect::<Option<_>>()?))
+        }
     }
 }
 

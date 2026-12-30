@@ -175,13 +175,13 @@ EnumDecl = "enum" Identifier [ GenericParams ] [ WhereClause ]
    (RFC 0003, methods). Variants are exported with the enum; they take no `pub`. *)
 EnumMember = { OuterAttribute } ( EnumVariant | [ "pub" ] ( FunctionDecl | ConstDecl | TypeAliasDecl ) ) ;
 
-(* The value needs a `#[repr]` on the enum and excludes a payload (spec §18). *)
-EnumVariant = Identifier [ "(" [ VariantFieldList ] ")" ] [ "=" Expr ] [ "," ] ;
+(* Positional fields: Pair(f64, f64)   Named fields: Rect { w: f64, h: f64 }
+   The value needs a `#[repr]` on the enum and excludes a payload (spec §18). *)
+EnumVariant = Identifier [ "(" [ TypeList ] ")" | "{" [ NamedFieldList ] "}" ] [ "=" Expr ] [ "," ] ;
 
-VariantFieldList = VariantField { "," VariantField } [ "," ] ;
+NamedFieldList = NamedField { "," NamedField } [ "," ] ;
 
-(* Named: Circle(radius: f64)   Unnamed: Pair(f64, f64) *)
-VariantField = [ Identifier ":" ] Type ;
+NamedField = Identifier ":" Type ;
 ```
 
 ### Trait and extension block
@@ -636,7 +636,8 @@ RangePattern = [ LiteralPattern ] ( ".." | "..=" ) [ LiteralPattern ] ;
      - Mutable binding:             mut x
      - Unit variant:                Option::None
      - Tuple variant:               Some(x)   Shape::Circle(r)
-     - Struct variant:              Point { x, y }
+     - Struct:                      Point { x, y }
+     - Variant with named fields:   Shape::Rect { w, .. }
    When the path contains "::", it is always a type path, not a local binding. *)
 NamedPattern = [ "mut" ] Path
                [ "(" [ PatternList ] ")"

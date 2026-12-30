@@ -148,8 +148,9 @@ fn main() {
     let (tx, rx) = channel<i64>(capacity: 8);
     tx.send(1);
     tx.close();
-    let v = rx.recv();
-    print(v)
+    if let Ok(v) = rx.recv() {
+        print(v)
+    }
 }
 "#;
     let file = write_temp_paco("channel_of_int_example", source);

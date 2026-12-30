@@ -1,0 +1,4 @@
+error[PACO-E0401] input.paco:8:5: non-exhaustive match: missing `Shape::Empty`
+error[PACO-E0401] input.paco:15:5: non-exhaustive match: missing `Shape::Rect { .. }`
+error[PACO-E0401] input.paco:23:5: non-exhaustive match: missing `Option::Some(Shape::Empty)`
+

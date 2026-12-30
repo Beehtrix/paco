@@ -457,15 +457,10 @@ impl<'a> TypeRegistry<'a> {
         let Some(variant) = decl.variants.iter().find(|variant| variant.name == variant_name) else {
             return Type::Unknown;
         };
-        let template = match &variant.fields {
-            paco_syntax::ast::VariantFields::Tuple(tys) => {
-                tys.get(index).map(|ty| self.resolve_ty_identity_with_generics(ty, &generic_names(&decl.generics)))
-            }
-            _ => None,
-        };
-        let Some(template) = template else {
+        let Some(ty) = variant.fields.types().get(index).copied() else {
             return Type::Unknown;
         };
+        let template = self.resolve_ty_identity_with_generics(ty, &generic_names(&decl.generics));
         if decl.generics.is_empty() || type_args.is_empty() {
             return template;
         }
@@ -492,6 +487,35 @@ impl<'a> TypeRegistry<'a> {
 
     fn struct_field_order(&self, struct_name: &str) -> Option<Vec<&str>> {
         Some(self.structs.get(struct_name)?.fields.iter().map(|field| field.name.as_str()).collect())
+    }
+
+    /// The names of a variant's fields, in declaration order.
+    fn variant_field_order(&self, enum_name: &str, variant_name: &str) -> Vec<&str> {
+        let variants = self.enums.get(enum_name).map_or(&[][..], |decl| &decl.variants);
+        variants
+            .iter()
+            .find(|variant| variant.name == variant_name)
+            .map_or(Vec::new(), |variant| variant.fields.names())
+    }
+
+    /// The fields a variant pattern looks into, by payload index. A named
+    /// field the pattern leaves out (`..`) is not looked at.
+    fn variant_pattern_fields<'p>(
+        &self,
+        pattern: &'p Pat,
+        enum_name: &str,
+    ) -> Option<(&'p str, Vec<(usize, &'p Pat)>)> {
+        match pattern {
+            Pat::Enum { path, fields, .. } => Some((path.last()?, fields.iter().enumerate().collect())),
+            Pat::Struct { path, fields, .. } => {
+                let variant = path.last()?;
+                let order = self.variant_field_order(enum_name, variant);
+                let index = |name: &str| order.iter().position(|field| *field == name);
+                let fields = fields.iter().map(|(name, pattern)| Some((index(name)?, pattern)));
+                Some((variant, fields.collect::<Option<_>>()?))
+            }
+            _ => None,
+        }
     }
 
     fn variant_index(&self, enum_name: &str, variant_name: &str) -> Option<usize> {
@@ -2169,6 +2193,13 @@ impl<'a> Lowerer<'a> {
             self.lower_panic(message);
             return Operand::Constant(Constant::Unit);
         }
+        if name == "print"
+            && let [arg] = args.as_slice()
+            && matches!(strip_borrow(&self.type_of(arg)), Type::Struct(..) | Type::Enum(..))
+        {
+            let text = self.lower_method_call_with(arg, "display", &[], expr, false, Some(Type::String));
+            return self.emit_call(CallTarget("print".to_string()), vec![text], Type::Unit);
+        }
         if name == "spawn_blocking"
             && let [Expr::Closure { params, body, .. }] = args.as_slice()
             && params.is_empty()
@@ -3094,21 +3125,22 @@ impl<'a> Lowerer<'a> {
                     self.lower_pattern_test(pattern, &field, item_ty, borrowed, fail);
                 }
             }
-            Pat::Enum { path, fields, .. } => {
-                let Type::Enum(enum_name, enum_args) = strip_borrow(ty) else {
-                    panic!("enum pattern against a non-enum scrutinee")
-                };
-                let variant_name = path.last().expect("enum pattern path is never empty");
+            Pat::Enum { .. } | Pat::Struct { .. } if matches!(strip_borrow(ty), Type::Enum(..)) => {
+                let Type::Enum(enum_name, enum_args) = strip_borrow(ty) else { unreachable!("matched by the guard") };
+                let (variant_name, fields) = self
+                    .registry
+                    .variant_pattern_fields(pattern, enum_name)
+                    .unwrap_or_else(|| panic!("unknown field in a pattern of `{enum_name}`"));
                 let tag = self.variant_tag(ty, variant_name);
                 let discriminant = self.declare_local(None, Type::Int(IntWidth::I64), false);
                 self.push(Statement::Assign(Place::Local(discriminant), Rvalue::Discriminant(place.clone())));
                 let test =
                     self.compare_place(BinOp::Eq, &Place::Local(discriminant), Constant::Int(tag, IntWidth::I64));
                 self.branch_unless(test, fail);
-                for (field_index, field_pattern) in fields.iter().enumerate() {
+                for (field_index, field_pattern) in fields {
                     let field_place = Place::VariantField {
                         base: Box::new(place.clone()),
-                        variant: variant_name.clone(),
+                        variant: variant_name.to_string(),
                         index: field_index,
                     };
                     let field_ty = self.registry.enum_variant_field_ty(enum_name, enum_args, variant_name, field_index);
@@ -3116,6 +3148,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Pat::Or(alternatives, _) => self.lower_or_pattern_test(alternatives, place, ty, borrowed, fail),
+            Pat::Enum { .. } => panic!("enum pattern against a non-enum scrutinee"),
             Pat::Struct { fields, .. } => {
                 let Type::Struct(name, args) = strip_borrow(ty) else {
                     panic!("struct pattern against a non-struct scrutinee")
@@ -3305,14 +3338,17 @@ impl<'a> Lowerer<'a> {
                     self.bind_pattern_at(pattern, field, item_ty, mutable, borrowed);
                 }
             }
-            Pat::Enum { path, fields, .. } => {
+            Pat::Enum { .. } | Pat::Struct { .. } if matches!(strip_borrow(&ty), Type::Enum(..)) => {
                 let Type::Enum(enum_name, enum_args) = strip_borrow(&ty).clone() else {
-                    panic!("enum pattern against a non-enum value")
+                    unreachable!("matched by the guard")
                 };
-                let variant_name = path.last().expect("enum pattern path is never empty");
-                for (index, field_pattern) in fields.iter().enumerate() {
+                let (variant_name, fields) = self
+                    .registry
+                    .variant_pattern_fields(pattern, &enum_name)
+                    .unwrap_or_else(|| panic!("unknown field in a pattern of `{enum_name}`"));
+                for (index, field_pattern) in fields {
                     let field_place =
-                        Place::VariantField { base: Box::new(place.clone()), variant: variant_name.clone(), index };
+                        Place::VariantField { base: Box::new(place.clone()), variant: variant_name.to_string(), index };
                     let field_ty = self.registry.enum_variant_field_ty(&enum_name, &enum_args, variant_name, index);
                     self.bind_pattern_at(field_pattern, field_place, field_ty, mutable, borrowed);
                 }
@@ -3331,6 +3367,7 @@ impl<'a> Lowerer<'a> {
             | Pat::Literal(_, _)
             | Pat::Range { .. }
             | Pat::Splice(..) => {}
+            Pat::Enum { .. } => panic!("enum pattern against a non-enum value"),
             Pat::Struct { fields, .. } => {
                 let Type::Struct(name, args) = strip_borrow(&ty).clone() else {
                     panic!("struct pattern against a non-struct value")
@@ -4015,8 +4052,15 @@ impl<'a> Lowerer<'a> {
 
     fn lower_struct_literal(&mut self, ty: &Ty, fields: &[(String, Expr)], literal_expr: &Expr) -> Operand {
         let type_name = associated_call_type_name(ty);
-        let order =
-            self.registry.struct_field_order(&type_name).unwrap_or_else(|| panic!("unknown struct `{type_name}`"));
+        let result_ty = self.type_of(literal_expr);
+        let variant = match (&result_ty, ty) {
+            (Type::Enum(..), Ty::Path(path, _) | Ty::Generic { path, .. }) => path.last().cloned(),
+            _ => None,
+        };
+        let order = match (&result_ty, &variant) {
+            (Type::Enum(enum_name, _), Some(variant)) => self.registry.variant_field_order(enum_name, variant),
+            _ => self.registry.struct_field_order(&type_name).unwrap_or_else(|| panic!("unknown struct `{type_name}`")),
+        };
 
         let operands = self.lower_operand_values(fields.iter().map(|(_, value)| value));
         let mut values: HashMap<&str, Operand> =
@@ -4030,8 +4074,7 @@ impl<'a> Lowerer<'a> {
             })
             .collect();
 
-        let result_ty = self.type_of(literal_expr);
-        let rvalue = Rvalue::Aggregate { ty: result_ty.clone(), variant: None, fields: ordered_operands };
+        let rvalue = Rvalue::Aggregate { ty: result_ty.clone(), variant, fields: ordered_operands };
         let temp = self.declare_local(None, result_ty.clone(), false);
         self.push(Statement::Assign(Place::Local(temp), rvalue));
         if self.is_copy(&result_ty) { Operand::Copy(Place::Local(temp)) } else { Operand::Move(Place::Local(temp)) }

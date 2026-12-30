@@ -3,7 +3,7 @@
 use crate::ast::{
     AssocTypeDecl, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, Expr, ExternBlock, FnDecl, GenericParam,
     GenericParamKind, Item, Literal, MatchArm, MethodsBlock, Module, Param, Pat, QuoteBody, SPLICED_LIST, SPLICED_NAME,
-    SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, VariantFields,
+    SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, VariantFields,
 };
 use crate::lex::{Comment, Token, lex, lex_with_comments};
 use crate::parse::{expr_span, is_block_like};
@@ -857,8 +857,10 @@ impl<'a> Formatter<'a> {
                         self.write(", ");
                     }
                     self.write(name);
-                    self.write(": ");
-                    self.format_pat(p);
+                    if !matches!(p, Pat::Ident(bound, _) if bound == name) {
+                        self.write(": ");
+                        self.format_pat(p);
+                    }
                 }
                 if *rest {
                     self.write(if fields.is_empty() { ".." } else { ", .." });
@@ -1331,6 +1333,17 @@ impl<'a> Formatter<'a> {
 
     fn format_struct_literal(&mut self, ty: &Ty, fields: &[(String, Expr)]) {
         self.format_ty(ty);
+        let fields = match fields {
+            [(marker, name), rest @ ..] if marker == SPLICED_VARIANT => {
+                self.write("::");
+                match name {
+                    Expr::Literal(Literal::String(name), _) => self.write(name),
+                    splice => self.format_expr(splice),
+                }
+                rest
+            }
+            _ => fields,
+        };
         self.write(" {");
         if fields.is_empty() {
             self.write("}");
