@@ -17,7 +17,8 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # On main a cancelled run hides a failure: the next merge gets the blame, or nobody does.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_INCREMENTAL: 0
@@ -37,7 +38,7 @@ jobs:
         env:
           OS: ${{ inputs.os || 'all' }}
         run: |
-          all='[{"os":"ubuntu-latest","experimental":false,"full":true},{"os":"ubuntu-latest","experimental":false,"full":true,"llvm":true},{"os":"ubuntu-24.04-arm","experimental":false,"full":false},{"os":"macos-latest","experimental":false,"full":false},{"os":"windows-latest","experimental":false,"full":false}]'
+          all='[{"os":"ubuntu-latest","experimental":false,"full":true},{"os":"ubuntu-latest","experimental":false,"full":true,"llvm":true},{"os":"ubuntu-latest","experimental":false,"full":true,"llvm":true,"leaks":true},{"os":"ubuntu-24.04-arm","experimental":false,"full":false},{"os":"macos-latest","experimental":false,"full":false},{"os":"windows-latest","experimental":false,"full":false}]'
           matrix="$(jq -c --arg os "$OS" '[.[] | select(.os as $o | $os == "all" or (($os | split(" ") | index($o)) != null))] | {include: .}' <<< "$all")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
@@ -55,7 +56,7 @@ jobs:
               - '.github/workflows/**'
 
   compiler:
-    name: Compiler workspace (${{ matrix.os }}${{ matrix.llvm && ', LLVM' || '' }}${{ matrix.experimental && ', experimental' || '' }})
+    name: Compiler workspace (${{ matrix.os }}${{ matrix.llvm && ', LLVM' || '' }}${{ matrix.leaks && ', leaks and qemu' || '' }}${{ matrix.experimental && ', experimental' || '' }})
     needs: changes
     if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
@@ -72,7 +73,7 @@ jobs:
     env:
       PACO_CONFORMANCE_LEGS: ${{ (matrix.full || inputs.full) && 'all' || 'representative' }}
       PACO_SKIP_LEAK_CHECK: ${{ !(matrix.full || inputs.full) && '1' || '' }}
-      # The LLVM row builds with default features, which turn on paco-codegen-llvm's `llvm`.
+      # The LLVM rows build with default features, which turn on paco-codegen-llvm's `llvm`.
       FEATURES: ${{ !matrix.llvm && '--no-default-features' || '' }}
 
     steps:
@@ -91,6 +92,8 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: ${{ matrix.llvm && 'llvm' || '' }}
+          # The leaks row builds one crate's tests; the other LLVM row saves the whole workspace.
+          save-if: ${{ !matrix.leaks }}
           workspaces: |
             compiler -> target
             runtime -> target
@@ -110,18 +113,20 @@ jobs:
           echo "LLVM_SYS_181_PREFIX=/usr/lib/llvm-18" >> "$GITHUB_ENV"
 
       - name: Check
+        if: ${{ !matrix.leaks }}
         run: cargo check --workspace ${{ env.FEATURES }}
 
       - name: Clippy
+        if: ${{ !matrix.leaks }}
         run: cargo clippy --workspace --all-targets ${{ env.FEATURES }} -- -D warnings
 
       - name: Clippy (runtime)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !matrix.leaks }}
         working-directory: runtime
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Static link every std module (Linux)
-        if: runner.os == 'Linux' && !cancelled()
+        if: runner.os == 'Linux' && !cancelled() && !matrix.leaks
         working-directory: .
         run: scripts/check_static_link.sh
 
@@ -135,12 +140,22 @@ jobs:
           dist="$(scripts/dist.sh)"
           scripts/check-dist.sh "$dist"
 
+      # One job for all of the LLVM tests runs into the time limit, so the
+      # two longest that don't need the other results have a row of their own.
       - name: Test
-        if: ${{ !cancelled() }}
-        run: cargo test --workspace ${{ env.FEATURES }} --no-fail-fast
+        if: ${{ !cancelled() && !matrix.leaks }}
+        run: >-
+          cargo test --workspace ${{ env.FEATURES }} --no-fail-fast
+          ${{ matrix.llvm && '-- --skip leak_check:: --skip backend_parity::aarch64_conformance' || '' }}
+
+      - name: Test (leaks and qemu)
+        if: ${{ !cancelled() && matrix.leaks }}
+        run: >-
+          cargo test -p paco-driver --test main --
+          leak_check:: backend_parity::aarch64_conformance
 
       - name: Runtime tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !matrix.leaks }}
         working-directory: runtime
         run: cargo test --workspace
 
