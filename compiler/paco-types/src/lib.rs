@@ -5608,6 +5608,10 @@ fn infer_return(
         named::set_hint(value, expected_return, context);
         infer_expr(value, program, context, reporter)
     });
+    // `closure_return` checks it, once the closure's body has a type.
+    if *context.expected_return == Type::Unknown {
+        return Type::Never;
+    }
     let mut actual = resolve_against_expected(context.expected_return, actual, context);
     if let Some(value) = value {
         recache(program, value, &actual);
@@ -5823,7 +5827,7 @@ fn infer_try(
         return Type::Error;
     }
     if let Some(payload) = option_type_arg(&operand_ty) {
-        if option_type_arg(context.expected_return).is_none() {
+        if *context.expected_return != Type::Unknown && option_type_arg(context.expected_return).is_none() {
             reporter.push(try_return_mismatch(span, "an `Option`", "Option<U>", context.expected_return));
             return Type::Error;
         }
@@ -5838,6 +5842,10 @@ fn infer_try(
         return Type::Error;
     };
 
+    // `closure_return` checks it, once the closure's body has a type.
+    if *context.expected_return == Type::Unknown {
+        return ok_ty;
+    }
     let Some((_, dst_error)) = result_type_args(context.expected_return) else {
         reporter.push(try_return_mismatch(span, "a `Result`", "Result<U, E>", context.expected_return));
         return Type::Error;
@@ -6944,11 +6952,11 @@ fn infer_closure(
     reporter: &mut Reporter,
 ) -> Type {
     // A closure whose expected type returns a function has one as its body.
-    let expected_body = match named::take_hint(expr, context) {
-        Some(Type::Fn(_, ret, ..)) if matches!(*ret, Type::Fn(..)) => Some(*ret),
-        _ => None,
+    let expected_return = match named::take_hint(expr, context) {
+        Some(Type::Fn(_, ret, ..)) if !type_has_foreign_generic(&ret, &context.generics) => *ret,
+        _ => Type::Unknown,
     };
-    let expected_return = Type::Unknown;
+    let expected_body = matches!(expected_return, Type::Fn(..)).then(|| expected_return.clone());
     let mut inner = FunctionContext {
         captured_scopes: context.scopes.len(),
         frozen_scopes: if is_move { context.scopes.len() } else { context.frozen_scopes },
@@ -7002,12 +7010,119 @@ fn infer_closure(
     if let Some(expected) = &expected_body {
         ret = coerce(body, expected, ret, program, &inner, reporter);
     }
+    if expected_return == Type::Unknown {
+        ret = closure_return(body, ret, program, &inner, reporter);
+    } else if ret == Type::Never {
+        for_each_exit(body, &mut |_| ret = expected_return.clone());
+    } else if has_unbound_variant_param(&ret) {
+        ret = resolve_against_expected(&expected_return, ret, &inner);
+        recache(program, body, &ret);
+    }
     let captures = captures::of_closure(body, is_move, program, &inner);
     program.captures.borrow_mut().insert(expr as *const Expr, captures);
     context.closure_params = inner.closure_params;
     context.unresolved_closure_params = inner.unresolved_closure_params;
     context.open_lets = inner.open_lets;
     Type::Fn(param_types, Box::new(ret), None, false, is_move)
+}
+
+/// Calls `visit` with each `return` and each `?` that leaves the closure with
+/// this body, so not with those of the closures inside it.
+fn for_each_exit(body: &Expr, visit: &mut dyn FnMut(&Expr)) {
+    struct Exits<'v>(&'v mut dyn FnMut(&Expr));
+    impl Visit for Exits<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Closure { .. } => return,
+                Expr::Return(..) | Expr::Try { .. } => (self.0)(expr),
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+    Exits(visit).visit_expr(body);
+}
+
+/// What the closure returns at `exit`, as far as that place alone says.
+fn exit_type(exit: &Expr, program: &Program) -> Type {
+    let type_of = |expr: &Expr| program.types.borrow().get(&std::ptr::from_ref(expr)).cloned().unwrap_or(Type::Error);
+    let open = || Type::Generic("T#exit".to_string());
+    match exit {
+        Expr::Return(value, _) => value.as_deref().map_or(Type::Unit, type_of),
+        Expr::Try { expr, .. } => match type_of(expr) {
+            Type::Enum(name, args) if name == "Result" && args.len() == 2 => {
+                Type::Enum(name, vec![open(), args[1].clone()])
+            }
+            Type::Enum(name, _) if name == "Option" => Type::Enum(name, vec![open()]),
+            _ => Type::Error,
+        },
+        _ => Type::Error,
+    }
+}
+
+/// What a closure returns when nothing around it says: the type of its body,
+/// completed by what it returns early. Every way out has to agree on it.
+fn closure_return(
+    body: &Expr,
+    body_ty: Type,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    let mut ret = body_ty;
+    let mut has_exits = false;
+    for_each_exit(body, &mut |exit| {
+        has_exits = true;
+        let ty = exit_type(exit, program);
+        if matches!(ty, Type::Never | Type::Error) {
+            return;
+        }
+        if ret == Type::Never {
+            ret = ty;
+        } else if has_unbound_variant_param(&ret) {
+            let mut substitutions = HashMap::new();
+            if unify_type(&ret, &ty, &mut substitutions) {
+                ret = substitute_generics(&ret, &substitutions);
+            }
+        }
+    });
+    if !has_exits || ret == Type::Error {
+        return ret;
+    }
+    recache(program, body, &ret);
+    for_each_exit(body, &mut |exit| check_exit(exit, &ret, program, context, reporter));
+    ret
+}
+
+fn check_exit(exit: &Expr, ret: &Type, program: &Program, context: &FunctionContext<'_>, reporter: &mut Reporter) {
+    let ty = exit_type(exit, program);
+    if ty == Type::Error {
+        return;
+    }
+    match exit {
+        Expr::Return(value, span) => {
+            let actual = resolve_against_expected(ret, ty, context);
+            if let Some(value) = value {
+                recache(program, value, &actual);
+            }
+            named::check_return(*span, value.as_deref(), ret, &actual, program, context, reporter);
+        }
+        Expr::Try { span, .. } => match (result_type_args(ret), result_type_args(&ty)) {
+            (Some((_, dst)), Some((_, src))) if !compatible(&src, &dst) => {
+                let message = format!("no conversion from {} to {} happens here", src.name(), dst.name());
+                let note = "`?` converts an error in a closure only when the closure is written where its type is \
+                            known, as in an argument";
+                reporter.push(Diagnostic::error("PACO-E0324", *span, message).with_note(note));
+            }
+            (Some(_), Some(_)) => {}
+            (None, Some(_)) => reporter.push(try_return_mismatch(*span, "a `Result`", "Result<U, E>", ret)),
+            (_, None) if option_type_arg(ret).is_none() => {
+                reporter.push(try_return_mismatch(*span, "an `Option`", "Option<U>", ret));
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 }
 
 fn infer_closure_call(

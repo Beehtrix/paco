@@ -370,6 +370,9 @@ prints it.
 - Every splice `#(..)` outside a `quote` is `PACO-E0365`. Only one in a pattern was;
   the others crashed the compiler, were ignored, or got an error about something else
   ([#530](https://github.com/pacolang/paco/issues/530)).
+- `return` and `?` in a closure follow the type it returns. `?` was always rejected,
+  `return None` crashed the compiler, and a `return` of another type was accepted and
+  read as the wrong one ([#537](https://github.com/pacolang/paco/issues/537)).
 - A `channel<()>`, and a borrow of any `()`, no longer crash the compiler
   ([#512](https://github.com/pacolang/paco/issues/512)).
 - `let x = None;` takes its type from a later use, an assignment included, as
