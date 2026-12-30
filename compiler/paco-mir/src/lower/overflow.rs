@@ -16,6 +16,9 @@ impl Lowerer<'_> {
         let ty = Type::Int(width);
         let mut operands = self.lower_operand_values([receiver, arg]).into_iter();
         let (Some(left), Some(right)) = (operands.next(), operands.next()) else { unreachable!("two operands") };
+        if matches!(operation, "div" | "rem") {
+            return self.lower_overflow_division(left, right, family, operation, width, result_ty);
+        }
         let (wrapping, overflows) = match operation {
             "add" => (BinOp::WrappingAdd, BinOp::AddOverflows),
             "sub" => (BinOp::WrappingSub, BinOp::SubOverflows),
@@ -26,27 +29,63 @@ impl Lowerer<'_> {
             return wrapped;
         }
         let overflowed = self.compare(overflows, left.clone(), right.clone());
-        let result = self.declare_local(None, result_ty.clone(), false);
         match family {
-            "overflowing" => {
-                self.push(Statement::Assign(
-                    Place::Local(result),
-                    Rvalue::Aggregate { ty: result_ty, variant: None, fields: vec![wrapped, overflowed] },
-                ));
-            }
-            "checked" => {
-                let none =
-                    Rvalue::Aggregate { ty: result_ty.clone(), variant: Some("None".to_string()), fields: Vec::new() };
-                let some =
-                    Rvalue::Aggregate { ty: result_ty, variant: Some("Some".to_string()), fields: vec![wrapped] };
-                self.assign_by_condition(overflowed, result, none, some);
-            }
+            "overflowing" => self.with_flag(wrapped, overflowed, result_ty),
+            "checked" => self.none_if(overflowed, wrapped, result_ty),
             _ => {
                 let bound = self.saturation_bound(operation, left, right, width);
-                self.assign_by_condition(overflowed, result, Rvalue::Use(bound), Rvalue::Use(wrapped));
+                self.select(overflowed, Rvalue::Use(bound), Rvalue::Use(wrapped), ty)
             }
         }
+    }
+
+    /// `div` and `rem`: only `MIN / -1` overflows, since `MIN % -1` is 0. A
+    /// zero divisor is `None` for `checked_*` and panics in the other families.
+    fn lower_overflow_division(
+        &mut self,
+        left: Operand,
+        right: Operand,
+        family: &str,
+        operation: &str,
+        width: IntWidth,
+        result_ty: Type,
+    ) -> Operand {
+        let ty = Type::Int(width);
+        let constant = |value: i128| Operand::Constant(Constant::Int(width.from_i128(value), width));
+        let (min, max) = width.range();
+        let op = if operation == "div" { BinOp::Div } else { BinOp::Rem };
+        let overflowed = if op == BinOp::Div && width.is_signed() {
+            let is_min = self.compare(BinOp::Eq, left.clone(), constant(min));
+            let minus_one = self.compare(BinOp::Eq, right.clone(), constant(-1));
+            self.compare(BinOp::And, is_min, minus_one)
+        } else {
+            Operand::Constant(Constant::Bool(false))
+        };
+        if family == "checked" {
+            let zero = self.compare(BinOp::Eq, right.clone(), constant(0));
+            let fails = self.compare(BinOp::Or, zero, overflowed);
+            let divisor = self.select(fails.clone(), Rvalue::Use(constant(1)), Rvalue::Use(right), ty.clone());
+            let value = self.binary(op, left, divisor, ty);
+            return self.none_if(fails, value, result_ty);
+        }
+        let bound = constant(if family == "saturating" { max } else { min });
+        let value = self.select(overflowed.clone(), Rvalue::Use(bound), Rvalue::BinaryOp(op, left, right), ty);
+        if family == "overflowing" { self.with_flag(value, overflowed, result_ty) } else { value }
+    }
+
+    fn with_flag(&mut self, value: Operand, overflowed: Operand, ty: Type) -> Operand {
+        let result = self.declare_local(None, ty.clone(), false);
+        self.push(Statement::Assign(
+            Place::Local(result),
+            Rvalue::Aggregate { ty, variant: None, fields: vec![value, overflowed] },
+        ));
         Operand::Copy(Place::Local(result))
+    }
+
+    fn none_if(&mut self, condition: Operand, value: Operand, ty: Type) -> Operand {
+        let none = Rvalue::Aggregate { ty: ty.clone(), variant: Some("None".to_string()), fields: Vec::new() };
+        let some = Rvalue::Aggregate { ty: ty.clone(), variant: Some("Some".to_string()), fields: vec![value] };
+        self.select(condition, none, some, ty)
     }
 
     /// The value a saturating operation clamps to when it overflows.
@@ -67,12 +106,13 @@ impl Lowerer<'_> {
                 self.compare(BinOp::Ne, left_negative, right_negative)
             }
         };
-        let bound = self.declare_local(None, Type::Int(width), false);
-        self.assign_by_condition(toward_min, bound, Rvalue::Use(min), Rvalue::Use(max));
-        Operand::Copy(Place::Local(bound))
+        self.select(toward_min, Rvalue::Use(min), Rvalue::Use(max), Type::Int(width))
     }
 
-    fn assign_by_condition(&mut self, condition: Operand, target: Local, when_true: Rvalue, when_false: Rvalue) {
+    /// A new local holding `when_true` or `when_false`, evaluating only the
+    /// one `condition` picks.
+    fn select(&mut self, condition: Operand, when_true: Rvalue, when_false: Rvalue, ty: Type) -> Operand {
+        let target = self.declare_local(None, ty, false);
         let then_id = self.reserve_block();
         let else_id = self.reserve_block();
         let join_id = self.reserve_block();
@@ -88,5 +128,6 @@ impl Lowerer<'_> {
         self.push(Statement::Assign(Place::Local(target), when_false));
         self.finish_current(Terminator::Goto(join_id));
         self.switch_to(join_id);
+        Operand::Copy(Place::Local(target))
     }
 }

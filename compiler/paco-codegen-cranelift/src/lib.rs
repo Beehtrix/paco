@@ -412,6 +412,22 @@ fn compile_math<M: Module>(
     }
 }
 
+/// C `fmod`, which is exact, so computing `f16`/`bf16` in `f64` is too.
+fn compile_float_rem<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    left: Value,
+    right: Value,
+    width: FloatWidth,
+) -> Value {
+    if width == FloatWidth::F32 {
+        return call_runtime(module, builder, "paco_math_fmodf", &[types::F32, types::F32], types::F32, &[left, right]);
+    }
+    let wide = [float_to_f64(module, builder, left, width), float_to_f64(module, builder, right, width)];
+    let result = call_runtime(module, builder, "paco_math_fmod", &[types::F64, types::F64], types::F64, &wide);
+    f64_to_float(module, builder, result, width)
+}
+
 fn make_signature<M: Module>(module: &M, body: &Body, layouts: &TypeLayouts<'_>) -> Signature {
     let mut sig = module.make_signature();
     if is_real_aggregate(&body.return_ty, layouts) {
@@ -1063,6 +1079,19 @@ fn place_is_unit(place: &Place, body: &Body) -> bool {
     matches!(place, Place::Local(local) if matches!(body.locals[local.0 as usize].ty, Type::Unit | Type::Never))
 }
 
+/// The tag of the enum at `place`, widened to 64 bits.
+fn compile_discriminant(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
+    let (addr, ty) = place_address(builder, place, cx);
+    let width = cx.layouts.enum_tag_width(strip_borrow(&ty));
+    let tag_ty = clif_type(&Type::Int(width)).expect("an integer has a type");
+    let tag = builder.ins().load(tag_ty, MemFlagsData::trusted(), addr, 0);
+    match (tag_ty, width.is_signed()) {
+        (types::I64, _) => tag,
+        (_, true) => builder.ins().sextend(types::I64, tag),
+        (_, false) => builder.ins().uextend(types::I64, tag),
+    }
+}
+
 fn compile_rvalue<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
@@ -1088,6 +1117,9 @@ fn compile_rvalue<M: Module>(
             let right = compile_operand(builder, right_operand, cx);
             if matches!(strip_borrow(&operand_ty), Type::String) {
                 return compile_string_binary(module, builder, *op, left, right);
+            }
+            if let (BinOp::Rem, Type::Float(width)) = (op, &operand_ty) {
+                return compile_float_rem(module, builder, left, right, *width);
             }
             if let Type::Float(width) = operand_ty
                 && small_float_code(width).is_some()
@@ -1120,17 +1152,7 @@ fn compile_rvalue<M: Module>(
             builder.ins().load(types::I64, MemFlagsData::trusted(), descriptor, SLICE_LEN_OFFSET)
         }
         Rvalue::Subslice { place, start, end } => compile_subslice(builder, place, start, end, cx),
-        Rvalue::Discriminant(place) => {
-            let (addr, ty) = place_address(builder, place, cx);
-            let width = cx.layouts.enum_tag_width(strip_borrow(&ty));
-            let tag_ty = clif_type(&Type::Int(width)).expect("an integer has a type");
-            let tag = builder.ins().load(tag_ty, MemFlagsData::trusted(), addr, 0);
-            match (tag_ty, width.is_signed()) {
-                (types::I64, _) => tag,
-                (_, true) => builder.ins().sextend(types::I64, tag),
-                (_, false) => builder.ins().uextend(types::I64, tag),
-            }
-        }
+        Rvalue::Discriminant(place) => compile_discriminant(builder, place, cx),
         Rvalue::Load { address, ty } => {
             let addr = compile_operand(builder, address, cx);
             let clif_ty = clif_type(ty).unwrap_or_else(|| panic!("cannot load a unit-typed value"));
@@ -1809,7 +1831,7 @@ fn compile_binary(
             BinOp::Sub => builder.ins().fsub(left, right),
             BinOp::Mul => builder.ins().fmul(left, right),
             BinOp::Div => builder.ins().fdiv(left, right),
-            BinOp::Rem => panic!("float remainder codegen is not implemented yet"),
+            BinOp::Rem => unreachable!("a float remainder is a runtime call"),
             BinOp::Eq => builder.ins().fcmp(FloatCC::Equal, left, right),
             BinOp::Ne => builder.ins().fcmp(FloatCC::NotEqual, left, right),
             BinOp::Lt => builder.ins().fcmp(FloatCC::LessThan, left, right),
@@ -1871,15 +1893,30 @@ fn compile_int_binary(
                 let min = builder.ins().iconst(ty, i64::MIN >> (64 - ty.bits()));
                 let is_min = builder.ins().icmp(IntCC::Equal, left, min);
                 let overflow = builder.ins().band(minus_one, is_min);
-                cx.panics.check(builder, overflow, "attempt to divide with overflow");
-                builder.ins().sdiv(left, right)
+                if profile == Profile::Debug {
+                    cx.panics.check(builder, overflow, "attempt to divide with overflow");
+                    return builder.ins().sdiv(left, right);
+                }
+                // `MIN / 1` is the wrapped result, and does not trap.
+                let one = builder.ins().iconst(ty, 1);
+                let divisor = builder.ins().select(overflow, one, right);
+                builder.ins().sdiv(left, divisor)
             } else {
                 builder.ins().udiv(left, right)
             }
         }
         BinOp::Rem => {
             check_divisor(builder, right, "remainder by zero", cx);
-            if signed { builder.ins().srem(left, right) } else { builder.ins().urem(left, right) }
+            if signed {
+                // `x % -1` and `x % 1` are both 0, and `MIN % 1` cannot trap.
+                let ty = builder.func.dfg.value_type(left);
+                let minus_one = builder.ins().icmp_imm_s(IntCC::Equal, right, -1);
+                let one = builder.ins().iconst(ty, 1);
+                let divisor = builder.ins().select(minus_one, one, right);
+                builder.ins().srem(left, divisor)
+            } else {
+                builder.ins().urem(left, right)
+            }
         }
         BinOp::Eq => builder.ins().icmp(IntCC::Equal, left, right),
         BinOp::Ne => builder.ins().icmp(IntCC::NotEqual, left, right),
@@ -1939,11 +1976,8 @@ fn int_signedness(ty: &Type) -> bool {
 
 /// Implements an `as` cast's runtime conversion between numeric primitives.
 /// Int-to-int narrows by truncation (`ireduce`) or widens by sign/zero
-/// extension per the *source*'s signedness (spec.md: "a narrowing cast
-/// truncates the value's bit pattern"). Float-to-int uses the saturating
-/// conversions (clamped to the target's range, `NaN` becomes `0`) since
-/// spec.md does not define trapping behavior for an out-of-range float
-/// cast, and a trap here would be a surprising, undocumented panic.
+/// extension per the *source*'s signedness. Float-to-int saturates, with NaN
+/// becoming 0. Never panics (spec §9, "Numeric conversions").
 fn compile_cast<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
@@ -1963,19 +1997,49 @@ fn compile_cast<M: Module>(
     }
     if let Type::Float(source) = source_ty {
         let wide = float_to_f64(module, builder, value, *source);
-        return if int_signedness(target_ty) {
-            builder.ins().fcvt_to_sint_sat(target_clif, wide)
+        let signed = int_signedness(target_ty);
+        // x64 has no 8- or 16-bit conversion: clamp an `i32` one.
+        let converted = if target_clif.bits() < 32 { types::I32 } else { target_clif };
+        let value = if signed {
+            builder.ins().fcvt_to_sint_sat(converted, wide)
         } else {
-            builder.ins().fcvt_to_uint_sat(target_clif, wide)
+            builder.ins().fcvt_to_uint_sat(converted, wide)
         };
+        let Type::Int(width) = target_ty else { return value };
+        if converted == target_clif {
+            return value;
+        }
+        let (min, max) = width.range();
+        let max = builder.ins().iconst(types::I32, max as i64);
+        let clamped = if signed {
+            let min = builder.ins().iconst(types::I32, min as i64);
+            let capped = builder.ins().smin(value, max);
+            builder.ins().smax(capped, min)
+        } else {
+            builder.ins().umin(value, max)
+        };
+        return builder.ins().ireduce(target_clif, clamped);
     }
     if let Type::Float(target) = target_ty {
-        let wide = if int_signedness(source_ty) {
-            builder.ins().fcvt_from_sint(types::F64, value)
+        let signed = int_signedness(source_ty);
+        // One rounding, straight to the target: through `f64` there are two.
+        if let Some(code) = small_float_code(*target) {
+            let wide = match (source_clif == types::I64, signed) {
+                (true, _) => value,
+                (false, true) => builder.ins().sextend(types::I64, value),
+                (false, false) => builder.ins().uextend(types::I64, value),
+            };
+            let signed = builder.ins().iconst(types::I32, i64::from(signed));
+            let code = builder.ins().iconst(types::I32, code);
+            let params = [types::I64, types::I32, types::I32];
+            let bits = call_runtime(module, builder, "paco_float_from_int", &params, types::I32, &[wide, signed, code]);
+            return builder.ins().ireduce(float_storage_type(*target), bits);
+        }
+        return if signed {
+            builder.ins().fcvt_from_sint(target_clif, value)
         } else {
-            builder.ins().fcvt_from_uint(types::F64, value)
+            builder.ins().fcvt_from_uint(target_clif, value)
         };
-        return f64_to_float(module, builder, wide, *target);
     }
     if source_clif == target_clif {
         return value;

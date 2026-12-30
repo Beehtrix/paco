@@ -1,0 +1,3 @@
+panic at input.paco:3:33: attempt to divide with overflow
+   at div (input.paco:3:33)
+   at main (input.paco:7:11)

@@ -1,0 +1,2 @@
+panic at input.paco:1:21: division by zero
+   at main (input.paco:1:21)
