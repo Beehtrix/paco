@@ -1,149 +1,157 @@
 <p align="center">
-  <a href="https://github.com/pacolang/paco"><img alt="License" src="https://img.shields.io/github/license/pacolang/paco"></a>
-  <a href="https://github.com/pacolang/paco/issues"><img alt="Issues" src="https://img.shields.io/github/issues/pacolang/paco"></a>
+  <a href="https://pacolang.org/"><img src="docs/assets/pacolang.svg" alt="Pacolang" width="180"></a>
 </p>
-
-<h1 align="center">Paco</h1>
 
 <p align="center">
-  Uma linguagem de programação de propósito geral e compilada, entre a simplicidade do Go e as garantias do Rust — serviços, CLIs, jogos, fluxos críticos, compiladores e sistemas de IA em uma mesma base, em um único binário.
-  <br />
-  <a href="docs/design/spec.md"><strong>Veja a especificação »</strong></a>
-  <br />
-  <br />
-  <a href="https://github.com/pacolang/examples">Ver Exemplos</a>
-  ·
-  <a href="https://github.com/pacolang/paco/issues/new">Reportar um Bug</a>
-  ·
-  <a href="https://github.com/pacolang/rfcs">Propor uma RFC</a>
+  <strong>Paco é uma linguagem de propósito geral que compila para um único binário nativo.</strong>
 </p>
 
-**Leia em:** [English](README.md) · **Português** · [Español](README.es.md)
+<p align="center">
+  <a href="#primeiros-passos">Primeiros passos</a> ·
+  <a href="https://pacolang.org/">Site</a> ·
+  <a href="https://pacolang.org/docs/">Documentação</a> ·
+  <a href="https://github.com/pacolang/examples">Exemplos</a> ·
+  <a href="docs/design/spec.md">Especificação</a> ·
+  <a href="CHANGELOG.md">Novidades</a>
+</p>
 
-> **Status:** implementação inicial. O compilador faz checagem, executa (`paco run`, com cache via Cranelift) e compila para binários nativos via Cranelift e LLVM (`paco build`); a biblioteca padrão ainda é mínima.
+<p align="center"><a href="README.md">English</a> · <strong>Português</strong> · <a href="README.es.md">Español</a></p>
 
-## Sumário
+https://github.com/user-attachments/assets/0223c01c-d31e-4775-989f-f757ada706f9
 
-- [Sobre](#sobre)
-- [Princípios](#princípios)
-- [Ecossistema](#ecossistema)
-- [Primeiros Passos](#primeiros-passos)
-- [Uso](#uso)
-- [Estrutura do Repositório](#estrutura-do-repositório)
-- [Roteiro](#roteiro)
-- [Contribuindo](#contribuindo)
-- [Licença](#licença)
+Com Paco, você pode criar ferramentas de linha de comando, serviços concorrentes e sistemas de IA. Regras de posse e empréstimo controlam a memória sem coletor de lixo. Tarefas leves trocam mensagens por canais tipados.
 
-## Sobre
+> Paco está em beta. A linguagem e a biblioteca padrão ainda podem mudar.
 
-Serviços, CLIs, jogos, fluxos críticos, compiladores e sistemas de IA compartilham uma mesma base. Quando dois designs conflitam, vence o que o leitor consegue verificar localmente, depois o mais simples de usar, depois o mais rápido.
+## Primeiros passos
 
-`AGENTS.md` é a referência rápida da linguagem; `docs/design/spec.md` é a especificação completa (o "o quê"); `docs/implementation/requirements.md` é o roteiro (o "como construir").
+[Baixe o Paco](https://pacolang.org/#install) para a sua plataforma. Confira o arquivo com `SHA256SUMS`, extraia o pacote e adicione a pasta `bin` ao `PATH`. Mantenha a estrutura das pastas extraídas.
 
-## Princípios
+<details>
+<summary>Requisitos e arquivos por plataforma</summary>
 
-1. **Opinativo, mas com liberdade** — um jeito recomendado, com escapes explícitos.
-2. **Custo visível** — nenhuma alocação, cópia ou comportamento dinâmico escondido.
-3. **Baixo custo mental por padrão** — complexidade só aparece quando você precisa dela.
+| Plataforma | Final do nome do arquivo | Requisitos |
+| --- | --- | --- |
+| Linux x86-64 | `x86_64-unknown-linux-gnu.tar.gz` | glibc 2.34+ |
+| Linux Arm64 | `aarch64-unknown-linux-gnu.tar.gz` | glibc 2.34+ |
+| macOS Apple silicon | `aarch64-apple-darwin.tar.gz` | Ferramentas de linha de comando do Xcode |
+| macOS Intel | `x86_64-apple-darwin.tar.gz` | macOS 11+, Ferramentas de linha de comando do Xcode |
+| Windows x86-64 | `x86_64-pc-windows-msvc.zip` | Visual Studio Build Tools com a carga de trabalho Desenvolvimento para desktop com C++ e o Windows SDK |
 
-## Ecossistema
+A distribuição para Linux inclui o linker e os runtimes das duas arquiteturas. Em x86-64, use `paco build --target aarch64-unknown-linux` para gerar um binário para Arm64.
 
-Uma organização, `github.com/pacolang`, um repositório por projeto. Este repositório, `pacolang/paco`, é o núcleo: compilador, runtime e `stdlib`, uma única versão. Cada biblioteca de domínio oficial — `pacolang/tensor`, `pacolang/math`, `pacolang/blas`, e outras conforme forem propostas — recebe seu próprio repositório, sua própria versão semântica, e sua própria declaração de faixa de versão do compilador no seu `paco.mod`; nenhuma delas é distribuída junto com este repositório. Um programa lista uma em `[dependencies]` no seu `paco.mod` e a obtém com `paco get`, da mesma forma que obtém qualquer outra dependência. `docs/ecosystem.md` tem os critérios de admissão, as regras de dependência e a lista completa atual ([RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md)).
+[Todas as versões e somas de verificação](https://github.com/pacolang/paco/releases)
 
-`stdlib/numerics.paco`, `stdlib/math.paco` e `stdlib/blas.paco` (`Tensor`, `Matrix`, `DataFrame` e o binding de BLAS) ainda vivem neste repositório hoje — estão marcados para extração para `pacolang/tensor`, `pacolang/math` e `pacolang/blas` respectivamente, numa mudança futura e dependente.
+</details>
 
-Os programas de exemplo vivem no próprio repositório deles, [`pacolang/examples`](https://github.com/pacolang/examples) — não aqui.
-
-## Primeiros Passos
-
-### Instalação
-
-Baixe o arquivo da sua plataforma na [página de releases](https://github.com/pacolang/paco/releases):
-
-| Plataforma | Arquivo |
-|---|---|
-| Linux `x86_64` | `paco-<version>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux `aarch64` | `paco-<version>-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS Apple silicon | `paco-<version>-aarch64-apple-darwin.tar.gz` |
-| macOS Intel | `paco-<version>-x86_64-apple-darwin.tar.gz` |
-| Windows `x86_64` | `paco-<version>-x86_64-pc-windows-msvc.zip` |
-
-Confira-o com o `SHA256SUMS` do release, descompacte-o onde quiser e coloque o diretório `bin` dele no `PATH`:
-
-```bash
-sha256sum --check --ignore-missing SHA256SUMS
-tar xzf paco-<version>-x86_64-unknown-linux-gnu.tar.gz
-export PATH="$PWD/paco-<version>-x86_64-unknown-linux-gnu/bin:$PATH"
-paco run hello.paco
+```sh
+paco new hello
+cd hello
+paco run
 ```
 
-- Linux: não há mais nada a instalar; `paco` precisa da glibc 2.34 ou mais recente. O arquivo traz o linker e os runtimes de `x86_64` e `aarch64`, então `paco build --target aarch64-unknown-linux` faz compilação cruzada.
-- macOS: as ferramentas de linha de comando do Xcode (`xcode-select --install`), com cujo SDK os programas são linkados. O macOS põe em quarentena um arquivo baixado pelo navegador; remova-a com `xattr -dr com.apple.quarantine paco-<version>-<plataforma>`.
-- Windows: as MSVC build tools e o Windows SDK (a carga de trabalho "Desenvolvimento para desktop com C++" do Visual Studio), com cujo runtime de C e bibliotecas do sistema os programas são linkados.
+Você verá `Hello, world!`. O arquivo `paco.mod` define o módulo e `main.paco` contém seu primeiro programa.
 
-Os arquivos trazem o backend LLVM, o LLVM 18.1.8 ligado ao `paco-compile`, então `paco build --release` compila pelo LLVM em todas as plataformas. Num Mac Intel isso exige o macOS 11 ou mais recente.
+## De onde veio o 14?
 
-### Compilando do código-fonte
+No vídeo, quatro tarefas enviam os quadrados de 0, 1, 2 e 3. Substitua o conteúdo de `hello/main.paco` pelo programa abaixo.
 
-Pré-requisitos:
+```paco
+module hello;
 
-- O toolchain do Rust fixado em `rust-toolchain.toml`.
-- LLVM 18.1 para o backend otimizador (veja `compiler/paco-codegen-llvm/README.md`). Sem ele, `cargo build --no-default-features -p paco-driver` compila um `paco` cujo `run` e `build` usam só o Cranelift.
-- macOS: as ferramentas de linha de comando do Xcode (`xcode-select --install`).
-- Windows: as MSVC build tools e o Windows SDK.
+fn work(id: i64, tx: Arc<Sender<i64>>) {
+    let _ = tx.get().send(id * id);
+}
 
-```bash
-cargo build --release
+fn main() {
+    let (tx, rx) = channel<i64>(capacity: 4);
+    let tx = Arc::new(tx);
+    for id in 0..4 {
+        spawn work(id, tx.clone());
+    }
+    let mut sum = 0;
+    for _ in 0..4 {
+        sum += rx.recv().unwrap_or(0);
+    }
+    print(sum);
+}
 ```
 
-`scripts/dist.sh` monta a distribuição autocontida do host, a mesma que um arquivo de release contém.
+Execute `paco run` de novo na pasta `hello`. As mensagens podem chegar em qualquer ordem. A soma é sempre `0 + 1 + 4 + 9 = 14`.
 
-## Uso
+`spawn` inicia cada tarefa. Com `tx.clone()`, ela compartilha a ponta de envio do canal. `rx.recv()` aguarda o próximo resultado.
 
-```bash
-paco new hello               # cria um projeto
-paco run                     # compila (com cache) + executa
-paco build --release         # backend otimizador, binário único
-paco test                    # roda funções #[test]
-paco fmt --write             # formatador canônico
+<details>
+<summary>Reproduza o erro de dimensões do vídeo</summary>
+
+Salve o código em `shape.paco` fora da pasta `hello`. Os dois números em `Grid` fazem parte do tipo.
+
+```paco
+module shape;
+
+struct Grid<const R: i64, const C: i64> {
+    data: Vec<f32>,
+}
+
+fn project(x: &Grid<768, 3072>) -> i64 {
+    x.data.len()
+}
+
+fn main() {
+    let x = Grid<512, 3072> { data: Vec::new() };
+    print(project(&x));
+}
 ```
 
-Veja [`pacolang/examples`](https://github.com/pacolang/examples) para programas completos e executáveis.
+`paco check shape.paco` detecta a incompatibilidade antes de o programa rodar.
 
-## Estrutura do Repositório
-
-```
-paco/
-├── AGENTS.md            # contexto para agentes de IA
-├── README.md
-├── docs/
-│   ├── design/          # a especificação da linguagem
-│   ├── implementation/  # requisitos + roteiro
-│   └── grammar/         # tokens e gramática EBNF
-├── tests/conformance/   # testes: input.paco + saída esperada, rodados em cada backend
-├── compiler/            # RUST — o compilador
-├── runtime/             # RUST — scheduler, channels, I/O poller (linkado nos binários)
-└── stdlib/              # PACO — a biblioteca padrão
-    ├── core/            #   prelude: Option, Result, traits, collections, derive
-    ├── io.paco, string.paco, sync.paco, collections.paco, dims.paco, autodiff.paco
-    └── math.paco, numerics.paco, blas.paco   # marcados para extração, veja docs/ecosystem.md
+```text
+error[PACO-E0336] shape.paco:13:11: shape mismatch: dimension 0 expected `768`, found `512` (expected `&Grid<768, 3072>`, found `&Grid<512, 3072>`)
 ```
 
-A fronteira Rust ↔ Paco: o que roda **abaixo** da linguagem (compilador, runtime) é Rust; o que vive **dentro** da linguagem (biblioteca padrão) é Paco.
+Em `main`, troque `Grid<512, 3072>` por `Grid<768, 3072>` e repita a verificação. Para entender o erro, execute `paco explain PACO-E0336`.
 
-## Roteiro
+</details>
 
-Veja `docs/implementation/requirements.md` para o plano de construção, e as [issues](https://github.com/pacolang/paco/issues) e [milestones](https://github.com/pacolang/paco/milestones) deste repositório para o acompanhamento do dia a dia.
+## Do código ao binário
 
-## Contribuindo
+| Comando | O que faz |
+| --- | --- |
+| `paco check main.paco` | Verifica tipos e empréstimos sem gerar um binário |
+| `paco fmt --write main.paco` | Formata e salva o arquivo |
+| `paco test` | Executa os testes do projeto |
+| `paco run` | Compila com Cranelift e executa o binário em cache |
+| `paco build --release` | Gera um executável nativo otimizado com LLVM na distribuição oficial |
 
-1. Abra uma issue para a mudança, ou escolha uma aberta.
-2. Crie a branch a partir de `main` como `<tipo>/<issue>`: `feature/128`, `bugfix/115`.
-3. Leia `AGENTS.md` antes de mexer em qualquer arquivo `.paco` ou no código do compilador.
-4. Faça commits no padrão [Conventional Commits](https://www.conventionalcommits.org/) e abra um pull request que feche a issue.
+<details>
+<summary>Compilar o Paco a partir do código-fonte</summary>
 
-Para uma mudança de design de linguagem ou de ecossistema, abra primeiro uma issue "Design change"; uma RFC em [`pacolang/rfcs`](https://github.com/pacolang/rfcs) fica para a decisão que precisa de mais argumentação do que cabe numa issue.
+Instale o [rustup](https://rustup.rs/) e as ferramentas de compilação de C. O repositório [define a versão do Rust](rust-toolchain.toml). Para compilar apenas com Cranelift, use os comandos abaixo.
+
+```sh
+git clone https://github.com/pacolang/paco.git
+cd paco
+cargo build --release --manifest-path compiler/Cargo.toml -p paco-driver --no-default-features
+```
+
+Adicione `compiler/target/release` ao `PATH` e mantenha `paco` e `paco-compile` juntos. Para habilitar o backend de otimização, instale o [LLVM 18.1](compiler/paco-codegen-llvm/README.md) e remova `--no-default-features`. O [script de distribuição](scripts/dist.sh) monta a estrutura dos pacotes de lançamento.
+
+</details>
+
+## Explore o Paco
+
+- [Execute um servidor HTTP](https://github.com/pacolang/examples/blob/main/http-server/main.paco) que inicia uma tarefa por conexão.
+- [Acompanhe uma multiplicação de matrizes](tests/conformance/numerics/tensor_matmul/input.paco) com tamanho de lote dinâmico e dimensões fixas de entrada e saída.
+- [Calcule uma constante durante a compilação](tests/conformance/comptime/constant_every_command/input.paco) com a mesma função que você pode chamar em tempo de execução.
+
+## Como contribuir
+
+O [compilador](compiler/) e o [runtime](runtime/) são escritos em Rust. A [biblioteca padrão](stdlib/) é escrita em Paco. Consulte a [arquitetura do compilador](docs/compiler/architecture.md), o [ecossistema](docs/ecosystem.md) e o [roteiro de implementação](docs/implementation/requirements.md).
+
+Comece por uma [issue](https://github.com/pacolang/paco/issues). Leia [AGENTS.md](AGENTS.md), crie uma branch a partir de `main` no formato `<tipo>/<issue>` e siga o padrão [Conventional Commits](https://www.conventionalcommits.org/). Vincule a issue ao pull request.
+
+Para propor mudanças na linguagem ou no ecossistema, abra uma issue do tipo “Design change”. Propostas mais extensas ficam em [pacolang/rfcs](https://github.com/pacolang/rfcs).
 
 ## Licença
 
-Distribuído sob a Apache License, Version 2.0. Veja [`LICENSE`](LICENSE) para mais informações. Programas construídos com Paco podem ser lançados sob qualquer licença.
+Paco usa a licença [Apache 2.0](LICENSE). Você escolhe a licença dos programas que criar com Paco.
