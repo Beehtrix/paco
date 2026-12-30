@@ -24,6 +24,13 @@ prints it.
 - `#[derive(..)]` works on a type with type parameters: each one is bounded by
   the derived trait, so `Pair<T>` has the derived `clone` when `T` has one
   ([#393](https://github.com/pacolang/paco/issues/393)).
+- `stdlib::env` reads environment variables, the current directory, the path of
+  the running program and the target's system and processor. `stdlib::path`
+  joins paths and takes them apart by the target's rules
+  ([#385](https://github.com/pacolang/paco/issues/385)).
+- `stdlib::process` runs another program with `Command`, which passes its
+  arguments as written, feeds its stdin, and captures its output or leaves it on
+  the terminal ([#383](https://github.com/pacolang/paco/issues/383)).
 - `stdlib::fs` reads and writes files as bytes, lists, creates and removes
   directories, renames, and tells a file's kind, size and date.
   `io::ErrorKind` has `NotADirectory` and `DirectoryNotEmpty`, which used to be
@@ -90,7 +97,6 @@ prints it.
   type, `I: Iter<Item = i64>`, and an ambiguous call names its trait,
   `Trait<Args>::method(value)`
   ([#274](https://github.com/pacolang/paco/issues/274)).
-
 - `Map` and `Set` have `clone`, so `#[derive(Clone)]` works on a struct that
   holds one. `Vec` has `extend`, `reverse` and `swap`, and a `Vec<string>` has
   `join` ([#382](https://github.com/pacolang/paco/issues/382)).
@@ -129,6 +135,16 @@ prints it.
 - Reading a field that a live `&mut` borrows, or that a method's `&mut` result
   may point to, is `PACO-E0604`
   ([#387](https://github.com/pacolang/paco/issues/387)).
+- **Breaking:** `--json` replaces `--format`, and every command except `paco run`
+  has it. The output is JSON Lines with a header, a final `result` object and a
+  `type` in every object. Diagnostics carry the end of their span and byte
+  offsets, and locations of secondary labels are in `labels`, apart from `notes`
+  ([#303](https://github.com/pacolang/paco/issues/303)).
+- `paco test` runs each test in a process of its own, so one that ends the process
+  doesn't fail the others, and shows what a failing test printed
+  ([#303](https://github.com/pacolang/paco/issues/303)).
+- Columns in diagnostics and panics count bytes, not characters
+  ([#303](https://github.com/pacolang/paco/issues/303)).
 - A module can call the methods another module adds to a type only when it
   imports that module, directly or through another import. It used to be enough
   for any module of the program to import it
@@ -216,6 +232,10 @@ prints it.
 
 ### Fixed
 
+- A `&T` passed to another module's `&dyn Trait` parameter becomes one instead
+  of crashing the program, and an argument that can't is an error: the parameter
+  accepted any value. A trait's signature may name a trait declared after it
+  ([#397](https://github.com/pacolang/paco/issues/397)).
 - A borrow passes the expected type on to its operand, and a bare `None` takes
   the type its context expects: `f(&None)`, `f(&(None, true))` and
   `v.contains(&Vec::new())` no longer crash the compiler, and `&2` is a `&u8`
@@ -224,6 +244,9 @@ prints it.
 - `self` in a tuple is the borrow the method declares, so `match (self, other)`
   binds borrows on both sides instead of the values inside `self`
   ([#378](https://github.com/pacolang/paco/issues/378)).
+- `env::args` gives an argument with letters outside ASCII as UTF-8 on Windows. It
+  used to come in the system's code page, which is not a valid `string`
+  ([#383](https://github.com/pacolang/paco/issues/383)).
 - A field of an imported struct or enum keeps its type's module, so
   `geo::make().inner.ok()` works when `geo` declares both types. It crashed the
   compiler, and passing the field where `&geo::Inner` is expected was
@@ -237,6 +260,22 @@ prints it.
   borrowed value there compiled and read freed memory. A `&mut self` method can
   no longer store a borrow of one of its fields in another (`PACO-E0602`)
   ([#387](https://github.com/pacolang/paco/issues/387)).
+- `paco test` compiles a test with its whole module instead of one file. A
+  `main_test.paco` next to a `main.paco` works, a test sees what the other files
+  of its directory declare, and a test in a subdirectory can use the project's
+  other modules and its dependencies
+  ([#432](https://github.com/pacolang/paco/issues/432)).
+- `n < 0 || n > (1 + 1)` is two comparisons; the first `<` was read as the start
+  of generic arguments when a `>` stood before a `(`, `{` or `::` later in the
+  file ([#426](https://github.com/pacolang/paco/issues/426)).
+- A `loop` that only leaves through `return` can be the value of a `match` arm
+  or a branch; it crashed the compiler
+  ([#427](https://github.com/pacolang/paco/issues/427)).
+- `for x in &xs` and `for x in &mut xs` work on a slice whose type is not
+  written, as in `let xs = text.split(&",")`. They were `PACO-E0601`
+  ([#424](https://github.com/pacolang/paco/issues/424)).
+- `paco mod tidy` no longer reports the project's own modules as undeclared
+  dependencies ([#447](https://github.com/pacolang/paco/issues/447)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran

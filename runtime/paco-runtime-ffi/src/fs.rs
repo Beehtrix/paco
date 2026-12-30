@@ -62,7 +62,7 @@ fn names(path: &Path) -> Result<Vec<String>, i64> {
 }
 
 /// An owned `[]string` holding a copy of each of `items`.
-fn paco_strings(items: &[String]) -> PacoStr {
+pub(crate) fn paco_strings(items: &[String]) -> PacoStr {
     let data = paco_alloc((items.len() * size_of::<PacoStr>()).max(1)).cast::<PacoStr>();
     for (index, item) in items.iter().enumerate() {
         // SAFETY: `data` has room for `items.len()` descriptors, and the
@@ -181,7 +181,7 @@ pub unsafe extern "C" fn paco_rt_fs_metadata(path: *const PacoStr, out: *mut c_v
 /// the rest names the same file: a drive path under the 260-character limit
 /// that applies without the prefix.
 #[cfg(windows)]
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     let Some(rest) = path.to_str().and_then(|path| path.strip_prefix(r"\\?\")) else { return path };
     let on_drive = matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic());
     // Windows drops a trailing dot or space from a part of a plain path.
@@ -190,7 +190,7 @@ fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 

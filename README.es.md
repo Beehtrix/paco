@@ -6,7 +6,7 @@
 <h1 align="center">Paco</h1>
 
 <p align="center">
-  Un lenguaje de programación de propósito general y compilado, para construir sistemas de IA de extremo a extremo — servicios, CLIs, juegos, flujos críticos y compiladores sobre una misma base, en un único binario.
+  Un lenguaje de programación de propósito general y compilado, entre la simplicidad de Go y las garantías de Rust — servicios, CLIs, juegos, flujos críticos, compiladores y sistemas de IA sobre una misma base, en un único binario.
   <br />
   <a href="docs/design/spec.md"><strong>Explora la especificación »</strong></a>
   <br />
@@ -36,7 +36,7 @@
 
 ## Acerca de
 
-Servicios, CLIs, juegos, flujos críticos, compiladores y sistemas de IA comparten una misma base; construir sistemas de IA de extremo a extremo es el criterio de desempate cuando dos diseños entran en conflicto.
+Servicios, CLIs, juegos, flujos críticos, compiladores y sistemas de IA comparten una misma base. Cuando dos diseños entran en conflicto, gana el que el lector puede verificar localmente, después el más simple de usar, después el más rápido.
 
 `AGENTS.md` es la referencia rápida del lenguaje; `docs/design/spec.md` es la especificación completa (el "qué"); `docs/implementation/requirements.md` es la hoja de ruta (el "cómo construirlo").
 

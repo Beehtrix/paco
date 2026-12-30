@@ -1434,6 +1434,25 @@ fn nested_generic_arguments_still_close_with_adjacent_greater_thans() {
     assert_eq!(function.body.stmts.len(), 3);
 }
 
+/// #426: the scan for the `>` that closes generic arguments must not leave
+/// the comparison that the `<` belongs to.
+#[test]
+fn a_comparison_is_not_generic_arguments_because_of_a_later_greater_than() {
+    for source in [
+        "fn main() { if n < 0 || n > (1 + 1) { f(); } }",
+        "fn main() { if n < len && g(m) > (1) { f(); } }",
+        "fn main() { g(n < 0) + (a > (b)); }",
+        "fn main() { let small = n < 0; let big = n > (1); }",
+        "fn main() { while n < 9 { f(); } } fn g() -> bool { n > (1) }",
+        "fn main() { match n { 0 => n < 1, _ => n > (1) } }",
+    ] {
+        parse_source(source);
+    }
+    let module = parse_source("fn main() { let m = Pair<(i64, i64), N + 1>::new(); }");
+    let Item::Fn(function) = &module.items[0] else { panic!("expected function item") };
+    assert_eq!(function.body.stmts.len(), 1);
+}
+
 fn bound_names(bounds: &[Ty]) -> Vec<String> {
     bounds
         .iter()

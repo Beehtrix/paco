@@ -1,0 +1,48 @@
+use stdlib::io;
+
+use stdlib::process;
+
+fn show(e: &io::IoError) {
+    let name = match e.kind {
+        io::ErrorKind::NotFound => "not found",
+        io::ErrorKind::InvalidInput => "invalid input",
+        _ => "other",
+    };
+    match &e.path {
+        Some(path) => print(path.clone() + ": " + name),
+        None => print(name),
+    }
+}
+
+fn run(command: &process::Command) {
+    match command.output() {
+        Ok(_) => print("started"),
+        Err(e) => show(&e),
+    }
+    match command.status() {
+        Ok(_) => print("started"),
+        Err(e) => show(&e),
+    }
+}
+
+fn main() {
+    let missing = process::Command::new("paco-no-such-program");
+    run(&missing);
+    show(&missing.replace());
+    run(&process::Command::new("./paco-no-such-program"));
+    let mut elsewhere = process::Command::new("paco-no-such-program");
+    elsewhere.dir("no-such-directory");
+    run(&elsewhere);
+    let mut nul = process::Command::new("paco-program");
+    nul.arg("a" + char_to_string((0 as u8) as char));
+    run(&nul);
+    let mut unnamed = process::Command::new("paco-program");
+    unnamed.env("", "value");
+    run(&unnamed);
+    let mut equals = process::Command::new("paco-program");
+    equals.env("A=B", "value");
+    run(&equals);
+    let mut fed = process::Command::new("paco-program");
+    fed.stdin("text");
+    show(&fed.replace());
+}

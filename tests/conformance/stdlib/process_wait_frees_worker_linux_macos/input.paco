@@ -1,0 +1,32 @@
+use stdlib::fs;
+use stdlib::process;
+
+fn shell(script: string) -> bool {
+    let mut command = process::Command::new("sh");
+    command.arg("-c");
+    command.arg(script);
+    match command.status() {
+        Ok(status) => status.success(),
+        Err(_) => false,
+    }
+}
+
+// More tasks than workers wait for a file that only the last task creates.
+fn main() {
+    let mut waiting = Vec::new();
+    let mut i = 0;
+    while i < 64 {
+        waiting.push(spawn shell("while [ ! -e go ]; do sleep 0.05; done"));
+        i = i + 1;
+    }
+    let last = spawn shell("touch go");
+    print(last.join().unwrap_or(false));
+    let mut done = 0;
+    for task in waiting {
+        if task.join().unwrap_or(false) {
+            done = done + 1;
+        }
+    }
+    print(done);
+    print(fs::remove_file(&"go").is_ok());
+}

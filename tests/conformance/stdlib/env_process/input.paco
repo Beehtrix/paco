@@ -1,0 +1,74 @@
+use stdlib::env;
+
+use stdlib::fs;
+
+use stdlib::io;
+
+use stdlib::path;
+
+use stdlib::process;
+
+fn show(name: string) {
+    match env::var(&name) {
+        Some(value) => print(name + " is [" + value + "]"),
+        None => print(name + " is not set"),
+    }
+}
+
+fn text(bytes: &[]u8) -> string {
+    string_from_bytes(bytes, 0, bytes.len()).unwrap_or("not UTF-8")
+}
+
+fn child(expected_exe: &string) -> Result<(), io::IoError> {
+    show("PACO_TEST_SET");
+    show("PACO_TEST_EMPTY");
+    show("PACO_TEST_MISSING");
+    show("");
+    show("A=B");
+    print(env::current_exe()? == *expected_exe);
+    print(path::file_name(&env::current_dir()?).unwrap_or("none"));
+    Ok(())
+}
+
+fn parent() -> Result<(), io::IoError> {
+    let exe = env::current_exe()?;
+    print(path::is_absolute(&exe));
+    print(fs::metadata(&exe)?.is_file);
+    print(fs::canonical(&env::current_dir()?)? == fs::canonical(&".")?);
+    fs::create_dir(&"elsewhere")?;
+    let mut command = process::Command::new(exe.clone());
+    command.arg(exe.clone());
+    command.env("PACO_TEST_SET", "a value = 1");
+    command.env("PACO_TEST_EMPTY", "");
+    command.dir("elsewhere");
+    print(text(&command.output()?.stdout));
+
+    // Found through `PATH`, from another directory.
+    let directory = path::parent(&exe).unwrap();
+    let mut by_name = process::Command::new(path::file_name(&exe).unwrap());
+    by_name.arg(exe);
+    by_name.env("PATH", directory);
+    by_name.env("PACO_TEST_SET", "b");
+    by_name.dir("elsewhere");
+    print(text(&by_name.output()?.stdout));
+    fs::remove_dir_all(&"elsewhere")?;
+    let system = env::os();
+    print(system == "linux" || system == "macos" || system == "windows");
+    let processor = env::arch();
+    print(processor == "x86_64" || processor == "aarch64");
+    print(path::split_list(&env::var(&"PATH").unwrap()).len() > 0);
+    Ok(())
+}
+
+fn main() {
+    let args = env::args();
+    let result = if args.len() > 1 {
+        child(&args[1])
+    } else {
+        parent()
+    };
+    match result {
+        Ok(_) => {}
+        Err(e) => print(e.display()),
+    }
+}

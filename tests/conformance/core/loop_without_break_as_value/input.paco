@@ -1,0 +1,56 @@
+fn count_to(n: i64) -> Result<Vec<i64>, string> {
+    match n {
+        0 => Err("nothing to count"),
+        _ => {
+            let mut seen: Vec<i64> = Vec::new();
+            loop {
+                if seen.len() == n {
+                    return Ok(seen);
+                }
+                seen.push(seen.len());
+            }
+        }
+    }
+}
+
+fn first_multiple(n: i64, of: i64) -> i64 {
+    let mut at = n;
+    let found: i64 = if of == 1 {
+        n
+    } else {
+        loop {
+            if at % of == 0 {
+                return at;
+            }
+            at += 1;
+        }
+    };
+    found * 10
+}
+
+fn name(n: i64) -> string {
+    match n {
+        1 => "one",
+        _ => loop {
+            loop {
+                break;
+            }
+            return "many";
+        },
+    }
+}
+
+fn main() {
+    match count_to(4) {
+        Ok(seen) => print(seen.len()),
+        Err(message) => print(message),
+    }
+    match count_to(0) {
+        Ok(seen) => print(seen.len()),
+        Err(message) => print(message),
+    }
+    print(first_multiple(7, 5));
+    print(first_multiple(7, 1));
+    print(name(1));
+    print(name(2));
+}

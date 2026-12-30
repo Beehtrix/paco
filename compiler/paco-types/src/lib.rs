@@ -365,7 +365,7 @@ impl<'a> TypedModule<'a> {
 
     /// A trait's methods in vtable order (declaration order).
     pub fn dyn_methods(&self, trait_name: &str) -> &[String] {
-        self.dyn_methods.get(trait_name).map_or(&[], Vec::as_slice)
+        self.dyn_methods.get(trait_name).unwrap_or_else(|| panic!("no trait `{trait_name}` to take a vtable from"))
     }
 
     /// The `Self` type a struct/enum/`methods` function was declared on,
@@ -897,6 +897,22 @@ struct TraitInfo {
     vtable_unsafe: Option<(String, &'static str)>,
 }
 
+impl TraitInfo {
+    /// What `decl` says without resolving a type; `method_sigs` comes later.
+    fn declared(id: TraitId, decl: &ast::TraitDecl) -> Self {
+        Self {
+            id,
+            required: decl.methods.iter().filter(|m| m.body.is_none()).map(|m| m.name.clone()).collect(),
+            generics: ast::generic_names(&decl.generics),
+            methods: decl.methods.iter().map(|method| method.name.clone()).collect(),
+            method_order: decl.methods.iter().map(|method| method.name.clone()).collect(),
+            method_sigs: HashMap::new(),
+            assoc_types: decl.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
+            vtable_unsafe: vtable_unsafe_method(decl),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Program {
     /// User types marked `#[derive(Copy)]`, by plain and qualified name.
@@ -1236,6 +1252,8 @@ impl Program {
         for (qualifier, imported_module) in imports {
             program.import_type_shapes(imported_module, qualifier, &mut imported_shapes);
         }
+        // Before the functions, whose signatures may name a trait.
+        program.import_traits(imports);
         for (qualifier, imported_module) in imports {
             program.import_struct_bounds(imported_module, qualifier);
         }
@@ -1245,9 +1263,6 @@ impl Program {
         }
         *program.import_qualifier.borrow_mut() = None;
         program.collect_types(module, &imported_shapes, reporter);
-        for (qualifier, imported_module) in imports {
-            program.import_traits(imported_module, qualifier);
-        }
         *program.deferred_bounds.borrow_mut() = DeferredBounds::Pending(Vec::new());
         program.collect_struct_bounds(module);
         program.collect_traits(module, reporter);
@@ -1507,7 +1522,7 @@ impl Program {
         self.register_prelude_runtime_builtins();
         self.register_prelude_pointer_builtins();
         self.register_prelude_tcp();
-        self.register_prelude_fs();
+        self.register_prelude_system();
         self.register_prelude_handle_methods();
         self.register_prelude_task_panic_methods();
         self.register_shared_cell("Rc", "get", None, true);
@@ -2162,35 +2177,61 @@ impl Program {
         }
     }
 
-    /// The file system intrinsics `stdlib::fs` wraps. Each returns
-    /// `Result<T, i64>`, with the error codes of the TCP ones.
-    fn register_prelude_fs(&mut self) {
+    /// The intrinsics that `stdlib::fs`, `stdlib::process`, `stdlib::env` and
+    /// `stdlib::path` wrap. A fallible one
+    /// returns `Result<T, i64>`, with the error codes of the TCP ones.
+    fn register_prelude_system(&mut self) {
         let borrow = |ty: &Type| Type::Borrow { mutable: false, ty: Box::new(ty.clone()) };
         let or_code = |ok: Type| Type::Enum("Result".to_string(), vec![ok, Type::Int(IntWidth::I64)]);
         let path = borrow(&Type::String);
+        let strings = Type::Slice(Box::new(Type::String));
         let bytes = Type::Slice(Box::new(Type::Int(IntWidth::U8)));
         let (i64_ty, u64_ty) = (Type::Int(IntWidth::I64), Type::Int(IntWidth::U64));
+        let maybe_text = Type::Enum("Option".to_string(), vec![Type::String]);
+        let environment = [
+            ("rt_env_var", vec![path.clone()], maybe_text.clone()),
+            ("rt_env_current_dir", Vec::new(), or_code(Type::String)),
+            ("rt_env_current_exe", Vec::new(), or_code(Type::String)),
+            ("rt_env_os", Vec::new(), Type::String),
+            ("rt_env_arch", Vec::new(), Type::String),
+            ("rt_path_join", vec![path.clone(), path.clone()], Type::String),
+            ("rt_path_is_absolute", vec![path.clone()], Type::Bool),
+            ("rt_path_part", vec![path.clone(), i64_ty.clone()], maybe_text),
+            ("rt_path_split_list", vec![path.clone()], strings.clone()),
+        ];
         let builtins = [
             ("rt_fs_read", vec![path.clone()], bytes.clone()),
             ("rt_fs_write", vec![path.clone(), borrow(&bytes)], Type::Unit),
-            ("rt_fs_list", vec![path.clone()], Type::Slice(Box::new(Type::String))),
+            ("rt_fs_list", vec![path.clone()], strings.clone()),
             ("rt_fs_create_dir", vec![path.clone()], Type::Unit),
             ("rt_fs_create_new_dir", vec![path.clone()], Type::Unit),
             ("rt_fs_remove_file", vec![path.clone()], Type::Unit),
             ("rt_fs_remove_dir_all", vec![path.clone()], Type::Unit),
             ("rt_fs_rename", vec![path.clone(), path.clone()], Type::Unit),
-            ("rt_fs_metadata", vec![path.clone()], Type::Tuple(vec![i64_ty.clone(), i64_ty, u64_ty])),
+            ("rt_fs_metadata", vec![path.clone()], Type::Tuple(vec![i64_ty.clone(), i64_ty.clone(), u64_ty])),
             ("rt_fs_canonical", vec![path.clone()], Type::String),
             ("rt_fs_set_executable", vec![path], Type::Unit),
         ];
-        for (name, params, ok) in builtins {
+        // The program with its arguments, the variables, the directory.
+        let command = vec![borrow(&strings), borrow(&strings), borrow(&Type::String)];
+        let with = |more: &[Type]| [command.as_slice(), more].concat();
+        let process = [
+            (
+                "rt_process_run",
+                with(&[borrow(&Type::String), i64_ty.clone()]),
+                or_code(Type::Tuple(vec![i64_ty.clone(), i64_ty.clone(), bytes.clone(), bytes])),
+            ),
+            ("rt_process_replace", with(std::slice::from_ref(&i64_ty)), i64_ty),
+        ];
+        let builtins = builtins.map(|(name, params, ok)| (name, params, or_code(ok)));
+        for (name, params, return_ty) in builtins.into_iter().chain(process).chain(environment) {
             self.functions.insert(
                 name.to_string(),
                 FunctionSig {
                     generics: Vec::new(),
                     params: params.clone(),
                     body_params: params,
-                    return_ty: or_code(ok),
+                    return_ty,
                     receiver: None,
                     requires_unsafe: false,
                     requires_comptime: false,
@@ -2650,8 +2691,10 @@ impl Program {
     }
 
     fn collect_traits(&mut self, module: &Module, reporter: &mut Reporter) {
+        let mut own: Vec<&ast::TraitDecl> = Vec::new();
         for item in &module.items {
             let Item::Trait(decl) = item else { continue };
+            // An imported trait of the same name is shadowed instead.
             if self.structs.contains_key(&decl.name)
                 || self.enums.contains_key(&decl.name)
                 || self.trait_infos.contains_key(&format!("self::{}", decl.name))
@@ -2684,29 +2727,27 @@ impl Program {
             }
 
             let id = if self.is_prelude { decl.name.clone() } else { format!("self::{}", decl.name) };
-            let info = self.trait_info_of(id.clone(), decl, reporter);
+            let info = TraitInfo::declared(id.clone(), decl);
             self.traits.insert(decl.name.clone(), info.clone());
             self.trait_infos.insert(id, info);
+            own.push(decl);
+        }
+        for decl in own {
+            let method_sigs = self.trait_method_sigs(decl, reporter);
+            let info = self.traits.get_mut(&decl.name).expect("declared above");
+            info.method_sigs = method_sigs;
+            self.trait_infos.insert(info.id.clone(), info.clone());
         }
     }
 
-    fn trait_info_of(&self, id: TraitId, decl: &ast::TraitDecl, reporter: &mut Reporter) -> TraitInfo {
+    /// The signature of each method of `decl`. Every trait must be declared
+    /// by now, since a signature may name any of them as `&dyn Trait`.
+    fn trait_method_sigs(&self, decl: &ast::TraitDecl, reporter: &mut Reporter) -> HashMap<String, FunctionSig> {
         let generics = ast::generic_names(&decl.generics);
-        let names = || decl.methods.iter().map(|method| method.name.clone());
-        TraitInfo {
-            id,
-            methods: names().collect(),
-            required: decl.methods.iter().filter(|m| m.body.is_none()).map(|m| m.name.clone()).collect(),
-            method_order: names().collect(),
-            method_sigs: decl
-                .methods
-                .iter()
-                .map(|method| (method.name.clone(), self.trait_method_sig(method, &generics, reporter)))
-                .collect(),
-            assoc_types: decl.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
-            vtable_unsafe: vtable_unsafe_method(decl),
-            generics,
-        }
+        decl.methods
+            .iter()
+            .map(|method| (method.name.clone(), self.trait_method_sig(method, &generics, reporter)))
+            .collect()
     }
 
     /// Resolves a trait method's parameter and return types with `Self`,
@@ -2755,27 +2796,74 @@ impl Program {
         }
     }
 
-    /// An imported module's public traits, so bounds naming them are checked
+    /// The imported modules' public traits, so bounds naming them are checked
     /// and provide their methods (`T: Clone` gives `x.clone()`); a trait the
-    /// importing module declares itself shadows them.
-    fn import_traits(&mut self, module: &Module, qualifier: &str) {
-        *self.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.to_string());
-        for item in &module.items {
-            let Item::Trait(decl) = item else { continue };
-            if !decl.is_pub {
-                continue;
+    /// importing module declares itself shadows them. A private one is kept
+    /// too, for the signatures of its module that name it.
+    fn import_traits(&mut self, imports: &[(String, &Module)]) {
+        let mut declared = Vec::new();
+        for (qualifier, module) in imports {
+            for item in &module.items {
+                let Item::Trait(decl) = item else { continue };
+                let key = if qualifier.is_empty() { decl.name.clone() } else { format!("{qualifier}::{}", decl.name) };
+                let id = key.strip_prefix("core::").unwrap_or(&key).to_string();
+                let info = TraitInfo::declared(id.clone(), decl);
+                let bare = decl.is_pub && !self.traits.contains_key(&decl.name);
+                if bare {
+                    self.traits.insert(decl.name.clone(), info.clone());
+                }
+                let qualified = !qualifier.is_empty() && !self.traits.contains_key(&key);
+                if qualified {
+                    self.traits.insert(key.clone(), info.clone());
+                    if !decl.is_pub {
+                        self.private_imports.insert(key.clone());
+                    }
+                }
+                let names = [bare.then(|| decl.name.clone()), qualified.then_some(key)];
+                let first = !self.trait_infos.contains_key(&id);
+                if first {
+                    self.trait_infos.insert(id.clone(), info);
+                }
+                declared.push((qualifier, first.then_some(id), decl, names));
             }
-            let name = if qualifier.is_empty() { decl.name.clone() } else { format!("{qualifier}::{}", decl.name) };
-            let id = name.strip_prefix("core::").unwrap_or(&name).to_string();
+        }
+        for (qualifier, id, decl, names) in declared {
+            *self.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.clone());
             // The imported module reported its own signature errors when it was checked.
-            let info = self.trait_info_of(id.clone(), decl, &mut Reporter::new());
-            self.trait_infos.entry(id).or_insert_with(|| info.clone());
-            if !qualifier.is_empty() {
-                self.traits.entry(format!("{qualifier}::{}", decl.name)).or_insert_with(|| info.clone());
+            let method_sigs = self.trait_method_sigs(decl, &mut Reporter::new());
+            for name in names.into_iter().flatten() {
+                self.traits.get_mut(&name).expect("declared above").method_sigs = method_sigs.clone();
             }
-            self.traits.entry(decl.name.clone()).or_insert(info);
+            if let Some(id) = id {
+                self.trait_infos.get_mut(&id).expect("declared above").method_sigs = method_sigs;
+            }
         }
         *self.import_qualifier.borrow_mut() = None;
+    }
+
+    /// The key in `traits` of the trait that `path` names, in the imported
+    /// module whose names are being resolved if there is one.
+    fn trait_key(&self, path: &[String]) -> Option<String> {
+        let name = path.join("::");
+        let known = self.traits.contains_key(&name);
+        let import_qualifier = self.import_qualifier.borrow();
+        let Some(qualifier) = import_qualifier.as_deref() else {
+            return (known && !self.is_private_import(&name)).then_some(name);
+        };
+        if let [name] = path {
+            let own = format!("{qualifier}::{name}");
+            if self.traits.contains_key(&own) {
+                return Some(own);
+            }
+        }
+        if known {
+            return Some(name);
+        }
+        // The imported module knows the trait's module by a name that this
+        // one doesn't (`use b as z`), so the trait's own name must do.
+        let suffix = format!("::{}", path.last()?);
+        let mut candidates = self.traits.keys().filter(|key| key.ends_with(&suffix));
+        candidates.next().filter(|_| candidates.next().is_none()).cloned()
     }
 
     /// Reports every bound in the module that `check_bounds_declared` rejects,
@@ -3345,11 +3433,12 @@ impl Program {
 
     /// The trait `dyn path` names, checked to fit a vtable.
     fn dyn_trait(&self, path: &[String], span: Span, reporter: &mut Reporter) -> Type {
-        let name = path.join("::");
-        let Some(info) = self.traits.get(&name) else {
+        let Some(name) = self.trait_key(path) else {
+            let name = path.join("::");
             reporter.push(Diagnostic::error("PACO-E0349", span, format!("`{name}` is not a trait")));
             return Type::Error;
         };
+        let info = &self.traits[&name];
         let reason = if info.generics.is_empty() {
             info.vtable_unsafe.as_ref().map(|(method, why)| format!("method `{method}` {why}"))
         } else {

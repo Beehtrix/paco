@@ -1,0 +1,50 @@
+// A `&T` passed straight to another module's `&dyn Trait` parameter.
+use shapes;
+use user;
+
+// Not the trait `shapes::dynamic` takes, though it has the same name.
+trait Show {
+    fn other(&self) -> i64;
+    fn show(&self) -> i64;
+}
+
+struct P {
+    n: i64,
+
+    fn other(&self) -> i64 {
+        0
+    }
+
+    fn show(&self) -> i64 {
+        self.n
+    }
+
+    fn hidden(&self) -> i64 {
+        self.n * 10
+    }
+
+    fn bump(&mut self) {
+        self.n = self.n + 1;
+    }
+
+    fn pass(&self, value: &dyn shapes::Show) -> i64 {
+        shapes::dynamic(value) + 100
+    }
+}
+
+fn own(value: &dyn Show) -> i64 {
+    value.other()
+}
+
+fn main() {
+    let mut p = P { n: 3 };
+    print(shapes::dynamic(&p));
+    print(shapes::hidden(&p));
+    print(shapes::Adder { by: 1 }.add(&p));
+    print(user::far(&p));
+    print(user::pass(&p, &p));
+    print(own(&p));
+    shapes::bump(&mut p);
+    let shown: &dyn shapes::Show = &p;
+    print(user::far(shown));
+}

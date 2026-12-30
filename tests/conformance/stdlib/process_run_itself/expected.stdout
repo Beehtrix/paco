@@ -1,0 +1,35 @@
+[child]
+[two words]
+["quoted" 'text' \]
+[$HOME %PATH% *]
+[]
+[olá]
+stdin: 
+
+[child]
+[two words]
+["quoted" 'text' \]
+[$HOME %PATH% *]
+[]
+[olá]
+stdin: one
+two
+
+to stderr
+
+false
+7
+true
+before the child
+[child]
+[two words]
+["quoted" 'text' \]
+[$HOME %PATH% *]
+[]
+[olá]
+stdin: one
+two
+7
+only.txt
+
+done

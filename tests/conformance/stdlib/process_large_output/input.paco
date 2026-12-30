@@ -1,0 +1,72 @@
+use stdlib::env;
+
+use stdlib::io;
+
+use stdlib::process;
+
+/// `count` lines of 64 bytes, with the line break `print` adds.
+fn lines(count: i64) -> string {
+    let mut out: StringBuf = StringBuf::new();
+    let mut i = 0;
+    while i < count {
+        if i > 0 {
+            out.push_str("\n");
+        }
+        out.push_str("0123456789012345678901234567890123456789012345678901234567890ab");
+        i = i + 1;
+    }
+    out.to_string()
+}
+
+/// `\r\n` counts as one byte, for a Windows program that writes it.
+fn size(bytes: &[]u8) -> i64 {
+    let mut count = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 13 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    count
+}
+
+fn main() {
+    let args = env::args();
+    if args.len() > 1 {
+        // 1 MiB on each stream, stderr first.
+        io::print_err(lines(16384));
+        print(lines(16384));
+        if args[1] == "read" {
+            match io::read_stdin() {
+                Ok(input) => print(string_len_bytes(&input)),
+                Err(e) => print(e.display()),
+            }
+        }
+        return;
+    }
+    let input = lines(32768);
+    let mut command = process::Command::new(args[0].clone());
+    command.arg("read");
+    command.stdin(input.clone());
+    match command.output() {
+        Ok(output) => {
+            print(size(&output.stdout));
+            print(size(&output.stderr));
+            print(output.status.success());
+        }
+        Err(e) => print(e.display()),
+    }
+
+    // A program that ends without reading its stdin.
+    let mut deaf = process::Command::new(args[0].clone());
+    deaf.arg("ignore");
+    deaf.stdin(input);
+    match deaf.output() {
+        Ok(output) => {
+            print(size(&output.stdout));
+            print(output.status.success());
+        }
+        Err(e) => print(e.display()),
+    }
+}

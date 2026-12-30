@@ -17,10 +17,9 @@ Services and APIs, command-line tools, games and interactive applications,
 critical flows, compilers and language tooling, and AI systems are all
 first-class uses of the same foundation.
 
-AI systems get special weight: Paco aims to cover them end to end (data
-loading, preprocessing, kernel authoring, training, inference and serving) in
-one language, in one binary, with no Python in the loop and without dropping to
-C++ or CUDA C for performance.
+Paco stands between Go and Rust: the simplicity of the first with the
+guarantees of the second. It is written by people and by coding agents, and it
+has to be easy to check for both.
 
 It combines:
 
@@ -28,22 +27,34 @@ It combines:
 - Concurrency by messaging, single binary, implicit interfaces, integrated tooling.
 - Ownership, memory safety, strong enums and pattern matching, errors as values.
 
-The golden rule when two decisions conflict: **the one that serves building AI
-systems end to end wins**, provided it breaks neither memory safety nor the
-single-binary promise. The rule applies only to a conflict: a feature that
-serves another domain without costing AI work is judged on its own merits, and
-a missing foundation feature is a gap to close whatever domain exposes it.
-Concurrency is a first-class strength, but it is not the tie-breaker.
+Two promises are never traded: memory safety without a garbage collector, and one
+self-contained binary. When two designs that keep both conflict, the first of
+these that tells them apart decides:
 
-Two consequences of that rule:
+1. **The one a reader can check locally.** What a line does, costs and can fail
+   with is visible in that line and in the signatures it names.
+2. **The simpler one to use.** If Go's answer is safe in Paco, it wins over a more
+   expressive one.
+3. **The faster one**, when the difference is measured. Rust is the reference.
+
+No domain wins by being that domain. A feature that only one of them needs is
+judged by what it costs the others, and belongs in a library when a library can
+do it. A missing foundation feature is a gap to close whatever domain exposes it.
+
+Tools are part of the design: what the compiler knows is available as data, and a
+diagnostic says how to fix what it reports. An RFC or issue that settles a
+conflict names the rule above that decided it.
+
+Two standing decisions:
 
 - **Paco does not interoperate with Python.** The interop boundary is the C ABI
-  (§18), not CPython. Everything above it — autograd, layers, optimisers, data
-  loading — is written in Paco. The cost is a library ecosystem that must be
-  built; the benefit is that no Python semantics leak into the language.
-- **Speed is not the differentiator; compile-time shape checking is.** A tensor
-  shape mismatch is rejected before the program runs: const generics with a
-  `Dyn` marker for the dimensions known only at run time
+  (§18), not CPython. Everything above it, such as autograd, layers and data
+  loading, is written in Paco. The cost is a library ecosystem that must be
+  built; the benefit is that no Python semantics leak into the language and the
+  binary stays whole.
+- **Tensor shapes are checked at compile time.** A shape mismatch is rejected
+  before the program runs: const generics with a `Dyn` marker for the dimensions
+  known only at run time
   ([RFC 0020, shape generics](https://github.com/pacolang/rfcs/blob/main/text/0020-shape-generics.md)).
 
 Three principles guide the design:
@@ -1745,7 +1756,7 @@ fn step(x: Grid<f32, Dyn, 784>, y: Grid<i64, Dyn>) -> Result<f32, dims::DimError
 `paco shapes file.paco` prints the shape of every `let`, with the origin of each
 name. Dimension diagnostics show where each name was bound, the expression as
 written and its normal form, and at most two fixes, machine-applicable under
-`--format=json`; `paco explain <code>` prints what a code means.
+`--json`; `paco explain <code>` prints what a code means.
 
 Type parameters take trait bounds (`T: Add + Mul`); a bound is checked where
 the item is used, and allows the operators it names inside a generic body.
@@ -2092,9 +2103,17 @@ fn bench_parse(b: &mut Bencher) {
 ```
 
 `paco test` discovers the `_test.paco` files and runs their `#[test]` functions;
-`paco test --bench` runs their `#[bench]` functions instead, one at a time. No
+`paco test --bench` runs their `#[bench]` functions instead, one at a time. Each
+function runs in a process of its own, and a failure shows what it printed. No
 external framework in the basic case. The assertions (`assert`, `assert_eq`, ...)
 live in `stdlib::test`.
+
+A test file is compiled with the module it tests, so it can use private items. In
+a project that is every file of its directory that declares the same `module`,
+the program's `main` included; outside a project it is `<name>.paco`, for a test
+file `<name>_test.paco`. `use` paths and dependencies resolve through the closest
+`paco.mod`, in the test's directory or above it. Files under `tests/` are the
+exception: they are compiled on their own and see what a user of the module sees.
 
 A `#[test]` function also tagged `#[should_panic]` passes when it panics and fails
 when it returns. `#[should_panic]` without `#[test]` is an error (`PACO-E1004`).
@@ -2203,7 +2222,9 @@ problem the language creates.
 | Free functions | `print`, `panic` |
 
 Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`),
-I/O (`stdlib::io`), the file system (`stdlib::fs`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
+I/O (`stdlib::io`), the file system (`stdlib::fs`), other programs
+(`stdlib::process`), the program's own environment (`stdlib::env`), paths
+(`stdlib::path`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
 (`stdlib::autodiff`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
@@ -2245,6 +2266,48 @@ it in `spawn_blocking` when the file system may be slow.
 | `exists(&path) -> bool` | Whether `metadata` succeeds. |
 | `canonical(&path) -> Result<string, IoError>` | The absolute path with symbolic links resolved. On Windows it has no `\\?\` prefix when the path is valid without one. |
 | `set_executable(&path)` | Lets everyone who can read the file run it. On Windows it only checks that the file exists. |
+
+`stdlib::process` runs another program, without a shell: each argument reaches
+it as written. Waiting suspends the task.
+
+```paco
+let mut git = process::Command::new("git");
+git.arg("rev-parse");
+git.arg("HEAD");
+git.dir("vendor/json");
+let output = git.output()?;             // Err: git could not be started
+if !output.status.success() { ... }     // git ran and failed
+```
+
+| Method of `Command` | What it does |
+|---|---|
+| `new(program)` | A name without a separator is searched in `PATH`. A path is relative to this process's directory, also after `dir`. |
+| `arg(a)`, `args(list)` | Add arguments. |
+| `env(name, value)` | Sets a variable; the program inherits the others. |
+| `dir(path)` | The directory it starts in. When it doesn't exist, the error's path is the directory. |
+| `stdin(text)` | All the program reads from stdin. A program that ends without reading it is not an error. |
+| `status() -> Result<ExitStatus, IoError>` | Runs it on this process's stdin, stdout and stderr. What this process printed comes out first. |
+| `output() -> Result<Output, IoError>` | Runs it and keeps `stdout` and `stderr`, as `[]u8`, with the `status`. Its stdin is empty unless `stdin` was called. |
+| `replace() -> IoError` | Replaces this process, and returns only on failure. On Windows it runs the program, waits and exits with its code. After `stdin(text)` it is an `InvalidInput` error. |
+
+`ExitStatus` has `success()`, `code() -> Option<i32>` and
+`signal() -> Option<i32>`: a program ended by a signal has no code. A NUL byte
+in an argument, and a variable name that is empty or has `=`, are `InvalidInput`.
+
+`stdlib::env` tells a program about itself, and `stdlib::path` joins paths and
+takes them apart. `path` looks only at the text, by the rules of the system the
+program was compiled for.
+
+| Function | What it does |
+|---|---|
+| `env::args()`, `env::exit(code)` | The program as it was called and its arguments; ends the process. |
+| `env::var(&name) -> Option<string>` | `None` when it isn't set or isn't UTF-8. Nothing sets one: a child gets its own through `Command::env`. |
+| `env::current_dir()`, `env::current_exe()` | `Result<string, IoError>`. `current_exe` has symbolic links resolved. |
+| `env::os()`, `env::arch()` | The target: `linux`, `macos` or `windows`, and `x86_64` or `aarch64`. |
+| `path::join(&a, &b) -> string` | `b` inside `a`. When `b` is absolute the result is `b`, and when one is empty it is the other. |
+| `path::is_absolute(&path) -> bool` | |
+| `path::parent`, `file_name`, `stem`, `extension` | `Option<string>`, all `None` for `/`, `.`, `..` and the empty path. The parent of a name alone is `.`; `.bashrc` has no extension. |
+| `path::split_list(&value) -> Vec<string>` | The paths in a variable such as `PATH`. An empty value has none. |
 
 `Bencher` is not imported either; the `#[bench]` attribute brings it into scope
 the way a parameter would.
@@ -2313,6 +2376,9 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   `$XDG_CACHE_HOME/paco`, else `~/.cache/paco`.
 - `paco clean [file]` — remove build outputs; `paco clean --cache` empties the
   build cache.
+- `--json` — every command except `paco run` prints JSON Lines for tools: a
+  header, one object per diagnostic, test or other result, and a final `result`.
+  The schema is versioned; `docs/compiler/architecture.md` §17.3 describes it.
 - `paco --version` — the version the compiler, runtime and stdlib share.
 - `paco doc` — documentation from comments: planned, not yet implemented (the
   subcommand says so; `context.md` tracks it as an open question).

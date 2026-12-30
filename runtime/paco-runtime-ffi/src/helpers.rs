@@ -269,7 +269,9 @@ pub unsafe extern "C" fn paco_stderr_write_string(s: *const PacoStr) -> i32 {
     flush_stdout();
     // SAFETY: the caller guarantees `s` points to a valid `PacoStr`.
     let bytes = unsafe { (*s).bytes() };
-    status_of(paco_runtime::without_sigpipe(|| std::io::stderr().lock().write_all(bytes)))
+    let mut err = std::io::stderr().lock();
+    let stderr_fd = 2;
+    status_of(paco_runtime::without_sigpipe(stderr_fd, || err.write_all(bytes)))
 }
 
 /// # Safety
@@ -618,6 +620,27 @@ pub unsafe extern "C" fn paco_arg_at(index: i64, out: *mut PacoStr) {
     write_str(unsafe { &mut *out }, arg.map_or(&[][..], Vec::as_slice));
 }
 
+/// # Safety
+/// `argv` must hold `argc` NUL-terminated strings, as the C runtime passes.
+#[cfg(not(windows))]
+unsafe fn program_args(argc: i32, argv: *const *const u8) -> Vec<Vec<u8>> {
+    (0..argc.max(0) as usize)
+        // SAFETY: `index < argc`, and the caller guarantees `argv` holds `argc`
+        // pointers to NUL-terminated strings.
+        .map(|index| unsafe { std::ffi::CStr::from_ptr((*argv.add(index)).cast()) }.to_bytes().to_vec())
+        .collect()
+}
+
+/// The C runtime's `argv` is in the system's code page, and a Paco string is
+/// UTF-8, so the arguments come from the command line itself.
+///
+/// # Safety
+/// Always safe to call; `unsafe` only matches the other targets' version.
+#[cfg(windows)]
+unsafe fn program_args(_argc: i32, _argv: *const *const u8) -> Vec<Vec<u8>> {
+    std::env::args_os().map(|arg| arg.to_string_lossy().into_owned().into_bytes()).collect()
+}
+
 /// The process entry the linker routes `main` to: starts the runtime, runs
 /// the compiled program and turns its result into the exit code.
 ///
@@ -625,11 +648,8 @@ pub unsafe extern "C" fn paco_arg_at(index: i64, out: *mut PacoStr) {
 /// `argv` must hold `argc` NUL-terminated strings, as the C runtime passes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn paco_rt_main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
-    let args = (0..argc.max(0) as usize)
-        // SAFETY: `index < argc`, and the caller guarantees `argv` holds `argc`
-        // pointers to NUL-terminated strings.
-        .map(|index| unsafe { std::ffi::CStr::from_ptr((*argv.add(index)).cast()) }.to_bytes().to_vec())
-        .collect();
+    // SAFETY: the caller upholds `program_args`' contract.
+    let args = unsafe { program_args(argc, argv) };
     let _ = ARGS.set(args);
     crate::paco_rt_init();
     // SAFETY: the program linked with this runtime defines `__paco_entry` as

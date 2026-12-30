@@ -1,0 +1,33 @@
+module shapes;
+
+pub trait Show {
+    fn show(&self) -> i64;
+}
+
+pub trait Bump {
+    fn bump(&mut self);
+}
+
+trait Hidden {
+    fn hidden(&self) -> i64;
+}
+
+pub fn dynamic(value: &dyn Show) -> i64 {
+    value.show()
+}
+
+pub fn bump(value: &mut dyn Bump) {
+    value.bump();
+}
+
+pub fn hidden(value: &dyn Hidden) -> i64 {
+    value.hidden()
+}
+
+pub struct Adder {
+    pub by: i64,
+
+    pub fn add(&self, value: &dyn Show) -> i64 {
+        value.show() + self.by
+    }
+}

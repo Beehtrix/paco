@@ -5,13 +5,15 @@
 //! `print` and `io::write` share the buffer but not what a closed pipe does.
 //! `print` has no way to report it, so on Unix it ends the program with
 //! `SIGPIPE`, like any filter in a pipeline. `io::write` and `io::flush` return
-//! the error, so the signal is held back while they write.
+//! the error, so [`without_sigpipe`] keeps the signal from ending it.
 
 use std::io::{BufWriter, Stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use crate::sigpipe::without_sigpipe;
+
+const STDOUT_FD: i32 = 1;
 
 struct Output {
     buffer: BufWriter<Stdout>,
@@ -47,7 +49,7 @@ pub fn write_stdout(bytes: &[u8]) -> std::io::Result<()> {
     if bytes.len() < out.buffer.capacity() - out.buffer.buffer().len() {
         return out.buffer.write_all(bytes);
     }
-    let result = without_sigpipe(|| out.buffer.write_all(bytes));
+    let result = without_sigpipe(STDOUT_FD, || out.buffer.write_all(bytes));
     if result.is_err() {
         out.discard();
     } else {
@@ -60,7 +62,7 @@ pub fn write_stdout(bytes: &[u8]) -> std::io::Result<()> {
 /// [`write_stdout`] does.
 pub fn try_flush_stdout() -> std::io::Result<()> {
     let mut out = lock();
-    let result = without_sigpipe(|| out.buffer.flush());
+    let result = without_sigpipe(STDOUT_FD, || out.buffer.flush());
     if result.is_err() {
         out.discard();
     } else {
@@ -78,7 +80,7 @@ pub fn flush_stdout() {
     if !PENDING.load(Ordering::Relaxed) {
         return;
     }
-    let result = if out.printed { out.buffer.flush() } else { without_sigpipe(|| out.buffer.flush()) };
+    let result = if out.printed { out.buffer.flush() } else { without_sigpipe(STDOUT_FD, || out.buffer.flush()) };
     if result.is_ok() {
         out.emptied();
     }

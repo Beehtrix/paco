@@ -1,13 +1,12 @@
 //! Writing to a pipe nobody reads without being ended by `SIGPIPE`.
 //!
 //! The signal keeps its default action for the process: `print` relies on it,
-//! and a child process would inherit a change. `EPIPE` raises it on the thread
-//! that writes, so blocking it there and consuming it is enough.
+//! and a child process would inherit a change.
 
-/// Runs `write` with this thread's `SIGPIPE` held back, and drops the one it
-/// raises.
-#[cfg(unix)]
-pub fn without_sigpipe<T>(write: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+/// Runs `write`, which writes to `fd`, with this thread's `SIGPIPE` held back,
+/// and drops the one it raises.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub fn without_sigpipe<T>(_fd: i32, write: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
     use std::mem::MaybeUninit;
     use std::ptr::null_mut;
 
@@ -35,7 +34,7 @@ pub fn without_sigpipe<T>(write: impl FnOnce() -> std::io::Result<T>) -> std::io
     result
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn sigpipe_is_pending() -> bool {
     let mut pending = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
     // SAFETY: `sigpending` initializes `pending` before it is read.
@@ -45,7 +44,34 @@ fn sigpipe_is_pending() -> bool {
     }
 }
 
+/// Runs `write`, which writes to `fd`, with `fd` marked not to raise `SIGPIPE`.
+/// macOS sends the signal to the process, not to the thread that wrote, so
+/// blocking it on this thread would leave it to another one.
+#[cfg(target_vendor = "apple")]
+pub fn without_sigpipe<T>(fd: i32, write: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    /// From `<sys/fcntl.h>`; the `libc` crate has no constants for them.
+    const F_SETNOSIGPIPE: libc::c_int = 73;
+    const F_GETNOSIGPIPE: libc::c_int = 74;
+    /// Stdout and stderr can be the same open file, which holds the mark.
+    static MARK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    let _marked = MARK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: the calls read and change only a flag of `fd`, and fail on one
+    // that is not open.
+    let before = unsafe {
+        let before = libc::fcntl(fd, F_GETNOSIGPIPE);
+        libc::fcntl(fd, F_SETNOSIGPIPE, 1);
+        before
+    };
+    let result = write();
+    if before == 0 {
+        // SAFETY: as above.
+        unsafe { libc::fcntl(fd, F_SETNOSIGPIPE, 0) };
+    }
+    result
+}
+
 #[cfg(not(unix))]
-pub fn without_sigpipe<T>(write: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+pub fn without_sigpipe<T>(_fd: i32, write: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
     write()
 }

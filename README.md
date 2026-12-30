@@ -6,7 +6,7 @@
 <h1 align="center">Paco</h1>
 
 <p align="center">
-  A general-purpose, compiled programming language for building AI systems end to end — services, CLIs, games, critical flows and compilers on one foundation, in one binary.
+  A general-purpose, compiled programming language between Go's simplicity and Rust's guarantees — services, CLIs, games, critical flows, compilers and AI systems on one foundation, in one binary.
   <br />
   <a href="docs/design/spec.md"><strong>Explore the spec »</strong></a>
   <br />
@@ -36,7 +36,7 @@
 
 ## About
 
-Services, CLIs, games, critical flows, compilers and AI systems share one foundation; building AI systems end to end is the tie-breaker when two designs conflict.
+Services, CLIs, games, critical flows, compilers and AI systems share one foundation. When two designs conflict, the one a reader can check locally wins, then the simpler one to use, then the faster one.
 
 `AGENTS.md` is the language quick-reference; `docs/design/spec.md` is the full specification (the "what"); `docs/implementation/requirements.md` is the roadmap (the "how to build").
 

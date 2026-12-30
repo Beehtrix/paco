@@ -1422,11 +1422,11 @@ impl<'p, 'b> Machine<'p, 'b> {
             }
             "print" => self.print(args)?,
             "stderr_write" => self.stderr_write(args)?,
-            "stdout_write_string" | "stderr_write_string" => self.write_text(name, args)?,
-            "stdout_write_bytes" => return Err(not_allowed("writing bytes to stdout")),
-            "stdout_flush" => Some(0i32.to_le_bytes().to_vec()),
-            "fs_read_to_string" | "fs_write_string" => return Err(not_allowed("file I/O")),
-            _ if name.starts_with("rt_fs_") => return Err(not_allowed("file I/O")),
+            _ if name.starts_with("stdout_") || name == "stderr_write_string" => self.write_text(name, args)?,
+            _ if name.starts_with("rt_env_") => return Err(not_allowed("reading the environment")),
+            _ if name.starts_with("rt_path_") => return Err(not_allowed("taking a path of the target apart")),
+            _ if name.starts_with("rt_process_") => return Err(not_allowed("running a program")),
+            _ if name.starts_with("fs_") || name.starts_with("rt_fs_") => return Err(not_allowed("file I/O")),
             "stdin_read_to_string" | "stdin_read_line" => return Err(not_allowed("reading stdin")),
             "arg_count" | "arg_at" => return Err(not_allowed("reading the process arguments")),
             "rt_sleep_ns" | "rt_monotonic_ns" | "rt_wall_ns" => {
@@ -1567,10 +1567,16 @@ impl<'p, 'b> Machine<'p, 'b> {
         Ok(None)
     }
 
+    /// The builtins of `io::write` and its siblings, which return 0.
     fn write_text(&mut self, name: &str, args: &[Operand]) -> Result<Option<Vec<u8>>, Error> {
-        let text = self.string(&args[0])?;
-        let out = if name == "stdout_write_string" { &mut self.output } else { &mut self.stderr };
-        out.push_str(&String::from_utf8_lossy(&text));
+        if name == "stdout_write_bytes" {
+            return Err(not_allowed("writing bytes to stdout"));
+        }
+        if name != "stdout_flush" {
+            let text = self.string(&args[0])?;
+            let out = if name == "stdout_write_string" { &mut self.output } else { &mut self.stderr };
+            out.push_str(&String::from_utf8_lossy(&text));
+        }
         Ok(Some(0i32.to_le_bytes().to_vec()))
     }
 
