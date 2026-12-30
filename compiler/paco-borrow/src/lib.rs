@@ -295,6 +295,8 @@ struct Program {
     /// The scopes each task closure may belong to, once its call is reached;
     /// `None` when one isn't known.
     task_scopes: RefCell<HashMap<*const Expr, Option<Vec<Rc<scopes::OpenScope>>>>>,
+    /// What the value of each block borrows, as found where its check ended.
+    block_origins: RefCell<HashMap<*const Block, Vec<BorrowOrigin>>>,
     /// The hidden local that holds each closure's environment.
     envs: RefCell<HashMap<*const Expr, LocalId>>,
     hidden_locals: Cell<u32>,
@@ -1931,11 +1933,22 @@ fn check_block_with(
     {
         state.current_statement = expr_span(tail).start();
         declare_envs(tail, program, state);
+        check_tail(tail, program, state, reporter);
         if state.return_body == Some(block as *const Block) {
             check_return_borrow_escape(tail, program, state, reporter);
         }
-        check_tail(tail, program, state, reporter);
     }
+    let origins = block.tail.as_deref().filter(|_| state.reachable).map(|tail| {
+        let mut origins = borrow_origins_from_expr(tail, program, state);
+        let ending = state.scopes.last().expect("check_block pushed this scope");
+        for origin in &mut origins {
+            origin.local_escape |= !origin.owner.is_temporary()
+                && !origin.owner.is_referent()
+                && origin.owner.id.is_some_and(|id| ending.contains_key(&id));
+        }
+        origins
+    });
+    program.block_origins.borrow_mut().insert(block, origins.unwrap_or_default());
     if state.reachable {
         check_scope_end_escapes(block.span, state, reporter);
         check_drop_order(state, reporter);
@@ -1952,11 +1965,11 @@ fn check_block_with(
 }
 
 fn check_yield(item: &Expr, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
+    consume_expr(item, program, state, reporter);
     // The item outlives this call of `next`, and maybe the generator.
     if state.yields_detached {
         check_return_borrow_escape(item, program, state, reporter);
     }
-    consume_expr(item, program, state, reporter);
 }
 
 fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
@@ -2108,8 +2121,8 @@ fn check_return(
     reporter: &mut Reporter,
 ) {
     if let Some(value) = value {
-        check_return_borrow_escape(value, program, state, reporter);
         consume_expr(value, program, state, reporter);
+        check_return_borrow_escape(value, program, state, reporter);
     }
     if let Some(frame) = state.closure.clone() {
         check_closure_stores(&frame, state, reporter);
@@ -4201,7 +4214,12 @@ fn lent_by_receiver(
         .collect()
 }
 
+/// What the value of `block` borrows. A block that wasn't checked yet is read
+/// for its `let`s only: what its statements store in a local is not seen.
 fn borrow_origins_from_block(block: &Block, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
+    if let Some(origins) = program.block_origins.borrow().get(&std::ptr::from_ref(block)) {
+        return origins.clone();
+    }
     let mut local_state = state.clone();
     local_state.push_scope(block.span);
     let last_uses = block_last_uses(block, &program.locals);

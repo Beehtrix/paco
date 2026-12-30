@@ -232,11 +232,13 @@ fn check_call_of(
     let param_owners = bind_params(closure, params, program, &mut inner);
     let exclusive = captures
         .iter()
-        .filter(|(_, mode)| *mode == CaptureMode::RefMut)
-        .filter_map(|(id, _)| entry.binding_by_id(Some(*id)))
-        .flat_map(|binding| {
-            let own = Owner::local(Some(binding.id), binding.name.clone());
-            std::iter::once(own).chain(binding.borrows.iter().map(|borrow| borrow.owner.clone()))
+        .filter_map(|(id, mode)| Some((entry.binding_by_id(Some(*id))?, *mode == CaptureMode::RefMut)))
+        .flat_map(|(binding, changed)| {
+            let own = changed.then(|| Owner::local(Some(binding.id), binding.name.clone()));
+            // What a `&mut` that the closure takes with it points to is the
+            // closure's alone too.
+            let taken = move |borrow: &&BorrowBinding| changed || *is_move && borrow.mutable;
+            own.into_iter().chain(binding.borrows.iter().filter(taken).map(|borrow| borrow.owner.clone()))
         })
         .collect();
     let frame = Rc::new(ClosureFrame {
