@@ -16,8 +16,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::helpers::{PacoStr, write_str};
 use crate::os_error::{
-    CLOSED, EMPTY_HOST, INVALID_ADDRESS, INVALID_CONNECT_PORT, INVALID_PORT, INVALID_UTF8, NAME_NOT_RESOLVED,
-    NEGATIVE_LENGTH, TLS_STARTED, WRITE_ZERO, code_of,
+    CANCELLED, CLOSED, EMPTY_HOST, INVALID_ADDRESS, INVALID_CONNECT_PORT, INVALID_PORT, INVALID_UTF8,
+    NAME_NOT_RESOLVED, NEGATIVE_LENGTH, TLS_STARTED, WRITE_ZERO, code_of,
 };
 use crate::tls::Session;
 
@@ -106,6 +106,9 @@ fn retry<S: paco_runtime::Source, T>(
     closed: &Signal,
     mut attempt: impl FnMut(&S) -> io::Result<T>,
 ) -> Result<T, i64> {
+    if paco_runtime::check_cancelled() {
+        return Err(CANCELLED);
+    }
     loop {
         if closed.fired() {
             return Err(CLOSED);
@@ -125,6 +128,7 @@ fn retry<S: paco_runtime::Source, T>(
                     Ok(Wake::Ready) => {}
                     Ok(Wake::TimedOut) => return Err(timed_out()),
                     Ok(Wake::Stopped) => return Err(CLOSED),
+                    Ok(Wake::Cancelled) => return Err(CANCELLED),
                     Err(error) => return Err(code_of(&error)),
                 }
             }
@@ -225,13 +229,15 @@ fn resolve(host: &str, port: u16, deadline: Option<Instant>) -> Result<Vec<Socke
     let host = host.to_string();
     let done = Arc::new((Signal::new(), Mutex::new(None)));
     let lookup = done.clone();
-    crate::runtime().spawn_blocking(move || {
+    crate::runtime().run_blocking(move || {
         let addresses = (host.as_str(), port).to_socket_addrs().map(Iterator::collect::<Vec<_>>);
         *lookup.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = addresses.ok();
         lookup.0.fire();
     });
-    if !crate::runtime().wait_signal(&done.0, deadline) {
-        return Err(timed_out());
+    match crate::runtime().wait_signal(&done.0, deadline) {
+        Wake::Cancelled => return Err(CANCELLED),
+        Wake::TimedOut => return Err(timed_out()),
+        Wake::Ready | Wake::Stopped => {}
     }
     let addresses = done.1.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     addresses.filter(|addresses| !addresses.is_empty()).ok_or(NAME_NOT_RESOLVED)
@@ -253,9 +259,11 @@ fn connect_addr(addr: SocketAddr, deadline: Option<Instant>) -> Result<TcpStream
     match socket.connect(&addr.into()) {
         Ok(()) => {}
         Err(error) if connect_in_progress(&error) => {
-            let wake = crate::runtime().wait_writable_until(&socket, deadline, None);
-            if wake.map_err(|error| code_of(&error))? == Wake::TimedOut {
-                return Err(timed_out());
+            match crate::runtime().wait_writable_until(&socket, deadline, None) {
+                Ok(Wake::TimedOut) => return Err(timed_out()),
+                Ok(Wake::Cancelled) => return Err(CANCELLED),
+                Ok(Wake::Ready | Wake::Stopped) => {}
+                Err(error) => return Err(code_of(&error)),
             }
         }
         Err(error) => return Err(code_of(&error)),
@@ -291,6 +299,7 @@ pub unsafe extern "C" fn paco_rt_tcp_connect(host: *const PacoStr, port: i64, li
         for addr in resolve(host, port, deadline)? {
             match connect_addr(addr, deadline) {
                 Ok(stream) => return Ok(StreamOpaque::new(stream).into_handle()),
+                Err(CANCELLED) => return Err(CANCELLED),
                 Err(code) => last = code,
             }
         }

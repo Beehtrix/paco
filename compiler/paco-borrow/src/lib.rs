@@ -731,7 +731,7 @@ impl Program {
             ("JoinHandle".to_string(), "join".to_string()),
             FunctionSignature {
                 generics: Vec::new(),
-                params: vec![self_ref.clone()],
+                params: vec![Ty::Path(vec!["Self".to_string()], root)],
                 return_ty: Some(result_of(t(), "TaskPanic")),
             },
         );
@@ -837,8 +837,16 @@ impl Program {
             ("TaskPanic".to_string(), "message".to_string()),
             FunctionSignature {
                 generics: Vec::new(),
-                params: vec![self_ref],
+                params: vec![self_ref.clone()],
                 return_ty: Some(Ty::Path(vec!["string".to_string()], root)),
+            },
+        );
+        self.methods.insert(
+            ("TaskPanic".to_string(), "is_cancelled".to_string()),
+            FunctionSignature {
+                generics: Vec::new(),
+                params: vec![self_ref],
+                return_ty: Some(Ty::Path(vec!["bool".to_string()], root)),
             },
         );
     }

@@ -26,6 +26,7 @@ mod net;
 mod os_error;
 mod panic;
 mod process;
+mod scope;
 mod stdin;
 mod time;
 mod tls;
@@ -39,6 +40,7 @@ pub use net::*;
 pub use os_error::{paco_rt_os_error_kind, paco_rt_os_error_message};
 pub use panic::*;
 pub use process::*;
+pub use scope::*;
 pub use stdin::*;
 pub use time::*;
 
@@ -51,7 +53,8 @@ fn runtime() -> &'static paco_runtime::Runtime {
 /// Initializes the process-global runtime. Must be called exactly once,
 /// before any other `paco_rt_*` entry point; [`paco_rt_main`] calls it
 /// before the program's `main` runs. Ends the process with status 2 when
-/// `PACO_TASK_STACK` isn't a valid stack size.
+/// `PACO_TASK_STACK` isn't a valid stack size or `PACO_BLOCKING_THREADS` a
+/// positive number.
 #[unsafe(no_mangle)]
 pub extern "C" fn paco_rt_init() {
     if let Some(size) = std::env::var_os("PACO_TASK_STACK")
@@ -61,9 +64,15 @@ pub extern "C" fn paco_rt_init() {
         std::process::exit(2);
     }
     let worker_count = std::thread::available_parallelism().map_or(1, |count| count.get());
-    RUNTIME
-        .set(paco_runtime::Runtime::new(worker_count))
-        .unwrap_or_else(|_| panic!("paco_rt_init was called more than once"));
+    let mut runtime = paco_runtime::Runtime::new(worker_count);
+    if let Some(threads) = std::env::var_os("PACO_BLOCKING_THREADS") {
+        let Some(threads) = threads.to_str().and_then(|threads| threads.parse().ok()) else {
+            eprintln!("PACO_BLOCKING_THREADS: not a positive number of threads");
+            std::process::exit(2);
+        };
+        runtime.limit_blocking(threads);
+    }
+    RUNTIME.set(runtime).unwrap_or_else(|_| panic!("paco_rt_init was called more than once"));
 }
 
 /// An owned, 16-byte-aligned byte buffer — safely over-aligned for every
@@ -92,7 +101,17 @@ impl Bytes {
 
 pub struct JoinHandleOpaque(paco_runtime::JoinHandle<Bytes>);
 
-/// Spawns `thunk` as a real task on the scheduler.
+/// Null when the caller was cancelled while the scope's limit was reached: it
+/// is unwinding, so its compiled code never reads the handle.
+fn into_opaque(handle: paco_runtime::JoinHandle<Bytes>) -> *mut JoinHandleOpaque {
+    if paco_runtime::unwinding() {
+        return std::ptr::null_mut();
+    }
+    Arc::into_raw(Arc::new(JoinHandleOpaque(handle))).cast_mut()
+}
+
+/// Spawns `thunk` as a real task on the scheduler, in the scope given to
+/// [`paco_rt_scope_select`] just before, else in the current one.
 ///
 /// `thunk` is `"C-unwind"`, not plain `"C"`: `paco_runtime::spawn`'s body
 /// already wraps its closure in `catch_unwind` to turn a panicking task into
@@ -125,7 +144,7 @@ pub unsafe extern "C" fn paco_rt_spawn(
         // readable bytes; `captures_buf` is a fresh buffer at least that long.
         unsafe { std::ptr::copy_nonoverlapping(captures, captures_buf.as_mut_ptr(), captures_len) };
     }
-    let handle = paco_runtime::spawn(runtime(), move || {
+    let handle = paco_runtime::spawn_selected(runtime(), move || {
         let mut result_buf = Bytes::zeroed(result_len);
         let captures_ptr = if captures_len == 0 { std::ptr::null() } else { captures_buf.as_ptr() };
         // SAFETY: the caller guarantees `thunk` reads at most `captures_len`
@@ -135,7 +154,7 @@ pub unsafe extern "C" fn paco_rt_spawn(
         unsafe { thunk(captures_ptr, result_buf.as_mut_ptr()) };
         result_buf
     });
-    Arc::into_raw(Arc::new(JoinHandleOpaque(handle))).cast_mut()
+    into_opaque(handle)
 }
 
 /// [`paco_rt_spawn`], but runs `thunk` on the blocking pool.
@@ -165,14 +184,15 @@ pub unsafe extern "C" fn paco_rt_spawn_blocking(
         unsafe { thunk(captures_ptr, result_buf.as_mut_ptr()) };
         result_buf
     });
-    Arc::into_raw(Arc::new(JoinHandleOpaque(handle))).cast_mut()
+    into_opaque(handle)
 }
 
 /// Blocks until `handle`'s task finishes, filling `result_out` with
 /// `result_len` bytes on success. Returns `0` on success, `1` if the task
-/// panicked, with the panic message written to `message_out` when it is not
-/// null (`result_out` is left unwritten). `handle` stays owned by the
-/// caller.
+/// panicked and `2` if it was cancelled, with the message written to
+/// `message_out` when it is not null (`result_out` is left unwritten). When the
+/// caller itself is cancelled, it is unwinding on return and nothing is
+/// written. `handle` stays owned by the caller.
 ///
 /// # Safety
 /// `handle` must be a live pointer previously returned by
@@ -186,10 +206,13 @@ pub unsafe extern "C" fn paco_rt_join(
     result_len: usize,
     message_out: *mut PacoStr,
 ) -> i32 {
-    // SAFETY: the caller guarantees `handle` is a live handle, so its `Arc`
-    // keeps the `JoinHandleOpaque` alive for this call.
+    // SAFETY: the caller guarantees `handle` is a live handle.
     let handle = unsafe { &*handle };
-    match handle.0.join() {
+    let result = handle.0.join();
+    if paco_runtime::unwinding() {
+        return 2;
+    }
+    match result {
         Ok(bytes) => {
             if result_len > 0 {
                 // SAFETY: `bytes` holds at least the `result_len` the task was
@@ -206,7 +229,7 @@ pub unsafe extern "C" fn paco_rt_join(
                 // it is then writable; nothing else refers to it here.
                 write_str(unsafe { &mut *message_out }, panic.message.as_bytes());
             }
-            1
+            if panic.cancelled { 2 } else { 1 }
         }
     }
 }

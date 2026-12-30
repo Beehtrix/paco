@@ -879,7 +879,7 @@ fn prelude_struct_ty(name: &str) -> Option<Type> {
 
 fn prelude_struct_fields(name: &str) -> Vec<(&'static str, Type, u64)> {
     match name {
-        "TaskPanic" => vec![("message", Type::String, 0)],
+        "TaskPanic" => vec![("message", Type::String, 0), ("cancelled", Type::Bool, 16)],
         // The value or its counted block, then the vtable.
         "Box#dyn" | "Rc#dyn" | "Arc#dyn" => {
             let address = Type::RawPointer { mutable: false, ty: Box::new(Type::Unit) };

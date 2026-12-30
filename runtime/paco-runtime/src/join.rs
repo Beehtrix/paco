@@ -176,6 +176,18 @@ where
     start(runtime, scope, true, f)
 }
 
+/// [`spawn_in`] the scope the caller has [`select`](Scope::select)ed, else [`spawn`].
+pub fn spawn_selected<T, F>(runtime: &Runtime, f: F) -> JoinHandle<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    match crate::locals::with(|locals| locals.selected.take()) {
+        Some(scope) => spawn_in(runtime, &scope, f),
+        None => spawn(runtime, f),
+    }
+}
+
 /// When the caller is cancelled while it waits for a place in `scope`, the task
 /// starts cancelled and the caller is unwinding on return.
 fn start<T, F>(runtime: &Runtime, scope: &Arc<Scope>, reports: bool, f: F) -> JoinHandle<T>

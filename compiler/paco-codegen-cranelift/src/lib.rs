@@ -168,6 +168,7 @@ fn declare_ffi_functions<M: Module>(module: &mut M) -> HashMap<String, FuncId> {
     // (thunk, captures, captures_len, result_len) -> *mut JoinHandleOpaque
     declare(module, "paco_rt_spawn", 4, FfiReturn::Pointer);
     declare(module, "paco_rt_spawn_blocking", 4, FfiReturn::Pointer);
+    declare(module, "paco_rt_start_task", 0, FfiReturn::None);
     declare(module, "paco_calloc", 2, FfiReturn::Pointer);
     // (arms, count, timeout_ns) -> i64 (the arm's index, or count)
     declare(module, "paco_rt_select", 3, FfiReturn::Pointer);
@@ -669,7 +670,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 69] = [
+const RUNTIME_INTRINSICS: [&str; 77] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -702,6 +703,14 @@ const RUNTIME_INTRINSICS: [&str; 69] = [
     "rt_sleep_ns",
     "rt_monotonic_ns",
     "rt_wall_ns",
+    "rt_scope_open",
+    "rt_scope_select",
+    "rt_scope_limit",
+    "rt_scope_deadline",
+    "rt_scope_cancel",
+    "rt_scope_wait",
+    "rt_scope_close",
+    "rt_cancelled",
     "rt_wait_fd",
     "rt_exit",
     "rt_tcp_listen",
@@ -2769,13 +2778,14 @@ fn compile_builtin_call<M: Module>(
         | "string_hash"
         | "rt_monotonic_ns"
         | "rt_wall_ns"
+        | "rt_scope_open"
         | "rt_tcp_port"
         | "rt_os_error_kind"
         | "rt_process_replace" => {
             let next = call_returning(module, builder, &runtime_name, types::I64, &values);
             write_place(builder, destination.expect("returns a value"), next, cx);
         }
-        "bytes_write_string" | "rt_path_is_absolute" => {
+        "bytes_write_string" | "rt_path_is_absolute" | "rt_cancelled" => {
             let written = call_returning(module, builder, &runtime_name, types::I8, &values);
             write_place(builder, destination.expect("returns a value"), written, cx);
         }
@@ -2794,7 +2804,7 @@ fn compile_builtin_call<M: Module>(
         "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
         | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
         | "rt_tcp_write" | "rt_tls_start" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir"
-        | "rt_env_current_exe" | "rt_path_part" => {
+        | "rt_env_current_exe" | "rt_path_part" | "rt_scope_wait" => {
             compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
         }
         _ if name.starts_with("rt_fs_") => {
@@ -2803,6 +2813,11 @@ fn compile_builtin_call<M: Module>(
         "stderr_write"
         | "slice_sort"
         | "rt_sleep_ns"
+        | "rt_scope_select"
+        | "rt_scope_limit"
+        | "rt_scope_deadline"
+        | "rt_scope_cancel"
+        | "rt_scope_close"
         | "rt_exit"
         | "rt_tcp_stop_listening"
         | "rt_tcp_set_deadline"

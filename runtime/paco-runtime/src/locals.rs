@@ -34,6 +34,8 @@ pub(crate) struct Locals {
     is_job: bool,
     /// The scopes open on the task, innermost last.
     pub(crate) scopes: Vec<Arc<Scope>>,
+    /// The scope the next task goes into, when it isn't the current one.
+    pub(crate) selected: Option<Arc<Scope>>,
 }
 
 impl Locals {
@@ -46,6 +48,7 @@ impl Locals {
             owner: None,
             is_job: false,
             scopes: Vec::new(),
+            selected: None,
         }
     }
 

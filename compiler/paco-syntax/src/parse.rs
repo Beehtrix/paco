@@ -2459,10 +2459,11 @@ impl Parser<'_, '_> {
     }
 
     /// A function, method or field name (`grammar.ebnf`'s `Name`): an
-    /// identifier, or `iter`, which only means a generator before `fn`, so
-    /// after `fn` or `.` it can name a method such as `Bencher`'s `b.iter(..)`.
+    /// identifier, or `iter` or `spawn`, which mean a generator and a task only
+    /// where an expression or `fn` starts, so after `fn` or `.` they can name a
+    /// method such as `Bencher`'s `b.iter(..)` and `Scope`'s `s.spawn(..)`.
     fn consume_name(&mut self, message: &str) -> ParseResult<String> {
-        if self.matches(TokenKind::Iter) {
+        if self.matches(TokenKind::Iter) || self.matches(TokenKind::Spawn) {
             return Ok(self.previous().lexeme.clone());
         }
         self.consume_identifier(message)

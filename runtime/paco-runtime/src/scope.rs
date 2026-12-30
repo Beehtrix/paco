@@ -186,6 +186,12 @@ impl Scope {
         }
     }
 
+    /// Makes the caller's next [`spawn_selected`](crate::spawn_selected) start its
+    /// task here.
+    pub fn select(self: &Arc<Self>) {
+        locals::with(|locals| locals.selected = Some(self.clone()));
+    }
+
     /// Cancels the scope's tasks, and the scopes opened inside it.
     pub fn cancel(&self) {
         let (waiter, tasks, children) = {

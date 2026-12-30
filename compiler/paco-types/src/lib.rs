@@ -2280,11 +2280,19 @@ impl Program {
         let bytes_ref = Type::Borrow { mutable: false, ty: Box::new(bytes) };
         let u64_ty = Type::Int(IntWidth::U64);
         let i32_ty = Type::Int(IntWidth::I32);
+        let scope = Type::Borrow { mutable: false, ty: Box::new(Type::Struct("Scope".to_string(), Vec::new())) };
         let safe_builtins = [
             ("stderr_write", vec![Type::String], Type::Unit),
             ("rt_sleep_ns", vec![u64_ty.clone()], Type::Unit),
             ("rt_monotonic_ns", Vec::new(), u64_ty.clone()),
-            ("rt_wall_ns", Vec::new(), u64_ty),
+            ("rt_wall_ns", Vec::new(), u64_ty.clone()),
+            ("rt_scope_open", Vec::new(), u64_ty.clone()),
+            ("rt_scope_select", vec![scope.clone()], Type::Unit),
+            ("rt_scope_limit", vec![scope.clone(), u64_ty.clone()], Type::Unit),
+            ("rt_scope_deadline", vec![scope.clone(), u64_ty.clone()], Type::Unit),
+            ("rt_scope_cancel", vec![scope.clone()], Type::Unit),
+            ("rt_scope_wait", vec![scope], Type::Enum("Option".to_string(), vec![Type::String])),
+            ("rt_cancelled", Vec::new(), Type::Bool),
             ("rt_exit", vec![i32_ty.clone()], Type::Unit),
             ("fs_read_to_string", vec![string_ref.clone(), string_mut.clone()], i32_ty.clone()),
             ("fs_write_string", vec![string_ref.clone(), string_ref.clone()], i32_ty.clone()),
@@ -2311,20 +2319,28 @@ impl Program {
                 },
             );
         }
-        self.functions.insert(
-            "rt_wait_fd".to_string(),
-            FunctionSig {
-                param_names: Rc::from([]),
-                generics: Vec::new(),
-                params: vec![Type::Int(IntWidth::I32), Type::Int(IntWidth::I32)],
-                body_params: vec![Type::Int(IntWidth::I32), Type::Int(IntWidth::I32)],
-                return_ty: Type::Int(IntWidth::I32),
-                receiver: None,
-                requires_unsafe: true,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
+        let i32_ty = Type::Int(IntWidth::I32);
+        // The caller vouches for the descriptor, and for the scope's address.
+        let unsafe_builtins = [
+            ("rt_wait_fd", vec![i32_ty.clone(), i32_ty.clone()], i32_ty),
+            ("rt_scope_close", vec![u64_ty], Type::Unit),
+        ];
+        for (name, params, return_ty) in unsafe_builtins {
+            self.functions.insert(
+                name.to_string(),
+                FunctionSig {
+                    param_names: Rc::from([]),
+                    generics: Vec::new(),
+                    params: params.clone(),
+                    body_params: params,
+                    return_ty,
+                    receiver: None,
+                    requires_unsafe: true,
+                    requires_comptime: false,
+                    extern_abi: None,
+                },
+            );
+        }
     }
 
     fn register_prelude_pointer_builtins(&mut self) {
@@ -2590,7 +2606,7 @@ impl Program {
                     "Result".to_string(),
                     vec![Type::Generic("T".to_string()), Type::Struct("TaskPanic".to_string(), Vec::new())],
                 ),
-                receiver: Some(Receiver { mutable: false, by_value: false }),
+                receiver: Some(Receiver { mutable: false, by_value: true }),
                 requires_unsafe: false,
                 requires_comptime: false,
                 extern_abi: None,
@@ -2614,22 +2630,24 @@ impl Program {
         }
     }
 
-    /// A `TaskPanic` is read through this method, never through its field.
+    /// A `TaskPanic` is read through these methods, never through its fields.
     fn register_prelude_task_panic_methods(&mut self) {
-        self.methods.insert(
-            ("TaskPanic".to_string(), "message".to_string()),
-            FunctionSig {
-                param_names: Rc::from([]),
-                generics: Vec::new(),
-                params: Vec::new(),
-                body_params: vec![Type::Struct("TaskPanic".to_string(), Vec::new())],
-                return_ty: Type::String,
-                receiver: Some(Receiver { mutable: false, by_value: false }),
-                requires_unsafe: false,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
+        for (name, return_ty) in [("message", Type::String), ("is_cancelled", Type::Bool)] {
+            self.methods.insert(
+                ("TaskPanic".to_string(), name.to_string()),
+                FunctionSig {
+                    param_names: Rc::from([]),
+                    generics: Vec::new(),
+                    params: Vec::new(),
+                    body_params: vec![Type::Struct("TaskPanic".to_string(), Vec::new())],
+                    return_ty,
+                    receiver: Some(Receiver { mutable: false, by_value: false }),
+                    requires_unsafe: false,
+                    requires_comptime: false,
+                    extern_abi: None,
+                },
+            );
+        }
     }
 
     /// `Box<T>`; the rest of its methods are written in `stdlib::core`.
