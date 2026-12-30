@@ -765,6 +765,10 @@ impl Program {
                 method(name, callback, &["R"], vec![self_ref.clone(), f], Some(r()));
             }
         }
+        for name in ["Mutex", "RwLock"] {
+            let bool = Ty::Path(vec!["bool".to_string()], root);
+            method(name, "is_poisoned", &[], vec![self_ref.clone()], Some(bool));
+        }
         for name in ["Cell", "RefCell", "Mutex", "RwLock"] {
             method(name, "set", &[], vec![self_ref.clone(), t()], None);
             method(name, "replace", &[], vec![self_ref.clone(), t()], Some(t()));

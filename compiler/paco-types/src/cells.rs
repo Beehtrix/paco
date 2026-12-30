@@ -131,6 +131,9 @@ impl Program {
                 self.register_cell_method(name, method, &["R"], vec![f], generic("R"));
             }
         }
+        for name in ["Mutex", "RwLock"] {
+            self.register_cell_method(name, "is_poisoned", &[], Vec::new(), Type::Bool);
+        }
         for name in ["Cell", "RefCell", "Mutex", "RwLock"] {
             self.register_cell_method(name, "set", &[], vec![generic("T")], Type::Unit);
             self.register_cell_method(name, "replace", &[], vec![generic("T")], generic("T"));

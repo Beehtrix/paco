@@ -619,6 +619,7 @@ to a closure. None of them copies it.
 | `Rc<T>`, `Arc<T>` | `get(&self) -> &T`, `clone(&self)`, `strong_count(&self) -> i64` |
 | `Cell<T>`, where `T: Copy` | `get(&self) -> T`, `set(&self, value: T)`, `replace(&self, value: T) -> T` |
 | `RefCell<T>`, `Mutex<T>`, `RwLock<T>` | `read<R>(&self, f: fn(&T) -> R) -> R`, `update<R>(&self, f: fn(&mut T) -> R) -> R`, `set(&self, value: T)`, `replace(&self, value: T) -> T` |
+| `Mutex<T>`, `RwLock<T>` | also `is_poisoned(&self) -> bool` |
 
 1. `Cell<T>` needs `T: Copy` for the type itself, not only for `get`
    (`PACO-E0340`).
@@ -853,11 +854,27 @@ list.update(|items| items.push(x));   // list: Arc<Mutex<Vec<i64>>>
 ```
 
 `read` and `update` take a closure rather than returning a guard. The closure's
-body is the critical section, so no `&T` or `&mut T` can outlive the lock. A
-panic inside the closure releases the lock while it unwinds, and leaves the
-value as the closure had it. The lock spins rather than suspending the task, so
-the closure should not block on a channel, a timer or I/O, and using the same
-`Mutex` or `RwLock` inside its own closure waits forever.
+body is the critical section, so no `&T` or `&mut T` can outlive the lock.
+
+1. On a `Mutex`, `read`, `update`, `set` and `replace` exclude each other.
+2. On an `RwLock`, any number of `read` calls run together, and `update`, `set`
+   and `replace` exclude everything. A waiting writer goes before the readers that
+   arrive after it.
+3. A task that has to wait for the lock is suspended, and its worker runs other
+   tasks. `main`, which is not a task, blocks its thread.
+4. A panic inside the closure releases the lock while it unwinds. If the closure
+   was `update`'s, the value may be half-changed, so the cell is poisoned.
+5. `read`, `update` and `replace` on a poisoned cell panic with
+   `` `Mutex` is poisoned: a task panicked while updating it `` (or `` `RwLock` ``).
+   `set` stores a whole new value and clears the poison, and `is_poisoned` tells
+   whether that is needed.
+6. Using a `Mutex` inside its own closure waits forever. So does `update` inside
+   `read` on one `RwLock`, and `read` inside `read` when a writer is waiting.
+   The compiler doesn't detect it.
+7. The closure may block on a channel, a timer or I/O. The lock stays held, and
+   the tasks that want it stay suspended.
+8. `Rc`, `Cell` and `RefCell` take no lock, and the count of an `Rc` is not
+   atomic: none of them can reach another task. A panic poisons no `RefCell`.
 
 > See [RFC 0002, mutability](https://github.com/pacolang/rfcs/blob/main/text/0002-mutability.md), for the full rationale.
 

@@ -196,6 +196,10 @@ fn find_task(local: &Worker<TaskRef>, shared: &SchedulerShared) -> Option<TaskRe
 fn park(shared: &Arc<SchedulerShared>) {
     let (lock, cv) = &shared.parked;
     let mut parked = lock.lock().expect("park lock is never held across a panic");
+    // A task enqueued since this worker looked found nobody parked to wake.
+    if !shared.injector.is_empty() {
+        return;
+    }
     *parked += 1;
     let (guard, _timeout) =
         cv.wait_timeout(parked, std::time::Duration::from_millis(10)).expect("park lock is never held across a panic");

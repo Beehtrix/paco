@@ -129,8 +129,11 @@ fn main() {
 
 - Change a value with `update`, which holds the lock while the closure runs. A `read`
   followed by a `set` loses what other tasks did in between.
-- Keep the closure short. The lock doesn't suspend the task, so don't wait for a
-  channel, a timer or I/O in it, and don't use the same lock in it.
+- Tasks can `read` one `RwLock` at the same time.
+- The closure may wait for a channel, a timer or I/O, and the lock stays held. Using the
+  same lock in it waits forever.
+- A panic inside `update` poisons the lock: `read`, `update` and `replace` then panic,
+  `set` recovers it, and `is_poisoned()` tells.
 
 ## What can go to a task
 

@@ -358,6 +358,45 @@ pub unsafe extern "C" fn paco_rt_select(arms: *mut SelectArmRaw, count: i64, tim
 }
 
 // ---------------------------------------------------------------------
+// the locks of `Mutex` and `RwLock`
+// ---------------------------------------------------------------------
+
+/// Takes the lock at `word`, shared when `exclusive` is 0, suspending the task
+/// until it is free. Returns 1 if the cell is poisoned, else 0; the caller
+/// holds the lock either way.
+///
+/// # Safety
+/// `word` must be the aligned lock word of a live cell, which only atomic
+/// operations touch, and stay alive until the lock is given back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_rt_cell_lock(word: *mut u64, exclusive: i64) -> i64 {
+    use paco_runtime::Access;
+    // SAFETY: the caller guarantees an aligned, live word under atomic access.
+    let word = unsafe { std::sync::atomic::AtomicU64::from_ptr(word) };
+    let access = if exclusive == 0 { Access::Shared } else { Access::Exclusive };
+    i64::from(runtime().lock_cell(word, access))
+}
+
+/// Gives back the lock at `word`: 0 a shared one, 1 an exclusive one, 2 an
+/// exclusive one, poisoning the cell, 3 an exclusive one, clearing the poison.
+///
+/// # Safety
+/// As [`paco_rt_cell_lock`], and the caller holds the lock that way.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_rt_cell_unlock(word: *mut u64, unlock: i64) {
+    use paco_runtime::{Access, Poison};
+    // SAFETY: as in `paco_rt_cell_lock`.
+    let word = unsafe { std::sync::atomic::AtomicU64::from_ptr(word) };
+    let (access, poison) = match unlock {
+        0 => (Access::Shared, Poison::Keep),
+        1 => (Access::Exclusive, Poison::Keep),
+        2 => (Access::Exclusive, Poison::Set),
+        _ => (Access::Exclusive, Poison::Clear),
+    };
+    paco_runtime::unlock_cell(word, access, poison);
+}
+
+// ---------------------------------------------------------------------
 // generators (`iter fn`)
 // ---------------------------------------------------------------------
 
@@ -413,8 +452,7 @@ impl Drop for GeneratorOpaque {
 // `Send`. The frame's one pointer is null: `resume` links a copy. The
 // coroutine's stack holds
 // the generator body's Paco locals, which may cross threads as a task's may
-// (see `TaskEntry` in paco-runtime, and #142 for the borrows that get
-// through). Every resume makes it the current generator of the resuming task
+// (see `TaskEntry` in paco-runtime). Every resume makes it the current generator of the resuming task
 // (or thread), whose locals travel with a task that suspends inside it, so it
 // may be resumed, and continue after such a suspension, on another thread
 // than the last one.

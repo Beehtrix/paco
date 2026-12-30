@@ -18,8 +18,9 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 
 use drop::Glue;
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET,
-    SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed,
+    CELL_COUNT_OFFSET, CELL_LOCK, CELL_LOCK_OFFSET, CELL_POISONED_BIT, CELL_UNLOCK, CELL_VALUE_OFFSET, CELL_WRITER,
+    CLOSURE_HEADER, CellUnlock, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, STATIC_ENV_COUNT,
+    VTABLE_HEADER, boxed, crosses_tasks,
 };
 
 use paco_mir::{
@@ -2723,23 +2724,93 @@ fn cell_pointer(builder: &mut FunctionBuilder, operand: &Operand, cx: &Ctx) -> V
     }
 }
 
-fn lock_cell(builder: &mut FunctionBuilder, cell: Value) {
+/// Takes the lock of a `Mutex` or an `RwLock`, in the runtime unless it is
+/// free. Returns whether the cell is poisoned.
+fn lock_cell<M: Module>(module: &mut M, builder: &mut FunctionBuilder, cell: Value, exclusive: bool) -> Value {
     let lock = builder.ins().iadd_imm_s(cell, i64::from(CELL_LOCK_OFFSET));
-    let spin = builder.create_block();
+    let contended = builder.create_block();
     let acquired = builder.create_block();
-    builder.ins().jump(spin, &[]);
-    builder.switch_to_block(spin);
-    let unlocked = builder.ins().iconst(types::I64, 0);
-    let locked = builder.ins().iconst(types::I64, 1);
-    let previous = builder.ins().atomic_cas(MEMORY, lock, unlocked, locked);
-    builder.ins().brif(previous, spin, &[], acquired, &[]);
+    let poisoned = builder.append_block_param(acquired, types::I64);
+    let no = builder.ins().iconst(types::I64, 0);
+    if exclusive {
+        let held = builder.ins().iconst(types::I64, CELL_WRITER);
+        let previous = builder.ins().atomic_cas(MEMORY, lock, no, held);
+        builder.ins().brif(previous, contended, &[], acquired, &[no.into()]);
+    } else {
+        change_readers(builder, lock, 1, contended, (acquired, &[no.into()]));
+    }
+    builder.switch_to_block(contended);
+    let access = builder.ins().iconst(types::I64, i64::from(exclusive));
+    let answer = call_runtime(module, builder, CELL_LOCK, &[types::I64; 2], types::I64, &[lock, access]);
+    builder.ins().jump(acquired, &[answer.into()]);
     builder.switch_to_block(acquired);
+    poisoned
 }
 
-fn unlock_cell(builder: &mut FunctionBuilder, cell: Value) {
+/// Adds `delta` to the readers of the lock word at `lock` and goes to `done`, or
+/// to `contended` when the word has anything but readers or just changed.
+fn change_readers(
+    builder: &mut FunctionBuilder,
+    lock: Value,
+    delta: i64,
+    contended: cranelift_codegen::ir::Block,
+    (done, arguments): (cranelift_codegen::ir::Block, &[cranelift_codegen::ir::BlockArg]),
+) {
+    let state = builder.ins().atomic_load(types::I64, MEMORY, lock);
+    let limit = builder.ins().iconst(types::I64, CELL_WRITER);
+    let only_readers = builder.ins().icmp(IntCC::UnsignedLessThan, state, limit);
+    let exchange = builder.create_block();
+    builder.ins().brif(only_readers, exchange, &[], contended, &[]);
+    builder.switch_to_block(exchange);
+    let next = builder.ins().iadd_imm_s(state, delta);
+    let previous = builder.ins().atomic_cas(MEMORY, lock, state, next);
+    let changed = builder.ins().icmp(IntCC::Equal, previous, state);
+    builder.ins().brif(changed, done, arguments, contended, &[]);
+}
+
+/// Gives back the lock of a `Mutex` or an `RwLock`, in the runtime when tasks
+/// wait for it or it is poisoned.
+fn unlock_cell<M: Module>(module: &mut M, builder: &mut FunctionBuilder, cell: Value, unlock: CellUnlock) {
     let lock = builder.ins().iadd_imm_s(cell, i64::from(CELL_LOCK_OFFSET));
-    let unlocked = builder.ins().iconst(types::I64, 0);
-    builder.ins().atomic_store(MEMORY, unlocked, lock);
+    let contended = builder.create_block();
+    let released = builder.create_block();
+    if unlock == CellUnlock::Shared {
+        change_readers(builder, lock, -1, contended, (released, &[]));
+    } else {
+        let held = builder.ins().iconst(types::I64, CELL_WRITER);
+        let free = builder.ins().iconst(types::I64, 0);
+        let previous = builder.ins().atomic_cas(MEMORY, lock, held, free);
+        let changed = builder.ins().icmp(IntCC::Equal, previous, held);
+        builder.ins().brif(changed, released, &[], contended, &[]);
+    }
+    builder.switch_to_block(contended);
+    call_unlock(module, builder, cell, unlock);
+    builder.ins().jump(released, &[]);
+    builder.switch_to_block(released);
+}
+
+fn call_unlock<M: Module>(module: &mut M, builder: &mut FunctionBuilder, cell: Value, unlock: CellUnlock) {
+    let mut sig = module.make_signature();
+    sig.params.extend([AbiParam::new(types::I64); 2]);
+    let func_id = module
+        .declare_function(CELL_UNLOCK, Linkage::Import, &sig)
+        .unwrap_or_else(|error| panic!("failed to declare `{CELL_UNLOCK}`: {error}"));
+    let func_ref = module.declare_func_in_func(func_id, builder.func);
+    let lock = builder.ins().iadd_imm_s(cell, i64::from(CELL_LOCK_OFFSET));
+    let unlock = builder.ins().iconst(types::I64, unlock as i64);
+    builder.ins().call(func_ref, &[lock, unlock]);
+}
+
+/// Adds `delta` to the count at `address` and returns what it was.
+fn add_to_count(builder: &mut FunctionBuilder, address: Value, delta: i64, atomic: bool) -> Value {
+    if atomic {
+        let delta = builder.ins().iconst(types::I64, delta);
+        return builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Add, address, delta);
+    }
+    let count = builder.ins().load(types::I64, MEMORY, address, 0);
+    let next = builder.ins().iadd_imm_s(count, delta);
+    builder.ins().store(MEMORY, next, address, 0);
+    count
 }
 
 fn compile_cell_call<M: Module>(
@@ -2765,7 +2836,7 @@ fn compile_cell_call<M: Module>(
         return;
     }
     if matches!(operand_ty(&args[0], cx), Type::Int(_)) {
-        compile_cell_access(builder, op, args, destination, cx);
+        compile_cell_access(module, builder, op, args, destination, cx);
         return;
     }
     let cell = cell_pointer(builder, &args[0], cx);
@@ -2782,9 +2853,17 @@ fn compile_cell_call<M: Module>(
             write_place(builder, place, value, cx);
         }
         "clone" => {
-            let one = builder.ins().iconst(types::I64, 1);
-            builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Add, cell, one);
+            let ty = operand_ty(&args[0], cx);
+            add_to_count(builder, cell, 1, crosses_tasks(&ty));
             write_place(builder, destination.expect("`clone` returns a value"), cell, cx);
+        }
+        "is_poisoned" => {
+            let lock = builder.ins().iadd_imm_s(cell, i64::from(CELL_LOCK_OFFSET));
+            let state = builder.ins().atomic_load(types::I64, MEMORY, lock);
+            let bit = builder.ins().ushr_imm_u(state, CELL_POISONED_BIT);
+            let bit = builder.ins().band_imm_u(bit, 1);
+            let poisoned = builder.ins().ireduce(types::I8, bit);
+            write_place(builder, destination.expect("`is_poisoned` returns a value"), poisoned, cx);
         }
         "strong_count" => {
             let count = builder.ins().atomic_load(types::I64, MEMORY, cell);
@@ -2808,7 +2887,8 @@ fn copy_cell_value(builder: &mut FunctionBuilder, cell: Value, ty: &Type, cx: &C
 }
 
 /// The operations inside one method, on the address `address` gave.
-fn compile_cell_access(
+fn compile_cell_access<M: Module>(
+    module: &mut M,
     builder: &mut FunctionBuilder,
     op: &str,
     args: &[Operand],
@@ -2817,8 +2897,12 @@ fn compile_cell_access(
 ) {
     let cell = compile_operand(builder, &args[0], cx);
     match op {
-        "lock" => lock_cell(builder, cell),
-        "unlock" => unlock_cell(builder, cell),
+        "lock_shared" | "lock_exclusive" => {
+            let poisoned = lock_cell(module, builder, cell, op == "lock_exclusive");
+            if let Some(place) = destination {
+                write_place(builder, place, poisoned, cx);
+            }
+        }
         "guard" => write_place(builder, destination.expect("`guard` returns a value"), cell, cx),
         "value" => {
             let value = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
@@ -2832,7 +2916,10 @@ fn compile_cell_access(
             store_field(builder, value, &ty, cell, CELL_VALUE_OFFSET, cx.layouts);
             write_place(builder, place, old, cx);
         }
-        other => panic!("unknown shared-cell operation `{other}`"),
+        other => match CellUnlock::named(other) {
+            Some(unlock) => unlock_cell(module, builder, cell, unlock),
+            None => panic!("unknown shared-cell operation `{other}`"),
+        },
     }
 }
 
