@@ -192,6 +192,11 @@ prints it.
   number of arguments to a variant is reported at the call, with the
   declaration as a secondary label
   ([#266](https://github.com/pacolang/paco/issues/266)).
+- `paco fmt` keeps attributes, `pub`, explicit type arguments and `comptime`
+  in files without comments, where it used to delete them. A file whose
+  formatted text would not mean the same as its source is left as it is
+  ([#347](https://github.com/pacolang/paco/issues/347),
+  [#348](https://github.com/pacolang/paco/issues/348)).
 
 ## [0.1.0-beta.1] - 2026-12-09
 
