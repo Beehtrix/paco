@@ -267,6 +267,10 @@ prints it.
 
 ### Fixed
 
+- In a generic function, a value of its type parameter is no longer accepted as
+  any other type in a call or a struct literal, where a string could run as an
+  integer
+  ([#552](https://github.com/pacolang/paco/issues/552)).
 - Two empty collections in one struct literal, tuple or call each take a type of
   their own from later uses. They were given the same one
   ([#509](https://github.com/pacolang/paco/issues/509)).

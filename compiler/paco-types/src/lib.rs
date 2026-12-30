@@ -776,7 +776,7 @@ fn record_instantiation(
     context: &FunctionContext<'_>,
 ) {
     let is_default = callee.split_once("::<").is_some_and(|(owner, _)| traits::is_default_owner(owner));
-    let bound = substitutions.iter().filter(|(name, _)| is_default || name.as_str() != "Self");
+    let bound = substitutions.iter().filter(|(name, _)| !name.contains('#') && (is_default || name.as_str() != "Self"));
     let bound: Vec<_> = bound.map(|(name, ty)| (name.clone(), ty.clone())).collect();
     if !bound.is_empty() {
         record_generic_call(call, Callee::Item(callee.to_string()), bound, span, program, context);
@@ -1161,8 +1161,10 @@ fn check_bounds(
         let Some(ty) = substitutions.get(param) else { continue };
         // A parameter nothing has bound yet stands for itself, unless the
         // function being checked has one of the same name.
-        let open =
-            |name: &str| context.is_none_or(|context| name == param.as_str() && !context.generics.contains_key(name));
+        let open = |name: &str| {
+            name.contains('#')
+                || context.is_none_or(|context| name == param.as_str() && !context.generics.contains_key(name))
+        };
         if matches!(ty, Type::Generic(name) if open(name)) {
             continue;
         }
@@ -4305,7 +4307,7 @@ fn infer_grad_call(
         many => Type::Tuple(many.to_vec()),
     };
     let actual_inputs = infer_expr(inputs, program, context, reporter);
-    let mut substitutions = generic_substitutions(&signature.generics);
+    let mut substitutions = call_substitutions(&signature.generics);
     if !unify_type(&expected_inputs, &actual_inputs, &mut substitutions) {
         reporter.push(mismatch_diagnostic(span, "", &expected_inputs, &actual_inputs));
         return Type::Error;
@@ -4566,6 +4568,17 @@ fn check_function_body(
 ) -> (HashMap<*const Expr, Vec<Type>>, HashMap<*const LetStmt, Type>) {
     let second_pass = !closure_params.is_empty() || !solved_lets.is_empty();
     take_open_solutions();
+    let own_params = generics.iter().filter(|(name, ty)| matches!(ty, Type::Generic(own) if own == *name));
+    let own_params = own_params.map(|(name, _)| name.clone()).filter(|name| {
+        let mut params = owner_params.iter().chain(&function.generics);
+        !is_atom(name)
+            && params.all(|param| {
+                param.name != *name
+                    || matches!(param.kind, ast::GenericParamKind::Type | ast::GenericParamKind::Projection)
+            })
+    });
+    let own_params = own_params.collect();
+    let outer_params = OWN_PARAMS.with(|params| params.replace(own_params));
     let placeholder = Type::Unit;
     let mut context = FunctionContext {
         scopes: vec![HashMap::new()],
@@ -4646,15 +4659,24 @@ fn check_function_body(
     }
     report_unresolved_closure_params(&context, reporter);
     let solved = solve_open_lets(&mut context, second_pass, program, reporter);
+    OWN_PARAMS.with(|params| params.replace(outer_params));
     (context.closure_params, solved)
 }
 
 thread_local! {
+    /// The type parameters of the function whose body is being checked.
+    static OWN_PARAMS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     /// What `unify_type` bound each open `let` variable to, in order.
     static OPEN_SOLUTIONS: RefCell<Vec<(String, Type)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// An open `let` variable: a generic parameter a callee left unbound.
+/// Whether `name` is a type parameter of the function being checked, whose
+/// type no call in its body can choose.
+fn is_own_param(name: &str) -> bool {
+    OWN_PARAMS.with(|params| params.borrow().contains(name))
+}
+
 fn is_open_var(name: &str) -> bool {
     name.starts_with('$')
 }
@@ -4711,10 +4733,11 @@ fn separate_open_params(ty: Type, program: &Program, context: &mut FunctionConte
     substitute_generics(&ty, &separated)
 }
 
-/// Whether `separate_open_params` made this name; `fresh_enum_params` puts an
-/// enum's name after the `#` instead.
+/// Whether `separate_open_params` made this name. `call_substitutions` puts a
+/// `0` after the `#`, and `fresh_enum_params` the enum's name.
 fn is_separated(name: &str) -> bool {
-    name.rsplit_once('#').is_some_and(|(_, index)| index.starts_with(|first: char| first.is_ascii_digit()))
+    name.rsplit_once('#')
+        .is_some_and(|(_, index)| index != "0" && index.starts_with(|first: char| first.is_ascii_digit()))
 }
 
 /// Type parameters in `ty` that are not `known`, open variables included,
@@ -6875,7 +6898,7 @@ fn infer_function_signature_call(
     if signature.requires_comptime {
         require_comptime(reporter, span, context.in_comptime, &format!("`{name}`"));
     }
-    let mut substitutions = generic_substitutions(&signature.generics);
+    let mut substitutions = call_substitutions(&signature.generics);
     bind_type_args(name, type_args, &signature.generics, &mut substitutions, span, program, context, reporter);
     hint_literal_args(call, args, &signature.return_ty, &mut substitutions, context);
     // The expected type of the call settles its own type parameters before
@@ -6897,6 +6920,7 @@ fn infer_function_signature_call(
     );
     check_lending_callbacks(name, &signature, args, &substitutions, program, reporter);
     named::solve_from_hint(call, name, &signature.return_ty, &mut substitutions, program, context);
+    settle_params(&mut substitutions);
     named::check_const_params(name, &substitutions, span, program, reporter);
     record_instantiation(call, name, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
@@ -7341,7 +7365,7 @@ fn infer_member_call(
         let diagnostic = Diagnostic::error("PACO-E0307", span, message);
         reporter.push(frozen_capture_note(diagnostic, receiver, program, context));
     }
-    let mut substitutions = generic_substitutions(&signature.generics);
+    let mut substitutions = call_substitutions(&signature.generics);
     substitutions.insert("Self".to_string(), receiver_ty.clone());
     if let Some(expected_receiver) = signature.body_params.first() {
         unify_type(
@@ -7366,8 +7390,13 @@ fn infer_member_call(
         None,
         bounds,
     );
+    if let Some(expected_receiver) = signature.body_params.first() {
+        let receiver = named::subsume_dyn(expected_receiver, receiver_ty.clone(), program);
+        check_type_params(&[(expected_receiver, receiver)], &substitutions, span, reporter);
+    }
     check_lending_callbacks(method, &signature, args, &substitutions, program, reporter);
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
+    settle_params(&mut substitutions);
     named::check_const_params(&callee, &substitutions, span, program, reporter);
     named::check_broadcast(&callee, receiver, &substitutions, span, method, program, reporter);
     record_instantiation(call, &callee, &substitutions, span, program, context);
@@ -7657,7 +7686,7 @@ fn infer_bound_signature_call(
         let diagnostic = Diagnostic::error("PACO-E0307", span, message);
         reporter.push(frozen_capture_note(diagnostic, receiver, program, context));
     }
-    let mut substitutions = generic_substitutions(&signature.generics);
+    let mut substitutions = call_substitutions(&signature.generics);
     substitutions.insert("Self".to_string(), Type::Generic(name.to_string()));
     bind_method_type_args(call, method, &signature.generics, &mut substitutions, program, context, reporter);
     let bounds = program.method_bounds(name, bound, method, context);
@@ -8005,7 +8034,7 @@ fn infer_associated_call(
         if let Some(default) = program.default_method(&target_ty, &bound, function) {
             return infer_owned_call(call, ty, target_ty, function, default, args, span, program, context, reporter);
         }
-        let mut substitutions = generic_substitutions(&signature.generics);
+        let mut substitutions = call_substitutions(&signature.generics);
         let bounds = program.method_bounds(name, &bound, function, context);
         check_bound_args(
             call,
@@ -8111,7 +8140,8 @@ fn infer_keyed_call(
     if signature.requires_comptime {
         require_comptime(reporter, span, context.in_comptime, &format!("`{type_name}::{function}`"));
     }
-    let mut substitutions = generic_substitutions(&signature.generics);
+    let mut substitutions = call_substitutions(&signature.generics);
+    let target_ty = own_omitted_params(ty, target_ty, &mut substitutions);
     substitutions.insert("Self".to_string(), target_ty.clone());
     if let Some(info) = program.structs.get(type_name) {
         for (name, arg) in info.generics.iter().zip(nominal_generic_args(&target_ty)) {
@@ -8147,6 +8177,7 @@ fn infer_keyed_call(
     );
     check_lending_callbacks(function, &signature, args, &substitutions, program, reporter);
     named::solve_from_hint(call, &callee, &signature.return_ty, &mut substitutions, program, context);
+    settle_params(&mut substitutions);
     named::check_const_params(&callee, &substitutions, span, program, reporter);
     record_instantiation(call, &callee, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
@@ -8240,6 +8271,7 @@ fn infer_struct_literal(
         unify_type(&struct_ty, &hint, &mut substitutions);
     }
     let mut provided = HashSet::new();
+    let mut parts = Vec::new();
     for (field_name, value) in fields {
         if !provided.insert(field_name.clone()) {
             reporter.push(Diagnostic::error("PACO-E0311", span, format!("duplicate field `{field_name}`")));
@@ -8263,7 +8295,9 @@ fn infer_struct_literal(
         let actual_ty = separate_open_params(actual_ty, program, context);
         let actual_ty = coerce(value, &expected_now, actual_ty, program, context, reporter);
         take_unproved();
-        if !unify_type(expected_ty, &actual_ty, &mut substitutions) {
+        if unify_type(expected_ty, &actual_ty, &mut substitutions) {
+            parts.push((expected_ty, actual_ty.clone()));
+        } else {
             let unproved = take_unproved();
             let expected_now = substitute_generics(expected_ty, &substitutions);
             reporter.push(unify_mismatch_diagnostic(
@@ -8293,6 +8327,7 @@ fn infer_struct_literal(
             recache(program, value, &resolved_ty);
         }
     }
+    check_type_params(&parts, &substitutions, span, reporter);
     let mut missing: Vec<&String> = expected_fields.keys().filter(|field| !provided.contains(*field)).collect();
     missing.sort();
     for field_name in missing {
@@ -8478,7 +8513,7 @@ fn infer_index(
     let key = call.target.clone().unwrap_or_default();
     let Some(signature) = program.methods.get(&(type_name.clone(), key.clone())).cloned() else { return Type::Error };
 
-    let mut substitutions = generic_substitutions(&signature.generics);
+    let mut substitutions = call_substitutions(&signature.generics);
     substitutions.insert("Self".to_string(), receiver_ty.clone());
     if let Some(expected_receiver) = signature.body_params.first() {
         unify_type(expected_receiver, &receiver_ty, &mut substitutions);
@@ -8583,7 +8618,7 @@ fn infer_operator_method(
         return Some(Type::Error);
     };
 
-    let mut substitutions = generic_substitutions(&signature.generics);
+    let mut substitutions = call_substitutions(&signature.generics);
     substitutions.insert("Self".to_string(), receiver_ty.clone());
     if let Some(expected_receiver) = signature.body_params.first() {
         unify_type(
@@ -9372,6 +9407,7 @@ fn check_args_with_secondary(
     others.sort_by_key(|(arg, _)| (is_empty_value(arg), is_untyped_literal(arg)));
     let mut deferred = Vec::new();
     let mut conflicts = Vec::new();
+    let mut parts = Vec::new();
     for (arg, expected) in others.into_iter().chain(closures) {
         conflicts.extend(program.solve_projections(bounds, substitutions, context));
         let actual = if let (Type::TypeValue(_), Expr::Ident(name, ident_span)) = (expected, arg) {
@@ -9417,7 +9453,9 @@ fn check_args_with_secondary(
             continue;
         }
         recache_resolved_arg(arg, expected, &actual, program, context, substitutions);
+        parts.push((expected, actual));
     }
+    check_type_params(&parts, substitutions, span, reporter);
     for (arg, expected, actual) in deferred {
         take_unproved();
         if unify_type(expected, &actual, substitutions) {
@@ -9845,6 +9883,88 @@ fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Repor
     result
 }
 
+/// `generic_substitutions` for a call: a parameter the callee leaves unbound
+/// must not read as the caller's own parameter of the same name.
+fn call_substitutions(generics: &[String]) -> HashMap<String, Type> {
+    let mut substitutions = generic_substitutions(generics);
+    for (name, ty) in &mut substitutions {
+        if is_own_param(name) {
+            *ty = Type::Generic(format!("{name}#0"));
+        }
+    }
+    substitutions
+}
+
+/// Whether `expected`, after a call bound the callee's parameters, and `actual`
+/// differ where one of them is a type parameter of the function being checked.
+/// `unify_type` can't tell such a parameter from one still to be bound.
+fn breaks_type_param(expected: &Type, actual: &Type) -> bool {
+    let all = |expected: &[Type], actual: &[Type]| {
+        expected.iter().zip(actual).any(|(expected, actual)| breaks_type_param(expected, actual))
+    };
+    match (expected, actual) {
+        (Type::Generic(expected), Type::Generic(actual)) => {
+            expected != actual && is_own_param(expected) && is_own_param(actual)
+        }
+        (Type::Generic(name), other) | (other, Type::Generic(name)) => {
+            is_own_param(name)
+                && !matches!(other, Type::Unknown | Type::Error | Type::Never | Type::Dim(_) | Type::Pack(_))
+        }
+        (Type::Struct(_, expected), Type::Struct(_, actual))
+        | (Type::Enum(_, expected), Type::Enum(_, actual))
+        | (Type::Tuple(expected), Type::Tuple(actual)) => all(expected, actual),
+        (Type::Borrow { ty: expected, .. }, Type::Borrow { ty: actual, .. })
+        | (Type::RawPointer { ty: expected, .. }, Type::RawPointer { ty: actual, .. })
+        | (Type::Slice(expected), Type::Slice(actual)) => breaks_type_param(expected, actual),
+        (Type::Fn(expected, expected_ret, ..), Type::Fn(actual, actual_ret, ..)) => {
+            all(expected, actual) || breaks_type_param(expected_ret, actual_ret)
+        }
+        _ => false,
+    }
+}
+
+/// Reports the first part of a call or a literal that `breaks_type_param`.
+fn check_type_params(
+    parts: &[(&Type, Type)],
+    substitutions: &HashMap<String, Type>,
+    span: Span,
+    reporter: &mut Reporter,
+) {
+    for (expected, actual) in parts {
+        let expected = substitute_generics(expected, substitutions);
+        if breaks_type_param(&expected, actual) {
+            reporter.push(mismatch_diagnostic(span, "", &expected, actual));
+            return;
+        }
+    }
+}
+
+/// Gives each parameter what its stand-in from `call_substitutions` was bound to.
+fn settle_params(substitutions: &mut HashMap<String, Type>) {
+    let settled: Vec<(String, Type)> = substitutions
+        .iter()
+        .filter(|(_, ty)| has_unbound_variant_param(ty))
+        .map(|(name, ty)| (name.clone(), substitute_generics(ty, substitutions)))
+        .collect();
+    substitutions.extend(settled);
+}
+
+/// Tells the type arguments that `Vec::new()` leaves out from a parameter of
+/// the same name of the function being checked.
+fn own_omitted_params(written: &Ty, ty: Type, substitutions: &mut HashMap<String, Type>) -> Type {
+    if !matches!(written, Ty::Path(..)) {
+        return ty;
+    }
+    let omitted = nominal_generic_args(&ty).iter().filter_map(|arg| match arg {
+        Type::Generic(name) if is_own_param(name) => Some(name.clone()),
+        _ => None,
+    });
+    let own = call_substitutions(&omitted.collect::<Vec<_>>());
+    let ty = substitute_generics(&ty, &own);
+    substitutions.extend(own);
+    ty
+}
+
 fn generic_substitutions(generics: &[String]) -> HashMap<String, Type> {
     generics.iter().map(|name| (name.clone(), Type::Generic(name.clone()))).collect()
 }
@@ -9902,7 +10022,7 @@ fn foreign_generics(ty: &Type, known: &HashMap<String, Type>, out: &mut Vec<Stri
 /// one bound to an open `let` variable passes what it meets on to it.
 fn is_bound(name: &str, existing: &Type) -> bool {
     match existing {
-        Type::Generic(other) => other != name && (is_atom(other) || is_open_var(other)),
+        Type::Generic(other) => is_own_param(other) || (other != name && (is_atom(other) || is_open_var(other))),
         _ => true,
     }
 }
@@ -10089,7 +10209,17 @@ fn rebinding_agrees_at(
     // already bound to a concrete `Vec<i64>`) is not a structural mismatch:
     // unify the two against each other to resolve `actual`'s remaining
     // parameters from the type already on file for `name`.
-    compatible(actual, existing) || unify_type(existing, actual, substitutions)
+    if compatible(actual, existing) {
+        return true;
+    }
+    match (existing, actual) {
+        // Read as a type of the caller's: `name` may be spelled the same.
+        (Type::Generic(own), Type::Generic(open)) if is_own_param(own) && !is_own_param(open) => {
+            unify_type(actual, existing, substitutions)
+        }
+        (Type::Generic(own), _) if is_own_param(own) => false,
+        _ => unify_type(existing, actual, substitutions),
+    }
 }
 
 thread_local! {
@@ -10102,6 +10232,11 @@ pub fn substitute_generics(ty: &Type, substitutions: &HashMap<String, Type>) -> 
             let Some(val) = substitutions.get(name) else {
                 return Type::Generic(name.clone());
             };
+            // Inside a binding, a parameter of the function being checked is
+            // that function's, whatever the callee names its own.
+            if SUBSTITUTING.with(|stack| !stack.borrow().is_empty()) && is_own_param(name) {
+                return ty.clone();
+            }
             // A binding may mention a same-named parameter of another item
             // (`T` ↦ `Tensor<T, ..>`): that inner `T` is the other item's and
             // stays; any other chain is resolved once, never re-entered.
@@ -10109,6 +10244,9 @@ pub fn substitute_generics(ty: &Type, substitutions: &HashMap<String, Type>) -> 
                 return ty.clone();
             }
             if val == ty || SUBSTITUTING.with(|stack| stack.borrow().contains(name)) {
+                return val.clone();
+            }
+            if matches!(val, Type::Generic(own) if is_own_param(own)) {
                 return val.clone();
             }
             SUBSTITUTING.with(|stack| stack.borrow_mut().push(name.clone()));
