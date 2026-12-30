@@ -45,10 +45,14 @@ fn call_targets(body: &Body) -> Vec<&CallTarget> {
 #[test]
 fn cross_type_question_mark_propagation_lowers_to_an_explicit_from_call() {
     let body = lower_source_fn(
-        "enum ParseError { Bad(i64) }
+        "trait From<T> { fn from(value: T) -> Self; }
+        enum ParseError { Bad(i64) }
         enum AppError {
             Wrapped(i64),
-            fn from(e: ParseError) -> Self { AppError::Wrapped(1) }
+        }
+
+        methods AppError: From<ParseError> {
+            fn from(e: ParseError) -> AppError { AppError::Wrapped(1) }
         }
         fn parse() -> Result<i64, ParseError> { Result::Err(ParseError::Bad(1)) }
         fn f() -> Result<i64, AppError> {
@@ -59,8 +63,8 @@ fn cross_type_question_mark_propagation_lowers_to_an_explicit_from_call() {
     );
 
     assert!(
-        call_targets(&body).contains(&&CallTarget("AppError::from".to_string())),
-        "expected an explicit `AppError::from` call in {body:#?}"
+        call_targets(&body).contains(&&CallTarget("AppError::<From<ParseError>>::from".to_string())),
+        "expected an explicit `From<ParseError>` call in {body:#?}"
     );
 }
 
@@ -77,7 +81,7 @@ fn matching_error_type_question_mark_propagation_has_no_conversion_call() {
     );
 
     assert!(
-        call_targets(&body).iter().all(|target| target.0 != "AppError::from"),
+        call_targets(&body).iter().all(|target| !target.0.ends_with("::from")),
         "expected no conversion call when error types already match: {body:#?}"
     );
 }

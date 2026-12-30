@@ -1,0 +1,28 @@
+trait Disk {
+    fn write(&self) -> string;
+}
+
+trait Network {
+    fn write(&self) -> string;
+}
+
+struct Report {
+    name: string,
+}
+
+methods Report: Disk {
+    fn write(&self) -> string {
+        "disk"
+    }
+}
+
+methods Report: Network {
+    fn write(&self) -> string {
+        "network"
+    }
+}
+
+fn main() {
+    let report = Report { name: "may" };
+    print(report.write());
+}

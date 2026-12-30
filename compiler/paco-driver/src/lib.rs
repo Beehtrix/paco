@@ -697,6 +697,19 @@ fn function_is_generic(typed: &paco_types::TypedModule<'_>, function: &FnDecl) -
         || function.params.iter().any(|param| typed.type_of_param(param).is_some_and(type_contains_generic))
 }
 
+/// Whether `function` is a method of a qualified block with parameters of its
+/// own, which its signature need not mention (`methods<T> Any: Accepts<T>`).
+fn in_generic_block(module: &Module, function: &FnDecl) -> bool {
+    paco_mir::impls::is_qualified(function)
+        && module.items.iter().any(|item| match item {
+            Item::Methods(block) => {
+                !paco_syntax::ast::generic_names(&block.generics).is_empty()
+                    && block.methods.iter().any(|method| std::ptr::eq(method, function))
+            }
+            _ => false,
+        })
+}
+
 fn type_contains_generic(ty: &paco_types::Type) -> bool {
     use paco_types::Type;
     match ty {
@@ -746,7 +759,7 @@ fn module_owns_method<'a>(module: &'a Module, type_name: &str, method_name: &str
         })
         .unwrap_or_default();
     module.items.iter().find_map(|item| match item {
-        Item::Methods(block) if simple_ty_name(&block.target) == type_name => {
+        Item::Methods(block) if paco_mir::impls::block_owner(&block.target).as_deref() == Some(type_name) => {
             block.methods.iter().find(|method| method.name == method_name).map(|method| {
                 let generics = if matches!(block.target, Ty::Slice(..)) {
                     paco_syntax::ast::generic_names(&block.generics)
@@ -784,10 +797,9 @@ fn qualified_module_functions<'a>(module: &'a Module, qualifier: &str) -> Vec<(S
                 }
             }
             Item::Methods(block) => {
-                let type_name = simple_ty_name(&block.target);
                 for method in &block.methods {
-                    let name = format!("{type_name}::{}", method.name);
-                    let name = if paco_mir::is_primitive_type_name(&type_name) { name } else { prefix(&name) };
+                    let name = paco_mir::impls::method_symbol(qualifier, block, method)
+                        .unwrap_or_else(|| panic!("`methods` on a type without a name: {:?}", block.target));
                     functions.push((name, method));
                 }
             }
@@ -1614,14 +1626,6 @@ fn load_prelude_from(std_root: &std::path::Path, sources: &mut SourceMap) -> Res
     Ok(Some(Module { name: None, items: merged_items, span: paco_span::Span::new_root(0, 0) }))
 }
 
-fn simple_ty_name(ty: &Ty) -> String {
-    match ty {
-        Ty::Path(path, _) | Ty::Generic { path, .. } if path.len() == 1 => path[0].clone(),
-        Ty::Slice(..) => paco_types::SLICE_TYPE_NAME.to_string(),
-        _ => panic!("methods block target must be a simple named type: {ty:?}"),
-    }
-}
-
 fn build_file(file: PathBuf, options: BuildOptions) -> Result<DriverOutput, String> {
     let output = file.with_extension(std::env::consts::EXE_EXTENSION);
     let compilation = compile(&file, options, &output)?;
@@ -2009,6 +2013,7 @@ fn module_contexts<'a>(
         });
         context_imports.push(Vec::new());
     }
+    share_impls(&mut contexts);
     let tasks: Vec<_> = contexts
         .iter()
         .zip(context_imports)
@@ -2020,6 +2025,15 @@ fn module_contexts<'a>(
         .collect();
     paco_borrow::check_task_needs(&tasks, reporter);
     if reporter.has_errors() { Err(()) } else { Ok(contexts) }
+}
+
+/// Lets every module's lowering reach the qualified blocks of all of them.
+fn share_impls(contexts: &mut [ModuleContext<'_>]) {
+    let modules: Vec<_> = contexts.iter().map(|context| (&context.typed, context.symbol_prefix.as_str())).collect();
+    let impls = std::rc::Rc::new(paco_mir::ImplTable::new(&modules));
+    for context in contexts {
+        context.registry.set_impls(impls.clone());
+    }
 }
 
 fn emit_object(
@@ -2520,6 +2534,7 @@ fn derive_items(
             drops,
         });
     }
+    share_impls(&mut contexts);
     let layouts = paco_mir::TypeLayouts::from_module_with_imports(&slice, imports);
     let mut modules: Vec<&Module> = vec![&slice];
     modules.extend(imports.iter().map(|(_, imported)| *imported));

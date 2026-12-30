@@ -1,0 +1,17 @@
+trait Accepts<T> {
+    fn accept(&self, value: T);
+}
+
+struct Sink {
+    id: i64,
+}
+
+methods<T> Sink: Accepts<Vec<T>> {
+    fn accept(&self, value: Vec<T>) {}
+}
+
+methods Sink: Accepts<Vec<i64>> {
+    fn accept(&self, value: Vec<i64>) {}
+}
+
+fn main() {}

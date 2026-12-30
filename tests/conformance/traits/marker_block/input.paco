@@ -1,0 +1,11 @@
+trait Marker {}
+
+methods i64: Marker {}
+
+fn accept<T: Marker>(value: T) -> string {
+    "accepted"
+}
+
+fn main() {
+    print(accept(1));
+}

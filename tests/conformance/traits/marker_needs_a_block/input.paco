@@ -1,0 +1,7 @@
+trait Marker {}
+
+fn accept<T: Marker>(value: T) {}
+
+fn main() {
+    accept(1);
+}

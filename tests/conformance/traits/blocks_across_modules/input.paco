@@ -1,0 +1,63 @@
+use geo;
+
+struct Sq {
+    s: i64,
+}
+
+trait Name {
+    fn name(&self) -> string;
+}
+
+methods Sq: geo::Area {
+    fn area(&self) -> i64 {
+        self.s * self.s
+    }
+}
+
+methods geo::Point: Name {
+    fn name(&self) -> string {
+        "point"
+    }
+}
+
+methods Sq: From<geo::Point> {
+    fn from(p: geo::Point) -> Sq {
+        Sq { s: p.x }
+    }
+}
+
+fn named<T: Name>(t: &T) -> string {
+    t.name()
+}
+
+fn show<T: Display>(t: T) -> string {
+    t.display()
+}
+
+fn conv() -> Result<i64, Sq> {
+    let r: Result<i64, geo::Point> = Result::Err(geo::Point { x: 6 });
+    let v = r?;
+    Result::Ok(v)
+}
+
+fn main() {
+    let mut v: Vec<Sq> = Vec::new();
+    v.push(Sq { s: 3 });
+    v.push(Sq { s: 4 });
+    print(geo::total(v));
+    print(geo::own());
+    let p = geo::Point { x: 5 };
+    print(p.area());
+    print(named(&p));
+    print(p.name());
+    print(show(&p));
+    let q: geo::Point = geo::make(8);
+    print(q.x);
+    print(geo::Point::from(3).x);
+    match conv() {
+        Result::Ok(_) => print("no"),
+        Result::Err(e) => print(e.area()),
+    }
+    let a: &dyn geo::Area = &p;
+    print(a.area());
+}

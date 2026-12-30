@@ -1,0 +1,17 @@
+fn twice<T: Clone>(x: &T) -> T {
+    x.clone()
+}
+
+fn main() {
+    let shared = Rc::new(7);
+    let mut all: Vec<Rc<i64>> = Vec::new();
+    all.push(shared.clone());
+    let copies = all.clone();
+    print(copies.len());
+    print(shared.strong_count());
+    let again = twice(&shared);
+    print(shared.strong_count());
+    let sent = Arc::new(3);
+    let other = twice(&sent);
+    print(sent.strong_count());
+}

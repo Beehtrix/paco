@@ -1,0 +1,43 @@
+struct Grid {
+    cells: Vec<i64>,
+    width: i64,
+}
+
+methods Grid: Index<(i64, i64)> {
+    type Output = i64;
+
+    fn index(&self, at: (i64, i64)) -> &i64 {
+        let (row, column) = at;
+        &self.cells[row * self.width + column]
+    }
+}
+
+methods Grid: IndexMut<(i64, i64)> {
+    type Output = i64;
+
+    fn index_mut(&mut self, at: (i64, i64)) -> &mut i64 {
+        let (row, column) = at;
+        print("write");
+        &mut self.cells[row * self.width + column]
+    }
+}
+
+methods Grid: Index<string> {
+    type Output = i64;
+
+    fn index(&self, name: string) -> &i64 {
+        &self.width
+    }
+}
+
+fn main() {
+    let mut grid = Grid { cells: Vec::new(), width: 2 };
+    for value in 1..5 {
+        grid.cells.push(value);
+    }
+    grid[1, 0] = 30;
+    grid[1, 1] += 5;
+    print(grid[1, 0]);
+    print(grid[1, 1]);
+    print(grid["width"]);
+}

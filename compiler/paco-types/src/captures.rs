@@ -129,6 +129,12 @@ impl Finder<'_, '_> {
             _ => self.visit_expr(expr),
         }
     }
+
+    /// How a method call borrows the receiver `expr`, if it does.
+    fn receiver_use(&self, expr: &Expr) -> Option<Use> {
+        let by = self.program.receivers.borrow().get(&std::ptr::from_ref(expr)).copied();
+        by.map(|mutable| if mutable { Use::Mutable } else { Use::Shared })
+    }
 }
 
 impl Visit for Finder<'_, '_> {
@@ -163,15 +169,7 @@ impl Visit for Finder<'_, '_> {
                 self.place(expr, if *mutable { Use::Mutable } else { Use::Shared });
             }
             Expr::MethodCall { receiver, args, .. } => {
-                let by = self.program.receivers.borrow().get(&std::ptr::from_ref(receiver.as_ref())).copied();
-                self.place(
-                    receiver,
-                    match by {
-                        Some(true) => Use::Mutable,
-                        Some(false) => Use::Shared,
-                        None => Use::Value,
-                    },
-                );
+                self.place(receiver, self.receiver_use(receiver).unwrap_or(Use::Value));
                 args.iter().for_each(|arg| self.visit_expr(arg));
             }
             Expr::Call { callee, args, .. } => {
@@ -183,7 +181,13 @@ impl Visit for Finder<'_, '_> {
                     }
                     _ => self.visit_expr(callee),
                 }
-                args.iter().for_each(|arg| self.visit_expr(arg));
+                // `Trait::method(value)` borrows `value` as `value.method()` does.
+                for arg in args {
+                    match self.receiver_use(arg) {
+                        Some(used) => self.place(arg, used),
+                        None => self.visit_expr(arg),
+                    }
+                }
             }
             Expr::Match { scrutinee, arms, .. } => {
                 let borrowed =

@@ -1,0 +1,29 @@
+module m;
+
+#[derive(Copy)]
+struct Small {
+    q: i64,
+}
+
+#[derive(Copy)]
+struct Vec2 {
+    q: i64,
+}
+
+trait Differentiable {
+    type Tangent;
+
+    fn nothing(&self) -> i64;
+}
+
+methods Vec2: Differentiable {
+    type Tangent = Small;
+
+    fn nothing(&self) -> i64 {
+        0
+    }
+}
+
+pub fn q(v: i64) -> i64 {
+    v
+}

@@ -4,8 +4,10 @@ struct OtherError {
 
 struct MyError {
     code: i64,
+}
 
-    fn from(other: OtherError) -> Self {
+methods MyError: From<OtherError> {
+    fn from(other: OtherError) -> MyError {
         MyError { code: other.code }
     }
 }

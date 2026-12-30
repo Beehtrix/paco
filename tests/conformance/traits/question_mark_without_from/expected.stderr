@@ -1,0 +1,2 @@
+error[PACO-E0324] input.paco:20:17: no conversion from ParseError to AppError exists
+  note: only a `methods AppError: From<ParseError> { .. }` block satisfies it

@@ -256,6 +256,7 @@ pub struct EnumDecl {
     pub variants: Vec<EnumVariant>,
     pub methods: Vec<FnDecl>,
     pub consts: Vec<ConstDecl>,
+    pub assoc_types: Vec<AssocTypeDecl>,
     pub is_pub: bool,
     pub attrs: Vec<Attribute>,
     pub span: Span,
@@ -344,9 +345,71 @@ pub struct AssocTypeDecl {
 pub struct MethodsBlock {
     pub generics: Vec<GenericParam>,
     pub target: Ty,
+    /// The trait of a qualified block, `methods T: Trait<Args> { .. }`. Its
+    /// methods are named by `qualified_method_name`, so two blocks that both
+    /// define `from` never collide.
+    pub trait_ref: Option<Ty>,
     pub methods: Vec<FnDecl>,
     pub consts: Vec<ConstDecl>,
+    /// `type Name = Ty;` members, which only a qualified block may have.
+    pub assoc_types: Vec<AssocTypeDecl>,
     pub span: Span,
+}
+
+impl MethodsBlock {
+    /// Names each method after the block's trait. Run once the target and the
+    /// trait hold no splice; running it again changes nothing.
+    pub fn qualify_methods(&mut self) {
+        let Some(trait_ref) = &self.trait_ref else { return };
+        let mut qualifier = crate::fmt::format_ty(trait_ref);
+        // Blocks for `Box<i64>` and `Box<string>` are told apart by the
+        // target; `Box<T>` is every `Box`, and needs no mention.
+        let covers_every_instance = match &self.target {
+            Ty::Generic { args, .. } => {
+                let mut seen = Vec::new();
+                args.iter().all(|arg| match arg {
+                    Ty::Path(path, _) if path.len() == 1 && self.generics.iter().any(|param| param.name == path[0]) => {
+                        let fresh = !seen.contains(&&path[0]);
+                        seen.push(&path[0]);
+                        fresh
+                    }
+                    Ty::Expand(..) => true,
+                    _ => false,
+                })
+            }
+            _ => true,
+        };
+        if !covers_every_instance {
+            qualifier = format!("{qualifier} for {}", crate::fmt::format_ty(&self.target));
+        }
+        // Dropping a value looks its destructor up by the type alone, so it
+        // keeps the plain name whichever block declares it.
+        if qualifier == "Drop" {
+            return;
+        }
+        for method in &mut self.methods {
+            method.name = qualified_method_name(&qualifier, base_method_name(&method.name));
+        }
+    }
+}
+
+/// `<From<IoError>>::from`: the name of a method of a qualified block.
+pub fn qualified_method_name(qualifier: &str, method: &str) -> String {
+    format!("<{qualifier}>::{method}")
+}
+
+/// The name a method is written with, without the trait of its block.
+pub fn base_method_name(name: &str) -> &str {
+    match name.rfind(">::") {
+        Some(end) if name.starts_with('<') => &name[end + 3..],
+        _ => name,
+    }
+}
+
+/// The type and the method of a method's symbol, `Type::method` or
+/// `Type::<Trait<Args>>::method`.
+pub fn split_method_symbol(symbol: &str) -> Option<(&str, &str)> {
+    symbol.split_once("::<").map(|(ty, _)| (ty, &symbol[ty.len() + 2..])).or_else(|| symbol.rsplit_once("::"))
 }
 
 /// Which grammar form (RFC 0012, modules and visibility) a `UseDecl.path` was parsed from: plain
@@ -712,6 +775,9 @@ pub enum Ty {
     Const(Box<Expr>, Span),
     DynDim(Span),
     Expand(String, Span),
+    /// `Item = T`, only as an argument of a bound: the bound's associated
+    /// type `Item` must be `T`.
+    AssocBinding(String, Box<Ty>, Span),
     /// `?b`: a dimension chosen by the producer, opened by the consumer.
     Existential(String, Span),
     /// `#(expr)` in a type position, only meaningful inside a `quote { ..
@@ -1085,7 +1151,10 @@ pub fn visit_template_ty_splices(body: &QuoteBody, f: &mut dyn FnMut(&Expr)) {
                         self.ty(arg);
                     }
                 }
-                Ty::Slice(inner, _) | Ty::Borrow { ty: inner, .. } | Ty::RawPointer { ty: inner, .. } => self.ty(inner),
+                Ty::AssocBinding(_, inner, _)
+                | Ty::Slice(inner, _)
+                | Ty::Borrow { ty: inner, .. }
+                | Ty::RawPointer { ty: inner, .. } => self.ty(inner),
                 Ty::Fn { params, return_ty, .. } => {
                     for param in params {
                         self.ty(param);
@@ -1109,6 +1178,10 @@ pub fn visit_template_ty_splices(body: &QuoteBody, f: &mut dyn FnMut(&Expr)) {
         fn visit_item(&mut self, item: &Item) {
             if let Item::Methods(block) = item {
                 self.ty(&block.target);
+                if let Some(trait_ref) = &block.trait_ref {
+                    self.ty(trait_ref);
+                }
+                block.assoc_types.iter().filter_map(|assoc| assoc.default.as_ref()).for_each(|ty| self.ty(ty));
             }
             walk_item(self, item);
         }

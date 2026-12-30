@@ -234,6 +234,21 @@ fn a_quoted_field_keeps_its_long_form() {
 }
 
 #[test]
+fn qualified_methods_blocks_round_trip_through_parse_and_fmt() {
+    let source = "methods AppError: From<IoError> {\n    fn from(e: IoError) -> AppError {\n        AppError::Io(e)\n    }\n}\n\n\
+                  methods Grid: Index<(i64, i64)> {\n    type Output = f64;\n\n    fn index(&self, i: (i64, i64)) -> &f64 {\n        &self.cells[0]\n    }\n}\n\n\
+                  methods Guard: Drop {\n    fn drop(&mut self) {}\n}\n\n\
+                  methods Token: Secret {}\n";
+    assert_eq!(format_module(&parse_source(source), Some(source)), source);
+}
+
+#[test]
+fn associated_type_bindings_round_trip_through_parse_and_fmt() {
+    let source = "fn total<I: Iter<Item = i64>>(items: I) -> i64 {\n    0\n}\n";
+    assert_eq!(format_module(&parse_source(source), Some(source)), source);
+}
+
+#[test]
 fn declarations_keep_their_attributes_visibility_and_qualifiers() {
     let source = r#"#[link(name = "m")]
 extern "C" {

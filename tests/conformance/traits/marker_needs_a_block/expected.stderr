@@ -1,0 +1,2 @@
+error[PACO-E0340] input.paco:6:5: `i64` does not satisfy `Marker`, required by `T` in `accept`
+  note: only a `methods i64: Marker { .. }` block satisfies it

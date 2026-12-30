@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use paco_span::Span;
 
-use crate::ast::{Attribute, AttributeArg, Expr, FnDecl, GenericParam, Item, Module, Ty, Visit, walk_expr};
+use crate::ast::{
+    Attribute, AttributeArg, Expr, FnDecl, GenericParam, Item, Module, Ty, Visit, base_method_name, walk_expr,
+};
 
 /// One struct or enum with a `next` method.
 struct Iterator<'m> {
@@ -92,20 +94,23 @@ fn collect<'m>(qualifier: &str, module: &'m Module, stored: &Stored<'m>, iterato
             Item::Enum(decl) => (&decl.name, &decl.generics, HashMap::new(), &decl.methods),
             _ => continue,
         };
-        let blocks = module.items.iter().filter_map(|item| match item {
-            Item::Methods(block) if type_path(&block.target).is_some_and(|path| path == [name.as_str()]) => {
-                Some(&block.methods)
-            }
-            _ => None,
-        });
-        if let Some(next) = methods.iter().chain(blocks.flatten()).find(|method| method.name == "next") {
+        let blocks = || {
+            module.items.iter().filter_map(|item| match item {
+                Item::Methods(block) if type_path(&block.target).is_some_and(|path| path == [name.as_str()]) => {
+                    Some(block)
+                }
+                _ => None,
+            })
+        };
+        let names_iter = |ty: &Ty| type_path(ty).and_then(|path| path.last()).is_some_and(|name| name == "Iter");
+        let qualified = blocks()
+            .filter(|block| block.trait_ref.as_ref().is_some_and(names_iter))
+            .flat_map(|block| &block.methods)
+            .find(|method| base_method_name(&method.name) == "next");
+        let inherent = || methods.iter().chain(blocks().flat_map(|block| &block.methods)).find(|m| m.name == "next");
+        if let Some(next) = qualified.or_else(inherent) {
             let qualified = if qualifier.is_empty() { name.clone() } else { format!("{qualifier}::{name}") };
-            let bounded = |param: &&GenericParam| {
-                param
-                    .bounds
-                    .iter()
-                    .any(|bound| type_path(bound).is_some_and(|path| path.last().is_some_and(|name| name == "Iter")))
-            };
+            let bounded = |param: &&GenericParam| param.bounds.iter().any(names_iter);
             iterators.push(Iterator {
                 qualified,
                 plain: name,
@@ -129,7 +134,9 @@ fn may_borrow<'t>(ty: &'t Ty, params: &[GenericParam], stored: &Stored<'t>, seen
         Ty::Generic { path, args, .. } => (path, args),
         Ty::Tuple(items, _) => return items.iter().any(|item| may_borrow(item, params, stored, seen)),
         Ty::Slice(item, _) => return may_borrow(item, params, stored, seen),
-        Ty::Const(..) | Ty::DynDim(_) | Ty::Expand(..) | Ty::Existential(..) | Ty::Never(_) => return false,
+        Ty::Const(..) | Ty::DynDim(_) | Ty::Expand(..) | Ty::AssocBinding(..) | Ty::Existential(..) | Ty::Never(_) => {
+            return false;
+        }
         _ => return true,
     };
     if args.iter().any(|arg| may_borrow(arg, params, stored, seen)) {

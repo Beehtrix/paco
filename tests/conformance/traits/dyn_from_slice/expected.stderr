@@ -1,0 +1,7 @@
+error[PACO-E0364] input.paco:18:10: `&[]i64` cannot coerce to `&dyn Sum`: a borrow of a slice carries its length
+  note: a call through `dyn` passes only the value's address and the trait's arguments
+error[PACO-E0364] input.paco:24:10: `&[]i64` cannot coerce to `&dyn Sum`: a borrow of a slice carries its length
+  note: a call through `dyn` passes only the value's address and the trait's arguments
+error[PACO-E0364] input.paco:25:10: `&[]i64` cannot coerce to `&dyn Sum`: a borrow of a slice carries its length
+  note: a call through `dyn` passes only the value's address and the trait's arguments
+

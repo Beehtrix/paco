@@ -790,16 +790,21 @@ trait From<Src> {
 }
 ```
 
-Implement it by defining a `from` associated function inside your error enum or
-struct. Implicit trait satisfaction applies — no `implements` clause is needed:
+`From` has a type parameter, so a type satisfies it with one qualified block for
+each source type (§6):
 
 ```paco
 enum AppError {
     Io(IoError),
     Parse(ParseError),
+}
 
-    fn from(e: IoError) -> Self    { AppError::Io(e) }
-    fn from(e: ParseError) -> Self { AppError::Parse(e) }
+methods AppError: From<IoError> {
+    fn from(e: IoError) -> AppError { AppError::Io(e) }
+}
+
+methods AppError: From<ParseError> {
+    fn from(e: ParseError) -> AppError { AppError::Parse(e) }
 }
 
 fn load() -> Result<Config, AppError> {
@@ -809,8 +814,10 @@ fn load() -> Result<Config, AppError> {
 }
 ```
 
-No `.map_err(...)` needed. If no `From` implementation covers the required
-conversion, the compiler reports a type error at the `?` site.
+No `.map_err(...)` needed. When the operand's error type is the function's own,
+the error is returned as it is and `From` is not consulted. Otherwise the
+function's error type must satisfy `From` of the operand's; nothing else is
+tried, and a missing block is `PACO-E0324` at the `?`.
 
 An `io::IoError` carries `kind: io::ErrorKind`, the operating system's
 `message` and the `path` when the operation had one; `error_kind` and
@@ -951,16 +958,19 @@ fn grow(shape: &mut Shape) {
 
 ## 6. Traits and implicit interfaces
 
-**A type satisfies an interface without declaring that it implements it** — it
-just needs the methods. Methods are defined **inside** the type's block; a
-separate `methods T { ... }` block extends a type defined elsewhere.
+**A type satisfies an interface without declaring that it implements it**: it
+needs the trait's methods, with the trait's signatures. Methods are defined
+**inside** the type's block; a separate `methods T { ... }` block extends a type
+defined elsewhere, and a `methods T: Trait { ... }` block satisfies a trait
+explicitly where the implicit rule can't.
 
 ```paco
 trait Sink {
     fn write(&mut self, data: &[]u8) -> Result<i64, Error>;
 }
 
-// No "implements Sink" clause. If File has the method, it satisfies Sink.
+// No "implements Sink" clause. File has the method with Sink's signature, so it
+// satisfies Sink.
 pub struct File {
     path: string,
 
@@ -997,6 +1007,79 @@ Syntax notes:
   If extending a generic type, generic parameters must be explicitly declared:
   `methods<T> Vec<T> where T: Display { ... }`.
 
+### How a type satisfies a trait
+
+No trait is satisfied by default. How one is satisfied depends on its kind:
+
+| Kind | Traits | Satisfied by |
+|---|---|---|
+| Property | `Copy`, `Numeric`, `Float` | a predicate the compiler computes over the type; methods never satisfy one |
+| Structural | traits without type parameters that have a required method | the type's own methods, or a qualified block |
+| Generic | traits with type parameters: `From<T>`, `Into<T>`, `Index<Idx>`, `IndexMut<Idx>` | a qualified block |
+| Marker | traits with no required method | a qualified block, which may be empty: `methods T: Marker {}` |
+
+A required method is one the trait declares without a default body.
+
+**Structural.** `T` satisfies the trait when, for each required method, `T` has an
+inherent method with the same name, receiver, parameter types and return type once
+`Self` is replaced by `T`. The inherent methods are those in the type's block and in
+`methods T { ... }` blocks of the module that defines `T`. Methods another module
+adds can be called where that module is imported, and never count towards a trait.
+On a `pub` type only `pub` methods count, except `drop`, which is the destructor
+whatever its visibility. An associated type comes from the type's `type Name = ...`;
+without one it is inferred when exactly one required method mentions it.
+
+**Qualified blocks.** A block that names a trait after the type satisfies that trait:
+
+```paco
+methods Celsius: From<Fahrenheit> {
+    fn from(f: Fahrenheit) -> Celsius { Celsius { value: (f.value - 32.0) / 1.8 } }
+}
+```
+
+The block defines the trait's required methods and associated types, may redefine
+the others, and defines nothing else. Its members are as visible as the trait and
+take no `pub`. An associated type declared there belongs to that trait only. A
+structural trait may have a block too: it is how a type satisfies two traits whose
+method names collide, and how a type from another module satisfies a trait of yours.
+
+A block is written in the module that defines the type or in the one that defines the
+trait; anywhere else is `PACO-E0367`. Two blocks that some choice of type parameters
+makes equal, such as `methods<T> Wrap<T>: From<T>` and `methods Wrap<i64>: From<i64>`,
+are `PACO-E0368`: there is no specialisation. So is a block for a trait the type
+already satisfies through its own methods, for a property, or for a reference type.
+
+**Calls.** Through a bound (`T: From<X>`, then `T::from(x)`) or `dyn`, the trait
+decides which method runs. On a concrete type, `value.method(args)` and
+`Type::function(args)` look at the inherent methods first and then at the qualified
+blocks. When the candidates come from several instantiations of one generic trait,
+the argument types choose. If none or more than one remains, the call is
+`PACO-E0369`, and it names the trait: `Trait<Args>::method(value, args)`. There is no
+other overloading: two inherent methods with one name are `PACO-E0314`.
+
+**Bounds.** A bound keeps its trait arguments, so `T: From<X>` and `T: From<Y>` are
+different bounds. A bound may fix an associated type: `I: Iter<Item = i64>` accepts an
+iterator whose `Item` is `i64`, and `Item = Self::Item` or `Item = B::Item` names the
+associated type of another parameter.
+
+**Primitives and references.** The compiler supplies the traits of the primitive types:
+`Add`, `Sub`, `Mul`, `Div`, `Rem` and `Neg` on the numeric types that have the
+operator, `Add` on `string`, `Eq` and `Ord` on the integers, `bool`, `char`, `string`
+and the floats, `Hash` on the same types except the floats, and `Display` and `Clone`
+on all of them. Calling a method through a reference looks through to the referent
+(`r.clone()` on a `&User` gives a `User`). A bound is stricter, and a reference type
+satisfies only these:
+
+| Trait | `&T` | `&mut T` |
+|---|---|---|
+| `Copy`, `Clone` | yes, copying the reference | no |
+| `Display`, `Hash`, `Call` | when `T` does | when `T` does |
+| `Eq`, `Ord` | when `T` does, comparing the referents | no |
+| `Iter` | no | when `T` does, with the same `Item` |
+| every other trait | no | no |
+
+A function that should accept a `&User` for another trait takes `&T` with `T: Trait`.
+
 ### Passing a concrete type where a `dyn Trait` is expected
 
 ```paco
@@ -1010,15 +1093,15 @@ trait. This is the one implicit conversion in the language, and it is not free:
 the coercion attaches a vtable pointer, which is the visible cost `dyn` already
 advertises. It happens only at a borrow, never on an owned value.
 
-`T` satisfies the trait here when it has each of the trait's methods with the
-trait's own signature (`PACO-E0363`), since a call through `dyn` passes exactly
-the arguments the trait declares. For the same reason a type whose methods take
+A `T` that does not satisfy the trait is `PACO-E0363`: a call through `dyn` passes
+exactly the arguments the trait declares. For the same reason a type whose methods take
 a dimension as a hidden argument (§9: a `dim` parameter, or a `const` one bound
-to `Dyn`) does not coerce (`PACO-E0364`). `dyn Trait` has no size of its own,
-so it is written only behind `&` or `&mut` (`PACO-E0361`). A trait can be used
-as `dyn` when a vtable can hold each of its methods: a `&self` or `&mut self`
-receiver, no type parameters, and no `Self` outside the receiver. A trait that
-has type parameters of its own cannot (`PACO-E0362`).
+to `Dyn`) does not coerce (`PACO-E0364`), and neither does a slice, whose borrow
+carries its length. `dyn Trait` has no size of its own, so it is written only
+behind `&` or `&mut` (`PACO-E0361`). A trait can be used as `dyn` when a vtable
+can hold each of its methods: a `&self` or `&mut self` receiver, no type
+parameters, and no `Self` outside the receiver. A trait that has type parameters
+of its own cannot (`PACO-E0362`).
 
 Interfaces are **implicitly satisfied** but **statically checked**. For dynamic
 polymorphism use `dyn Trait` (visible cost: vtable); for static use generics
@@ -1040,7 +1123,7 @@ struct Vec2 {
     x: f64,
     y: f64,
 
-    fn add(&self, other: &Vec2) -> Vec2 {   // satisfies the `Add` trait
+    fn add(&self, other: Vec2) -> Vec2 {   // `Add` declares `fn add(&self, other: Self) -> Self`
         Vec2 { x: self.x + other.x, y: self.y + other.y }
     }
 }
@@ -1055,7 +1138,7 @@ in the prelude (§13).
 compiler rather than through a `methods` block in the standard library. `1 + 2`,
 `a == b` and `n.to_string()` work on primitives because the compiler knows they
 do, not because someone wrote `methods i64 { ... }`. A user-defined type
-satisfies the same traits the ordinary way, by having the methods (§6), and
+satisfies the same traits the ordinary way (§6), and
 becomes indistinguishable at the use site. `string` satisfies `Add`: `a + b` on
 two strings is a new string holding `a`'s bytes followed by `b`'s, and both
 operands are only read, so neither is moved.
@@ -1063,9 +1146,8 @@ operands are only read, so neither is moved.
 An overloaded binary operator `a op b` is the call `a.method(b)`, and its operands
 follow the method's parameters: the left operand is borrowed for a `&self`
 receiver, the right operand is moved when the parameter is `Self` by value and the
-type is not `Copy`, and borrowed when the parameter is `&Self` (the form above).
-Comparing must not consume, so a non-`Copy` type satisfies `Eq` or `Ord` only when
-its `eq` or `cmp` takes `other: &Self`. The
+type is not `Copy`, and borrowed when the parameter is `&Self`. Comparing must not
+consume, so `eq` and `cmp` take `other: &Self`. The
 ordering operators `<`, `<=`, `>`, `>=` on a type with `fn cmp(&self, other: &Self) -> i64`
 evaluate `a.cmp(b)` against `0`, as `Ord` requires; a type without `cmp` cannot be
 ordered. On a struct or enum, `a == b` is `a.eq(b)` and `a != b` is `!a.eq(b)`, as
@@ -1658,7 +1740,22 @@ trait Index<Idx> {
 ```
 
 `type Output;` is an **associated type**: declared by the trait, supplied by the
-type that satisfies it. Indexing is not valid on strings (§10,
+type that satisfies it. `Index` and `IndexMut` have a type parameter, so each takes a
+qualified block (§6), and a type may have several:
+
+```paco
+methods Grid: Index<(i64, i64)> {
+    type Output = f64;
+
+    fn index(&self, at: (i64, i64)) -> &f64 {
+        let (row, col) = at;
+        &self.cells[row * self.width + col]
+    }
+}
+```
+
+`v[i] = x` calls `index_mut` of `IndexMut<Idx>`; a type without that block is
+`PACO-E0355`, and reading `v[i]` without an `Index` block is `PACO-E0332`. Indexing is not valid on strings (§10,
 [RFC 0010, strings](https://github.com/pacolang/rfcs/blob/main/text/0010-strings.md)).
 
 ### Numeric literals
@@ -2098,14 +2195,16 @@ pub enum Error {
     ShapeMismatch,
     Closed,
 
-    fn from(e: SendError) -> Self { Error::Closed }
-
     pub fn describe(&self) -> string {
         match self {
             Error::ShapeMismatch => "shape mismatch",
             Error::Closed        => "channel closed",
         }
     }
+}
+
+methods Error: From<SendError> {
+    fn from(e: SendError) -> Error { Error::Closed }
 }
 
 trait Model {

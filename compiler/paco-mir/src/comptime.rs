@@ -51,7 +51,10 @@ impl<'a> Sites<'a> {
         match ty {
             Ty::Splice(inner, span) => self.found.push((*span, inner)),
             Ty::Generic { args, .. } | Ty::Tuple(args, _) => args.iter().for_each(|arg| self.ty(arg)),
-            Ty::Slice(inner, _) | Ty::Borrow { ty: inner, .. } | Ty::RawPointer { ty: inner, .. } => self.ty(inner),
+            Ty::AssocBinding(_, inner, _)
+            | Ty::Slice(inner, _)
+            | Ty::Borrow { ty: inner, .. }
+            | Ty::RawPointer { ty: inner, .. } => self.ty(inner),
             Ty::Fn { params, return_ty, .. } => {
                 params.iter().for_each(|param| self.ty(param));
                 if let Some(return_ty) = return_ty {
@@ -72,6 +75,8 @@ impl<'a> Sites<'a> {
     fn item(&mut self, item: &'a Item) {
         if let Item::Methods(block) = item {
             self.ty(&block.target);
+            block.trait_ref.iter().for_each(|ty| self.ty(ty));
+            block.assoc_types.iter().filter_map(|assoc| assoc.default.as_ref()).for_each(|ty| self.ty(ty));
         }
         self.walk_item(item);
     }

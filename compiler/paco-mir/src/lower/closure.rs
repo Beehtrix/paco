@@ -190,9 +190,9 @@ impl Lowerer<'_> {
             })
             .collect();
         let callee = self.registry.function(name);
-        let (key, slots) = thunk.instance_of(None, callee, &[]);
+        let (key, slots) = thunk.instance_of(&[], callee, &[]);
         let target = CallTarget(self.instantiations.record(&self.registry.symbol(name), &key));
-        let mut call_args = thunk.hidden_values(None, callee, &slots, &[], &args);
+        let mut call_args = thunk.hidden_values(&[], callee, &slots, &[], &args);
         call_args.extend(args.into_iter().map(|(operand, _)| operand));
         let result = thunk.emit_call(target, call_args, ret.as_ref().clone());
         thunk.finish_current(Terminator::Return(result));

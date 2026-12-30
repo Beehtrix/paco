@@ -65,10 +65,12 @@ fn differing_error_types_with_a_matching_from_type_check() {
         "{RESULT_DECL}
         struct Config {{ v: i64 }}
         struct ParseError {{ msg: string }}
+        trait From<T> {{ fn from(value: T) -> Self; }}
         struct AppError {{
             code: i64,
-
-            fn from(e: ParseError) -> Self {{ AppError {{ code: 1 }} }}
+        }}
+        methods AppError: From<ParseError> {{
+            fn from(e: ParseError) -> AppError {{ AppError {{ code: 1 }} }}
         }}
         fn parse() -> Result<Config, ParseError> {{
             Result::Ok(Config {{ v: 1 }})

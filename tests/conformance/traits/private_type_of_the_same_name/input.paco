@@ -1,0 +1,21 @@
+use dep;
+
+use other;
+
+struct Key {
+    a: i64,
+
+    fn hash(&self) -> u64 {
+        1
+    }
+}
+
+fn h<T: Hash>(t: &T) -> u64 {
+    t.hash()
+}
+
+fn main() {
+    print(h(&Key { a: 7 }));
+    print(other::via(&Key { a: 7 }));
+    print(dep::own());
+}

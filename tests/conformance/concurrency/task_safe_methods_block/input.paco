@@ -1,0 +1,27 @@
+trait Launch<X> {
+    fn go(self, x: X) -> i64;
+}
+
+struct Bag<T> {
+    value: T,
+}
+
+methods<T> Bag<T>: Launch<i64> {
+    fn go(self, x: i64) -> i64 {
+        let value = self.value;
+        let task = spawn {
+            let held = value;
+            x
+        };
+        task.join().unwrap()
+    }
+}
+
+fn run<L: Launch<i64>>(launch: L) -> i64 {
+    launch.go(1)
+}
+
+fn main() {
+    print(run(Bag { value: 5 }));
+    print(run(Bag { value: Rc::new(5) }));
+}

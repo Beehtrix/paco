@@ -1,0 +1,54 @@
+struct Wrap<T> {
+    inner: T,
+}
+
+struct Text {
+    value: string,
+}
+
+trait Describe {
+    fn describe(&self) -> string;
+}
+
+methods<T> Text: From<Wrap<T>> {
+    fn from(value: Wrap<T>) -> Text {
+        Text { value: "wrapped" }
+    }
+}
+
+methods Text: From<i64> {
+    fn from(value: i64) -> Text {
+        Text { value: value.to_string() }
+    }
+}
+
+methods<U: Display> Wrap<U>: Describe {
+    fn describe(&self) -> string {
+        "<" + self.inner.display() + ">"
+    }
+}
+
+methods i64: Describe {
+    fn describe(&self) -> string {
+        "integer " + self.to_string()
+    }
+}
+
+fn convert<T: From<i64>>(value: i64) -> T {
+    T::from(value)
+}
+
+fn describe<T: Describe>(value: T) -> string {
+    value.describe()
+}
+
+fn main() {
+    print(Text::from(12).value);
+    print(Text::from(Wrap { inner: true }).value);
+    let text: Text = convert(9);
+    print(text.value);
+    print(describe(Wrap { inner: 4 }));
+    print(describe(Wrap { inner: "s" }));
+    print(describe(7));
+    print(8.describe());
+}
