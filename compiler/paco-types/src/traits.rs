@@ -103,12 +103,17 @@ pub fn trait_name(id: &str) -> &str {
 pub(crate) struct TraitHead {
     generics: Vec<String>,
     assoc: Vec<String>,
+    /// Declared by the prelude or by `stdlib::autodiff`: one the compiler
+    /// itself looks for by name.
+    known: bool,
 }
 
 /// A qualified block, `methods<T> Target: Trait<Args> { .. }`.
 #[derive(Clone, Debug)]
 pub(crate) struct ImplInfo {
     pub(crate) trait_id: TraitId,
+    /// Whether the trait is one the compiler itself looks for by name.
+    known: bool,
     pub(crate) target: Type,
     pub(crate) args: Vec<Type>,
     assoc: Vec<(String, Type)>,
@@ -148,6 +153,8 @@ pub struct TraitCall {
 /// A qualified block as code generation sees it.
 pub struct ImplBlock<'a> {
     pub trait_id: TraitId,
+    /// Whether the trait is the prelude's or `stdlib::autodiff`'s.
+    pub known: bool,
     pub target: Type,
     pub args: Vec<Type>,
     pub block: &'a MethodsBlock,
@@ -383,7 +390,10 @@ impl Program {
         for (qualifier, declared) in imports.iter().map(|(q, m)| (Some(q.as_str()), *m)).chain([(None, module)]) {
             for item in &declared.items {
                 let Item::Trait(decl) = item else { continue };
-                if qualifier.is_some() && !decl.is_pub {
+                if let Some(qualifier) = qualifier
+                    && !decl.is_pub
+                {
+                    self.private_traits.insert(format!("{qualifier}::{}", decl.name));
                     continue;
                 }
                 let id = match qualifier {
@@ -395,6 +405,7 @@ impl Program {
                 let head = TraitHead {
                     generics: ast::generic_names(&decl.generics),
                     assoc: decl.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
+                    known: !id.contains("::") || is_autodiff(declared),
                 };
                 self.trait_heads.insert(id, head);
             }
@@ -406,6 +417,11 @@ impl Program {
         let known = |id: String| self.trait_heads.contains_key(&id).then_some(id);
         if let [name] = path {
             let qualifier = self.import_qualifier.borrow().clone();
+            if let Some(qualifier) = &qualifier
+                && self.private_traits.contains(&format!("{qualifier}::{name}"))
+            {
+                return None;
+            }
             return match qualifier {
                 Some(qualifier) => known(canonical_id(&format!("{qualifier}::{name}"))),
                 None => known(format!("self::{name}")),
@@ -555,6 +571,7 @@ impl Program {
             let info = self.impls.iter().find(|info| std::ptr::eq(info.block, block))?;
             Some(ImplBlock {
                 trait_id: info.trait_id.clone(),
+                known: info.known,
                 target: info.target.clone(),
                 args: info.args.clone(),
                 block,
@@ -735,11 +752,15 @@ impl Program {
             }
         };
         let Some(trait_id) = self.trait_id(path) else {
-            reporter.push(Diagnostic::error("PACO-E0349", span, format!("`{}` is not a trait", path.join("::"))));
+            // Another module's private trait is nothing this one can use.
+            if own {
+                reporter.push(Diagnostic::error("PACO-E0349", span, format!("`{}` is not a trait", path.join("::"))));
+            }
             return;
         };
         let args: Vec<Type> = args.iter().map(|arg| self.type_arg_from_ast(arg, &env, false, reporter)).collect();
         let head = self.trait_heads.get(&trait_id).cloned().unwrap_or_default();
+        let known = head.known || is_native(&trait_id);
         if own {
             self.check_generic_arity(trait_name(&trait_id), head.generics.len(), args.len(), span, reporter);
         }
@@ -760,7 +781,7 @@ impl Program {
             .iter()
             .map(|method| (ast::base_method_name(&method.name).to_string(), method.name.clone()))
             .collect();
-        let info = ImplInfo { trait_id, target, args, assoc, methods, bounds, span: block.span, block };
+        let info = ImplInfo { trait_id, known, target, args, assoc, methods, bounds, span: block.span, block };
         let clash = self
             .impls
             .iter()
@@ -1088,9 +1109,9 @@ impl Program {
         self.declared_assoc(ty, name).map(|declared| instantiate_ty(declared, ty, self, &mut Reporter::new()))
     }
 
-    /// `ty`'s block for the trait called `name`, in whichever module.
+    /// `ty`'s block for the prelude's or `stdlib::autodiff`'s trait `name`.
     pub(crate) fn named_impl(&self, ty: &Type, name: &str) -> Option<(&ImplInfo, HashMap<String, Type>)> {
-        self.impls.iter().filter(|info| trait_name(&info.trait_id) == name).find_map(|info| {
+        self.impls.iter().filter(|info| info.known && trait_name(&info.trait_id) == name).find_map(|info| {
             let mut bound = HashMap::new();
             match_template(&info.target, ty, &mut bound, self).then_some((info, bound))
         })
@@ -1462,6 +1483,32 @@ impl TraitInfo {
         });
         let found = mentions.next()?;
         mentions.next().is_none().then_some(found)
+    }
+}
+
+/// Whether `module` is `stdlib::autodiff`.
+fn is_autodiff(module: &Module) -> bool {
+    module.name.as_ref().is_some_and(|decl| decl.name == "autodiff")
+}
+
+/// Whether `path`, written in `module`, names `stdlib::autodiff`'s trait
+/// `name`, and not one a module of the program calls the same.
+pub fn names_autodiff_trait(module: &Module, path: &[String], name: &str) -> bool {
+    match path {
+        [own] => {
+            own == name
+                && (is_autodiff(module)
+                    || !module.items.iter().any(|item| matches!(item, Item::Trait(decl) if decl.name == name)))
+        }
+        [qualifier, last] => {
+            last == name
+                && module.items.iter().any(|item| {
+                    let Item::Use(decl) = item else { return false };
+                    decl.path.last().is_some_and(|last| last == "autodiff")
+                        && decl.alias.as_ref().or(decl.path.last()) == Some(qualifier)
+                })
+        }
+        _ => path.ends_with(&["autodiff".to_string(), name.to_string()]),
     }
 }
 

@@ -11,7 +11,8 @@ use paco_syntax::ast::{
     EnumDecl, GenericParam, GenericParamKind, Item, MethodsBlock, Module, StructDecl, Ty, generic_names,
 };
 use paco_types::{
-    ConstExpr, Dim, EnumRepr, IntWidth, Type, enum_repr, module_consts, struct_repr, substitute_generics,
+    ConstExpr, Dim, EnumRepr, IntWidth, Type, enum_repr, module_consts, names_autodiff_trait, struct_repr,
+    substitute_generics,
 };
 
 use crate::layout::{Layout, Repr, align_up, scalar_layout, struct_layout};
@@ -108,6 +109,31 @@ fn target_params(target: &Ty) -> Vec<String> {
         .collect()
 }
 
+/// Each struct `module` gives a `methods T: autodiff::Differentiable` block.
+fn differentiable_blocks<'a>(
+    module: &'a Module,
+    struct_decls: &HashMap<String, &'a StructDecl>,
+) -> Vec<(*const StructDecl, &'a MethodsBlock)> {
+    let own = |name: &str| {
+        module.items.iter().find_map(|item| match item {
+            Item::Struct(decl) if decl.name == name => Some(decl),
+            _ => None,
+        })
+    };
+    let blocks = module.items.iter().filter_map(|item| {
+        let Item::Methods(block) = item else { return None };
+        let Some(Ty::Path(name, _)) = &block.trait_ref else { return None };
+        let (Ty::Path(path, _) | Ty::Generic { path, .. }) = &block.target else { return None };
+        if !names_autodiff_trait(module, name, "Differentiable") {
+            return None;
+        }
+        let bare = if let [name] = &path[..] { own(name) } else { None };
+        let decl = bare.or_else(|| struct_decls.get(&path.join("::")).copied())?;
+        Some((std::ptr::from_ref(decl), block))
+    });
+    blocks.collect()
+}
+
 fn declares_drop(methods: &[paco_syntax::ast::FnDecl]) -> bool {
     methods.iter().any(|method| method.name == "drop")
 }
@@ -118,8 +144,8 @@ pub struct TypeLayouts<'a> {
     /// Enums with a `#[repr]`, by declaration.
     enum_reprs: HashMap<*const EnumDecl, EnumRepr>,
     extra_drops: HashSet<String>,
-    /// The blocks `methods T: Differentiable`, by `T`'s bare name.
-    differentiable: HashMap<String, &'a MethodsBlock>,
+    /// The blocks `methods T: autodiff::Differentiable`, by `T`'s declaration.
+    differentiable: HashMap<*const StructDecl, &'a MethodsBlock>,
     struct_cache: RefCell<HashMap<InstantiationKey, StructInfo>>,
     enum_cache: RefCell<HashMap<InstantiationKey, EnumInfo>>,
     struct_in_progress: RefCell<HashSet<InstantiationKey>>,
@@ -152,18 +178,7 @@ impl<'a> TypeLayouts<'a> {
             .collect();
         let differentiable = std::iter::once(module)
             .chain(imports.iter().map(|(_, imported)| *imported))
-            .flat_map(|module| &module.items)
-            .filter_map(|item| match item {
-                Item::Methods(block) => match (&block.trait_ref, &block.target) {
-                    (Some(Ty::Path(name, _)), Ty::Path(path, _) | Ty::Generic { path, .. })
-                        if name.last().is_some_and(|name| name == "Differentiable") =>
-                    {
-                        Some((path.last()?.clone(), block))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
+            .flat_map(|module| differentiable_blocks(module, &struct_decls))
             .collect();
         let mut enum_reprs = HashMap::new();
         for module in std::iter::once(module).chain(imports.iter().map(|(_, imported)| *imported)) {
@@ -324,7 +339,7 @@ impl<'a> TypeLayouts<'a> {
     /// block, with the struct's type arguments applied.
     pub fn struct_tangent(&self, name: &str, type_args: &[Type]) -> Option<Type> {
         let decl = self.struct_decls.get(name)?;
-        let block = self.differentiable.get(name.rsplit("::").next().unwrap_or(name));
+        let block = self.differentiable.get(&std::ptr::from_ref(*decl));
         let (members, generics) = match block {
             Some(block) => (&block.assoc_types, target_params(&block.target)),
             None => (&decl.assoc_types, generic_names(&decl.generics)),

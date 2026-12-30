@@ -23,6 +23,12 @@ struct Point {
     x: i64,
 }
 
+methods []i64: Shape {
+    fn area(&self) -> i64 {
+        self.len()
+    }
+}
+
 fn main() {
     let boxed: Box<dyn Shape> = Box::new(Rect { w: 1, h: 2 });
     let s = *boxed;
@@ -33,4 +39,5 @@ fn main() {
     let fixed: Box<dyn Grow> = Box::new(Rect { w: 1, h: 2 });
     fixed.grow();
     let point: Box<dyn Shape> = Box::new(Point { x: 1 });
+    let slice: Box<dyn Shape> = Box::new(slice_of_zeros<i64>(4));
 }

@@ -1,13 +1,3 @@
-trait Sum {
-    fn total(&self) -> i64;
-}
-
-methods []i64: Sum {
-    fn total(&self) -> i64 {
-        self[1] * self.len()
-    }
-}
-
 struct Holder {
     data: Box<[]i64>,
 }
@@ -51,9 +41,4 @@ fn main() {
 
     print(nested());
     print(NESTED);
-
-    let owned: Box<dyn Sum> = Box::new(make());
-    print(owned.total());
-    let shared: Rc<dyn Sum> = Rc::new(make());
-    print(shared.total());
 }

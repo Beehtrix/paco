@@ -12,6 +12,7 @@ use paco_types::{AssocEntry, Type, TypedModule, substitute_generics, trait_name}
 /// them: `module::Name`, or the bare name of a prelude one.
 struct Impl<'a> {
     trait_id: String,
+    known: bool,
     target: Type,
     args: Vec<Type>,
     block: &'a MethodsBlock,
@@ -109,6 +110,7 @@ impl<'a> ImplTable<'a> {
             for info in typed.impls() {
                 table.impls.push(Impl {
                     trait_id: names.trait_id(&info.trait_id),
+                    known: info.known,
                     target: names.ty(&info.target),
                     args: info.args.iter().map(|arg| names.ty(arg)).collect(),
                     block: info.block,
@@ -186,13 +188,14 @@ impl<'a> ImplTable<'a> {
         })
     }
 
-    /// `method` of `ty`'s block for a trait named `name`, whichever module
-    /// declares the trait, with the block's type arguments.
+    /// `method` of `ty`'s block for the prelude's or `stdlib::autodiff`'s trait
+    /// `name`, with the block's type arguments.
     pub fn named_method(&self, ty: &Type, name: &str, method: &str) -> Option<(String, Vec<Type>)> {
         let none = HashSet::new();
         let names = Names { prefix: "", own_types: &none };
         let info = self.impls.iter().find(|info| {
-            trait_name(&info.trait_id) == name
+            info.known
+                && trait_name(&info.trait_id) == name
                 && paco_types::match_types(&info.target, ty, &mut HashMap::new(), &|a, b| self.same_name(a, b))
         })?;
         let callee = self.method(names, ty, &info.trait_id, &info.args, method)?;

@@ -20,7 +20,9 @@ pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::parse::expr_span;
 pub use repr::{Consts, EnumRepr, Repr, enum_repr, module_consts, struct_repr};
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
-pub use traits::{AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_types, trait_name};
+pub use traits::{
+    AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_types, names_autodiff_trait, trait_name,
+};
 use traits::{Bound, Bounds, ImplInfo, Member, TraitHead, match_template, same_type};
 
 use paco_diag::{Diagnostic, Reporter};
@@ -909,6 +911,8 @@ struct Program {
     traits: HashMap<String, TraitInfo>,
     trait_infos: HashMap<TraitId, TraitInfo>,
     trait_heads: HashMap<TraitId, TraitHead>,
+    /// The traits imported modules keep to themselves, by qualified name.
+    private_traits: HashSet<String>,
     /// The qualified blocks in scope, `methods T: Trait<Args> { .. }`.
     impls: Vec<ImplInfo>,
     /// The type each method was declared on, over its block's own parameters.
@@ -9752,6 +9756,21 @@ fn coerce_to_dyn(
             Some(reason) => diagnostic.with_note(reason),
             None => diagnostic,
         });
+        return expected.clone();
+    }
+    if matches!(pointee, Type::Slice(_)) {
+        reporter.push(
+            Diagnostic::error(
+                "PACO-E0364",
+                paco_syntax::parse::expr_span(expr),
+                format!(
+                    "`{}` cannot coerce to `{}`: a borrow of a slice carries its length",
+                    actual.name(),
+                    expected.name()
+                ),
+            )
+            .with_note("a call through `dyn` passes only the value's address and the trait's arguments"),
+        );
         return expected.clone();
     }
     if let Some(param) = hidden_extent(pointee, program) {

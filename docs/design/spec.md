@@ -1132,12 +1132,12 @@ for s in &shapes { total += s.area() }
 A `T` that does not satisfy the trait is `PACO-E0363`: a call through `dyn` passes
 exactly the arguments the trait declares. For the same reason a type whose methods take
 a dimension as a hidden argument (§9: a `dim` parameter, or a `const` one bound
-to `Dyn`) does not coerce (`PACO-E0364`). `dyn Trait` has no size of its own,
-so it is written only behind `&`, `&mut`, `Box`, `Rc` or `Arc` (`PACO-E0361`). A
-trait can be used
-as `dyn` when a vtable can hold each of its methods: a `&self` or `&mut self`
-receiver, no type parameters, and no `Self` outside the receiver. A trait that
-has type parameters of its own cannot (`PACO-E0362`).
+to `Dyn`) does not coerce (`PACO-E0364`), and neither does a slice, whose borrow
+carries its length. `dyn Trait` has no size of its own, so it is written only
+behind `&`, `&mut`, `Box`, `Rc` or `Arc` (`PACO-E0361`). A trait can be used as
+`dyn` when a vtable can hold each of its methods: a `&self` or `&mut self`
+receiver, no type parameters, and no `Self` outside the receiver. A trait that has
+type parameters of its own cannot (`PACO-E0362`).
 
 What an owned trait object allows:
 

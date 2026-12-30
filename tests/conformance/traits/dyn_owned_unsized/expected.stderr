@@ -1,15 +1,17 @@
-error[PACO-E0361] input.paco:28:13: `dyn Shape` is only usable behind `&`, `&mut`, `Box`, `Rc` or `Arc`
+error[PACO-E0361] input.paco:34:13: `dyn Shape` is only usable behind `&`, `&mut`, `Box`, `Rc` or `Arc`
   note: its size depends on the value's concrete type, known only at run time
-error[PACO-E0361] input.paco:29:16: `dyn Shape` is only usable behind `&`, `&mut`, `Box`, `Rc` or `Arc`
+error[PACO-E0361] input.paco:35:16: `dyn Shape` is only usable behind `&`, `&mut`, `Box`, `Rc` or `Arc`
   note: its size depends on the value's concrete type, known only at run time
   note: `Box::clone` handles the value itself, whose size is not known here
-error[PACO-E0361] input.paco:30:17: `dyn Shape` is only usable behind `&`, `&mut`, `Box`, `Rc` or `Arc`
+error[PACO-E0361] input.paco:36:17: `dyn Shape` is only usable behind `&`, `&mut`, `Box`, `Rc` or `Arc`
   note: its size depends on the value's concrete type, known only at run time
   note: `Box::into_inner` handles the value itself, whose size is not known here
-error[PACO-E0307] input.paco:32:5: mutable method receiver requires a mutable binding
+error[PACO-E0307] input.paco:38:5: mutable method receiver requires a mutable binding
   note: `grow` takes `&mut self`, so it needs a `&mut dyn Grow` or a `Box<dyn Grow>`; `Rc` shares its value
-error[PACO-E0307] input.paco:34:5: mutable method receiver requires a mutable binding
+error[PACO-E0307] input.paco:40:5: mutable method receiver requires a mutable binding
   note: `grow` takes `&mut self`, so it needs a `mut` binding of the `Box<dyn Grow>`
-error[PACO-E0363] input.paco:35:33: `Point` does not satisfy `Shape`, so `Box<Point>` cannot coerce to `Box<dyn Shape>`
+error[PACO-E0363] input.paco:41:33: `Point` does not satisfy `Shape`, so `Box<Point>` cannot coerce to `Box<dyn Shape>`
   note: it has no method `area`
+error[PACO-E0364] input.paco:42:33: `Box<[]i64>` cannot coerce to `Box<dyn Shape>`: a borrow of a slice carries its length
+  note: a call through `dyn` passes only the value's address and the trait's arguments
 
