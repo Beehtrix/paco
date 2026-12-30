@@ -48,7 +48,9 @@ prints it.
   guard or an or-pattern moves what it binds and gives it back when the guard is
   false ([#271](https://github.com/pacolang/paco/issues/271)).
 - An iterator whose items borrow the iterator itself no longer satisfies the
-  bound `Iter` (`PACO-E0340`); drive it with `for` or by calling `next`
+  bound `Iter` (`PACO-E0340`); drive it with `for` or by calling `next`.
+  `#[builtin(detached)]`, which turns that analysis off, is reserved for the
+  standard library (`PACO-E0382`)
   ([#271](https://github.com/pacolang/paco/issues/271)).
 - `Eq::eq` and `Ord::cmp` take `other: &Self`. A non-`Copy` type whose method
   takes `other` by value no longer satisfies the bound (`PACO-E0340`). A

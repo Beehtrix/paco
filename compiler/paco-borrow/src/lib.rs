@@ -117,20 +117,20 @@ fn run_checks(
     }
     for item in &module.items {
         match item {
-            Item::Fn(function) => check_function(function, None, &program, reporter),
+            Item::Fn(function) => check_function(function, None, &[], &program, reporter),
             Item::Struct(decl) => {
                 for method in &decl.methods {
-                    check_function(method, Some(decl.name.as_str()), &program, reporter);
+                    check_function(method, Some(decl.name.as_str()), &decl.generics, &program, reporter);
                 }
             }
             Item::Enum(decl) => {
                 for method in &decl.methods {
-                    check_function(method, Some(decl.name.as_str()), &program, reporter);
+                    check_function(method, Some(decl.name.as_str()), &decl.generics, &program, reporter);
                 }
             }
             Item::Methods(block) => {
                 for method in &block.methods {
-                    check_function(method, type_name(&block.target).as_deref(), &program, reporter);
+                    check_function(method, type_name(&block.target).as_deref(), &block.generics, &program, reporter);
                 }
             }
             Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
@@ -167,11 +167,10 @@ struct Program {
     /// Iterator types whose items borrow what the iterator borrows, not the
     /// iterator itself, by plain and qualified name.
     detached: HashSet<String>,
-    /// Each owner's generic parameters whose bounds make them `Copy`.
-    copy_params: HashMap<String, Vec<String>>,
-    /// Trait methods by name, for a receiver whose type is a type parameter.
-    /// `None` when two traits disagree on how the method takes `self`.
-    trait_methods: HashMap<String, Option<FunctionSignature>>,
+    /// Each trait's methods, for a receiver whose type is a type parameter.
+    /// The module's own trait shadows an imported one of the same name, as in
+    /// `paco-types`.
+    traits: HashMap<String, HashMap<String, FunctionSignature>>,
     expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
     referent_matches: Rc<HashSet<*const Expr>>,
     borrowed_matches: Rc<HashMap<*const Expr, bool>>,
@@ -223,34 +222,27 @@ impl Program {
         }
     }
 
-    fn note_copy(&mut self, name: &str, plain: &str, attrs: &[ast::Attribute], generics: &[ast::GenericParam]) {
+    fn note_copy(&mut self, name: &str, plain: &str, attrs: &[ast::Attribute]) {
         if ast::has_derive(attrs, "Copy") {
             self.copy_types.insert(name.to_string());
             self.copy_types.insert(plain.to_string());
         }
-        self.copy_params.entry(name.to_string()).or_default().extend(ast::copy_bounded(generics));
     }
 
     fn note_trait(&mut self, decl: &ast::TraitDecl) {
-        for method in &decl.methods {
-            let signature = FunctionSignature {
-                generics: ast::generic_names(&method.generics),
-                params: method.params.iter().map(|param| param.ty.clone()).collect(),
-                return_ty: method.return_ty.clone(),
-            };
-            let receiver = |signature: &FunctionSignature| match signature.params.first() {
-                Some(Ty::Borrow { mutable, .. }) => Some(*mutable),
-                _ => None,
-            };
-            self.trait_methods
-                .entry(method.name.clone())
-                .and_modify(|known| {
-                    if known.as_ref().is_some_and(|known| receiver(known) != receiver(&signature)) {
-                        *known = None;
-                    }
+        self.traits.entry(decl.name.clone()).or_insert_with(|| {
+            decl.methods
+                .iter()
+                .map(|method| {
+                    let signature = FunctionSignature {
+                        generics: ast::generic_names(&method.generics),
+                        params: method.params.iter().map(|param| param.ty.clone()).collect(),
+                        return_ty: method.return_ty.clone(),
+                    };
+                    (method.name.clone(), signature)
                 })
-                .or_insert(Some(signature));
-        }
+                .collect()
+        });
     }
 
     fn note_drop(&mut self, name: &str, plain: &str, methods: &[FnDecl]) {
@@ -320,7 +312,7 @@ impl Program {
                 }
                 Item::Struct(decl) => {
                     let name = key(&decl.name);
-                    self.note_copy(&name, &decl.name, &decl.attrs, &decl.generics);
+                    self.note_copy(&name, &decl.name, &decl.attrs);
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.note_tangent(&name, decl);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
@@ -333,7 +325,7 @@ impl Program {
                 }
                 Item::Enum(decl) => {
                     let name = key(&decl.name);
-                    self.note_copy(&name, &decl.name, &decl.attrs, &decl.generics);
+                    self.note_copy(&name, &decl.name, &decl.attrs);
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
@@ -355,7 +347,6 @@ impl Program {
                             self.drop_types.insert(name.clone());
                             self.drop_types.insert(type_name(&block.target).unwrap_or_default());
                         }
-                        self.copy_params.entry(name.clone()).or_default().extend(ast::copy_bounded(&block.generics));
                         for method in &block.methods {
                             self.methods.insert((name.clone(), method.name.clone()), FunctionSignature::from(method));
                         }
@@ -388,7 +379,7 @@ impl Program {
                     if self.type_params.contains_key(&name) {
                         continue;
                     }
-                    self.note_copy(&name, &decl.name, &decl.attrs, &decl.generics);
+                    self.note_copy(&name, &decl.name, &decl.attrs);
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.note_tangent(&name, decl);
                     self.note_tangent(&decl.name, decl);
@@ -412,7 +403,7 @@ impl Program {
                     if self.type_params.contains_key(&name) {
                         continue;
                     }
-                    self.note_copy(&name, &decl.name, &decl.attrs, &decl.generics);
+                    self.note_copy(&name, &decl.name, &decl.attrs);
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
@@ -451,7 +442,7 @@ impl Program {
                         }
                     }
                 }
-                Item::Trait(decl) => self.note_trait(decl),
+                Item::Trait(decl) if decl.is_pub => self.note_trait(decl),
                 _ => {}
             }
         }
@@ -813,6 +804,8 @@ struct OwnershipState {
     /// Type names that are `Copy` here beyond the built-in ones: derived
     /// user types and the function's `Copy`-bounded generic parameters.
     copy_names: Rc<HashSet<String>>,
+    /// The traits each type parameter in scope is bounded by, in order.
+    bounds: Rc<HashMap<String, Vec<String>>>,
     /// Closure bodies passed directly to `spawn_blocking`, which the runtime
     /// calls exactly once. Moving a capture out of one of these is sound, so
     /// the rule that an ordinary closure may run again does not apply.
@@ -820,9 +813,10 @@ struct OwnershipState {
 }
 
 impl OwnershipState {
-    fn new(locals: Rc<Locals>, copy_names: Rc<HashSet<String>>) -> Self {
+    fn new(locals: Rc<Locals>, copy_names: Rc<HashSet<String>>, bounds: Rc<HashMap<String, Vec<String>>>) -> Self {
         Self {
             copy_names,
+            bounds,
             locals,
             scopes: Vec::new(),
             scope_order: Vec::new(),
@@ -912,13 +906,20 @@ impl OwnershipState {
     }
 }
 
-fn check_function(function: &FnDecl, self_ty: Option<&str>, program: &Program, reporter: &mut Reporter) {
+/// `owner` holds the generic parameters of the block `function` is declared in,
+/// whose bounds hold in it and in no other block of the same type.
+fn check_function(
+    function: &FnDecl,
+    self_ty: Option<&str>,
+    owner: &[ast::GenericParam],
+    program: &Program,
+    reporter: &mut Reporter,
+) {
     let mut copy_names = program.copy_types.clone();
     copy_names.extend(ast::copy_bounded(&function.generics));
-    if let Some(owner) = self_ty {
-        copy_names.extend(program.copy_params.get(owner).into_iter().flatten().cloned());
-    }
-    let mut state = OwnershipState::new(program.locals.clone(), Rc::new(copy_names));
+    copy_names.extend(ast::copy_bounded(owner));
+    let bounds = owner.iter().chain(&function.generics).map(|param| (param.name.clone(), ast::bound_names(param)));
+    let mut state = OwnershipState::new(program.locals.clone(), Rc::new(copy_names), Rc::new(bounds.collect()));
     state.push_scope(function.body.span);
     for param in &function.params {
         if let Pat::Ident(..) = &param.pattern {
@@ -4390,12 +4391,24 @@ fn method_signature<'a>(
         .or_else(|| typed_type_name(receiver, program).and_then(lookup))
         .or_else(|| program.intrinsics.get(method))
         .or_else(|| match program.expr_types.get(&std::ptr::from_ref(receiver))? {
-            paco_types::Type::Generic(_) => program.trait_methods.get(method)?.as_ref(),
-            paco_types::Type::Borrow { ty, .. } if matches!(**ty, paco_types::Type::Generic(_)) => {
-                program.trait_methods.get(method)?.as_ref()
-            }
+            paco_types::Type::Generic(name) => bound_method(name, method, program, state),
+            paco_types::Type::Borrow { ty, .. } => match ty.as_ref() {
+                paco_types::Type::Generic(name) => bound_method(name, method, program, state),
+                _ => None,
+            },
             _ => None,
         })
+}
+
+/// `method` as the first bound of the type parameter `param` that has it
+/// declares it, which is the one the type checker resolves the call to.
+fn bound_method<'a>(
+    param: &str,
+    method: &str,
+    program: &'a Program,
+    state: &OwnershipState,
+) -> Option<&'a FunctionSignature> {
+    state.bounds.get(param)?.iter().find_map(|bound| program.traits.get(bound)?.get(method))
 }
 
 /// The method a desugared `for` calls on `iterated` (`paco_types::for_iter_method`).

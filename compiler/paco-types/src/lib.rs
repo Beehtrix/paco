@@ -806,17 +806,7 @@ fn param_bounds<'p>(params: impl IntoIterator<Item = &'p ast::GenericParam>) -> 
     params
         .into_iter()
         .filter(|param| !param.bounds.is_empty())
-        .map(|param| {
-            let traits = param
-                .bounds
-                .iter()
-                .filter_map(|bound| match bound {
-                    Ty::Path(path, _) | Ty::Generic { path, .. } => path.last().cloned(),
-                    _ => None,
-                })
-                .collect();
-            (param.name.clone(), traits)
-        })
+        .map(|param| (param.name.clone(), ast::bound_names(param)))
         .collect()
 }
 
@@ -1078,6 +1068,16 @@ impl Program {
             program.import_traits(imported_module, qualifier);
         }
         program.check_generic_bounds_declared(module, reporter);
+        // Only the prelude is checked without a prelude among its imports.
+        if imports.iter().any(|(qualifier, _)| qualifier.is_empty()) {
+            for span in paco_syntax::iteration::detached_claims(module) {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0382",
+                    span,
+                    "`#[builtin(detached)]` is reserved for the standard library",
+                ));
+            }
+        }
         program.validate_declared_types(module, reporter);
         program.collect_functions(module, reporter);
         program.collect_consts(module, reporter);

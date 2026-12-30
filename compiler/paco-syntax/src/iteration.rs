@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use paco_span::Span;
+
 use crate::ast::{
     Attribute, AttributeArg, Expr, FnDecl, GenericParam, Item, Module, Ty, VariantFields, Visit, walk_expr,
 };
@@ -159,9 +161,23 @@ fn is_detached(iterator: &Iterator, detached: &HashSet<String>) -> bool {
 
 /// `#[builtin(detached)]`: the standard library's word that `next` hands out
 /// each element once, which its body cannot show for a `&mut` item.
+///
+/// Nothing checks that claim, so only the prelude may make it
+/// (`detached_claims`).
 fn is_detached_builtin(attr: &Attribute) -> bool {
     attr.name == "builtin"
         && matches!(attr.args.first(), Some(AttributeArg::Path(path, _)) if path.len() == 1 && path[0] == "detached")
+}
+
+/// Where `module` marks a method `#[builtin(detached)]`.
+pub fn detached_claims(module: &Module) -> Vec<Span> {
+    let methods = module.items.iter().flat_map(|item| match item {
+        Item::Struct(decl) => decl.methods.as_slice(),
+        Item::Enum(decl) => decl.methods.as_slice(),
+        Item::Methods(block) => block.methods.as_slice(),
+        _ => &[],
+    });
+    methods.flat_map(|method| &method.attrs).filter(|attr| is_detached_builtin(attr)).map(|attr| attr.span).collect()
 }
 
 fn lends(iterator: &Iterator, detached: &HashSet<String>) -> bool {

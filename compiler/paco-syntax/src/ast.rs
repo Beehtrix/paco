@@ -198,6 +198,18 @@ pub fn copy_bounded(params: &[GenericParam]) -> Vec<String> {
     COPY_BOUNDS.iter().flat_map(|bound| bounded_by(params, bound)).collect()
 }
 
+/// The traits `param` is bounded by, by plain name.
+pub fn bound_names(param: &GenericParam) -> Vec<String> {
+    param
+        .bounds
+        .iter()
+        .filter_map(|bound| match bound {
+            Ty::Path(path, _) | Ty::Generic { path, .. } => path.last().cloned(),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn generic_names(params: &[GenericParam]) -> Vec<String> {
     params.iter().filter(|param| param.kind != GenericParamKind::Lifetime).map(|param| param.name.clone()).collect()
 }
