@@ -478,6 +478,41 @@ fn a_path_dependency_resolves_and_runs_with_no_paco_get_and_no_cache() {
 }
 
 #[test]
+fn a_file_below_paco_mod_imports_its_dependencies_from_any_directory() {
+    let root = scratch::dir("path_from_src");
+    let program_dir = root.join("app");
+    fs::create_dir_all(program_dir.join("src/deep")).unwrap();
+    fs::create_dir_all(root.join("local/src")).unwrap();
+    fs::write(root.join("local/src/local.paco"), "pub fn value() -> i64 { 9 }\n").unwrap();
+    fs::write(
+        program_dir.join("paco.mod"),
+        "module = \"example.com/app\"\n\n[dependencies]\n\"example.com/team/local\" = { path = \"../local\" }\n",
+    )
+    .unwrap();
+    let source = "use example.com/team/local;\n\nfn main() {\n    print(local::value())\n}\n";
+    fs::write(program_dir.join("src/main.paco"), source).unwrap();
+    fs::write(program_dir.join("src/deep/main.paco"), source).unwrap();
+
+    for (directory, file) in [
+        ("", "src/main.paco"),
+        ("src", "main.paco"),
+        ("src", "deep/main.paco"),
+        ("src/deep", "main.paco"),
+        ("src/deep", "../main.paco"),
+        ("../local", "../app/src/main.paco"),
+    ] {
+        for command in ["check", "run"] {
+            let output = paco().arg(command).arg(file).current_dir(program_dir.join(directory)).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "paco {command} {file} in `{directory}` failed: {stderr}");
+            if command == "run" {
+                assert_eq!(String::from_utf8_lossy(&output.stdout), "9\n");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_branch_dependencys_item_is_usable_after_use() {
     let repo = throwaway_dependency_repo("branch_e2e_repo", "v1.0.0", &[("dev.paco", "pub fn value() -> i64 { 5 }\n")]);
     git(&repo, &["branch", "dev"]);

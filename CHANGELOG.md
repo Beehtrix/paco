@@ -260,6 +260,10 @@ prints it.
 
 ### Fixed
 
+- A file in a subdirectory of a project, such as `src/main.paco`, can import the
+  dependencies that `paco.mod` declares. `paco check`, `run` and `build` only
+  looked for `paco.mod` next to the file
+  ([#454](https://github.com/pacolang/paco/issues/454)).
 - A `&T` passed to another module's `&dyn Trait` parameter becomes one instead
   of crashing the program, and an argument that can't is an error: the parameter
   accepted any value. A trait's signature may name a trait declared after it
