@@ -923,7 +923,9 @@ the referent: the arms use `E`'s patterns, each name is bound to a borrow of its
 part, `&P` through `&E` and `&mut P` through `&mut E`, and the borrow is not
 moved. Nested patterns see through every borrow on the way. The names keep the
 matched value borrowed while they are used. A `match` whose arms are only names,
-`_` and reference patterns matches the borrow itself.
+`_` and reference patterns matches the borrow itself. A tuple of borrows is
+matched the same way, element by element, and `self` in one is the borrow its
+method declares: both sides of `match (self, other)` bind borrows.
 
 A `match` on a place its value can't be moved out of (`self.field` in a method
 taking `&self` or `&mut self`, `v[i]`, a captured local) borrows the place in the
@@ -989,6 +991,8 @@ Syntax notes:
 - Slices are `[]u8`, `[]i64`.
 - Defining methods **inside** the struct is the canonical form; a separate
   `methods T { ... }` block is **only** for extending a type from another module.
+  A module can call those methods when it imports the block's module, directly or
+  through another import.
   If extending a generic type, generic parameters must be explicitly declared:
   `methods<T> Vec<T> where T: Display { ... }`.
 

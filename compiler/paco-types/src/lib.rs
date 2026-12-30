@@ -4503,6 +4503,35 @@ fn forward_tuple_hints(tuple: &Expr, items: &[Expr], context: &mut FunctionConte
     }
 }
 
+/// Types a tuple. A `self` the method takes by borrow has its declared type as
+/// an element, `&Self`, like any other parameter, unless the tuple is expected
+/// to hold the value itself.
+fn infer_tuple(
+    tuple: &Expr,
+    items: &[Expr],
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    forward_tuple_hints(tuple, items, context);
+    let expected = match named::peek_hint(tuple, context) {
+        Some(Type::Tuple(expected)) if expected.len() == items.len() => expected,
+        _ => Vec::new(),
+    };
+    let mut types = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let mut ty = infer_expr(item, program, context, reporter);
+        let borrowed_self = context.borrows_self && matches!(item, Expr::Ident(name, _) if name == "self");
+        if borrowed_self && !matches!(ty, Type::Borrow { .. } | Type::Error) && expected.get(index) != Some(&ty) {
+            let mutable = lookup(program, &context.scopes, item).is_some_and(|binding| binding.mutable);
+            ty = Type::Borrow { mutable, ty: Box::new(ty) };
+            program.types.borrow_mut().insert(std::ptr::from_ref(item), ty.clone());
+        }
+        types.push(ty);
+    }
+    Type::Tuple(types)
+}
+
 /// Passes the type an `if` is expected to have on to both branches.
 fn forward_if_hints(expr: &Expr, then_branch: &Block, else_branch: Option<&Expr>, context: &mut FunctionContext<'_>) {
     if let Some(hint) = named::peek_hint(expr, context) {
@@ -4667,10 +4696,7 @@ fn infer_expr_uncached(
 ) -> Type {
     match expr {
         Expr::Tuple(items, _) if items.is_empty() => Type::Unit,
-        Expr::Tuple(items, _) => {
-            forward_tuple_hints(expr, items, context);
-            Type::Tuple(items.iter().map(|item| infer_expr(item, program, context, reporter)).collect())
-        }
+        Expr::Tuple(items, _) => infer_tuple(expr, items, program, context, reporter),
         Expr::Literal(Literal::Int(value), span) => infer_int_literal(expr, *value, *span, context, reporter),
         Expr::Literal(Literal::Float(_), _) => infer_float_literal(expr, context),
         Expr::Literal(Literal::Bool(_), _) => Type::Bool,
