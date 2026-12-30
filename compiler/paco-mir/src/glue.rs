@@ -17,12 +17,32 @@ pub const CLOSURE_HEADER: i64 = 8;
 /// or a static.
 pub const STATIC_ENV_COUNT: i64 = -1;
 pub const CLOSURE_DROP_FN: i32 = 8;
+/// The words of a vtable before its methods: drop glue, size, alignment.
+pub const VTABLE_HEADER: usize = 3;
+/// Where a trait object that owns its value keeps the vtable's address.
+pub const OBJECT_VTABLE_OFFSET: i32 = 8;
 pub const SLICE_DATA_OFFSET: i32 = 0;
 pub const SLICE_LEN_OFFSET: i32 = 8;
 
 pub fn is_cell(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
     matches!(ty, Type::Struct(name, _)
         if matches!(name.as_str(), "Rc" | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock") && !layouts.has_struct(name))
+}
+
+/// What the built-in `Box` type `ty` holds, if it is one.
+pub fn boxed<'t>(ty: &'t Type, layouts: &TypeLayouts<'_>) -> Option<&'t Type> {
+    match ty {
+        Type::Struct(name, args) if name == paco_types::BOX && !layouts.has_struct(name) => args.first(),
+        _ => None,
+    }
+}
+
+/// The pointer (`Box`, `Rc` or `Arc`) of a trait object that owns its value.
+pub fn dyn_owner(ty: &Type) -> Option<&str> {
+    match ty {
+        Type::Struct(name, _) => paco_types::dyn_owner_of(name),
+        _ => None,
+    }
 }
 
 /// The runtime's `(retain, release)` pair for an opaque concurrency handle.
@@ -96,6 +116,7 @@ impl<V> Analysis<'_, '_, V> {
             // draws the same line.
             Type::Fn(_, _, extern_abi, ..) => extern_abi.is_none(),
             _ if is_cell(ty, self.layouts) || handle_fns(ty, self.layouts).is_some() => true,
+            _ if boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
             Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) => {
@@ -123,6 +144,7 @@ pub fn children(ty: &Type, layouts: &TypeLayouts<'_>) -> Vec<Type> {
     match ty {
         Type::Slice(elem) => vec![elem.as_ref().clone()],
         Type::Struct(_, args) if is_cell(ty, layouts) => args.iter().take(1).cloned().collect(),
+        _ if let Some(inner) = boxed(ty, layouts) => vec![inner.clone()],
         Type::Struct(name, args) if layouts.has_struct(name) => {
             layouts.struct_fields(name, args).into_iter().map(|(ty, _)| ty).collect()
         }
@@ -144,9 +166,10 @@ fn body_types(body: &Body, out: &mut Vec<Type>) {
                 Statement::Assign(place, rvalue) => {
                     place_types(place, out);
                     match rvalue {
-                        Rvalue::Aggregate { ty, .. } | Rvalue::Load { ty, .. } | Rvalue::DropGlue(ty) => {
-                            out.push(ty.clone())
-                        }
+                        Rvalue::Aggregate { ty, .. }
+                        | Rvalue::Load { ty, .. }
+                        | Rvalue::Vtable { ty, .. }
+                        | Rvalue::DropGlue(ty) => out.push(ty.clone()),
                         Rvalue::Clone(place)
                         | Rvalue::Ref { place, .. }
                         | Rvalue::Discriminant(place)

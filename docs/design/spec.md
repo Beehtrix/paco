@@ -482,7 +482,40 @@ Representation:
 19. An `extern "C" fn` value is a bare code address, and a closure is never one
     (`PACO-E0358`).
 
-### Escape hatch: reference counting
+### Escape hatch: `Box` and reference counting
+
+`Box<T>` owns one `T` on the heap. It is not `Copy`, dropping it drops the value
+and frees the memory, and it is `Clone` when `T` is. Use it for a type that
+contains itself, and to own a value behind a trait (§6):
+
+```paco
+enum Expr {
+    Num(i64),
+    Add(Box<Expr>, Box<Expr>),
+}
+
+fn eval(e: &Expr) -> i64 {
+    match e {
+        Expr::Num(n) => *n,
+        Expr::Add(a, b) => eval(a) + eval(b),
+    }
+}
+```
+
+1. A type may contain itself only behind `Box`, `Rc`, `Arc`, `Vec`, `[]T`, `Map`
+   or `Set`, or an `Option` of one of those. Contained inline it would have no
+   finite size (`PACO-E0315`).
+2. `Box::new(value)` makes a box and `b.into_inner()` takes the value back out.
+3. A box is used like the value in it. Field access, method calls and indexing
+   see through it, and where a type is expected `&Box<T>` is accepted as `&T` and
+   `&mut Box<T>` as `&mut T`. Changing the value, or calling a `&mut self` method
+   on it, needs a `mut` binding of the box (`PACO-E0307`).
+4. `*b` is the value itself, a place of type `T`. `*b = v` replaces it.
+   `let x = *b;` moves it out and uses the box up, like `into_inner`, when `b` is
+   an owned local; `(*b).field` moves out one field. Through `&Box<T>` neither is
+   allowed (`PACO-E0504`). A `match` on the value is written `match *b`.
+5. Seeing through a box never moves: `b.field` read as an owned value, or a `self`
+   method called on `b`, is `PACO-E0504` unless the value is `Copy`. Write the `*`.
 
 When ownership gets in the way (graphs, shared structures), use `Rc<T>`
 (single-thread) or `Arc<T>` (multi-thread). Explicit, so the cost is visible.
@@ -510,13 +543,14 @@ implement and no annotation, except for raw pointers (rule 2).
    - `Rc<T>`, `Cell<T>` or `RefCell<T>`;
    - a `fn(..)` value, whatever it was made from. A `move fn(..)` value is
      task-safe, and so is an `extern "C" fn` value, which is a plain address;
-   - `&dyn Trait` or `&mut dyn Trait`;
+   - `&dyn Trait`, `&mut dyn Trait` or `Rc<dyn Trait>`;
    - `Generator<T>`;
    - a raw pointer, unless rule 2 applies.
 
-   Every other type is task-safe, `Arc<T>`, `Mutex<T>`, `RwLock<T>`, the
+   Every other type is task-safe, `Box<T>`, `Arc<T>`, `Mutex<T>`, `RwLock<T>`, the
    collections, `Sender<T>`, `Receiver<T>` and `JoinHandle<T>` of a task-safe
-   `T` included.
+   `T` included. `Box<dyn Trait>` and `Arc<dyn Trait>` always are, because what they
+   hide was checked when they were made (§6).
 2. A raw pointer says nothing about who else holds the address. A struct that
    wraps one says it with `#[task_safe]`, which makes its raw-pointer fields
    count as task-safe; its other fields are still checked. Like an `unsafe`
@@ -1082,18 +1116,50 @@ serve(&model, rx)                 // serve expects &dyn Model
 
 A borrow of a concrete type coerces to a borrow of a trait object — `&T` to
 `&dyn Trait`, and `&mut T` to `&mut dyn Trait` — whenever `T` satisfies that
-trait. This is the one implicit conversion in the language, and it is not free:
+trait. An owner coerces the same way, at the same places: `Box<T>` to
+`Box<dyn Trait>`, `Rc<T>` to `Rc<dyn Trait>` and `Arc<T>` to `Arc<dyn Trait>`.
+This is the one implicit conversion in the language, and it is not free:
 the coercion attaches a vtable pointer, which is the visible cost `dyn` already
-advertises. It happens only at a borrow, never on an owned value.
+advertises. It happens only behind one of those five, never on a bare value.
+
+```paco
+let mut shapes: Vec<Box<dyn Shape>> = Vec::new();
+shapes.push(Box::new(Rect { w: 2, h: 4 }));
+shapes.push(Box::new(Square { side: 2 }));
+for s in &shapes { total += s.area() }
+```
 
 A `T` that does not satisfy the trait is `PACO-E0363`: a call through `dyn` passes
 exactly the arguments the trait declares. For the same reason a type whose methods take
 a dimension as a hidden argument (§9: a `dim` parameter, or a `const` one bound
 to `Dyn`) does not coerce (`PACO-E0364`). `dyn Trait` has no size of its own,
-so it is written only behind `&` or `&mut` (`PACO-E0361`). A trait can be used
+so it is written only behind `&`, `&mut`, `Box`, `Rc` or `Arc` (`PACO-E0361`). A
+trait can be used
 as `dyn` when a vtable can hold each of its methods: a `&self` or `&mut self`
 receiver, no type parameters, and no `Self` outside the receiver. A trait that
 has type parameters of its own cannot (`PACO-E0362`).
+
+What an owned trait object allows:
+
+1. A `&mut self` method is called through a `mut` binding of a `Box<dyn Trait>`,
+   and never through `Rc` or `Arc`, which share their value (`PACO-E0307`).
+2. `&Box<dyn Trait>` is accepted as `&dyn Trait`, and `&mut Box<dyn Trait>` as
+   `&mut dyn Trait`. `clone()` on an `Rc<dyn Trait>` or `Arc<dyn Trait>` copies the
+   pointer, as always.
+3. Nothing can handle the hidden value itself, whose size is not known:
+   `into_inner`, `clone` on the box, and reading or assigning `*b` are
+   `PACO-E0361`.
+4. The hidden type is forgotten, so the coercion checks what the rest of the
+   program no longer can. It holds no borrow (`PACO-E0602`), and behind `Box` and
+   `Arc` it is task-safe (`PACO-E0505`). So `Box<dyn Trait>` and `Arc<dyn Trait>`
+   may cross into any task, and `Rc<dyn Trait>`, which may hide anything that holds
+   no borrow, never does (§3). In a generic function both are checked at each call.
+5. `&dyn Trait` and `&mut dyn Trait` put no condition on the type and never cross
+   into a task. Share an `Arc<dyn Trait>` instead.
+
+A `Box<T>` is one pointer to the value. A trait object is two: the data and the
+vtable, whose first three slots are the destructor, the size and the alignment of
+the hidden type.
 
 Interfaces are **implicitly satisfied** but **statically checked**. For dynamic
 polymorphism use `dyn Trait` (visible cost: vtable); for static use generics
@@ -2057,7 +2123,7 @@ problem the language creates.
 | Desugaring targets | `Option`, `Some`, `None`, `Result`, `Ok`, `Err`, `Range`, `RangeInclusive` |
 | Traits the compiler resolves | `From`, `Into`, `Display`, `Clone`, `Copy`, `Drop`, `Eq`, `Ord`, `Hash`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `IndexMut`, `Iter`, `Call`, `Numeric` |
 | Collections | `Vec`, `Map`, `Set`, `StringBuf` |
-| Ownership escape hatches | `Rc`, `Arc`, `Cell`, `RefCell`, `Mutex`, `RwLock` |
+| Ownership escape hatches | `Box`, `Rc`, `Arc`, `Cell`, `RefCell`, `Mutex`, `RwLock` |
 | Concurrency | `channel`, `Sender`, `Receiver`, `spawn_blocking`, `TaskPanic` |
 | Free functions | `print`, `panic` |
 
@@ -2146,7 +2212,7 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
 | Generators | §8 | `iter fn ... yield` (lightweight synchronous generator) |
 | Low mental cost | §2, §8 | Immutable by default, light syntax, no async/await |
 | Explicit ownership | §3 | Ownership + move semantics |
-| Easier borrowing | §3 | Aggressive lifetime inference + `Rc`/`Arc` |
+| Easier borrowing | §3 | Aggressive lifetime inference + `Box`/`Rc`/`Arc` |
 | Explicit errors and absence | §4 | `Result`, `Option`, `?`, no `null`/exceptions |
 | Pattern matching | §5 | Exhaustive `match`, guards, bindings |
 | Strong enums | §5 | Enums with data (sum types) |

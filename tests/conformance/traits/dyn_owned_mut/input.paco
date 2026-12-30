@@ -1,0 +1,35 @@
+trait Counter {
+    fn bump(&mut self);
+    fn count(&self) -> i64;
+}
+
+struct Steps {
+    taken: i64,
+
+    pub fn bump(&mut self) {
+        self.taken += 1;
+    }
+
+    pub fn count(&self) -> i64 {
+        self.taken
+    }
+}
+
+fn twice(counter: &mut dyn Counter) {
+    counter.bump();
+    counter.bump();
+}
+
+fn main() {
+    let mut counter: Box<dyn Counter> = Box::new(Steps { taken: 0 });
+    counter.bump();
+    twice(&mut counter);
+    print(counter.count());
+    let mut all: Vec<Box<dyn Counter>> = Vec::new();
+    all.push(counter);
+    all[0].bump();
+    for each in &mut all {
+        each.bump()
+    }
+    print(all[0].count());
+}

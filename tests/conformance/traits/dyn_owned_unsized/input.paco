@@ -1,0 +1,36 @@
+trait Shape {
+    fn area(&self) -> i64;
+}
+
+trait Grow {
+    fn grow(&mut self);
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+
+    pub fn area(&self) -> i64 {
+        self.w * self.h
+    }
+
+    pub fn grow(&mut self) {
+        self.w += 1;
+    }
+}
+
+struct Point {
+    x: i64,
+}
+
+fn main() {
+    let boxed: Box<dyn Shape> = Box::new(Rect { w: 1, h: 2 });
+    let s = *boxed;
+    let copy = boxed.clone();
+    let value = boxed.into_inner();
+    let shared: Rc<dyn Grow> = Rc::new(Rect { w: 1, h: 2 });
+    shared.grow();
+    let fixed: Box<dyn Grow> = Box::new(Rect { w: 1, h: 2 });
+    fixed.grow();
+    let point: Box<dyn Shape> = Box::new(Point { x: 1 });
+}

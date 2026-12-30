@@ -1,0 +1,10 @@
+error[PACO-E0602] input.paco:23:13: `&i64` cannot be hidden behind an owned trait object: it is a borrow
+  note at input.paco:14:5: `T` is hidden behind a trait object here
+  note: store an owned value or an `Arc`, or use `&dyn`, which may hide a borrow
+error[PACO-E0505] input.paco:24:13: `Rc<i64>` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
+  note at input.paco:14:5: `T` is hidden behind a trait object here
+  note: `Box<dyn Trait>` or `Arc<dyn Trait>` may cross into any task, so what it hides has to; share through `Arc` and `Mutex`
+error[PACO-E0602] input.paco:26:13: `&i64` cannot be hidden behind an owned trait object: it is a borrow
+  note at input.paco:18:5: `T` is hidden behind a trait object here
+  note: store an owned value or an `Arc`, or use `&dyn`, which may hide a borrow
+

@@ -62,6 +62,12 @@ prints it.
 - `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
   resource behind it may be used from any task (`PACO-E0380` elsewhere)
   ([#312](https://github.com/pacolang/paco/issues/312)).
+- `Box<T>` owns one value on the heap, so a type can contain itself:
+  `Add(Box<Expr>, Box<Expr>)`. `&Box<T>` is accepted as `&T`, fields and methods
+  see through the box, and `*b` moves the value out. `Box<dyn Trait>`,
+  `Rc<dyn Trait>` and `Arc<dyn Trait>` own a value behind a trait, as in
+  `Vec<Box<dyn Shape>>`, and the `Box` and `Arc` forms cross into tasks
+  ([#272](https://github.com/pacolang/paco/issues/272)).
 
 ### Changed
 
@@ -164,6 +170,9 @@ prints it.
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).
+- A method called through `&dyn Trait` on a number, `bool` or `char` read the
+  value's address instead of the value
+  ([#272](https://github.com/pacolang/paco/issues/272)).
 - A function value in a variant of an enum can be bound by a pattern and called
   instead of crashing the compiler
   ([#273](https://github.com/pacolang/paco/issues/273)).

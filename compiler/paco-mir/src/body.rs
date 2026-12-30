@@ -311,9 +311,13 @@ pub enum Rvalue {
     /// MIR has no first-class function-pointer/closure *type* — this is
     /// only ever an opaque pointer-sized value.
     FuncAddr(String),
-    /// The address of a table, never written, holding the address of each named
-    /// top-level function, in order: the vtable a `&dyn Trait` carries.
-    Vtable(Vec<String>),
+    /// The address of a table, never written: the drop glue (null when there
+    /// is none), size and alignment of `ty`, then the address of each named
+    /// top-level function, in order. It is the vtable of a trait object.
+    Vtable {
+        ty: Type,
+        methods: Vec<String>,
+    },
     /// The address of a closure environment, never written, that captures
     /// nothing and whose thunk is the named top-level function. Its reference
     /// count is `-1`.

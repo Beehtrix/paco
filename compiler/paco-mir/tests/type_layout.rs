@@ -125,3 +125,18 @@ fn repr_enum_is_as_large_as_its_integer() {
     assert_eq!((layouts.enum_layout("Small", &[]).size, layouts.enum_layout("Small", &[]).align), (1, 1));
     assert_eq!(layouts.enum_layout("Plain", &[]).size, 8);
 }
+
+#[test]
+fn a_box_is_one_pointer_and_an_owned_trait_object_is_two() {
+    let module = parsed_module("struct Small { a: bool } struct Tree { left: Box<Tree>, value: u8 }");
+    let layouts = TypeLayouts::from_module(&module);
+    let owner = |name: &str, inner| paco_types::Type::Struct(name.to_string(), vec![inner]);
+    let tree = paco_types::Type::Struct("Tree".to_string(), Vec::new());
+
+    assert_eq!(layouts.size_align(&owner("Box", tree.clone())), (8, 8));
+    assert_eq!(layouts.size_align(&tree), (16, 8));
+    for name in ["Box", "Rc", "Arc"] {
+        let object = owner(name, paco_types::Type::Dyn("Shape".to_string()));
+        assert_eq!(layouts.size_align(&paco_types::erase_symbolic(&object)), (16, 8), "{name}");
+    }
+}
