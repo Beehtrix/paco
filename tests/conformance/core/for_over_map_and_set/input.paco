@@ -28,14 +28,14 @@ fn main() {
     let mut the = 0;
     let mut cat = 0;
     let mut hat = 0;
-    for (word, count) in counts {
-        total = total + count;
-        if word == "the" {
-            the = count;
-        } else if word == "cat" {
-            cat = count;
-        } else if word == "hat" {
-            hat = count;
+    for (word, count) in &counts {
+        total = total + *count;
+        if *word == "the" {
+            the = *count;
+        } else if *word == "cat" {
+            cat = *count;
+        } else if *word == "hat" {
+            hat = *count;
         }
     }
     print(total);
@@ -51,9 +51,9 @@ fn main() {
     colors.insert("blue");
     let mut seen = 0;
     let mut green = false;
-    for color in colors {
+    for color in &colors {
         seen = seen + 1;
-        if color == "green" {
+        if *color == "green" {
             green = true;
         }
     }
@@ -71,7 +71,7 @@ fn main() {
     print(dot);
 
     let empty: Map<string, i64> = Map::new();
-    for (k, v) in empty {
+    for (k, v) in &empty {
         print(k);
         print(v);
     }

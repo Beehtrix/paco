@@ -1,0 +1,40 @@
+struct Guard {
+    name: string,
+
+    // The value of a body is moved to the caller.
+    fn label(&self) -> string {
+        self.name
+    }
+
+    fn whole(&self) -> Guard {
+        self
+    }
+
+    fn drop(&mut self) {}
+}
+
+struct Pair {
+    left: string,
+    right: Vec<string>,
+}
+
+fn deref(text: &string) -> string {
+    *text
+}
+
+fn taken(pair: &Pair) -> (string, i64) {
+    (pair.left, 1)
+}
+
+fn nested(pair: &Pair) -> Option<string> {
+    if pair.right.len() > 0 { Some(pair.right[0]) } else { None }
+}
+
+fn make(name: string) -> fn() -> string {
+    || name
+}
+
+fn main() {
+    let field = Guard { name: "g" };
+    let name = field.name;
+}

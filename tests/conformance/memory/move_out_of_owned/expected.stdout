@@ -11,8 +11,7 @@ drop t3
 got x4
 drop x4
 drop y4
--- a guard binds a copy, the arm it selects moves
-drop t5
+-- a rejected guard gives the payload back
 got t5
 drop t5
 -- field of a local

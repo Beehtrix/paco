@@ -30,6 +30,12 @@ pub enum Option<T> {
         !self.is_some()
     }
 
+    /// Takes the value out, leaving `None` in its place: how to move a value
+    /// out of a field reached through `&mut`.
+    pub fn take(&mut self) -> Option<T> {
+        value_replace(&mut self, Option::None)
+    }
+
     /// The value, or `default` when there is none. `default` is evaluated
     /// even when unused; use `unwrap_or_else` when it is costly to build.
     pub fn unwrap_or(self, default: T) -> T {

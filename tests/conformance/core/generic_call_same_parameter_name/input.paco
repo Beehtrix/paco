@@ -1,0 +1,13 @@
+fn second<T>(a: &T, b: T) -> T {
+    b
+}
+
+/// `second`'s `T` is `Option<T>` here, of this function's own `T`.
+fn later<T>(a: Option<T>, b: Option<T>) -> Option<T> {
+    second(&a, b)
+}
+
+fn main() {
+    let a: Option<i64> = Option::Some(1);
+    print(later(a, Option::Some(2)).unwrap());
+}

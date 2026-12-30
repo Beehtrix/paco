@@ -1,0 +1,37 @@
+module main;
+
+// A field or an index reached through a borrow stored in another value follows
+// that borrow; it used to read the bytes of the borrow itself.
+
+struct Point {
+    x: i64,
+    name: string,
+}
+
+struct Near {
+    point: &Point,
+}
+
+struct Far {
+    near: &Near,
+}
+
+struct View<T> {
+    data: &[]T,
+}
+
+fn main() {
+    let p = Point { x: 7, name: "n" + "m" };
+    let near = Near { point: &p };
+    let far = Far { near: &near };
+    print(near.point.x);
+    print(far.near.point.x);
+    print(far.near.point.name);
+
+    let mut items: []string = slice_of_zeros<string>(2);
+    items[0] = "a" + "b";
+    items[1] = "c" + "d";
+    let view = View { data: &items };
+    print(view.data[1]);
+    print(view.data.len());
+}

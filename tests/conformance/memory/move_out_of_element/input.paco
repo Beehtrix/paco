@@ -1,0 +1,7 @@
+module main;
+
+fn main() {
+    let mut v: Vec<string> = Vec::new();
+    v.push("a" + "b");
+    let s: string = v[0];
+}

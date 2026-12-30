@@ -1,0 +1,29 @@
+struct Slot {
+    held: Option<string>,
+}
+
+methods Slot {
+    fn swap(&mut self) {
+        match self.held {
+            Some(text) => {
+                self.held = Some("other");
+                print(text);
+            }
+            None => {}
+        }
+    }
+}
+
+fn main() {
+    let mut words: Vec<string> = Vec::new();
+    words.push("a" + "b");
+    match words.get(0) {
+        Some(word) => {
+            words.clear();
+            print(word);
+        }
+        None => {}
+    }
+    let mut slot = Slot { held: Some("x") };
+    slot.swap();
+}

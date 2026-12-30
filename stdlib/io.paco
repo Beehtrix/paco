@@ -35,7 +35,7 @@ pub struct IoError {
     pub fn display(&self) -> string {
         let message = string_concat(&self.message, &"");
         match &self.path {
-            Option::Some(path) => string_concat(&path, &string_concat(&": ", &message)),
+            Option::Some(path) => string_concat(path, &string_concat(&": ", &message)),
             Option::None => message,
         }
     }
@@ -130,7 +130,7 @@ fn without_newline(line: string) -> Option<string> {
     if len == 0 {
         return Option::None;
     }
-    string_slice_utf8(line, 0, len - 1)
+    string_slice_utf8(&line, 0, len - 1)
 }
 
 pub fn print_err(message: string) {

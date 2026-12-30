@@ -1,0 +1,72 @@
+module main;
+use stdlib::string;
+
+// Every accessor hands out a borrow; `clone()` is the only way to copy.
+
+fn main() {
+    let mut v: Vec<string> = Vec::new();
+    print(v.first().is_none());
+    print(v.last().is_none());
+    v.push("a" + "0");
+    v.push("b" + "0");
+    print(v.get(-1).is_none());
+    print(v.get(2).is_none());
+    print(v.get_mut(2).is_none());
+    *v.get_mut(0).unwrap() = "z" + "9";
+    print(v.first().unwrap());
+    print(v.last().unwrap());
+
+    let mut xs: []i64 = slice_of_zeros<i64>(3);
+    *xs.get_mut(2).unwrap() = 7;
+    print(*xs.first().unwrap() == *xs.get(1).unwrap());
+    print(xs.last().unwrap());
+    print(xs.get(3).is_none());
+
+    let mut m: Map<string, Vec<i64>> = Map::new();
+    for i in 0..20 {
+        let mut one: Vec<i64> = Vec::new();
+        one.push(i);
+        m.insert("k" + i.to_string(), one);
+    }
+    m.get_mut(&"k3").unwrap().push(100);
+    print(m.get(&"k3").unwrap().len());
+    print(m.get_mut(&"nope").is_none());
+    for (_, list) in &mut m {
+        list.push(1);
+    }
+    for list in m.values_mut() {
+        list.push(1);
+    }
+    let mut total = 0;
+    for (k, list) in &m {
+        total = total + list.len() + k.len();
+    }
+    print(total);
+    let mut sizes = 0;
+    for list in m.values() {
+        sizes = sizes + list.len();
+    }
+    for k in m.keys() {
+        sizes = sizes + k.len();
+    }
+    print(sizes);
+    print(m.remove(&"k3").unwrap().len());
+    m.insert("k3" + "", Vec::new());
+    print(m.len());
+    let mut names: Vec<string> = Vec::new();
+    for (k, list) in m {
+        if list.len() == 0 {
+            names.push(k);
+        }
+    }
+    print(names[0]);
+
+    let mut s: Set<string> = Set::new();
+    s.insert("one" + "");
+    for x in &s {
+        print(x);
+    }
+    for x in s {
+        print(x);
+    }
+}

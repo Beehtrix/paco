@@ -329,7 +329,7 @@ fn make(t: type) -> string {
     let mut arms: Vec<Code> = Vec::new();
     for v in variants_of(t) {
         let mut binds: Vec<Code> = Vec::new();
-        for f in v.fields {
+        for f in &v.fields {
             binds.push(Code::ident(string_concat(&"a", &f.name)));
         }
         let pat = quote { #(t)::#(&v.name)(#(&binds)) };
@@ -383,7 +383,7 @@ comptime fn derive_dup(t: type) -> Code {
         for v in variants_of(t) {
             let mut binds: Vec<Code> = Vec::new();
             let mut copies: Vec<Code> = Vec::new();
-            for f in v.fields {
+            for f in &v.fields {
                 let name = string_concat(&"a", &f.name);
                 binds.push(Code::ident(name.clone()));
                 copies.push(quote { #(Code::ident(name)).clone() });

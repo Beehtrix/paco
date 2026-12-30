@@ -42,3 +42,28 @@ fn an_out_of_bounds_index_panics_instead_of_reading_unrelated_memory_when_compil
     assert!(stderr.contains(":4:11: index 5 out of bounds for length 3"), "{stderr}");
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn a_vec_index_past_its_length_panics_even_inside_its_spare_capacity() {
+    let source = r#"
+fn shrink(v: &mut Vec<i64>) -> i64 {
+    v.clear();
+    7
+}
+
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    for i in 0..10 {
+        v.push(i);
+    }
+    v[5] = shrink(&mut v);
+}
+"#;
+    let file = write_temp_paco("vec_spare_capacity", source);
+    let cli = Cli::try_parse_from(["paco", "run", file.to_str().unwrap()]).unwrap();
+
+    let error = run(cli).unwrap_err();
+
+    assert!(error.contains("index 5 out of bounds for length 0"), "{error}");
+    assert!(error.contains("status 101"), "{error}");
+}

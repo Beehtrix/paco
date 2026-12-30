@@ -1,0 +1,35 @@
+struct Bag {
+    items: Vec<&i64>,
+
+    fn keep(&mut self, x: &i64) {
+        self.items.push(x);
+    }
+}
+
+fn keep(out: &mut Vec<&i64>, x: &i64) {
+    out.push(x);
+}
+
+fn register(handlers: &mut Vec<fn() -> i64>, f: fn() -> i64) {
+    handlers.push(f);
+}
+
+fn main() {
+    let mut refs: Vec<&i64> = Vec::new();
+    let mut handlers: Vec<fn() -> i64> = Vec::new();
+    let mut bag = Bag { items: Vec::new() };
+    {
+        let n = 5;
+        keep(&mut refs, &n);
+    }
+    {
+        let m = 5;
+        let r = &m;
+        register(&mut handlers, || *r + 1);
+    }
+    {
+        let k = 5;
+        bag.keep(&k);
+    }
+    print(refs.len() + handlers.len() + bag.items.len());
+}

@@ -1043,7 +1043,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     }
 
     /// A moved local gives up ownership, a moved field or payload of one is
-    /// taken out of it, anything else is cloned.
+    /// taken out of it. The borrow checker rejects a move out of anything
+    /// else.
     fn owned_operand(&self, frame: &Frame<'ctx, '_>, operand: &Operand) -> BasicValueEnum<'ctx> {
         let ty = self.operand_ty(frame, operand);
         if let Operand::Move(place) = operand
@@ -1062,15 +1063,16 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 self.set_flag(frame, *local, false);
                 value
             }
-            _ => self.clone_value(frame, &ty, value),
+            // An owned string made from a literal.
+            Operand::Constant(_) => self.clone_value(frame, &ty, value),
+            _ => unreachable!("`{operand:?}` moves a `{}` out of a place its reader does not own", ty.name()),
         }
     }
 
     /// Whether `place` is a field or payload of a local this frame owns,
     /// reached through aggregates without a `Drop` of their own: moving it
     /// out may take its bytes, since the local then drops the zeroed hole as
-    /// nothing. Through a borrow, an element, a capture or a `Drop` type, a
-    /// move stays a copy.
+    /// nothing.
     fn owned_projection(&self, frame: &Frame<'ctx, '_>, place: &Place) -> bool {
         let (Place::Field { base, .. } | Place::VariantField { base, .. }) = place else { return false };
         let base_ty = self.place_ty(frame, base);
@@ -1103,22 +1105,6 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             self.builder.build_memset(address, 1, self.i8().const_zero(), self.int(size as i64)).expect("memset");
         }
         Some(value)
-    }
-
-    /// Like [`Self::owned_operand`], but a borrow of `expected` is copied
-    /// out of its referent (the type checker's implicit deref).
-    fn owned_as(&self, frame: &Frame<'ctx, '_>, operand: &Operand, expected: &Type) -> BasicValueEnum<'ctx> {
-        if let Type::Borrow { ty: inner, .. } = self.operand_ty(frame, operand)
-            && *inner == *expected
-        {
-            let pointer = self.operand(frame, operand);
-            let value = match self.llvm_ty(expected) {
-                Some(ty) if !self.is_real_aggregate(expected) => self.load(ty, self.as_ptr(pointer), 0),
-                _ => pointer,
-            };
-            return self.clone_value(frame, expected, value);
-        }
-        self.owned_operand(frame, operand)
     }
 
     /// Drops `local` if it owns a value. A drop that panics unwinds right
@@ -1204,7 +1190,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                     return;
                 }
                 let value = match rvalue {
-                    Rvalue::Use(operand) => self.owned_as(frame, operand, &self.place_ty(frame, place)),
+                    Rvalue::Use(operand) => self.owned_operand(frame, operand),
                     _ => self.rvalue(frame, rvalue),
                 };
                 if matches!(rvalue, Rvalue::Load { .. }) {
@@ -1245,6 +1231,9 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     fn rvalue(&self, frame: &Frame<'ctx, '_>, rvalue: &Rvalue) -> BasicValueEnum<'ctx> {
         match rvalue {
             Rvalue::Use(operand) => self.owned_operand(frame, operand),
+            Rvalue::Clone(place) => {
+                self.clone_value(frame, &self.place_ty(frame, place), self.read_place(frame, place))
+            }
             Rvalue::UnaryOp(op, operand) => {
                 let ty = self.operand_ty(frame, operand);
                 let value = self.operand(frame, operand);
@@ -1350,7 +1339,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                     if matches!(&field_ty, Type::Borrow { ty, .. } if **ty == declared) {
                         field_ty = declared.clone();
                     }
-                    let value = self.owned_as(frame, field, &declared);
+                    let value = self.owned_operand(frame, field);
                     self.store_field(value, &field_ty, address, offset as i64);
                 }
                 self.mark_live(ty, address);
@@ -1790,6 +1779,10 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 } else if self.builtin(frame, name, args, destination.as_ref()) {
                 } else if name == "slice_of_zeros" || name == "slice_take" {
                     self.slice_builtin(frame, name, args, destination.as_ref().expect("returns a value"));
+                } else if name == "value_replace" {
+                    if let Some(place) = destination {
+                        self.value_replace(frame, args, place);
+                    }
                 } else if name == "slice_as_ptr" || name == "slice_as_mut_ptr" {
                     let base = self.as_ptr(self.operand(frame, &args[0]));
                     let data = self.load(self.ptr().into(), base, i64::from(SLICE_DATA_OFFSET));
@@ -1828,7 +1821,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 match (self.llvm_ty(return_ty), operand) {
                     (Some(_), Operand::Constant(Constant::Unit)) => self.trap(),
                     (Some(_), operand) if self.is_real_aggregate(return_ty) => {
-                        let value = self.owned_as(frame, operand, return_ty);
+                        let value = self.owned_operand(frame, operand);
                         let sret = frame.sret.expect("aggregate-returning function has an sret address");
                         let (size, _) = self.size_align(return_ty);
                         self.memcpy(sret, self.as_ptr(value), size);
@@ -1836,7 +1829,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                         builder.build_return(Some(&sret)).expect("ret");
                     }
                     (Some(ty), operand) => {
-                        let value = self.coerce(self.owned_as(frame, operand, return_ty), ty);
+                        let value = self.coerce(self.owned_operand(frame, operand), ty);
                         self.drop_all_owned(frame);
                         builder.build_return(Some(&value)).expect("ret");
                     }
@@ -1866,9 +1859,10 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             let param_ty = params.and_then(|params| params.get(index));
             let auto_ref = matches!(param_ty, Some(Type::Borrow { .. }))
                 && !matches!(self.operand_ty(frame, arg), Type::Borrow { .. });
-            values.push(match param_ty.filter(|_| !auto_ref) {
-                Some(param_ty) => self.owned_as(frame, arg, param_ty),
-                None => self.operand(frame, arg),
+            values.push(if param_ty.is_some() && !auto_ref {
+                self.owned_operand(frame, arg)
+            } else {
+                self.operand(frame, arg)
             });
         }
         let result = self.call(function, &values);
@@ -2205,6 +2199,18 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         self.write_place(frame, destination, descriptor.into());
     }
 
+    /// `value_replace(dest, value)`: takes the value at `dest` out and stores
+    /// `value` over it, cloning and dropping neither.
+    fn value_replace(&self, frame: &Frame<'ctx, '_>, args: &[Operand], destination: &Place) {
+        let ty = self.place_ty(frame, destination);
+        let address = self.as_ptr(self.operand(frame, &args[0]));
+        let value = self.owned_operand(frame, &args[1]);
+        if let Some(old) = self.take_at(frame, address, &ty) {
+            self.store_field(value, &ty, address, 0);
+            self.write_place(frame, destination, old);
+        }
+    }
+
     /// `slice_take(xs, i)`: copies `xs[i]`'s bytes out without cloning them,
     /// then zeroes the slot, so the element has exactly one owner afterwards.
     fn slice_take(&self, frame: &Frame<'ctx, '_>, args: &[Operand], destination: &Place) {
@@ -2354,7 +2360,9 @@ fn rvalue_strings(rvalue: &Rvalue, out: &mut Vec<String>) {
         Rvalue::Aggregate { fields, .. } | Rvalue::Math(_, fields) => {
             fields.iter().for_each(|field| operand_strings(field, out))
         }
-        Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => place_strings(place, out),
+        Rvalue::Clone(place) | Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => {
+            place_strings(place, out)
+        }
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
         | Rvalue::Vtable(_)

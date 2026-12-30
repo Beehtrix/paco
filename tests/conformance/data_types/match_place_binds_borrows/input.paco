@@ -1,0 +1,64 @@
+enum Shape {
+    Named(string, i64),
+    Dot,
+}
+
+struct Card {
+    shape: Shape,
+    size: i64,
+}
+
+methods Card {
+    // A field of a borrowed `self`: `name` is a `&string`, `n` a `&i64`.
+    fn label(&self) -> &string {
+        match self.shape {
+            Shape::Named(name, _) => name,
+            Shape::Dot => panic("a dot has no name"),
+        }
+    }
+
+    // `self` is already a borrow; an arm that only names it binds it as it is.
+    fn total(&self) -> i64 {
+        match self {
+            Card { size, .. } if *size > 100 => 0,
+            whole => whole.size,
+        }
+    }
+}
+
+fn main() {
+    let card = Card { shape: Shape::Named("squ" + "are", 4), size: 7 };
+    print(card.label());
+    print(card.total());
+
+    // An element of a collection is matched in place.
+    let mut words: Vec<Option<string>> = Vec::new();
+    words.push(Some("fi" + "rst"));
+    match words[0] {
+        Some(word) => print(word),
+        None => print("empty"),
+    }
+
+    // So is a captured value, which the closure can then read again.
+    let shape = Shape::Named("cap" + "tured", 1);
+    let show = || match shape {
+        Shape::Named(name, _) => print(name),
+        Shape::Dot => print("dot"),
+    };
+    show();
+    show();
+
+    // Nested patterns see through the borrow at every level.
+    let pair: Option<(string, i64)> = Some(("in" + "ner", 3));
+    match &pair {
+        Some((name, 3 | 4)) => print(name),
+        _ => print("other"),
+    }
+
+    // An owned local still moves its payload out.
+    let taken = match pair {
+        Some((name, n)) => name + n.to_string(),
+        None => "none",
+    };
+    print(taken);
+}

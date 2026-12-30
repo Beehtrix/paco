@@ -6,7 +6,7 @@ struct Guard {
     }
 
     fn label(&self) -> string {
-        self.name
+        self.name.clone()
     }
 
     fn drop(&mut self) {

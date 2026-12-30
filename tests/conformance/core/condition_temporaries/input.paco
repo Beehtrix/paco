@@ -1,0 +1,33 @@
+struct Loud {
+    n: i64,
+
+    fn drop(&mut self) {
+        print("drop " + self.n.to_string());
+    }
+
+    fn get(&self) -> i64 {
+        self.n
+    }
+}
+
+fn make(n: i64) -> Loud {
+    Loud { n: n }
+}
+
+fn main() {
+    let sum = make(1).get() + make(2).get();
+    print(sum);
+    if make(3).get() == 3 {
+        print("if body");
+    }
+    let mut i = 0;
+    while make(4).get() + i < 5 {
+        print("while body");
+        i += 1;
+    }
+    match make(5).get() {
+        5 => print("arm"),
+        _ => print("other"),
+    }
+    print("end");
+}

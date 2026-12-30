@@ -34,10 +34,10 @@ fn byte_count(text: &string) -> i64 {
 fn first_long(words: Vec<string>) -> string {
     let mut i: i64 = 0;
     while i < words.len() {
-        let word = words[i];
-        let size = byte_count(&word);
+        let word = &words[i];
+        let size = byte_count(word);
         if size > 3 {
-            return word;
+            return word.clone();
         }
         i = i + 1;
     }

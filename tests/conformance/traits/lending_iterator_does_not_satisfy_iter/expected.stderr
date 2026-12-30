@@ -1,0 +1,5 @@
+error[PACO-E0340] input.paco:26:5: `Lines` does not satisfy `Iter`, required by `I` in `exhaust`
+  note: its items borrow the iterator itself, so one is gone once `next` runs again: drive it with `for` or by calling `next`
+error[PACO-E0340] input.paco:28:5: `&mut Lines` does not satisfy `Iter`, required by `I` in `exhaust`
+  note: its items borrow the iterator itself, so one is gone once `next` runs again: drive it with `for` or by calling `next`
+

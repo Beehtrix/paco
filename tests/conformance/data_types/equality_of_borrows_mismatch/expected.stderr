@@ -1,0 +1,5 @@
+error[PACO-E0301] input.paco:8:11: type mismatch: cannot compare &Point and &Point
+  note: compare the values, not the borrows: `*x`
+error[PACO-E0301] input.paco:9:11: type mismatch: cannot compare &i64 and i64
+  note: compare the values, not the borrows: `*x`
+

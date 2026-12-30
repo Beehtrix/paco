@@ -1,0 +1,24 @@
+// Walks 100 000 strings by borrow as many times as the first argument says.
+// `for s in &names` hands out `&string`, so the walks allocate nothing.
+use stdlib::env;
+use stdlib::string;
+
+fn walks() -> i64 {
+    let args = env::args();
+    let last = &args[args.len() - 1];
+    last.parse_int().unwrap_or(1)
+}
+
+fn main() {
+    let mut names: Vec<string> = Vec::new();
+    for i in 0..100000 {
+        names.push(i.to_string());
+    }
+    let mut bytes = 0;
+    for _ in 0..walks() {
+        for name in &names {
+            bytes = bytes + name.len();
+        }
+    }
+    print(bytes);
+}

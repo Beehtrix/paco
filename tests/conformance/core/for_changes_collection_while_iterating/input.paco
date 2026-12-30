@@ -1,0 +1,7 @@
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(1);
+    for x in &v {
+        v.push(*x);
+    }
+}

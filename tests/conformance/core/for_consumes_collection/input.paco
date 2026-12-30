@@ -1,0 +1,11 @@
+fn main() {
+    let mut v: Vec<string> = Vec::new();
+    v.push("a" + "b");
+    for x in &v {
+        print(x);
+    }
+    for x in v {
+        print(x);
+    }
+    print(v.len());
+}

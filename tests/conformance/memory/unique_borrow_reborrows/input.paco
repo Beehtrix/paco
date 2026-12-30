@@ -1,0 +1,22 @@
+fn push_one(v: &mut Vec<i64>) {
+    v.push(1);
+}
+
+fn thrice(v: &mut Vec<i64>) {
+    push_one(v);
+    push_one(v);
+    let w = v;
+    push_one(w);
+}
+
+fn main() {
+    let mut x: Vec<i64> = Vec::new();
+    thrice(&mut x);
+    print(x.len());
+    for i in 0..3 {
+        let r = &mut x;
+        push_one(r);
+        r.push(i);
+    }
+    print(x.len());
+}
