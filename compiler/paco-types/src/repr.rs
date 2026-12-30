@@ -147,7 +147,7 @@ pub fn enum_repr(decl: &EnumDecl, consts: &Consts<'_>) -> Result<Option<EnumRepr
 /// holds the constants being expanded, so a cyclic one ends.
 fn evaluate(expr: &Expr, consts: &Consts<'_>, visiting: &mut HashSet<String>) -> Option<i128> {
     match expr {
-        Expr::Literal(Literal::Int(value), _) => Some(i128::from(*value)),
+        Expr::Literal(Literal::Int(value), _) => Some(*value),
         Expr::Ident(name, _) => {
             if !visiting.insert(name.clone()) {
                 return None;

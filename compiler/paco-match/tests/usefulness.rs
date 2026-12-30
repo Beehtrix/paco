@@ -1,4 +1,4 @@
-use paco_match::{Constructor, Shape, Signature, analyze_match};
+use paco_match::{Constructor, Shape, Signature, analyze_match, missed_by};
 use paco_span::{FileId, Span};
 use paco_syntax::ast::{Expr, Literal, MatchArm, Pat};
 
@@ -75,6 +75,16 @@ fn a_named_payload_is_matched_by_field_name() {
 
     assert_eq!(partial.missing_witness.as_deref(), Some("Named::Rect { w: false, .. }"));
     assert_eq!(full.missing_witness, None);
+}
+
+#[test]
+fn missed_by_names_a_value_a_single_pattern_leaves_out() {
+    let bound = Pat::Ident("value".to_string(), span());
+    let one = Pat::Tuple(vec![Pat::Wildcard(span()), bound.clone()], span());
+
+    assert_eq!(missed_by(&variant("Maybe", "Some", vec![bound]), &"Maybe", &Types).as_deref(), Some("Maybe::None"));
+    assert_eq!(missed_by(&Pat::Literal(Literal::Int(1), span()), &"int", &Types).as_deref(), Some("_"));
+    assert_eq!(missed_by(&one, &"(bool, bool)", &Types), None);
 }
 
 #[test]

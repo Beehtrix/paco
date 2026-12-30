@@ -22,7 +22,7 @@ pub use traits::{AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_ty
 use traits::{Bound, Bounds, ImplInfo, Member, TraitHead, match_template, same_type};
 
 use paco_diag::{Diagnostic, Reporter};
-use paco_match::{Constructor, Shape, Signature, analyze_match};
+use paco_match::{Constructor, Shape, Signature, analyze_match, missed_by};
 use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::{
@@ -3492,7 +3492,10 @@ impl Program {
             ));
         };
         match expr {
-            Expr::Literal(Literal::Int(value), _) => Some(Dim::Const(ConstExpr::lit(*value))),
+            Expr::Literal(Literal::Int(value), span) => {
+                check_int_literal_range(*value, IntWidth::I64, *span, reporter);
+                Some(Dim::Const(ConstExpr::lit(IntWidth::I64.wrap(*value))))
+            }
             Expr::Ident(name, span) => match generics.get(name) {
                 Some(Type::Generic(param)) => Some(Dim::Const(ConstExpr::param(param))),
                 Some(Type::Dim(dim)) => Some(dim.clone()),
@@ -4537,18 +4540,17 @@ fn infer_block(block: &Block, program: &Program, context: &mut FunctionContext<'
 /// the width it gets is an error.
 fn infer_int_literal(
     expr: &Expr,
-    value: i64,
+    value: i128,
     span: Span,
     context: &FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    match named::peek_hint(expr, context) {
-        Some(Type::Int(width)) => {
-            check_int_literal_range(value, width, span, reporter);
-            Type::Int(width)
-        }
-        _ => Type::Int(IntWidth::I64),
-    }
+    let width = match named::peek_hint(expr, context) {
+        Some(Type::Int(width)) => width,
+        _ => IntWidth::I64,
+    };
+    check_int_literal_range(value, width, span, reporter);
+    Type::Int(width)
 }
 
 /// A float literal is `f64` unless the context expects another float width.
@@ -4582,9 +4584,8 @@ fn forward_if_hints(expr: &Expr, then_branch: &Block, else_branch: Option<&Expr>
     }
 }
 
-fn check_int_literal_range(value: i64, width: IntWidth, span: Span, reporter: &mut Reporter) {
+fn check_int_literal_range(value: i128, width: IntWidth, span: Span, reporter: &mut Reporter) {
     let (min, max) = width.range();
-    let value = i128::from(value);
     if value < min || value > max {
         reporter.push(Diagnostic::error(
             "PACO-E0329",
@@ -4630,7 +4631,11 @@ fn check_let(statement: &LetStmt, program: &Program, context: &mut FunctionConte
             reporter.push(mismatch_diagnostic(statement.span, "", &declared_ty, &value_ty));
         }
     }
+    let reported = reporter.diagnostics().len();
     bind_let_pattern(&statement.pattern, &binding_ty, statement.mutable, program, context, reporter);
+    if reporter.diagnostics().len() == reported {
+        check_irrefutable(&statement.pattern, &binding_ty, "`let`", program, reporter);
+    }
     named::bind_witness(statement, program, context);
     if let Some(id) = program.locals.pat(&statement.pattern)
         && let Some(binding) = context.scopes.last().and_then(|scope| scope.get(&id))
@@ -5405,6 +5410,8 @@ fn bind_pattern_types(
             let actual = literal_type(literal);
             if !compatible(&actual, subject) {
                 reporter.push(mismatch_diagnostic(*span, "pattern ", subject, &actual));
+            } else if let (Literal::Int(value), Type::Int(width)) = (literal, subject) {
+                check_int_literal_range(*value, *width, *span, reporter);
             }
         }
         Pat::Range { start, end, span, .. } => {
@@ -5762,6 +5769,23 @@ fn bind_or_pattern_types(
         .extend(first.iter().map(|(id, binding)| (*id, binding.clone())));
 }
 
+/// Reports a pattern some value of type `ty` doesn't match, in a `place` that
+/// has nowhere else to go when that happens.
+fn check_irrefutable(pattern: &Pat, ty: &Type, place: &str, program: &Program, reporter: &mut Reporter) {
+    if matches!(ty, Type::Unknown | Type::Error) {
+        return;
+    }
+    if let Some(witness) = missed_by(pattern, ty, &TypeShapes { program }) {
+        // A value of an open type (a number, a string) has no pattern to show.
+        let missed = if witness == "_" { "doesn't".to_string() } else { format!("misses `{witness}`") };
+        let message = format!("the pattern of {place} must match every value, and this one {missed}");
+        reporter.push(
+            Diagnostic::error("PACO-E0403", pattern_span(pattern), message)
+                .with_note("use `if let` to run code only when it matches, or `match` to handle the other cases"),
+        );
+    }
+}
+
 fn check_match_coverage(
     scrutinee_ty: &Type,
     arms: &[MatchArm],
@@ -5770,8 +5794,7 @@ fn check_match_coverage(
     reporter: &mut Reporter,
 ) {
     let shapes = TypeShapes { program };
-    // A tuple scrutinee is not checked yet; a tuple nested in a variant is.
-    if matches!(scrutinee_ty, Type::Tuple(_)) || matches!(shapes.shape(scrutinee_ty), Shape::Unknown) {
+    if matches!(shapes.shape(scrutinee_ty), Shape::Unknown) {
         return;
     }
     let report = analyze_match(arms, scrutinee_ty, &shapes);
@@ -5817,6 +5840,17 @@ impl Signature for TypeShapes<'_> {
                         .collect(),
                 )
             }),
+            Type::Struct(name, _) => {
+                let mut ignored = Reporter::new();
+                let Some((info, types)) =
+                    self.program.structs.get(name).zip(instantiated_struct_fields(ty, self.program, &mut ignored))
+                else {
+                    return Shape::Unknown;
+                };
+                let names: Vec<String> = info.fields.iter().map(|(field, ..)| field.clone()).collect();
+                let fields = names.iter().map(|field| types.get(field).cloned().unwrap_or(Type::Unknown)).collect();
+                Shape::Closed(vec![Constructor { name: name.clone(), fields, names }])
+            }
             Type::Tuple(items) => {
                 Shape::Closed(vec![Constructor { name: String::new(), fields: items.clone(), names: Vec::new() }])
             }
@@ -6084,7 +6118,11 @@ fn infer_closure(
                     }
                 },
             };
+            let reported = reporter.diagnostics().len();
             bind_pattern_types(&param.pattern, &ty, program, &mut inner, reporter);
+            if reporter.diagnostics().len() == reported {
+                check_irrefutable(&param.pattern, &ty, "a closure's parameter", program, reporter);
+            }
             ty
         })
         .collect();
@@ -8304,16 +8342,20 @@ fn infer_unary(
     reporter: &mut Reporter,
 ) -> Type {
     if matches!(op, UnaryOp::Neg) {
-        match named::peek_hint(call, context) {
-            // `-128` is the one `i8` literal whose magnitude does not fit.
-            Some(Type::Int(width)) if width.is_signed() => {
-                if let Expr::Literal(Literal::Int(value), _) = expr {
-                    check_int_literal_range(value.wrapping_neg(), width, span, reporter);
-                    program.types.borrow_mut().insert(expr as *const Expr, Type::Int(width));
-                    return Type::Int(width);
-                }
-                named::set_hint(expr, Type::Int(width), context);
-            }
+        let hint = named::peek_hint(call, context);
+        // `-128` is the one `i8` literal whose magnitude does not fit, so the
+        // sign and the digits are checked as one value.
+        if let Expr::Literal(Literal::Int(value), _) = expr {
+            let width = match hint {
+                Some(Type::Int(width)) if width.is_signed() => width,
+                _ => IntWidth::I64,
+            };
+            check_int_literal_range(-*value, width, span, reporter);
+            program.types.borrow_mut().insert(expr as *const Expr, Type::Int(width));
+            return Type::Int(width);
+        }
+        match hint {
+            Some(hint @ Type::Int(width)) if width.is_signed() => named::set_hint(expr, hint, context),
             Some(hint @ Type::Float(_)) => named::set_hint(expr, hint, context),
             _ => {}
         }

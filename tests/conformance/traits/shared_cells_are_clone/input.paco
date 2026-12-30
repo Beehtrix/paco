@@ -1,16 +1,17 @@
-fn copy_of<T: Clone>(value: &T) -> T {
-    value.clone()
+fn twice<T: Clone>(x: &T) -> T {
+    x.clone()
 }
 
 fn main() {
-    let shared = Rc::new(5);
+    let shared = Rc::new(7);
     let mut all: Vec<Rc<i64>> = Vec::new();
-    all.push(copy_of(&shared));
-    let more = all.clone();
+    all.push(shared.clone());
+    let copies = all.clone();
+    print(copies.len());
     print(shared.strong_count());
-    print(more.len());
-
-    let across = Arc::new(5);
-    let other = copy_of(&across);
-    print(other.strong_count());
+    let again = twice(&shared);
+    print(shared.strong_count());
+    let sent = Arc::new(3);
+    let other = twice(&sent);
+    print(sent.strong_count());
 }
