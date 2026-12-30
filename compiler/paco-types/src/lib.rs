@@ -195,9 +195,8 @@ pub enum Type {
     /// `dyn Trait`: a value whose concrete type is known only at run time,
     /// only ever the pointee of a `Borrow` (`&dyn Trait`, `&mut dyn Trait`).
     Dyn(String),
-    /// `[]T` (ADR 0020): an owned, fixed-length buffer. Source-level syntax
-    /// for it is not parsed yet (deferred to Phase 2b per ADR 0020's own
-    /// consequences); this variant exists so `paco-mir`'s `Layout` engine
+    /// `[]T` (RFC 0009, arrays and slices): an owned, fixed-length buffer. Source-level syntax
+    /// for it is not parsed yet (deferred to Phase 2b); this variant exists so `paco-mir`'s `Layout` engine
     /// can represent it once a `Ty::Slice` AST node exists.
     Slice(Box<Type>),
     Tuple(Vec<Type>),
@@ -1241,7 +1240,7 @@ impl Program {
         self.private_imports.contains(qualified_name)
     }
 
-    /// ADR 0022: prelude types/functions with no source declaration.
+    /// RFC 0013, the prelude: types/functions with no source declaration.
     fn register_prelude(&mut self) {
         self.register_prelude_structs();
         self.register_prelude_generic_builtins();
@@ -1420,7 +1419,7 @@ impl Program {
     fn register_prelude_comptime_builtins(&mut self) {
         // `phase-9-comptime` Decision 6: type introspection. `FieldInfo`
         // is a real prelude struct (`stdlib/core/comptime.paco`, injected the
-        // same way `Vec`/`Map`/etc. are, ADR 0022) — these two entries
+        // same way `Vec`/`Map`/etc. are, RFC 0013, the prelude) — these two entries
         // only register the *builtins*' own signatures; `FieldInfo`'s own
         // shape is declared there, not here.
         self.functions.insert(
@@ -6436,7 +6435,7 @@ fn report_private_field(struct_name: &str, field: &str, span: Span, reporter: &m
 /// relevant magic traits natively... not through a `methods` block") and
 /// bypass method lookup entirely. Any other receiver type dispatches
 /// structurally to an `index` method — Paco has no `impl Trait for Type`
-/// syntax (ADR 0002: trait satisfaction is structural, "if `File` has the
+/// syntax (RFC 0004, traits: trait satisfaction is structural, "if `File` has the
 /// method, it satisfies `Sink`"), so `Index<Idx>` dispatch is exactly the
 /// same `program.methods` lookup an ordinary `a.method()` call uses,
 /// keyed on the method name `index` instead of a caller-given name.
@@ -8173,7 +8172,7 @@ fn literal_type(literal: &Literal) -> Type {
     }
 }
 
-/// ADR 0018: an `extern` call is opaque native code with no yield point, so a
+/// RFC 0019, blocking calls: an `extern` call is opaque native code with no yield point, so a
 /// direct one inside a spawned task can stall the whole worker pool.
 /// `spawn_blocking` is the sanctioned fix, but the compiler cannot know
 /// whether a given foreign function actually blocks — so this is a warning,

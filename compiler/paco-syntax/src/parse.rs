@@ -503,7 +503,7 @@ impl Parser<'_, '_> {
     }
 
     /// `const NAME: Type = Expr [;]`. Modeled on `let_stmt`, but the type
-    /// annotation is mandatory (ADR 0016) and a value is always required.
+    /// annotation is mandatory (RFC 0008, constants) and a value is always required.
     fn const_decl(&mut self, is_pub: bool) -> ParseResult<ConstDecl> {
         let start = self.previous().span.start();
         let name = self.consume_identifier("expected constant name")?;
@@ -1979,8 +1979,9 @@ impl Parser<'_, '_> {
         Ok(Expr::StructLiteral { ty, fields, span: Span::new(right.span.file_id(), start, right.span.end()) })
     }
 
-    /// `name: value`, or in a `quote` template `#(name): value` (under
-    /// `SPLICED_NAME`) and a list splice `#(fields)` (under `SPLICED_LIST`).
+    /// `name: value` or the shorthand `name` (the value is the variable of that
+    /// name), or in a `quote` template `#(name): value` (under `SPLICED_NAME`)
+    /// and a list splice `#(fields)` (under `SPLICED_LIST`).
     fn struct_field(&mut self) -> ParseResult<(String, Expr)> {
         if self.matches(TokenKind::Hash) {
             let splice = self.splice_after_hash()?;
@@ -1992,6 +1993,10 @@ impl Parser<'_, '_> {
             return Ok((SPLICED_NAME.to_string(), Expr::Tuple(vec![splice, value], span)));
         }
         let name = self.consume_identifier("expected struct field name")?;
+        if self.check(TokenKind::Comma) || self.check(TokenKind::RightBrace) {
+            let value = Expr::Ident(name.clone(), self.previous().span);
+            return Ok((name, value));
+        }
         self.consume(TokenKind::Colon, "expected `:` after struct field name")?;
         Ok((name, self.expr()?))
     }

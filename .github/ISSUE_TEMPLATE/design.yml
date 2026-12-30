@@ -1,0 +1,46 @@
+name: Design change
+description: A change to what the language, the standard library or a command does.
+labels: ["enhancement", "status/needs-decision"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: 'What the code or the spec does today. Name the file and the function, never a line number.'
+    validations: { required: true }
+  - type: textarea
+    id: decision
+    attributes:
+      label: Decision
+      description: 'What was chosen, and what was rejected and why. Write "undecided" while it is open.'
+    validations: { required: true }
+  - type: textarea
+    id: rules
+    attributes:
+      label: Rules
+      description: 'Numbered and normative, ready to become spec text.'
+    validations: { required: true }
+  - type: textarea
+    id: implementation
+    attributes:
+      label: Implementation
+      description: 'Files and steps. If this changes what an accepted RFC says, name the RFC.'
+    validations: { required: true }
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: 'Conformance cases and commands, with their expected results.'
+    validations: { required: true }
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of scope
+      description: 'What this issue leaves alone.'
+    validations: { required: true }
+  - type: textarea
+    id: depends_on
+    attributes:
+      label: Depends on
+      description: 'Issues that must land first, or "Nothing".'
+    validations: { required: true }

@@ -1284,6 +1284,22 @@ fn parser_distinguishes_tuples_unit_and_grouping_by_element_count() {
 }
 
 #[test]
+fn parser_parses_struct_literal_shorthand_as_a_variable_at_the_field_name() {
+    let source = "fn main() { Linear { w, b: 3, k } }";
+    let module = parse_source(source);
+    let Item::Fn(function) = &module.items[0] else {
+        panic!("expected function item");
+    };
+    let Some(Expr::StructLiteral { fields, .. }) = function.body.tail.as_deref() else {
+        panic!("expected struct literal");
+    };
+    assert!(matches!(&fields[0], (name, Expr::Ident(value, span))
+        if name == "w" && value == "w" && &source[span.start()..span.end()] == "w"));
+    assert!(matches!(&fields[1], (name, Expr::Literal(Literal::Int(3), _)) if name == "b"));
+    assert!(matches!(&fields[2], (name, Expr::Ident(value, _)) if name == "k" && value == "k"));
+}
+
+#[test]
 fn parser_parses_struct_patterns_with_shorthand_nesting_and_rest() {
     let module = parse_source(
         "fn main() -> i64 { match value { Point { x: 0, y } => y, Line { from: Point { x, .. }, .. } => x, _ => 0 } }",

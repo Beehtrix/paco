@@ -350,7 +350,7 @@ pub(crate) fn lower_evaluating_comptime(
     differentiate(&session, lowered, layouts, externs, reporter)
 }
 
-/// Expands every `grad` call in `lowered` (ADR 0026), reporting what cannot
+/// Expands every `grad` call in `lowered` (RFC 0021, automatic differentiation), reporting what cannot
 /// be differentiated.
 fn differentiate(
     session: &Session<'_, '_>,
