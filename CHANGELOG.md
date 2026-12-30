@@ -21,6 +21,14 @@ prints it.
   `&a` is accepted where a `&[]T` is expected, `for` iterates it, a constant index
   outside it is a compile error, and in a `#[repr(C)]` struct it is a C array
   ([#278](https://github.com/pacolang/paco/issues/278)).
+- Lints for a discarded `Result` (`unhandled_result`), a method that takes `self`
+  for nothing (`needless_move_self`), a constant string range that is always
+  `None` (`string_byte_boundary`), an `unsafe` block without a reason
+  (`needless_unsafe`) and arithmetic on the emulated `f16` and `bf16`
+  (`emulated_float`). `#[allow(name)]` silences a lint in the item it is on, and
+  `--deny-warnings` makes `paco check`, `build`, `run` and `test` fail on a warning
+  ([#310](https://github.com/pacolang/paco/issues/310),
+  [#478](https://github.com/pacolang/paco/issues/478)).
 - `size_of<T>()`, `align_of<T>()` and `offset_of<T>(field)` are prelude functions
   known at compile time. `#[repr(align(N))]` raises the alignment of a struct or
   enum, on the stack and in `Box`, `Vec`, `Rc` and the like, and
@@ -176,6 +184,9 @@ prints it.
 
 ### Changed
 
+- A `pub` function, method or field whose type mentions a private type is
+  `PACO-E0377`, and an `#[allow]` that doesn't name a lint is `PACO-E0378`
+  ([#310](https://github.com/pacolang/paco/issues/310)).
 - `paco build --release` drops the symbol table and the runtime's debug
   information: a one-line program on x86-64 Linux goes from 5.2 MB to 0.9 MB.
   `--symbols` keeps the symbol table, for profilers and debuggers

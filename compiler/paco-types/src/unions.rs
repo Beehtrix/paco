@@ -70,7 +70,7 @@ impl Program {
     pub(crate) fn note_union_field(&self, base: &Expr, span: Span, in_unsafe: bool, reporter: &mut Reporter) {
         self.union_bases.borrow_mut().insert(std::ptr::from_ref(base));
         if !self.union_writes.borrow().contains(&std::ptr::from_ref(base)) {
-            crate::require_unsafe(reporter, span, in_unsafe, "reading a field of a union");
+            crate::require_unsafe(self, reporter, span, in_unsafe, "reading a field of a union");
         }
     }
 

@@ -112,7 +112,9 @@ impl Parser<'_, '_> {
                 decl.attrs = attrs;
                 items.push(Item::Enum(decl));
             } else if self.matches(TokenKind::Methods) {
-                items.push(Item::Methods(self.methods_block()?));
+                let mut block = self.methods_block()?;
+                block.attrs = attrs;
+                items.push(Item::Methods(block));
             } else if self.matches(TokenKind::Use) {
                 items.push(Item::Use(self.use_decl()?));
             } else if self.matches(TokenKind::Const) {
@@ -554,17 +556,29 @@ impl Parser<'_, '_> {
             methods,
             consts,
             assoc_types,
+            attrs: Vec::new(),
             span: Span::new(right.span.file_id(), start, right.span.end()),
         };
         block.qualify_methods();
         Ok(block)
     }
 
+    /// Rejects `use a::{b}` and `use a::*`.
+    fn reject_selective_import(&mut self) -> ParseResult<()> {
+        if !self.check(TokenKind::LeftBrace) && !self.check(TokenKind::Star) {
+            return Ok(());
+        }
+        self.error_here("PACO-E0112", "imports bind whole modules: write `use a;` and call `a::b`");
+        Err(ParseError)
+    }
+
     fn module_path(&mut self) -> ParseResult<(Vec<String>, UsePathKind)> {
+        self.reject_selective_import()?;
         let first = self.consume_identifier("expected module path")?;
         if self.check(TokenKind::ColonColon) {
             let mut path = vec![first];
             while self.matches(TokenKind::ColonColon) {
+                self.reject_selective_import()?;
                 path.push(self.consume_identifier("expected path segment after `::`")?);
             }
             return Ok((path, UsePathKind::Plain));

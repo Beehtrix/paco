@@ -75,14 +75,23 @@ pub enum Commands {
         /// own: the conformance harness supplies the compiled C files here.
         #[arg(skip)]
         extra_objects: Vec<PathBuf>,
+        /// Fails, and makes nothing, when the program has a warning.
+        #[arg(long)]
+        deny_warnings: bool,
     },
     Check {
         file: PathBuf,
+        /// Fails, and makes nothing, when the program has a warning.
+        #[arg(long)]
+        deny_warnings: bool,
     },
     /// Builds the program like `paco build` (through the build cache) and
     /// runs it with the arguments after `--`.
     Run {
         file: Option<PathBuf>,
+        /// Fails, and makes nothing, when the program has a warning.
+        #[arg(long)]
+        deny_warnings: bool,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -99,6 +108,9 @@ pub enum Commands {
         /// Runs the `#[bench]` functions instead of the `#[test]` ones.
         #[arg(long)]
         bench: bool,
+        /// Fails, and makes nothing, when the program has a warning.
+        #[arg(long)]
+        deny_warnings: bool,
     },
     Fmt {
         file: PathBuf,
@@ -171,6 +183,36 @@ fn emit(reporter: &Reporter, sources: &SourceMap) -> String {
         return String::new();
     }
     reporter.emit_to_string(sources)
+}
+
+impl Commands {
+    pub fn denies_warnings(&self) -> bool {
+        match self {
+            Commands::Build { deny_warnings, .. }
+            | Commands::Check { deny_warnings, .. }
+            | Commands::Run { deny_warnings, .. }
+            | Commands::Test { deny_warnings, .. } => *deny_warnings,
+            _ => false,
+        }
+    }
+}
+
+thread_local! {
+    static DENY_WARNINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a warning fails what this thread compiles from now on.
+pub fn deny_warnings(deny: bool) {
+    DENY_WARNINGS.set(deny);
+}
+
+/// The diagnostics as an error when there is a warning and `--deny-warnings`.
+fn reject_warnings(reporter: &Reporter, sources: &SourceMap) -> Result<(), String> {
+    if !DENY_WARNINGS.get() || !reporter.has_warnings() {
+        return Ok(());
+    }
+    let prefix = if json::active() { "" } else { "error: " };
+    Err(format!("{}{prefix}`--deny-warnings` makes the warnings errors", emit(reporter, sources)))
 }
 
 /// `emit` after the hints that need to see past the failing file (`apply_stdlib_method_hint`).
@@ -357,8 +399,9 @@ pub fn run(cli: Cli) -> Result<DriverOutput, String> {
 }
 
 fn run_command(cli: Cli) -> Result<DriverOutput, String> {
+    deny_warnings(cli.command.denies_warnings());
     match cli.command {
-        Commands::Run { file, args } => {
+        Commands::Run { file, args, .. } => {
             let (output, status) = run_program(&file.unwrap_or_else(|| PathBuf::from("main.paco")), &args)?;
             match status {
                 Some(0) => Ok(output),
@@ -369,7 +412,9 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
                 )),
             }
         }
-        Commands::Build { path, release, symbols, target, backend, link, sysroot, search_dir, extra_objects } => {
+        Commands::Build {
+            path, release, symbols, target, backend, link, sysroot, search_dir, extra_objects, ..
+        } => {
             // Without the LLVM backend a plain `--release` builds with Cranelift; an explicit `--backend llvm` fails.
             let cranelift_release = release && backend.is_none() && !cfg!(feature = "llvm");
             let backend = backend.unwrap_or(if release && !cranelift_release {
@@ -396,7 +441,7 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
             }
             Ok(output)
         }
-        Commands::Check { file } => check_file(file),
+        Commands::Check { file, .. } => check_file(file),
         Commands::Explain { code } => {
             explain_in(REGISTRY, &code).map(|stdout| DriverOutput { stdout, stderr: String::new() })
         }
@@ -404,7 +449,7 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
             guide::guide(topic.as_deref()).map(|stdout| DriverOutput { stdout, stderr: String::new() })
         }
         Commands::Shapes { file } => shapes_file(file),
-        Commands::Test { path, filter, backend, bench } => {
+        Commands::Test { path, filter, backend, bench, .. } => {
             test_command(path, filter, backend.unwrap_or(BackendChoice::Cranelift), bench)
         }
         Commands::Fmt { file, write } => format_file(file, write),
@@ -1389,6 +1434,9 @@ fn discover_one(
     resolved.insert(file_path.clone());
     let qualifier = use_path.last().expect("use path is never empty").clone();
     let is_std = decl.kind == UsePathKind::Plain && use_path[0] == "stdlib";
+    if is_std || dependency.is_some() {
+        reporter.ignore_lints_in(module.span.file_id());
+    }
     discovered.push(DiscoveredFile {
         path: file_path.clone(),
         uses,
@@ -1782,6 +1830,9 @@ fn debug_key(compiler: &str, backend: BackendChoice) -> cache::Key {
         });
         settings.push(format!("{target}={archive:?}:{stamp:?}"));
     }
+    if DENY_WARNINGS.get() {
+        settings.push("deny-warnings".to_string());
+    }
     cache::Key { compiler: compiler.to_string(), settings }
 }
 
@@ -1983,6 +2034,7 @@ fn compile_parsed_module(
         &mut comptime_output,
     )
     .map_err(|_| emit(&reporter, &sources))?;
+    reject_warnings(&reporter, &sources)?;
     if differentiated {
         externs.extend(paco_mir::autodiff::runtime_externs());
     }
@@ -2248,6 +2300,7 @@ fn check_file(file: PathBuf) -> Result<DriverOutput, String> {
         )
         .map_err(|_| emit(&reporter, &sources))?;
     }
+    reject_warnings(&reporter, &sources)?;
     let stderr = if reporter.diagnostics().is_empty() { output.stderr } else { emit(&reporter, &sources) };
     Ok(DriverOutput { stdout: output.stdout, stderr })
 }

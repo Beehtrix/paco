@@ -849,6 +849,7 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_methods_block(&mut self, methods_block: &MethodsBlock) {
+        self.format_attributes(&methods_block.attrs);
         self.write_indent();
         self.write("methods");
         self.format_generics(&methods_block.generics);
