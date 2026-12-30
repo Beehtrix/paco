@@ -3,6 +3,7 @@
 # carry `.exe` on Windows):
 #   bin/paco          (launcher: answers cached `paco run`s, otherwise runs paco-compile)
 #   bin/paco-compile
+#   LICENSE
 #   lib/paco/bin/rust-lld
 #   lib/paco/lib/libLLVM.so.*   (rust-lld's own library, on Linux; elsewhere rust-lld is static)
 #   lib/paco/stdlib/...  (the standard library, at the same version as the compiler)
@@ -32,6 +33,7 @@ mkdir -p "$dest/bin" "$dest/lib/paco/bin"
 cp "$root/compiler/target/release/paco$exe" "$root/compiler/target/release/paco-compile$exe" "$dest/bin/"
 cp "$rust_sysroot/lib/rustlib/$host/bin/rust-lld$exe" "$dest/lib/paco/bin/"
 cp -r "$root/stdlib" "$dest/lib/paco/stdlib"
+cp "$root/LICENSE" "$dest/"
 
 case "$host" in
   *-linux-*)

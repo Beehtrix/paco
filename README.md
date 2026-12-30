@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/pacolang/paco/releases"><img alt="Latest release, including beta builds" src="https://img.shields.io/github/v/release/pacolang/paco?include_prereleases&amp;label=release&amp;color=476527&amp;labelColor=24292f"></a>
+  <a href="https://github.com/pacolang/paco/releases"><img alt="Latest release, including release candidates" src="https://img.shields.io/github/v/release/pacolang/paco?include_prereleases&amp;label=release&amp;color=476527&amp;labelColor=24292f"></a>
   <a href="https://github.com/pacolang/paco/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI on main" src="https://img.shields.io/github/actions/workflow/status/pacolang/paco/ci.yml?branch=main&amp;label=CI&amp;labelColor=24292f"></a>
   <a href="#star-history"><img alt="GitHub stars" src="https://img.shields.io/github/stars/pacolang/paco?style=flat&amp;color=9c6200&amp;labelColor=24292f"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/pacolang/paco?color=38675b&amp;labelColor=24292f"></a>
@@ -33,7 +33,7 @@ https://github.com/user-attachments/assets/0223c01c-d31e-4775-989f-f757ada706f9
 - **Concurrent tasks.** Start work with `spawn` and [pass a message](https://pacolang.org/#channels) over a typed channel.
 - **Dimensions in the type.** Paco can [catch incompatible matrix shapes](https://pacolang.org/#shapes) before the program runs.
 
-> Paco is in beta. The language and standard library are still evolving.
+> Paco 0.1.0 is a release candidate. Try it and [report what breaks](https://github.com/pacolang/paco/issues): the final version comes out when no known bug is left.
 
 ## Get started
 
@@ -155,9 +155,9 @@ Add `compiler/target/release` to `PATH` and keep `paco` and `paco-compile` toget
 
 ### Editors and coding agents
 
-An editor or agent can use the [diagnostic code](docs/diagnostics/README.md) and source location to find a problem even when the wording changes. On `v0.1.0-beta.1`, use `paco check main.paco --format json`. On `main`, use `paco check main.paco --json` for [JSON Lines](AGENTS.md#diagnostic-contract).
+An editor or agent can use the [diagnostic code](docs/diagnostics/README.md) and source location to find a problem even when the wording changes. Use `paco check main.paco --json` for [JSON Lines](AGENTS.md#diagnostic-contract).
 
-On `main`, `paco guide` prints [how to write Paco](docs/guide/overview.md) for the version you have installed, and `paco new` writes an `AGENTS.md` that sends your coding agent to it.
+`paco guide` prints [how to write Paco](docs/guide/overview.md) for the version you have installed, and `paco new` writes an `AGENTS.md` that sends your coding agent to it.
 
 ## Explore Paco
 

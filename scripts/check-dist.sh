@@ -21,7 +21,8 @@ host_arch="$(uname -m)"
 exe=""
 [ "$os" != windows ] || exe=.exe
 
-expected="bin/paco$exe
+expected="LICENSE
+bin/paco$exe
 bin/paco-compile$exe
 lib/paco/bin/rust-lld$exe"
 case "$os" in
