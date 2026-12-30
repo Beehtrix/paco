@@ -279,6 +279,16 @@ impl<'a> TypeRegistry<'a> {
         paco_types::is_copy(ty, &self.copy_types)
     }
 
+    /// Whether `ty` is a user type that derives `Copy`, which `is_copy` leaves out.
+    fn derives_copy(&self, ty: &Type) -> bool {
+        let attrs = match ty {
+            Type::Struct(name, _) => self.structs.get(name).map(|decl| &decl.attrs),
+            Type::Enum(name, _) => self.enums.get(name).map(|decl| &decl.attrs),
+            _ => None,
+        };
+        attrs.is_some_and(|attrs| paco_syntax::ast::has_derive(attrs, "Copy"))
+    }
+
     pub fn with_own_qualifier(mut self, qualifier: &str) -> Self {
         self.own_qualifier = qualifier.to_string();
         self
@@ -3961,7 +3971,7 @@ impl<'a> Lowerer<'a> {
                     self.push(Statement::Assign(Place::Local(temp), borrow));
                     return Operand::Copy(Place::Local(temp));
                 }
-                if self.is_copy(&ty) && self.borrowed_self(expr).is_some() {
+                if self.borrowed_self(expr).is_some() && (self.is_copy(&ty) || self.registry.derives_copy(&ty)) {
                     return Operand::Copy(Place::Deref { address: Box::new(Operand::Copy(local.place)), ty });
                 }
                 if self.is_copy(&ty) { Operand::Copy(local.place) } else { Operand::Move(local.place) }
