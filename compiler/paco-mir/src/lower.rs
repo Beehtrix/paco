@@ -2249,19 +2249,7 @@ impl<'a> Lowerer<'a> {
         let mut args = self.hidden_values(&[], callee, &slots, &symbolic, &lowered);
         args.extend(lowered.into_iter().map(|(operand, _)| operand));
         let ty = self.type_of(expr);
-        let destination = if matches!(ty, Type::Unit) {
-            None
-        } else {
-            Some(Place::Local(self.declare_local(None, ty.clone(), false)))
-        };
-        let resume = self.reserve_block();
-        self.finish_current(Terminator::Call { target, args, destination: destination.clone(), resume });
-        self.switch_to(resume);
-        match destination {
-            Some(place) if self.is_copy(&ty) => Operand::Copy(place),
-            Some(place) => Operand::Move(place),
-            None => Operand::Constant(Constant::Unit),
-        }
+        self.emit_call(target, args, ty)
     }
 
     /// `grad(f, inputs)` becomes a call to `GRAD_PREFIX` + `f`'s instance
@@ -2881,7 +2869,12 @@ impl<'a> Lowerer<'a> {
         let otherwise =
             otherwise.unwrap_or_else(|| arm_ids.last().copied().expect("a match always has at least one arm"));
 
-        self.finish_current(Terminator::SwitchInt { discriminant, targets, otherwise });
+        // With nothing to test, the value may be of a type that can't be switched on.
+        self.finish_current(if targets.is_empty() {
+            Terminator::Goto(otherwise)
+        } else {
+            Terminator::SwitchInt { discriminant, targets, otherwise }
+        });
 
         for (arm, &arm_id) in arms.iter().zip(&arm_ids) {
             self.switch_to(arm_id);
@@ -4609,7 +4602,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn emit_call(&mut self, target: CallTarget, call_args: Vec<Operand>, ty: Type) -> Operand {
-        let destination = if matches!(ty, Type::Unit) {
+        let destination = if matches!(ty, Type::Unit | Type::Never) {
             None
         } else {
             Some(Place::Local(self.declare_local(None, ty.clone(), false)))
@@ -4617,6 +4610,9 @@ impl<'a> Lowerer<'a> {
         let resume = self.reserve_block();
         self.finish_current(Terminator::Call { target, args: call_args, destination: destination.clone(), resume });
         self.switch_to(resume);
+        if ty == Type::Never {
+            self.terminate_and_abandon(Terminator::Unreachable);
+        }
         match destination {
             Some(place) if self.is_copy(&ty) => Operand::Copy(place),
             Some(place) => Operand::Move(place),
