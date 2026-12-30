@@ -1538,7 +1538,7 @@ fn step(x: Grid<f32, Dyn, 784>, y: Grid<i64, Dyn>) -> Result<f32, dims::DimError
 `paco shapes file.paco` prints the shape of every `let`, with the origin of each
 name. Dimension diagnostics show where each name was bound, the expression as
 written and its normal form, and at most two fixes, machine-applicable under
-`--format=json`; `paco explain <code>` prints what a code means.
+`--json`; `paco explain <code>` prints what a code means.
 
 Type parameters take trait bounds (`T: Add + Mul`); a bound is checked where
 the item is used, and allows the operators it names inside a generic body.
@@ -1859,7 +1859,8 @@ fn bench_parse(b: &mut Bencher) {
 ```
 
 `paco test` discovers the `_test.paco` files and runs their `#[test]` functions;
-`paco test --bench` runs their `#[bench]` functions instead, one at a time. No
+`paco test --bench` runs their `#[bench]` functions instead, one at a time. Each
+function runs in a process of its own, and a failure shows what it printed. No
 external framework in the basic case. The assertions (`assert`, `assert_eq`, ...)
 live in `stdlib::test`.
 
@@ -2041,6 +2042,9 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   `$XDG_CACHE_HOME/paco`, else `~/.cache/paco`.
 - `paco clean [file]` — remove build outputs; `paco clean --cache` empties the
   build cache.
+- `--json` — every command except `paco run` prints JSON Lines for tools: a
+  header, one object per diagnostic, test or other result, and a final `result`.
+  The schema is versioned; `docs/compiler/architecture.md` §17.3 describes it.
 - `paco --version` — the version the compiler, runtime and stdlib share.
 - `paco doc` — documentation from comments: planned, not yet implemented (the
   subcommand says so; `context.md` tracks it as an open question).

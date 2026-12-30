@@ -55,7 +55,7 @@ fn fixes_are_ranked_capped_at_two_and_rendered() {
 }
 
 #[test]
-fn json_output_is_one_object_per_line_with_notes_and_fix_edits() {
+fn json_output_is_one_object_per_line_with_labels_notes_and_fix_edits() {
     let mut sources = SourceMap::new();
     let file = sources.add_file("main.paco", "fn main() {\n    let c = \"a\" + b;\n}\n");
     let span = Span::new(file, 24, 31);
@@ -72,10 +72,10 @@ fn json_output_is_one_object_per_line_with_notes_and_fix_edits() {
     assert_eq!(lines.len(), 2, "{json}");
     assert_eq!(
         lines[0],
-        r#"{"code":"PACO-E0336","severity":"error","message":"second","file":"main.paco","line":1,"column":1,"notes":[],"fixes":[]}"#
+        r#"{"type":"diagnostic","code":"PACO-E0336","severity":"error","message":"second","file":"main.paco","line":1,"column":1,"end_line":1,"end_column":3,"start":0,"end":2,"labels":[],"notes":[],"fixes":[]}"#
     );
     assert_eq!(
         lines[1],
-        r#"{"code":"PACO-E0342","severity":"error","message":"cannot \"prove\"","file":"main.paco","line":2,"column":13,"notes":[{"message":"bound here","file":"main.paco","line":2,"column":9},{"message":"plain note","file":"main.paco","line":2,"column":13}],"fixes":[{"rank":1,"title":"use checked_add","edits":[{"file":"main.paco","start":24,"end":31,"replacement":"x\ny"}]}]}"#
+        r#"{"type":"diagnostic","code":"PACO-E0342","severity":"error","message":"cannot \"prove\"","file":"main.paco","line":2,"column":13,"end_line":2,"end_column":20,"start":24,"end":31,"labels":[{"message":"bound here","file":"main.paco","line":2,"column":9,"end_line":2,"end_column":10,"start":20,"end":21}],"notes":["plain note"],"fixes":[{"rank":1,"title":"use checked_add","applicability":"review","edits":[{"file":"main.paco","start":24,"end":31,"replacement":"x\ny"}]}]}"#
     );
 }

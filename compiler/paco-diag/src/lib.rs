@@ -235,24 +235,29 @@ fn json_string(text: &str) -> String {
 fn json_location(sources: &SourceMap, span: Span) -> String {
     match sources.location(span) {
         Ok(location) => format!(
-            "\"file\":{},\"line\":{},\"column\":{}",
+            "\"file\":{},\"line\":{},\"column\":{},\"end_line\":{},\"end_column\":{},\"start\":{},\"end\":{}",
             json_string(&location.file_name),
             location.start.line,
-            location.start.column
+            location.start.column,
+            location.end.line,
+            location.end.column,
+            span.start(),
+            span.end()
         ),
-        Err(_) => "\"file\":null,\"line\":null,\"column\":null".to_string(),
+        Err(_) => "\"file\":null,\"line\":null,\"column\":null,\"end_line\":null,\"end_column\":null,\"start\":null,\
+                   \"end\":null"
+            .to_string(),
     }
 }
 
 fn render_json(output: &mut String, sources: &SourceMap, diagnostic: &Diagnostic) {
-    let mut notes: Vec<String> = diagnostic
+    let labels: Vec<String> = diagnostic
         .secondary
         .iter()
         .map(|label| format!("{{\"message\":{},{}}}", json_string(&label.message), json_location(sources, label.span)))
         .collect();
-    notes.extend(diagnostic.notes.iter().map(|note| {
-        format!("{{\"message\":{},{}}}", json_string(note), json_location(sources, diagnostic.primary.span))
-    }));
+    let mut notes: Vec<String> = diagnostic.notes.iter().map(|note| json_string(note)).collect();
+    notes.extend(diagnostic.suggestion.iter().map(|suggestion| json_string(&suggestion_text(suggestion))));
     let fixes: Vec<String> = diagnostic
         .fixes
         .iter()
@@ -271,19 +276,31 @@ fn render_json(output: &mut String, sources: &SourceMap, diagnostic: &Diagnostic
                     )
                 })
                 .collect();
-            format!("{{\"rank\":{},\"title\":{},\"edits\":[{}]}}", index + 1, json_string(&fix.title), edits.join(","))
+            // Nothing says yet that a fix can be applied unread (#285).
+            format!(
+                "{{\"rank\":{},\"title\":{},\"applicability\":\"review\",\"edits\":[{}]}}",
+                index + 1,
+                json_string(&fix.title),
+                edits.join(",")
+            )
         })
         .collect();
     let _ = writeln!(
         output,
-        "{{\"code\":{},\"severity\":{},\"message\":{},{},\"notes\":[{}],\"fixes\":[{}]}}",
+        "{{\"type\":\"diagnostic\",\"code\":{},\"severity\":{},\"message\":{},{},\"labels\":[{}],\"notes\":[{}],\
+         \"fixes\":[{}]}}",
         json_string(&diagnostic.code),
         json_string(diagnostic.severity.as_str()),
         json_string(&diagnostic.primary.message),
         json_location(sources, diagnostic.primary.span),
+        labels.join(","),
         notes.join(","),
         fixes.join(",")
     );
+}
+
+fn suggestion_text(suggestion: &Suggestion) -> String {
+    format!("{} -> `{}`", suggestion.message, suggestion.replacement)
 }
 
 fn render_diagnostic(output: &mut String, sources: &SourceMap, diagnostic: &Diagnostic) {
@@ -311,7 +328,7 @@ fn render_diagnostic(output: &mut String, sources: &SourceMap, diagnostic: &Diag
     }
 
     if let Some(suggestion) = &diagnostic.suggestion {
-        let _ = writeln!(output, "  help: {} -> `{}`", suggestion.message, suggestion.replacement);
+        let _ = writeln!(output, "  help: {}", suggestion_text(suggestion));
     }
 
     for (index, fix) in diagnostic.fixes.iter().enumerate() {

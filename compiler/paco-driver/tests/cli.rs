@@ -16,7 +16,7 @@ fn cli_exposes_core_subcommands() {
 #[test]
 fn usage_names_paco_whatever_binary_parses_the_arguments() {
     let error = Cli::try_parse_from(["paco-compile", "frobnicate"]).unwrap_err().to_string();
-    assert!(error.contains("Usage: paco <COMMAND>"), "{error}");
+    assert!(error.contains("Usage: paco [OPTIONS] <COMMAND>"), "{error}");
 }
 
 #[test]
@@ -127,8 +127,7 @@ fn main() {{
     let file = path.to_str().unwrap();
     let human = run(Cli::try_parse_from(["paco", "check", file]).unwrap()).unwrap_err();
     assert!(human.starts_with("error[PACO-E0342] "), "{human}");
-    let json = run(Cli::try_parse_from(["paco", "check", "--format=json", file]).unwrap()).unwrap_err();
-    assert!(json.lines().all(|line| line.starts_with("{\"code\":")), "{json}");
+    let json = run(Cli::try_parse_from(["paco", "check", "--json", file]).unwrap()).unwrap_err();
     assert!(json.contains("\"rank\":2") && json.contains("checked_add"), "{json}");
     let mut edits = first_fix(&json, "PACO-E0342");
     edits.sort_by_key(|(start, ..)| std::cmp::Reverse(*start));
@@ -138,18 +137,6 @@ fn main() {{
     }
     std::fs::write(&path, &fixed).unwrap();
     run(Cli::try_parse_from(["paco", "check", file]).unwrap()).unwrap_or_else(|error| panic!("{fixed}\n{error}"));
-}
-
-#[test]
-fn build_and_run_take_the_json_format_too() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("bad.paco");
-    std::fs::write(&path, "fn main() {\n    let x: i64 = true;\n}\n").unwrap();
-    let file = path.to_str().unwrap();
-    for command in ["build", "run"] {
-        let json = run(Cli::try_parse_from(["paco", command, "--format=json", file]).unwrap()).unwrap_err();
-        assert!(json.starts_with("{\"code\":\"PACO-E0302\""), "{command}: {json}");
-    }
 }
 
 #[test]
@@ -239,15 +226,13 @@ fn main() {{
         "{file}:{refined} x: Grid<f32, n, 784>\n  n bound at {file}:{witness}\n{file}:{sum} y: Grid<f32, n, 784>\n  n bound at {file}:{witness}\n"
     );
     assert_eq!(output.stdout, expected);
-    let json = run(Cli::try_parse_from(["paco", "shapes", "--format=json", file]).unwrap()).unwrap();
-    assert_eq!(json.stdout.lines().count(), 2, "{}", json.stdout);
-    let json_file = file.replace('\\', "\\\\");
-    assert!(
-        json.stdout.starts_with(&format!(
-            "{{\"file\":\"{json_file}\",\"line\":{refined},\"name\":\"x\",\"type\":\"Grid<f32, n, 784>\",\"names\":[{{\"name\":\"n\",\"file\":\"{json_file}\",\"line\":{witness}}}]}}"
-        )),
-        "{}",
-        json.stdout
+    let json = run(Cli::try_parse_from(["paco", "shapes", "--json", file]).unwrap()).unwrap();
+    let rows: Vec<_> = json_lines(&json.stdout).into_iter().filter(|row| row["type"] == "shape").collect();
+    assert_eq!(rows.len(), 2, "{}", json.stdout);
+    let names = serde_json::json!([{"name": "n", "file": file, "line": witness}]);
+    assert_eq!(
+        rows[0],
+        serde_json::json!({"type": "shape", "file": file, "line": refined, "name": "x", "ty": "Grid<f32, n, 784>", "names": names})
     );
     std::fs::write(&path, "fn main() {\n    let x: i64 = true;\n}\n").unwrap();
     let error = run(Cli::try_parse_from(["paco", "shapes", file]).unwrap()).unwrap_err();
@@ -265,4 +250,165 @@ fn every_named_dimension_code_is_explained() {
             output.stdout
         );
     }
+}
+
+/// Every line of `--json` output, checked against the rules every command
+/// follows: a header first, a result last, and a `type` in each object.
+fn json_lines(stdout: &str) -> Vec<serde_json::Value> {
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}\n{stdout}")))
+        .collect();
+    assert!(lines.iter().all(|line| line["type"].is_string()), "{stdout}");
+    assert_eq!(lines[0]["type"], "paco", "{stdout}");
+    assert_eq!((&lines[0]["version"], &lines[0]["schema"]), (&env!("CARGO_PKG_VERSION").into(), &1.into()), "{stdout}");
+    assert!(lines.last().is_some_and(|line| line["type"] == "result" && line["ok"].is_boolean()), "{stdout}");
+    assert_eq!(lines.iter().filter(|line| line["type"] == "result").count(), 1, "{stdout}");
+    lines
+}
+
+/// Runs the compiler's binary in `dir`: its exit status, stdout and stderr.
+fn paco(dir: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_paco-compile"))
+        .args(args)
+        .current_dir(dir)
+        .env("PACO_CACHE", dir.join("cache"))
+        .output()
+        .expect("run paco-compile");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (output.status.code(), text(&output.stdout), text(&output.stderr))
+}
+
+/// `paco` with `--json`, expecting `status`: the objects between the header
+/// and the result, and the result.
+fn paco_json(dir: &std::path::Path, args: &[&str], status: i32) -> (Vec<serde_json::Value>, serde_json::Value) {
+    let (code, stdout, stderr) = paco(dir, &[args, &["--json"]].concat());
+    assert_eq!(code, Some(status), "{args:?}\n{stdout}\n{stderr}");
+    let mut lines = json_lines(&stdout);
+    let result = lines.pop().expect("a result");
+    assert_eq!(result["ok"], status == 0, "{args:?}: {stdout}");
+    (lines.split_off(1), result)
+}
+
+const TESTS: &str = r#"module demo;
+
+#[test]
+fn passes() { print("noise") }
+
+#[test]
+fn fails() {
+    print("seen");
+    panic("two\nlines")
+}
+
+#[bench]
+fn measures(b: &mut Bencher) { b.iter(|| 1 + 1) }
+"#;
+
+#[test]
+fn every_command_but_run_follows_the_json_contract() {
+    let scratch = tempfile::tempdir().expect("a scratch directory");
+    let root = scratch.path();
+    assert!(paco_json(root, &["new", "demo"], 0).0.is_empty());
+    let dir = &root.join("demo");
+
+    let (objects, result) = paco_json(dir, &["check", "main.paco"], 0);
+    assert!(objects.is_empty());
+    assert_eq!((&result["errors"], &result["warnings"]), (&0.into(), &0.into()));
+
+    let (_, result) = paco_json(dir, &["build"], 0);
+    let artifact = std::path::Path::new(result["artifact"].as_str().expect("an artifact"));
+    assert!(artifact.is_absolute() && artifact.is_file(), "{result}");
+
+    std::fs::write(dir.join("main_test.paco"), TESTS).expect("write the tests");
+    let (objects, result) = paco_json(dir, &["test"], 1);
+    assert_eq!((&result["passed"], &result["failed"]), (&1.into(), &1.into()));
+    assert_eq!(objects.len(), 2);
+    assert_eq!((&objects[0]["name"], &objects[0]["status"]), (&"main_test.paco::passes".into(), &"pass".into()));
+    assert!(objects.iter().all(|test| test["type"] == "test" && test["duration_ns"].as_u64() > Some(0)), "{objects:?}");
+    assert!(objects[0].get("output").is_none(), "{objects:?}");
+    assert_eq!((&objects[1]["status"], &objects[1]["output"]), (&"fail".into(), &"seen\n".into()));
+    assert_eq!(objects[1]["message"], "two\nlines");
+    let (objects, _) = paco_json(dir, &["test", "--bench"], 0);
+    assert_eq!(objects[0]["status"], "bench");
+    assert!(objects[0]["ns_per_iter"].is_u64() && objects[0]["iterations"].as_u64() > Some(0), "{objects:?}");
+
+    let (objects, _) = paco_json(dir, &["fmt", "main.paco"], 0);
+    let source = std::fs::read_to_string(dir.join("main.paco")).expect("read main.paco");
+    assert_eq!(
+        objects,
+        [serde_json::json!({"type": "format", "file": "main.paco", "changed": false, "formatted": source})]
+    );
+    std::fs::write(dir.join("main.paco"), source.replace("    print", "  print")).expect("write main.paco");
+    let (objects, _) = paco_json(dir, &["fmt", "--write", "main.paco"], 0);
+    assert_eq!(objects, [serde_json::json!({"type": "format", "file": "main.paco", "changed": true})]);
+
+    let (objects, _) = paco_json(dir, &["explain", "PACO-E0301"], 0);
+    assert_eq!((&objects[0]["code"], &objects[0]["status"]), (&"PACO-E0301".into(), &"active".into()));
+    assert!(paco_json(dir, &["shapes", "main.paco"], 0).0.is_empty());
+    assert!(paco_json(dir, &["clean"], 0).0.is_empty());
+    assert!(paco_json(dir, &["fix"], 0).0.is_empty());
+    assert!(paco_json(dir, &["get"], 0).0.is_empty());
+
+    std::fs::write(dir.join("paco.mod"), "module = \"demo\"\n\n[dependencies]\n\"example.com/old\" = \"v1.0.0\"\n")
+        .expect("write paco.mod");
+    std::fs::write(dir.join("uses.paco"), "module demo;\n\nuse example.com/team/new as n;\n").expect("write uses.paco");
+    let (objects, _) = paco_json(dir, &["mod", "tidy"], 0);
+    assert_eq!(
+        objects,
+        [
+            serde_json::json!({"type": "dependency", "module": "example.com/old", "version": "v1.0.0", "action": "removed"}),
+            serde_json::json!({"type": "dependency", "module": "example.com/team/new", "version": null, "action": "added"}),
+        ]
+    );
+    let bare = root.join("bare");
+    std::fs::create_dir(&bare).expect("create a directory");
+    assert!(paco_json(&bare, &["mod", "init", "bare"], 0).0.is_empty());
+    assert_eq!(paco_json(dir, &["doc"], 1).0[0]["type"], "error");
+}
+
+#[test]
+fn json_diagnostics_give_the_span_of_the_error_and_of_each_label() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let source = "module main;\n\nfn take(s: string) {}\n\nfn main() {\n    let s = \"é\"; take(s); take(s)\n}\n";
+    std::fs::write(dir.path().join("main.paco"), source).expect("write main.paco");
+    let (objects, result) = paco_json(dir.path(), &["build"], 1);
+    assert_eq!((&result["errors"], result.get("artifact")), (&1.into(), None));
+    let [found] = objects.as_slice() else { panic!("one diagnostic: {objects:?}") };
+    assert_eq!((&found["type"], &found["code"]), (&"diagnostic".into(), &"PACO-E0501".into()));
+    let at = source.rfind("s)").expect("the second use");
+    assert_eq!((&found["start"], &found["end"]), (&at.into(), &(at + 1).into()));
+    // Columns count bytes, so `é` takes two.
+    let column = at - source[..at].rfind('\n').expect("a line before");
+    assert_eq!(
+        (&found["line"], &found["column"], &found["end_column"]),
+        (&6.into(), &column.into(), &(column + 1).into())
+    );
+    assert!(found["labels"].as_array().expect("labels").iter().all(|label| label["end"].is_u64()), "{found}");
+    assert!(found["notes"].as_array().expect("notes").iter().all(serde_json::Value::is_string), "{found}");
+}
+
+#[test]
+fn json_reports_failures_of_the_command_itself() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let (objects, _) = paco_json(dir.path(), &["check", "missing.paco"], 1);
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0]["type"], "error");
+    assert!(objects[0]["message"].as_str().is_some_and(|message| message.contains("missing.paco")), "{objects:?}");
+    let (objects, _) = paco_json(dir.path(), &["check"], 2);
+    assert_eq!(objects[0]["type"], "error");
+    let (code, stdout, stderr) = paco(dir.path(), &["check", "--format", "json", "x.paco"]);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""));
+    assert!(stderr.contains("unexpected argument '--format'"), "{stderr}");
+}
+
+#[test]
+fn run_leaves_stdout_to_the_program() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    for args in [&["run", "--json", "x.paco"][..], &["--json", "run"], &["run", "--json", "--nope"]] {
+        let (code, stdout, stderr) = paco(dir.path(), args);
+        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{args:?}: {stderr}");
+    }
+    let (_, _, stderr) = paco(dir.path(), &["run", "--json", "x.paco"]);
+    assert!(stderr.starts_with("paco run has no --json: its stdout is the program's."), "{stderr}");
 }

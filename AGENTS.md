@@ -276,8 +276,19 @@ cause, a suggested fix, and a reference to the governing spec section or RFC.
 Codes are permanent: once issued, a code's meaning never changes, so it can be
 cited in an issue, matched by a tool years later, or named in release notes.
 
-Every command that reports diagnostics supports `--json`, because the primary
-consumer of a Paco diagnostic is expected to be the program that wrote the code.
+Every command except `paco run` supports `--json`, because the primary consumer
+of a Paco diagnostic is expected to be the program that wrote the code. It prints
+one object per line: a header, then objects like this one (shown wrapped), then
+`{"type":"result","ok":false,"errors":1,"warnings":0}`.
+
+```json
+{"type":"diagnostic","code":"PACO-E0501","severity":"error","message":"use of moved value `s`",
+ "file":"main.paco","line":8,"column":11,"end_line":8,"end_column":12,"start":92,"end":93,
+ "labels":[],"notes":[],"fixes":[]}
+```
+
+Columns count bytes, and `start`/`end` are byte offsets. The schema of every
+command is in `docs/compiler/architecture.md` §17.3.
 
 ## 6. Default forms
 

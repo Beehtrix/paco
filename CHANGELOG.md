@@ -59,6 +59,16 @@ prints it.
 
 ### Changed
 
+- **Breaking:** `--json` replaces `--format`, and every command except `paco run`
+  has it. The output is JSON Lines with a header, a final `result` object and a
+  `type` in every object. Diagnostics carry the end of their span and byte
+  offsets, and locations of secondary labels are in `labels`, apart from `notes`
+  ([#303](https://github.com/pacolang/paco/issues/303)).
+- `paco test` runs each test in a process of its own, so one that ends the process
+  doesn't fail the others, and shows what a failing test printed
+  ([#303](https://github.com/pacolang/paco/issues/303)).
+- Columns in diagnostics and panics count bytes, not characters
+  ([#303](https://github.com/pacolang/paco/issues/303)).
 - A module can call the methods another module adds to a type only when it
   imports that module, directly or through another import. It used to be enough
   for any module of the program to import it
