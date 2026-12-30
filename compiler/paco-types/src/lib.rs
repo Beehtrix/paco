@@ -25,7 +25,7 @@ pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
 pub use traits::{
     AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_types, names_autodiff_trait, trait_name,
 };
-use traits::{Bound, Bounds, ImplInfo, Member, TraitHead, match_template, same_type};
+use traits::{Bound, Bounds, Definers, ImplInfo, Member, TraitHead, match_template, same_type};
 
 use paco_diag::{Diagnostic, Reporter};
 use paco_match::{Constructor, Shape, Signature, analyze_match, empty_range, missed_by};
@@ -1019,6 +1019,8 @@ struct Program {
     iter_functions: HashSet<String>,
     methods: HashMap<(String, String), FunctionSig>,
     associated: HashMap<(String, String), FunctionSig>,
+    /// The imported modules that add each method to a type of another module.
+    added_by: HashMap<(String, String), Vec<String>>,
     consts: HashMap<String, ConstInfo>,
     assoc_consts: HashMap<(String, String), ConstInfo>,
     /// Constants of other modules, by the path that names them: `m::NAME`,
@@ -1542,6 +1544,12 @@ impl Program {
                             params: &block.generics,
                             assoc_types: &[],
                         };
+                        if owner.home.is_none() {
+                            for method in &block.methods {
+                                let key = (type_name.clone(), method.name.clone());
+                                self.added_by.entry(key).or_default().push(qualifier.to_string());
+                            }
+                        }
                         self.import_attached_functions(&type_name, &owner, &block.methods, reporter);
                     }
                 }
@@ -2968,14 +2976,7 @@ impl Program {
                 return Some(own);
             }
         }
-        if known {
-            return Some(name);
-        }
-        // The imported module knows the trait's module by a name that this
-        // one doesn't (`use b as z`), so the trait's own name must do.
-        let suffix = format!("::{}", path.last()?);
-        let mut candidates = self.traits.keys().filter(|key| key.ends_with(&suffix));
-        candidates.next().filter(|_| candidates.next().is_none()).cloned()
+        known.then_some(name)
     }
 
     /// Reports every bound in the module that `check_bounds_declared` rejects,
@@ -7261,8 +7262,8 @@ fn infer_method_call(
     };
     let mut arg_types = || scratch_types(args, program, context);
     let member = program.member(&receiver_ty, &type_name, method, true, &mut arg_types);
-    if let Member::Ambiguous(traits) = &member {
-        return report_ambiguous(&type_name, method, traits, args, span, program, context, reporter);
+    if let Member::Ambiguous(definers) = &member {
+        return report_ambiguous(&type_name, method, definers, args, span, program, context, reporter);
     }
     let Member::Found(key, trait_call) = member else {
         if let Some(ty) = infer_inherited_call(
@@ -7394,7 +7395,7 @@ fn infer_inherited_call(
             reporter,
         ),
         _ => {
-            let traits: Vec<String> = bounds.iter().map(Bound::text).collect();
+            let traits = Definers::Traits(bounds.iter().map(Bound::text).collect());
             Some(report_ambiguous(&receiver_ty.name(), method, &traits, args, span, program, context, reporter))
         }
     }
@@ -7435,13 +7436,13 @@ fn scratch_types(args: &[Expr], program: &Program, context: &mut FunctionContext
     args.iter().map(|arg| infer_expr(arg, program, context, &mut Reporter::new())).collect()
 }
 
-/// `PACO-E0369`: `traits` all give `type_name` a `method`, and nothing in the
+/// `PACO-E0369`: `definers` all give `type_name` a `method`, and nothing in the
 /// call says which is meant.
 #[allow(clippy::too_many_arguments)]
 fn report_ambiguous(
     type_name: &str,
     method: &str,
-    traits: &[String],
+    definers: &Definers,
     args: &[Expr],
     span: Span,
     program: &Program,
@@ -7451,17 +7452,21 @@ fn report_ambiguous(
     for arg in args {
         infer_expr(arg, program, context, reporter);
     }
-    let listed = traits.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+    let (names, note) = match definers {
+        Definers::Traits(names) => {
+            let first = names.first().map_or("Trait", String::as_str);
+            (names, format!("name the trait: `{first}::{method}(value, ..)`"))
+        }
+        Definers::Modules(names) => (names, "these modules each add it to the type: rename it in one".to_string()),
+    };
+    let listed = names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
     reporter.push(
         Diagnostic::error(
             "PACO-E0369",
             span,
             format!("`{method}` on `{type_name}` is ambiguous: {listed} each define it"),
         )
-        .with_note(format!(
-            "name the trait: `{}::{method}(value, ..)`",
-            traits.first().map_or("Trait", String::as_str)
-        )),
+        .with_note(note),
     );
     Type::Error
 }
@@ -7920,7 +7925,7 @@ fn infer_bound_member(
         }
         _ => {
             let traits: Vec<String> = found.iter().map(|(bound, _)| bound.text()).collect();
-            report_ambiguous(name, method, &traits, args, span, program, context, reporter);
+            report_ambiguous(name, method, &Definers::Traits(traits), args, span, program, context, reporter);
             None
         }
     }
@@ -8246,8 +8251,8 @@ fn infer_associated_call(
 
     let mut arg_types = || scratch_types(args, program, context);
     let member = program.member(&target_ty, &type_name, function, false, &mut arg_types);
-    if let Member::Ambiguous(traits) = &member {
-        return report_ambiguous(&type_name, function, traits, args, span, program, context, reporter);
+    if let Member::Ambiguous(definers) = &member {
+        return report_ambiguous(&type_name, function, definers, args, span, program, context, reporter);
     }
     let (key, trait_call) = match member {
         Member::Found(key, trait_call) => (key, trait_call),
@@ -8271,7 +8276,7 @@ fn infer_associated_call(
                 }
             }
             bounds => {
-                let traits: Vec<String> = bounds.iter().map(Bound::text).collect();
+                let traits = Definers::Traits(bounds.iter().map(Bound::text).collect());
                 return report_ambiguous(&type_name, function, &traits, args, span, program, context, reporter);
             }
         }
