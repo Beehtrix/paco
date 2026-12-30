@@ -264,6 +264,40 @@ pub unsafe extern "C" fn paco_string_concat(a: *const PacoStr, b: *const PacoStr
     }
 }
 
+/// The strings of `parts` in order with `sep` between them, in one allocation.
+///
+/// # Safety
+/// `parts` must point to a valid slice descriptor of valid `PacoStr`s, `sep`
+/// to a valid `PacoStr` and `out` to writable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_string_join(parts: *const PacoStr, sep: *const PacoStr, out: *mut PacoStr) {
+    // SAFETY: the caller guarantees `parts` points to a valid descriptor and
+    // `sep` to a valid `PacoStr`.
+    let (parts, sep) = unsafe { (&*parts, (*sep).bytes()) };
+    let parts: &[PacoStr] = if parts.len <= 0 {
+        &[]
+    } else {
+        // SAFETY: the caller guarantees the descriptor describes `len`
+        // initialized `PacoStr`s that nothing writes during the call.
+        unsafe { std::slice::from_raw_parts(parts.ptr.cast(), parts.len as usize) }
+    };
+    // SAFETY: the caller guarantees every element is a valid `PacoStr`.
+    let pieces = || parts.iter().map(|part| unsafe { part.bytes() });
+    let len = pieces().map(<[u8]>::len).sum::<usize>() + sep.len() * parts.len().saturating_sub(1);
+    let copy = paco_alloc(len.max(1)).cast::<u8>();
+    let mut at = 0;
+    for (i, piece) in pieces().enumerate() {
+        for bytes in [if i == 0 { &[] } else { sep }, piece] {
+            // SAFETY: `len` is the sum of every length copied here, so the
+            // write stays inside the fresh allocation, which overlaps nothing.
+            unsafe { copy_bytes(bytes, copy.add(at)) };
+            at += bytes.len();
+        }
+    }
+    // SAFETY: the caller guarantees `out` is writable.
+    unsafe { *out = PacoStr { ptr: copy, len: len as i64 } };
+}
+
 /// # Safety
 /// `s` must point to a valid `PacoStr`.
 #[unsafe(no_mangle)]
@@ -394,6 +428,14 @@ pub unsafe extern "C" fn paco_string_hash(s: *const PacoStr) -> u64 {
     text::hash_bytes(unsafe { (*s).bytes() })
 }
 
+/// The path in `bytes`, or `INVALID_PATH` when no file can have that name.
+pub(crate) fn path_of(bytes: &[u8]) -> Result<&std::path::Path, i64> {
+    match std::str::from_utf8(bytes) {
+        Ok(path) if !path.contains('\0') => Ok(path.as_ref()),
+        _ => Err(INVALID_PATH),
+    }
+}
+
 /// Reads the file at `path` into `out` as UTF-8. Returns 0, or an error code
 /// (`INVALID_PATH`, `INVALID_UTF8` or the OS error) when it fails.
 ///
@@ -402,10 +444,7 @@ pub unsafe extern "C" fn paco_string_hash(s: *const PacoStr) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn paco_fs_read_to_string(path: *const PacoStr, out: *mut PacoStr) -> i32 {
     // SAFETY: the caller guarantees `path` points to a valid `PacoStr`.
-    let Ok(path) = std::str::from_utf8(unsafe { (*path).bytes() }) else { return INVALID_PATH as i32 };
-    if path.contains('\0') {
-        return INVALID_PATH as i32;
-    }
+    let Ok(path) = path_of(unsafe { (*path).bytes() }) else { return INVALID_PATH as i32 };
     match std::fs::read(path) {
         Ok(bytes) if std::str::from_utf8(&bytes).is_ok() => {
             // SAFETY: the caller guarantees `out` points to writable `PacoStr`
@@ -427,10 +466,7 @@ pub unsafe extern "C" fn paco_fs_read_to_string(path: *const PacoStr, out: *mut 
 pub unsafe extern "C" fn paco_fs_write_string(path: *const PacoStr, contents: *const PacoStr) -> i32 {
     // SAFETY: the caller guarantees both point to valid `PacoStr`s.
     let (path, contents) = unsafe { ((*path).bytes(), (*contents).bytes()) };
-    let Ok(path) = std::str::from_utf8(path) else { return INVALID_PATH as i32 };
-    if path.contains('\0') {
-        return INVALID_PATH as i32;
-    }
+    let Ok(path) = path_of(path) else { return INVALID_PATH as i32 };
     std::fs::write(path, contents).map_or_else(|error| code_of(&error) as i32, |()| 0)
 }
 
@@ -537,6 +573,27 @@ pub unsafe extern "C" fn paco_arg_at(index: i64, out: *mut PacoStr) {
     write_str(unsafe { &mut *out }, arg.map_or(&[][..], Vec::as_slice));
 }
 
+/// # Safety
+/// `argv` must hold `argc` NUL-terminated strings, as the C runtime passes.
+#[cfg(not(windows))]
+unsafe fn program_args(argc: i32, argv: *const *const u8) -> Vec<Vec<u8>> {
+    (0..argc.max(0) as usize)
+        // SAFETY: `index < argc`, and the caller guarantees `argv` holds `argc`
+        // pointers to NUL-terminated strings.
+        .map(|index| unsafe { std::ffi::CStr::from_ptr((*argv.add(index)).cast()) }.to_bytes().to_vec())
+        .collect()
+}
+
+/// The C runtime's `argv` is in the system's code page, and a Paco string is
+/// UTF-8, so the arguments come from the command line itself.
+///
+/// # Safety
+/// Always safe to call; `unsafe` only matches the other targets' version.
+#[cfg(windows)]
+unsafe fn program_args(_argc: i32, _argv: *const *const u8) -> Vec<Vec<u8>> {
+    std::env::args_os().map(|arg| arg.to_string_lossy().into_owned().into_bytes()).collect()
+}
+
 /// The process entry the linker routes `main` to: starts the runtime, runs
 /// the compiled program and turns its result into the exit code.
 ///
@@ -544,11 +601,8 @@ pub unsafe extern "C" fn paco_arg_at(index: i64, out: *mut PacoStr) {
 /// `argv` must hold `argc` NUL-terminated strings, as the C runtime passes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn paco_rt_main(argc: i32, argv: *const *const u8, _envp: *const *const u8) -> i32 {
-    let args = (0..argc.max(0) as usize)
-        // SAFETY: `index < argc`, and the caller guarantees `argv` holds `argc`
-        // pointers to NUL-terminated strings.
-        .map(|index| unsafe { std::ffi::CStr::from_ptr((*argv.add(index)).cast()) }.to_bytes().to_vec())
-        .collect();
+    // SAFETY: the caller upholds `program_args`' contract.
+    let args = unsafe { program_args(argc, argv) };
     let _ = ARGS.set(args);
     crate::paco_rt_init();
     // SAFETY: the program linked with this runtime defines `__paco_entry` as

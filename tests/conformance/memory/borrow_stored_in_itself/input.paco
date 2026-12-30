@@ -1,0 +1,38 @@
+fn link(refs: &mut Vec<&i64>, x: &i64) {
+    refs.push(x);
+}
+
+struct Index {
+    items: Vec<i64>,
+    refs: Vec<&i64>,
+    last: &i64,
+
+    fn assign(&mut self) {
+        self.last = &self.items[0];
+    }
+
+    fn push(&mut self) {
+        self.refs.push(&self.items[0]);
+    }
+
+    fn through_a_local(&mut self) {
+        let item = &self.items[0];
+        let last = &mut self.last;
+        *last = item;
+    }
+
+    fn through_a_call(&mut self) {
+        link(&mut self.refs, &self.items[0]);
+    }
+}
+
+// A local can borrow itself, and stays borrowed.
+fn local(zero: &i64) {
+    let mut index = Index { items: Vec::new(), refs: Vec::new(), last: zero };
+    index.items.push(1);
+    index.refs.push(&index.items[0]);
+    index.items.push(2);
+    print(*index.refs[0]);
+}
+
+fn main() {}

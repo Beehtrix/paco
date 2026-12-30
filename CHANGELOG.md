@@ -10,6 +10,31 @@ prints it.
 
 ### Added
 
+- Structs, enums and tuples can be `Map` keys and `Set` elements.
+  `#[derive(Hash)]` hashes a type's fields, a tuple satisfies `Eq` and `Hash` when
+  its elements do, `hash` can be called on every type that satisfies `Hash`,
+  `Option` has `eq` and `hash`, and `Vec` has `hash`. A tuple as a key, or `==` on
+  two tuples, used to crash the compiler
+  ([#388](https://github.com/pacolang/paco/issues/388)).
+- `eq` and `cmp` can be called on the primitives, `a.cmp(&b)`, and `cmp` on a
+  `T: Ord` bound to one no longer crashes the compiler
+  ([#391](https://github.com/pacolang/paco/issues/391)).
+- A tuple has `clone`, and satisfies `Clone`, when its elements do
+  ([#392](https://github.com/pacolang/paco/issues/392)).
+- `#[derive(..)]` works on a type with type parameters: each one is bounded by
+  the derived trait, so `Pair<T>` has the derived `clone` when `T` has one
+  ([#393](https://github.com/pacolang/paco/issues/393)).
+- `stdlib::env` reads environment variables, the current directory, the path of
+  the running program and the target's system and processor. `stdlib::path`
+  joins paths and takes them apart by the target's rules
+  ([#385](https://github.com/pacolang/paco/issues/385)).
+- `stdlib::process` runs another program with `Command`, which passes its
+  arguments as written, feeds its stdin, and captures its output or leaves it on
+  the terminal ([#383](https://github.com/pacolang/paco/issues/383)).
+- `stdlib::fs` reads and writes files as bytes, lists, creates and removes
+  directories, renames, and tells a file's kind, size and date.
+  `io::ErrorKind` has `NotADirectory` and `DirectoryNotEmpty`, which used to be
+  `Other` ([#384](https://github.com/pacolang/paco/issues/384)).
 - `stdlib::net::connect` opens a TCP connection to an IPv4 or IPv6 literal or
   a DNS name and returns the same `Stream` `Listener::accept` does. Names are
   resolved on the blocking pool, addresses are tried in order, and a closed
@@ -20,6 +45,9 @@ prints it.
   are `Clone`, so a borrowed config field or a value used twice can be copied
   without a sentinel
   ([#257](https://github.com/pacolang/paco/issues/257)).
+- `==` and `!=` compare `Option<T>` and `Result<T, E>` values whose contents are
+  `Eq`, so `#[derive(Eq)]` works on a type that holds one
+  ([#374](https://github.com/pacolang/paco/issues/374)).
 - `%` works on floats, at compile time and on both backends: the result is C
   `fmod`, and gradients flow through it. Integers have the `wrapping_`,
   `saturating_`, `checked_` and `overflowing_` forms of `div` and `rem`, and
@@ -40,6 +68,9 @@ prints it.
   range that doesn't fit panics with its bounds and the length. `&[]T` is now a
   data pointer and a length in compiled code, not a pointer to its owner's
   ([#350](https://github.com/pacolang/paco/issues/350)).
+- `&mut buf[a..b]` borrows a range of a `[]T`, or of a `&mut []T`, as a
+  `&mut []T`, under the same bounds rule
+  ([#351](https://github.com/pacolang/paco/issues/351)).
 - An enum variant can name its fields: `Rect { w: i64, h: i64 }` is built with
   `Shape::Rect { h: 2, w }` and matched with `Shape::Rect { w, .. }`. It used to
   crash the compiler. `VariantInfo` has a `named` field, and a `quote` template
@@ -49,6 +80,9 @@ prints it.
   `print` accepts any struct or enum that has a `display`. A type without one is
   `PACO-E0314` instead of a compiler crash
   ([#299](https://github.com/pacolang/paco/issues/299)).
+- `parse_uint`, `parse_int_radix` and `parse_uint_radix` (`stdlib::string`)
+  read a `u64` and integers in any base from 2 to 36
+  ([#380](https://github.com/pacolang/paco/issues/380)).
 - `mem::replace` (`stdlib::mem`) and `Option::take` move a value out of a place
   that cannot be moved from, such as a field reached through `&mut`, without
   cloning it ([#271](https://github.com/pacolang/paco/issues/271)).
@@ -59,9 +93,24 @@ prints it.
   type, `I: Iter<Item = i64>`, and an ambiguous call names its trait,
   `Trait<Args>::method(value)`
   ([#274](https://github.com/pacolang/paco/issues/274)).
+- `Map` and `Set` have `clone`, so `#[derive(Clone)]` works on a struct that
+  holds one. `Vec` has `extend`, `reverse` and `swap`, and a `Vec<string>` has
+  `join` ([#382](https://github.com/pacolang/paco/issues/382)).
 - `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
   resource behind it may be used from any task (`PACO-E0380` elsewhere)
   ([#312](https://github.com/pacolang/paco/issues/312)).
+- `Box<T>` owns one value on the heap, so a type can contain itself:
+  `Add(Box<Expr>, Box<Expr>)`. `&Box<T>` is accepted as `&T`, fields and methods
+  see through the box, and `*b` moves the value out. `Box<dyn Trait>`,
+  `Rc<dyn Trait>` and `Arc<dyn Trait>` own a value behind a trait, as in
+  `Vec<Box<dyn Shape>>`, and the `Box` and `Arc` forms cross into tasks
+  ([#272](https://github.com/pacolang/paco/issues/272)).
+- `\0` (NUL) and `\u{...}` (one to six hexadecimal digits) are escapes in string
+  and `char` literals ([#376](https://github.com/pacolang/paco/issues/376)).
+- Different fields of one value can be used at the same time:
+  `for x in &self.a { self.b.push(*x); }` compiles. Borrow errors name the field,
+  `self.b`, instead of the variable
+  ([#387](https://github.com/pacolang/paco/issues/387)).
 
 ### Changed
 
@@ -76,10 +125,31 @@ prints it.
   one as `PACO-E0324`. `v[i] = x` calls `index_mut`, where it used to call
   `index`. New codes: `PACO-E0367`, `PACO-E0368` and `PACO-E0369`
   ([#274](https://github.com/pacolang/paco/issues/274)).
+- An unknown escape in a string or `char` literal, such as `"\q"` or `"\'"`, is
+  `PACO-E0105`. It used to lose its backslash and compile
+  ([#376](https://github.com/pacolang/paco/issues/376)).
+- Reading a field that a live `&mut` borrows, or that a method's `&mut` result
+  may point to, is `PACO-E0604`
+  ([#387](https://github.com/pacolang/paco/issues/387)).
+- **Breaking:** `--json` replaces `--format`, and every command except `paco run`
+  has it. The output is JSON Lines with a header, a final `result` object and a
+  `type` in every object. Diagnostics carry the end of their span and byte
+  offsets, and locations of secondary labels are in `labels`, apart from `notes`
+  ([#303](https://github.com/pacolang/paco/issues/303)).
+- `paco test` runs each test in a process of its own, so one that ends the process
+  doesn't fail the others, and shows what a failing test printed
+  ([#303](https://github.com/pacolang/paco/issues/303)).
+- Columns in diagnostics and panics count bytes, not characters
+  ([#303](https://github.com/pacolang/paco/issues/303)).
 - A module can call the methods another module adds to a type only when it
   imports that module, directly or through another import. It used to be enough
   for any module of the program to import it
   ([#366](https://github.com/pacolang/paco/issues/366)).
+- A `&mut []T` changes elements and never replaces the buffer. `*r = other` with
+  `r: &mut []T` is `PACO-E0307`, and so are a call of a generic function that
+  assigns through a `&mut T` with `T = []X`, such as `mem::replace`, and
+  `rows[0] = other` on a `Vec<[]T>`. Assign to the owner, or call `Vec::set`
+  ([#351](https://github.com/pacolang/paco/issues/351)).
 - A closure borrows what it captures instead of copying it, so it can change a
   captured variable and never allocates. `move |x| ..` captures by value and has
   the new type `move fn(..) -> ..`, which can be returned, stored past its block,
@@ -158,13 +228,65 @@ prints it.
 
 ### Fixed
 
+- A `&T` passed to another module's `&dyn Trait` parameter becomes one instead
+  of crashing the program, and an argument that can't is an error: the parameter
+  accepted any value. A trait's signature may name a trait declared after it
+  ([#397](https://github.com/pacolang/paco/issues/397)).
+- A borrow passes the expected type on to its operand, and a bare `None` takes
+  the type its context expects: `f(&None)`, `f(&(None, true))` and
+  `v.contains(&Vec::new())` no longer crash the compiler, and `&2` is a `&u8`
+  where one is expected
+  ([#375](https://github.com/pacolang/paco/issues/375)).
+- `self` in a tuple is the borrow the method declares, so `match (self, other)`
+  binds borrows on both sides instead of the values inside `self`
+  ([#378](https://github.com/pacolang/paco/issues/378)).
+- `env::args` gives an argument with letters outside ASCII as UTF-8 on Windows. It
+  used to come in the system's code page, which is not a valid `string`
+  ([#383](https://github.com/pacolang/paco/issues/383)).
+- A field of an imported struct or enum keeps its type's module, so
+  `geo::make().inner.ok()` works when `geo` declares both types. It crashed the
+  compiler, and passing the field where `&geo::Inner` is expected was
+  `PACO-E0302` ([#428](https://github.com/pacolang/paco/issues/428)).
+- The `drop` of a struct or enum runs in every module, not only in the one that
+  declares the type, and the `drop` of a generic type runs at all: neither ran
+  before, and nothing said so
+  ([#396](https://github.com/pacolang/paco/issues/396)).
+- A borrow that a loop leaves in an outer variable is live in the next
+  iteration, and one assigned inside a block stays live after it. Changing the
+  borrowed value there compiled and read freed memory. A `&mut self` method can
+  no longer store a borrow of one of its fields in another (`PACO-E0602`)
+  ([#387](https://github.com/pacolang/paco/issues/387)).
+- `paco test` compiles a test with its whole module instead of one file. A
+  `main_test.paco` next to a `main.paco` works, a test sees what the other files
+  of its directory declare, and a test in a subdirectory can use the project's
+  other modules and its dependencies
+  ([#432](https://github.com/pacolang/paco/issues/432)).
+- `n < 0 || n > (1 + 1)` is two comparisons; the first `<` was read as the start
+  of generic arguments when a `>` stood before a `(`, `{` or `::` later in the
+  file ([#426](https://github.com/pacolang/paco/issues/426)).
+- A `loop` that only leaves through `return` can be the value of a `match` arm
+  or a branch; it crashed the compiler
+  ([#427](https://github.com/pacolang/paco/issues/427)).
+- `for x in &xs` and `for x in &mut xs` work on a slice whose type is not
+  written, as in `let xs = text.split(&",")`. They were `PACO-E0601`
+  ([#424](https://github.com/pacolang/paco/issues/424)).
+- `paco mod tidy` no longer reports the project's own modules as undeclared
+  dependencies ([#447](https://github.com/pacolang/paco/issues/447)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran
   ([#372](https://github.com/pacolang/paco/issues/372)).
+- Two modules can declare a type with the same name, `pub` or not. A program
+  that imported both was rejected with a duplicate type, and one with its own
+  `IoError` could not import `stdlib::io`
+  ([#373](https://github.com/pacolang/paco/issues/373)).
 - Integer patterns work on every integer type, not only `i64`, and may be
   negative, alone or as a range bound (`-10..=-1`)
   ([#358](https://github.com/pacolang/paco/issues/358)).
+- A method that takes `self` can no longer be called on a borrow of a value that
+  is not `Copy`, such as `r.unwrap()` for `r: &Option<string>`. It is
+  `PACO-E0504`; it used to free what the caller still owned, or crash the
+  compiler ([#405](https://github.com/pacolang/paco/issues/405)).
 - An integer literal above `i64::MAX`, or `-9223372036854775808`, no longer
   becomes `0`: `u64` literals work up to `18446744073709551615`, and a literal
   that does not fit its type is `PACO-E0329` with no annotation and in patterns
@@ -173,9 +295,17 @@ prints it.
   through another import, instead of against the whole program, so its time no
   longer grows with the square of the number of modules
   ([#366](https://github.com/pacolang/paco/issues/366)).
+- A function with many `?` or `return` no longer takes quadratic time and code
+  to compile: its exits share the drops they have in common. 80 lines of
+  `let x = f()?;` build in 0.13 s instead of 4.2 s, and in 0.76 s instead of
+  29 s with `--release`
+  ([#401](https://github.com/pacolang/paco/issues/401)).
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).
+- A method called through `&dyn Trait` on a number, `bool` or `char` read the
+  value's address instead of the value
+  ([#272](https://github.com/pacolang/paco/issues/272)).
 - A function value in a variant of an enum can be bound by a pattern and called
   instead of crashing the compiler
   ([#273](https://github.com/pacolang/paco/issues/273)).

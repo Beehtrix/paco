@@ -1,0 +1,44 @@
+struct Holder {
+    data: Box<[]i64>,
+}
+
+fn make() -> []i64 {
+    let mut s = slice_of_zeros<i64>(4);
+    s[1] = 5;
+    s
+}
+
+fn add(v: &[]i64) -> i64 {
+    let mut total = 0;
+    for x in v {
+        total += *x
+    }
+    total
+}
+
+fn set(v: &mut []i64) {
+    v[0] = 9;
+}
+
+fn nested() -> i64 {
+    let b = Box::new(Box::new(make()));
+    add(&b) + add(&b[1..3])
+}
+
+const NESTED: i64 = comptime { nested() };
+
+fn main() {
+    let mut b = Box::new(make());
+    b[2] = 7;
+    set(&mut b);
+    print(add(&b));
+    print(add(&b[0..2]));
+    print(b.len());
+    let h = Holder { data: b };
+    let view = &h.data[1..3];
+    print(view.len());
+    print(add(view));
+
+    print(nested());
+    print(NESTED);
+}

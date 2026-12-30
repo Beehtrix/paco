@@ -1,0 +1,50 @@
+module path;
+
+// These functions look at the text of a path, never at the file system, and
+// follow the rules of the system the program was compiled for. The numbers
+// given to `rt_path_part` are the ones in the runtime's `env.rs`.
+
+/// `b` inside `a`: `src` and `main.paco` give `src/main.paco`, or
+/// `src\main.paco` on Windows. When `b` is absolute the result is `b`, and
+/// when one is empty it is the other.
+pub fn join(a: &string, b: &string) -> string {
+    rt_path_join(a, b)
+}
+
+/// Whether `path` means the same file from every directory.
+pub fn is_absolute(path: &string) -> bool {
+    rt_path_is_absolute(path)
+}
+
+/// `path` without its last name: `src` for `src/main.paco`, and `.` for
+/// `main.paco`. `None` when there is no last name, as in `/`, `.` and `..`.
+pub fn parent(path: &string) -> Option<string> {
+    rt_path_part(path, 0)
+}
+
+/// The last name of `path`: `main.paco` for `src/main.paco`.
+pub fn file_name(path: &string) -> Option<string> {
+    rt_path_part(path, 1)
+}
+
+/// The last name of `path` without its extension: `main` for
+/// `src/main.paco`.
+pub fn stem(path: &string) -> Option<string> {
+    rt_path_part(path, 2)
+}
+
+/// What follows the last dot in the last name of `path`: `paco` for
+/// `src/main.paco`. `None` when there is no dot, or only one at the start.
+pub fn extension(path: &string) -> Option<string> {
+    rt_path_part(path, 3)
+}
+
+/// The paths in the value of a variable such as `PATH`. An empty value has
+/// none.
+pub fn split_list(value: &string) -> Vec<string> {
+    let mut out: Vec<string> = Vec::new();
+    for path in rt_path_split_list(value) {
+        out.push(path);
+    }
+    out
+}

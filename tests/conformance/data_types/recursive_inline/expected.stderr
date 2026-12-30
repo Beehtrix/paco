@@ -1,0 +1,7 @@
+error[PACO-E0315] input.paco:2:5: recursive by-value field in `Node`
+  note: put it behind a pointer that owns it: `Box<Node>`
+error[PACO-E0315] input.paco:7:5: recursive by-value field in `List`
+  note: put it behind a pointer that owns it: `Box<List>`
+error[PACO-E0315] input.paco:12:5: recursive by-value field in `Tree`
+  note: put it behind a pointer that owns it: `Box<Tree>`
+

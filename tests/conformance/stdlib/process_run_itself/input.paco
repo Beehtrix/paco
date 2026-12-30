@@ -1,0 +1,73 @@
+use stdlib::env;
+use stdlib::fs;
+use stdlib::io;
+use stdlib::process;
+
+fn text(bytes: &[]u8) -> string {
+    string_from_bytes(bytes, 0, bytes.len()).unwrap_or("not UTF-8")
+}
+
+/// What this program does when it is run by itself.
+fn child(args: &Vec<string>) {
+    let mut i = 1;
+    while i < args.len() {
+        print("[" + args[i] + "]");
+        i = i + 1;
+    }
+    match io::read_stdin() {
+        Ok(input) => print("stdin: " + input),
+        Err(e) => print(e.display()),
+    }
+    io::print_err("to stderr");
+    env::exit(7)
+}
+
+fn parent(program: string) -> Result<(), io::IoError> {
+    let mut command = process::Command::new(program.clone());
+    command.arg("child");
+    let mut rest: Vec<string> = Vec::new();
+    rest.push("two words");
+    rest.push("\"quoted\" 'text' \\");
+    rest.push("$HOME %PATH% *");
+    rest.push("");
+    rest.push("olá");
+    command.args(rest);
+
+    let silent = command.output()?;
+    print(text(&silent.stdout));
+
+    command.stdin("one\ntwo");
+    let captured = command.output()?;
+    print(text(&captured.stdout));
+    print(text(&captured.stderr));
+    print(captured.status.success());
+    print(captured.status.code().unwrap_or(-1));
+    print(captured.status.signal().is_none());
+
+    print("before the child");
+    print(command.status()?.code().unwrap_or(-1));
+
+    fs::create_dir(&"sub")?;
+    let mut elsewhere = process::Command::new(program);
+    elsewhere.arg("list");
+    elsewhere.dir("sub");
+    io::write_file(&"sub/only.txt", &"")?;
+    print(text(&elsewhere.output()?.stdout));
+    fs::remove_dir_all(&"sub")
+}
+
+fn main() {
+    let args = env::args();
+    if args.len() == 1 {
+        match parent(args[0].clone()) {
+            Ok(_) => print("done"),
+            Err(e) => print(e.display()),
+        }
+    } else if args[1] == "list" {
+        for name in fs::list(&".").unwrap() {
+            print(name);
+        }
+    } else {
+        child(&args)
+    }
+}

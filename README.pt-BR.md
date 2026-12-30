@@ -6,7 +6,7 @@
 <h1 align="center">Paco</h1>
 
 <p align="center">
-  Uma linguagem de programação de propósito geral e compilada, para construir sistemas de IA de ponta a ponta — serviços, CLIs, jogos, fluxos críticos e compiladores em uma mesma base, em um único binário.
+  Uma linguagem de programação de propósito geral e compilada, entre a simplicidade do Go e as garantias do Rust — serviços, CLIs, jogos, fluxos críticos, compiladores e sistemas de IA em uma mesma base, em um único binário.
   <br />
   <a href="docs/design/spec.md"><strong>Veja a especificação »</strong></a>
   <br />
@@ -36,7 +36,7 @@
 
 ## Sobre
 
-Serviços, CLIs, jogos, fluxos críticos, compiladores e sistemas de IA compartilham uma mesma base; construir sistemas de IA de ponta a ponta é o critério de desempate quando dois designs conflitam.
+Serviços, CLIs, jogos, fluxos críticos, compiladores e sistemas de IA compartilham uma mesma base. Quando dois designs conflitam, vence o que o leitor consegue verificar localmente, depois o mais simples de usar, depois o mais rápido.
 
 `AGENTS.md` é a referência rápida da linguagem; `docs/design/spec.md` é a especificação completa (o "o quê"); `docs/implementation/requirements.md` é o roteiro (o "como construir").
 

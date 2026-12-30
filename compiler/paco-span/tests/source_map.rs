@@ -29,7 +29,7 @@ fn resolves_zero_length_span_at_end_of_file() {
 }
 
 #[test]
-fn resolves_columns_by_utf8_characters_not_bytes() {
+fn resolves_columns_by_bytes_not_characters() {
     let mut sources = SourceMap::new();
     let source = "a\ncafe\u{301}\nlast";
     let file = sources.add_file("main.paco", source);
@@ -38,5 +38,5 @@ fn resolves_columns_by_utf8_characters_not_bytes() {
     let location = sources.location(Span::new(file, offset, offset)).unwrap();
 
     assert_eq!(location.start.line, 2);
-    assert_eq!(location.start.column, 6);
+    assert_eq!(location.start.column, 7);
 }

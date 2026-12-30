@@ -1,0 +1,15 @@
+module user;
+
+use shapes;
+
+pub trait Pass {
+    fn pass(&self, value: &dyn shapes::Show) -> i64;
+}
+
+pub fn far(value: &dyn shapes::Show) -> i64 {
+    shapes::dynamic(value)
+}
+
+pub fn pass(by: &dyn Pass, value: &dyn shapes::Show) -> i64 {
+    by.pass(value)
+}

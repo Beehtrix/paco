@@ -1,0 +1,18 @@
+fn outside(n: i64, low: i64, high: i64) -> bool {
+    n < low || n > (high - 1)
+}
+
+fn count(digits: i64, limit: i64) -> i64 {
+    let mut n = 0;
+    while n < limit && (n < digits || n == 0) {
+        n += 1;
+    }
+    if n > (limit / 2) { n } else { 0 - n }
+}
+
+fn main() {
+    print(outside(3, 0, 10));
+    print(outside(10, 0, 10));
+    print(count(5, 8));
+    print(count(2, 8));
+}

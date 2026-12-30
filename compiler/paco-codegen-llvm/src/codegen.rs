@@ -14,12 +14,12 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, Functi
 use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate, OptimizationLevel};
 
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
-    STATIC_ENV_COUNT, element_size,
+    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET,
+    SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, element_size,
 };
 use paco_mir::{
-    BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile, Rvalue, Statement, Target,
-    Terminator, TypeLayouts, UnOp,
+    BOX_NEW, BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile, Rvalue,
+    Statement, Target, Terminator, TypeLayouts, UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
 
@@ -206,7 +206,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 38] = [
+const RUNTIME_INTRINSICS: [&str; 61] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -218,6 +218,7 @@ const RUNTIME_INTRINSICS: [&str; 38] = [
     "stdin_read_line",
     "stderr_write",
     "string_concat",
+    "string_join",
     "int_to_string",
     "uint_to_string",
     "bool_to_string",
@@ -243,6 +244,28 @@ const RUNTIME_INTRINSICS: [&str; 38] = [
     "rt_tcp_read",
     "rt_tcp_read_string",
     "rt_tcp_write",
+    "rt_fs_read",
+    "rt_fs_write",
+    "rt_fs_list",
+    "rt_fs_create_dir",
+    "rt_fs_create_new_dir",
+    "rt_fs_remove_file",
+    "rt_fs_remove_dir_all",
+    "rt_fs_rename",
+    "rt_fs_metadata",
+    "rt_fs_canonical",
+    "rt_fs_set_executable",
+    "rt_process_run",
+    "rt_process_replace",
+    "rt_env_var",
+    "rt_env_current_dir",
+    "rt_env_current_exe",
+    "rt_env_os",
+    "rt_env_arch",
+    "rt_path_join",
+    "rt_path_is_absolute",
+    "rt_path_part",
+    "rt_path_split_list",
     "rt_os_error_kind",
     "rt_os_error_message",
 ];
@@ -553,7 +576,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     pub(crate) fn is_real_aggregate(&self, ty: &Type) -> bool {
         matches!(ty, Type::Struct(name, _) if self.layouts.has_struct(name))
             || matches!(ty, Type::Enum(..) | Type::Tuple(_) | Type::Slice(_) | Type::String)
-            || paco_mir::is_shared_view(ty)
+            || paco_mir::is_slice_view(ty)
     }
 
     fn size_align(&self, ty: &Type) -> (u64, u64) {
@@ -829,6 +852,9 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     /// unwinds: it drops what the frame still owns, as cleanup, and returns.
     fn unwind_through(&self, frame: &Frame<'ctx, '_>, unwind: BasicBlock<'ctx>) {
         self.builder.position_at_end(unwind);
+        if frame.flags.iter().flatten().count() > MAX_REGISTER_OWNERS {
+            self.keep_in_memory(frame);
+        }
         self.cleaning.set(true);
         self.call_cleanup("paco_rt_cleanup_begin");
         self.drop_all_owned(frame);
@@ -841,6 +867,28 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             (None, Some(ty)) => self.builder.build_return(Some(&ty.const_zero())),
         }
         .expect("ret");
+    }
+
+    /// Stops LLVM from promoting to registers the locals `frame` may have to
+    /// drop, and their ownership flags, by letting their addresses escape.
+    ///
+    /// Every call that can unwind jumps to the unwind block, where each
+    /// promoted value takes a phi input per call. A function where each call
+    /// yields another value to drop then costs the square of its length. The
+    /// stores run only while the task unwinds.
+    fn keep_in_memory(&self, frame: &Frame<'ctx, '_>) {
+        let escaped = self.entry_alloca(frame.entry, 8, 8);
+        for (storage, flag) in frame.locals.iter().zip(&frame.flags) {
+            let (Some(flag), Storage::Register(slot, _) | Storage::Stack(slot, _) | Storage::Aggregate(slot, _)) =
+                (flag, storage)
+            else {
+                continue;
+            };
+            for address in [slot, flag] {
+                let store = self.builder.build_store(escaped, *address).expect("store");
+                store.set_volatile(true).expect("volatile store");
+            }
+        }
     }
 
     fn set_flag(&self, frame: &Frame<'ctx, '_>, local: Local, owned: bool) {
@@ -1103,24 +1151,28 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    /// Whether `place` is a field or payload of a local this frame owns,
-    /// reached through aggregates without a `Drop` of their own: moving it
+    /// Whether `place` is a field or payload of a local this frame owns, or
+    /// what a `Box` in one holds, reached through aggregates without a `Drop` of their own: moving it
     /// out may take its bytes, since the local then drops the zeroed hole as
     /// nothing.
     fn owned_projection(&self, frame: &Frame<'ctx, '_>, place: &Place) -> bool {
+        let owned = |place: &Place| match place {
+            Place::Local(local) => !frame.body.is_load_alias(*local),
+            place => self.owned_projection(frame, place),
+        };
+        if let Place::Deref { address, .. } = place
+            && let Operand::Copy(pointer) = address.as_ref()
+        {
+            return boxed(&self.place_ty(frame, pointer), self.layouts).is_some() && owned(pointer);
+        }
         let (Place::Field { base, .. } | Place::VariantField { base, .. }) = place else { return false };
         let base_ty = self.place_ty(frame, base);
-        let owned = match &base_ty {
+        let aggregate = match &base_ty {
             Type::Struct(name, _) => self.layouts.has_struct(name),
             Type::Enum(..) | Type::Tuple(_) => true,
             _ => false,
         };
-        owned
-            && self.layouts.live_offset(&base_ty).is_none()
-            && match base.as_ref() {
-                Place::Local(local) => !frame.body.is_load_alias(*local),
-                base => self.owned_projection(frame, base),
-            }
+        aggregate && self.layouts.live_offset(&base_ty).is_none() && owned(base)
     }
 
     /// Moves the `ty` value at `address` out: copies its bytes, then zeroes
@@ -1341,16 +1393,21 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 .as_pointer_value()
                 .into(),
             Rvalue::StaticEnv(thunk) => self.static_env(thunk),
-            Rvalue::Vtable(functions) => {
-                let addresses: Vec<PointerValue<'ctx>> = functions
-                    .iter()
-                    .map(|name| {
-                        let function = self.module.get_function(name);
-                        function.unwrap_or_else(|| panic!("undeclared function `{name}`")).as_global_value()
-                    })
-                    .map(|function| function.as_pointer_value())
-                    .collect();
-                let table = self.ptr().const_array(&addresses);
+            Rvalue::Vtable { ty, methods } => {
+                let (size, align) = self.layouts.size_align(ty);
+                let drop = match self.glue.get(ty) {
+                    Some(&(drop, _)) => drop.as_global_value().as_pointer_value(),
+                    None => self.ptr().const_null(),
+                };
+                let mut words: Vec<BasicValueEnum<'ctx>> =
+                    vec![drop.into(), self.int(size as i64).into(), self.int(align as i64).into()];
+                debug_assert_eq!(words.len(), VTABLE_HEADER);
+                words.extend(methods.iter().map(|name| {
+                    let function = self.module.get_function(name);
+                    let function = function.unwrap_or_else(|| panic!("undeclared function `{name}`"));
+                    BasicValueEnum::from(function.as_global_value().as_pointer_value())
+                }));
+                let table = self.context.const_struct(&words, false);
                 let global = self.module.add_global(table.get_type(), None, "vtable");
                 global.set_initializer(&table);
                 global.set_constant(true);
@@ -2017,6 +2074,19 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             self.cell(frame, op, args, destination);
             return true;
         }
+        if name == BOX_NEW {
+            let ty = self.operand_ty(frame, &args[0]);
+            let size = self.value_size(&ty).max(1) as i64;
+            let address = self
+                .call_runtime("paco_calloc", &[self.int(1).into(), self.int(size).into()], Some(self.i64().into()))
+                .expect("paco_calloc");
+            if ty != Type::Unit {
+                let value = self.owned_operand(frame, &args[0]);
+                self.store_field(value, &ty, self.as_ptr(address), 0);
+            }
+            self.write_place(frame, destination.expect("`Box::new` returns a value"), address);
+            return true;
+        }
         if !RUNTIME_INTRINSICS.contains(&name) {
             return false;
         }
@@ -2043,11 +2113,12 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             | "rt_monotonic_ns"
             | "rt_wall_ns"
             | "rt_tcp_port"
-            | "rt_os_error_kind" => {
+            | "rt_os_error_kind"
+            | "rt_process_replace" => {
                 let next = self.call_runtime(&runtime_name, &values, Some(self.i64().into())).expect("i64");
                 self.write_place(frame, destination(), next);
             }
-            "bytes_write_string" => {
+            "bytes_write_string" | "rt_path_is_absolute" => {
                 let written = self.call_runtime(&runtime_name, &values, Some(self.i8().into())).expect("i8");
                 self.write_place(frame, destination(), written);
             }
@@ -2058,7 +2129,11 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             }
             "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
             | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
-            | "rt_tcp_write" => {
+            | "rt_tcp_write" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir" | "rt_env_current_exe"
+            | "rt_path_part" => {
+                self.enum_builtin(frame, &runtime_name, values, destination());
+            }
+            _ if name.starts_with("rt_fs_") => {
                 self.enum_builtin(frame, &runtime_name, values, destination());
             }
             "stderr_write" | "slice_sort" | "rt_sleep_ns" | "rt_exit" => {
@@ -2429,7 +2504,7 @@ fn rvalue_strings(rvalue: &Rvalue, out: &mut Vec<String>) {
         }
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)
-        | Rvalue::Vtable(_)
+        | Rvalue::Vtable { .. }
         | Rvalue::StaticEnv(_)
         | Rvalue::DropGlue(_)
         | Rvalue::Quote { .. } => {}

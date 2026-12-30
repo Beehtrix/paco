@@ -8,27 +8,35 @@ use std::{
 
 pub mod cache;
 pub mod git;
+mod json;
 mod lowering;
 pub mod manifest;
 pub mod pkg_cache;
 pub mod safetensors;
 #[cfg(test)]
 mod scratch;
+mod type_names;
+
+pub use json::{RUN_HAS_NO_JSON, run_json, usage_error};
 
 use clap::{Parser, Subcommand};
 use paco_diag::{Diagnostic, Reporter, Severity};
 use paco_span::{SourceMap, Span};
 use paco_syntax::{
-    ast::{AttributeArg, Expr, FnDecl, Item, Literal, Module, Ty, UsePathKind},
+    ast::{AttributeArg, Expr, FnDecl, GenericParam, GenericParamKind, Item, Literal, Module, Ty, UsePathKind},
     lex::{Token, TokenKind, lex, lex_with_comments},
     parse::{expr_span, parse_module},
 };
+use serde_json::json;
 
 #[derive(Debug, Parser)]
 // The launcher `paco` execs `paco-compile`; without `bin_name` clap names argv[0] in usage lines.
 #[command(name = "paco", bin_name = "paco", version)]
 #[command(about = "Paco compiler driver")]
 pub struct Cli {
+    /// Prints JSON Lines for tools instead of text.
+    #[arg(long, global = true)]
+    pub json: bool,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -44,9 +52,6 @@ pub enum Commands {
         path: Option<PathBuf>,
         #[arg(long)]
         release: bool,
-        /// `json` writes one diagnostic object per line, with applicable fixes.
-        #[arg(long, value_enum)]
-        format: Option<Format>,
         #[arg(long)]
         target: Option<String>,
         /// Overrides the backend `--release` implies.
@@ -68,15 +73,11 @@ pub enum Commands {
     },
     Check {
         file: PathBuf,
-        #[arg(long, value_enum)]
-        format: Option<Format>,
     },
     /// Builds the program like `paco build` (through the build cache) and
     /// runs it with the arguments after `--`.
     Run {
         file: Option<PathBuf>,
-        #[arg(long, value_enum)]
-        format: Option<Format>,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -115,8 +116,6 @@ pub enum Commands {
     /// dimension name was bound.
     Shapes {
         file: PathBuf,
-        #[arg(long, value_enum)]
-        format: Option<Format>,
     },
     /// Reads `paco.mod` and fetches (or reuses an already-cached copy of)
     /// every dependency it declares, writing `paco.lock`.
@@ -155,27 +154,13 @@ pub enum ModCommands {
     },
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
-pub enum Format {
-    #[default]
-    Human,
-    Json,
-}
-
-thread_local! {
-    static FORMAT: std::cell::Cell<Format> = const { std::cell::Cell::new(Format::Human) };
-}
-
-/// How diagnostics are written for the rest of this thread's work.
-pub fn set_format(format: Format) {
-    FORMAT.with(|slot| slot.set(format));
-}
-
+/// The diagnostics as text, or nothing after reporting them with `--json`.
 fn emit(reporter: &Reporter, sources: &SourceMap) -> String {
-    match FORMAT.with(|slot| slot.get()) {
-        Format::Human => reporter.emit_to_string(sources),
-        Format::Json => reporter.emit_json(sources),
+    if json::active() {
+        json::diagnostics(reporter, sources);
+        return String::new();
     }
+    reporter.emit_to_string(sources)
 }
 
 /// `emit` after the hints that need to see past the failing file (`apply_stdlib_method_hint`).
@@ -349,22 +334,19 @@ pub struct DriverOutput {
 }
 
 pub fn run(cli: Cli) -> Result<DriverOutput, String> {
-    let format = match &cli.command {
-        Commands::Run { format, .. }
-        | Commands::Build { format, .. }
-        | Commands::Check { format, .. }
-        | Commands::Shapes { format, .. } => format.unwrap_or_default(),
-        _ => Format::Human,
-    };
-    set_format(format);
-    let result = run_command(cli);
-    set_format(Format::Human);
-    result
+    if !cli.json {
+        return run_command(cli);
+    }
+    if matches!(cli.command, Commands::Run { .. }) {
+        return Err(RUN_HAS_NO_JSON.to_string());
+    }
+    let (output, status) = run_json(cli);
+    if status == 0 { Ok(output) } else { Err(output.stdout) }
 }
 
 fn run_command(cli: Cli) -> Result<DriverOutput, String> {
     match cli.command {
-        Commands::Run { file, args, .. } => {
+        Commands::Run { file, args } => {
             let (output, status) = run_program(&file.unwrap_or_else(|| PathBuf::from("main.paco")), &args)?;
             match status {
                 Some(0) => Ok(output),
@@ -375,7 +357,7 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
                 )),
             }
         }
-        Commands::Build { path, release, target, backend, link, sysroot, search_dir, extra_objects, .. } => {
+        Commands::Build { path, release, target, backend, link, sysroot, search_dir, extra_objects } => {
             // Without the LLVM backend a plain `--release` builds with Cranelift; an explicit `--backend llvm` fails.
             let cranelift_release = release && backend.is_none() && !cfg!(feature = "llvm");
             let backend = backend.unwrap_or(if release && !cranelift_release {
@@ -393,11 +375,11 @@ fn run_command(cli: Cli) -> Result<DriverOutput, String> {
             }
             Ok(output)
         }
-        Commands::Check { file, .. } => check_file(file),
+        Commands::Check { file } => check_file(file),
         Commands::Explain { code } => {
             explain_in(REGISTRY, &code).map(|stdout| DriverOutput { stdout, stderr: String::new() })
         }
-        Commands::Shapes { file, format } => shapes_file(file, format.unwrap_or_default()),
+        Commands::Shapes { file } => shapes_file(file),
         Commands::Test { path, filter, backend, bench } => {
             test_command(path, filter, backend.unwrap_or(BackendChoice::Cranelift), bench)
         }
@@ -424,6 +406,19 @@ pub fn explain_in(registry: &str, code: &str) -> Result<String, String> {
         return Err(format!("unknown diagnostic code `PACO-{code}`"));
     };
     let field = |name: &str| entry.get(name).and_then(toml::Value::as_str).unwrap_or("").trim().to_string();
+    if json::active() {
+        json::push(&json!({
+            "type": "explain",
+            "code": format!("PACO-{code}"),
+            "message_template": field("message_template"),
+            "severity": field("severity"),
+            "explanation": field("explanation"),
+            "cause": field("cause"),
+            "fix": field("fix"),
+            "spec_ref": field("spec_ref"),
+            "status": field("status"),
+        }));
+    }
     if field("status") == "retired" {
         let successor = field("superseded_by");
         let successor = successor.strip_prefix("PACO-").unwrap_or(&successor);
@@ -448,24 +443,9 @@ pub fn explain_in(registry: &str, code: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn json_text(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// `paco shapes`: the type of every `let` with dimensions in `file`, and
 /// where each dimension name in it was bound.
-fn shapes_file(file: PathBuf, format: Format) -> Result<DriverOutput, String> {
+fn shapes_file(file: PathBuf) -> Result<DriverOutput, String> {
     let CheckedProgram { sources, module, mut reporter, discovered, prelude, .. } = check_program(file)?;
     if reporter.has_errors() {
         return Err(emit(&reporter, &sources));
@@ -489,32 +469,15 @@ fn shapes_file(file: PathBuf, format: Format) -> Result<DriverOutput, String> {
                 Some((paco_types::display_name(name), origin_file, origin_line))
             })
             .collect();
-        match format {
-            Format::Human => {
-                stdout.push_str(&format!("{file}:{line} {}: {}\n", row.name, row.ty.name()));
-                for (name, origin_file, origin_line) in &origins {
-                    stdout.push_str(&format!("  {name} bound at {origin_file}:{origin_line}\n"));
-                }
-            }
-            Format::Json => {
-                let names: Vec<String> = origins
-                    .iter()
-                    .map(|(name, origin_file, origin_line)| {
-                        format!(
-                            "{{\"name\":{},\"file\":{},\"line\":{origin_line}}}",
-                            json_text(name),
-                            json_text(origin_file)
-                        )
-                    })
-                    .collect();
-                stdout.push_str(&format!(
-                    "{{\"file\":{},\"line\":{line},\"name\":{},\"type\":{},\"names\":[{}]}}\n",
-                    json_text(&file),
-                    json_text(&row.name),
-                    json_text(&row.ty.name()),
-                    names.join(",")
-                ));
-            }
+        let bound: Vec<_> =
+            origins.iter().map(|(name, file, line)| json!({"name": name, "file": file, "line": line})).collect();
+        let ty = paco_syntax::ast::written_name(&row.ty.name());
+        json::push(&json!({
+            "type": "shape", "file": file, "line": line, "name": row.name, "ty": ty, "names": bound,
+        }));
+        stdout.push_str(&format!("{file}:{line} {}: {ty}\n", row.name));
+        for (name, origin_file, origin_line) in &origins {
+            stdout.push_str(&format!("  {name} bound at {origin_file}:{origin_line}\n"));
         }
     }
     Ok(DriverOutput { stdout, stderr: String::new() })
@@ -842,6 +805,8 @@ fn extern_signatures(module: &Module, qualifier: &str, layouts: &paco_mir::TypeL
 
 struct DiscoveredFile {
     qualifier: String,
+    /// Whether the module is part of the standard library.
+    is_std: bool,
     module: Module,
     qualified_heads: Vec<(String, Span)>,
 }
@@ -1273,7 +1238,12 @@ fn discover_one(
             format!("cannot find module `stdlib::core`: expected a directory at `{}`", core_dir.display())
         })?;
         resolved.insert(core_dir);
-        discovered.push(DiscoveredFile { qualifier: "core".to_string(), module, qualified_heads: Vec::new() });
+        discovered.push(DiscoveredFile {
+            qualifier: "core".to_string(),
+            is_std: true,
+            module,
+            qualified_heads: Vec::new(),
+        });
         return Ok(());
     }
 
@@ -1318,7 +1288,8 @@ fn discover_one(
 
     resolved.insert(file_path);
     let qualifier = use_path.last().expect("use path is never empty").clone();
-    discovered.push(DiscoveredFile { qualifier, module, qualified_heads });
+    let is_std = decl.kind == UsePathKind::Plain && use_path[0] == "stdlib";
+    discovered.push(DiscoveredFile { qualifier, is_std, module, qualified_heads });
     Ok(())
 }
 
@@ -1629,6 +1600,7 @@ fn load_prelude_from(std_root: &std::path::Path, sources: &mut SourceMap) -> Res
 fn build_file(file: PathBuf, options: BuildOptions) -> Result<DriverOutput, String> {
     let output = file.with_extension(std::env::consts::EXE_EXTENSION);
     let compilation = compile(&file, options, &output)?;
+    json::result("artifact", std::path::absolute(&output).unwrap_or(output).display().to_string());
     Ok(DriverOutput { stdout: compilation.stdout, stderr: compilation.stderr })
 }
 
@@ -1749,6 +1721,37 @@ fn compile(file: &std::path::Path, options: BuildOptions, output: &std::path::Pa
     compile_parsed_module(module, heads, &file, sources, reporter, None, options, output)
 }
 
+/// Adds every file the build read to the inputs of its cache entry.
+fn add_source_inputs(inputs: &mut Vec<cache::Input>, sources: &SourceMap) {
+    for index in 0.. {
+        let id = paco_span::FileId::new(index);
+        let (Some(name), Some(text)) = (sources.file_name(id), sources.source(id)) else { break };
+        let path = fs::canonicalize(name).unwrap_or_else(|_| PathBuf::from(name));
+        // A file added next to it can join its module (spec §13), so its directory's listing is an input too.
+        if let Some(dir) = path.parent().filter(|dir| dir.is_dir())
+            && !inputs.iter().any(|input| input.path == dir)
+        {
+            inputs.push(cache::Input::directory(dir.to_path_buf()));
+        }
+        if !inputs.iter().any(|input| input.path == path) {
+            inputs.push(cache::Input::file(path, text.as_bytes()));
+        }
+    }
+}
+
+/// Where a compilation looks things up: `uses` is the directory a plain
+/// `use geo;` starts from, `manifest` the one that may hold `paco.mod`.
+struct ResolutionDirs {
+    uses: PathBuf,
+    manifest: PathBuf,
+}
+
+impl ResolutionDirs {
+    fn at(dir: &std::path::Path) -> Self {
+        Self { uses: dir.to_path_buf(), manifest: dir.to_path_buf() }
+    }
+}
+
 /// Runs the resolve → prelude → lower → codegen → link pipeline `compile`
 /// runs, against an already-built `module` instead of one read fresh from
 /// a single file on disk — `compile`'s own analogue of how
@@ -1758,17 +1761,16 @@ fn compile(file: &std::path::Path, options: BuildOptions, output: &std::path::Pa
 /// merged into its production module via `merge_test_items` plus a
 /// synthesized `main`, go all the way through codegen and linking, not
 /// just the check pipeline). `file` still anchors error locations and,
-/// absent `use_resolution_dir`, `use` resolution; `use_resolution_dir` is
-/// `paco test`'s `tests/`-directory external-visibility mode, exactly as
-/// for `check_program_at`.
+/// absent `dirs`, `use` resolution; `dirs` is how `paco test` compiles a test
+/// against its project.
 #[allow(clippy::too_many_arguments)]
 fn compile_parsed_module(
-    module: Module,
+    mut module: Module,
     qualified_heads: Vec<(String, Span)>,
     file: &std::path::Path,
     mut sources: SourceMap,
     mut reporter: Reporter,
-    use_resolution_dir: Option<PathBuf>,
+    dirs: Option<ResolutionDirs>,
     options: BuildOptions,
     output: &std::path::Path,
 ) -> Result<Compilation, String> {
@@ -1776,13 +1778,13 @@ fn compile_parsed_module(
         options;
     let profile = if release { paco_mir::Profile::Release } else { paco_mir::Profile::Debug };
 
-    let entry_dir =
-        use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
+    let dirs = dirs.unwrap_or_else(|| ResolutionDirs::at(file.parent().unwrap_or(std::path::Path::new("."))));
+    let entry_dir = dirs.uses;
     // Hashed before they are read, so an edit during the build makes the entry stale.
-    let mut inputs = cache::project_inputs(&entry_dir);
-    let project = load_project_manifest(&entry_dir);
+    let mut inputs = cache::project_inputs(&dirs.manifest);
+    let project = load_project_manifest(&dirs.manifest);
     check_compiler_version(project.as_ref())?;
-    let discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -1798,6 +1800,7 @@ fn compile_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
+    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
         imports.push((String::new(), prelude_module));
@@ -1807,7 +1810,7 @@ fn compile_parsed_module(
     apply_tensor_missing_library_hint(&mut reporter, project.as_ref());
     let (module, _) = expanded.map_err(|_| emit_with_hints(&mut reporter, &sources))?;
 
-    if !module.items.iter().any(|item| matches!(item, Item::Fn(function) if function.name == "main")) {
+    if lowering::entry_function(&module).is_none() {
         reporter.push(Diagnostic::error("PACO-E0001", module.span, "main function was not found"));
         return Err(emit(&reporter, &sources));
     }
@@ -1840,6 +1843,7 @@ fn compile_parsed_module(
         externs.extend(paco_mir::autodiff::runtime_externs());
     }
     paco_mir::lower_c_abi(&mut bodies, &mut externs, &layouts);
+    paco_mir::share_exits(&mut bodies, &layouts);
 
     let target = paco_mir::Target { triple: Some(triple.clone()), profile };
     let object_paths = write_object_files(backend, externs, &layouts, &sources, &bodies, &target, output)?;
@@ -1864,20 +1868,7 @@ fn compile_parsed_module(
     LINKS.with(|links| links.set(links.get() + 1));
 
     inputs.push(cache::Input::directory(stdlib_root().join("core")));
-    for index in 0.. {
-        let id = paco_span::FileId::new(index);
-        let (Some(name), Some(text)) = (sources.file_name(id), sources.source(id)) else { break };
-        let path = fs::canonicalize(name).unwrap_or_else(|_| PathBuf::from(name));
-        // A file added next to it can join its module (spec §13), so its directory's listing is an input too.
-        if let Some(dir) = path.parent().filter(|dir| dir.is_dir())
-            && !inputs.iter().any(|input| input.path == dir)
-        {
-            inputs.push(cache::Input::directory(dir.to_path_buf()));
-        }
-        if !inputs.iter().any(|input| input.path == path) {
-            inputs.push(cache::Input::file(path, text.as_bytes()));
-        }
-    }
+    add_source_inputs(&mut inputs, &sources);
     // A successful build still runs `emit()` when there are warnings (e.g.
     // the moved-`stdlib`-module deprecation, task 4.1) — otherwise nothing
     // would ever surface a warning that did not also fail the build.
@@ -2081,7 +2072,9 @@ fn check_file(file: PathBuf) -> Result<DriverOutput, String> {
     modules.extend(discovered.iter().map(|file| &file.module));
     modules.extend(prelude.as_ref());
     if !reporter.has_errors()
-        && (lowering::has_comptime(&modules) || modules.iter().any(|module| find_grad_call(module).is_some()))
+        && (lowering::has_comptime(&modules)
+            || lowering::may_replace_view(&modules)
+            || modules.iter().any(|module| find_grad_call(module).is_some()))
     {
         let mut imports = visible_imports(&module, &discovered);
         imports.extend(prelude.as_ref().map(|prelude| (String::new(), prelude)));
@@ -2150,6 +2143,13 @@ fn format_file(file: PathBuf, write: bool) -> Result<DriverOutput, String> {
         return Err(format!("internal error: formatter would change comments in {}", file.display()));
     }
 
+    let mut report = json!({
+        "type": "format", "file": file.display().to_string(), "changed": formatted != source_ref,
+    });
+    if !write {
+        report["formatted"] = json!(formatted);
+    }
+    json::push(&report);
     if write {
         fs::write(&file, &formatted).map_err(|error| format!("failed to write `{}`: {error}", file.display()))?;
         Ok(DriverOutput { stdout: String::new(), stderr: String::new() })
@@ -2269,7 +2269,7 @@ fn check_parsed_module(
         use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
     let project = load_project_manifest(&entry_dir);
     check_compiler_version(project.as_ref())?;
-    let discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
+    let mut discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
     validate_test_attribute_placement(&module, &sources, &mut reporter);
     for discovered_file in &discovered {
@@ -2285,7 +2285,9 @@ fn check_parsed_module(
         return Err(emit(&reporter, &sources));
     }
     let prelude = load_prelude(&mut sources)?;
-    let (module, prelude) = if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
+    let (mut module, prelude) =
+        if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
+    reporter.write_names(type_names::make_unique(&mut module, &mut discovered));
     let mut prelude_tasks = paco_borrow::TaskSummary::default();
     if !discovered.iter().any(|discovered_file| discovered_file.qualifier == "core")
         && let Some(prelude_module) = &prelude
@@ -2425,10 +2427,32 @@ pub fn expand_derives(
         .map(|(expanded, _)| expanded)
 }
 
-struct DeriveRequest {
+struct DeriveRequest<'m> {
     function: String,
+    /// The derived trait, as the module being expanded names it.
+    trait_path: Vec<String>,
     ty: paco_types::Type,
+    generics: &'m [GenericParam],
     span: Span,
+}
+
+impl DeriveRequest<'_> {
+    /// Declares the type's own parameters on the `methods` block a derive
+    /// generated for it, each type parameter bounded by the derived trait too:
+    /// `methods<T: Clone> Pair<T> { .. }`.
+    fn declare_generics(&self, item: &mut Item) {
+        let Item::Methods(block) = item else { return };
+        if !block.generics.is_empty() {
+            return;
+        }
+        block.generics = self.generics.to_vec();
+        for param in block.generics.iter_mut().filter(|param| param.kind == GenericParamKind::Type) {
+            let declared = |bound: &Ty| matches!(bound, Ty::Path(path, _) if *path == self.trait_path);
+            if !param.bounds.iter().any(declared) {
+                param.bounds.push(Ty::Path(self.trait_path.clone(), self.span));
+            }
+        }
+    }
 }
 
 fn expand_derives_with_output(
@@ -2440,25 +2464,30 @@ fn expand_derives_with_output(
     // `#[derivable(..)]` most often lives on a prelude trait declaration
     // (e.g. `Display`), not the user's own module, so every import's own
     // traits are scanned too, not just `module`'s.
-    let mut derivable = paco_hir::derivable_traits(module);
+    let mut derivable: HashMap<String, (String, Vec<String>)> = paco_hir::derivable_traits(module)
+        .into_iter()
+        .map(|(trait_name, fn_name)| (trait_name.clone(), (fn_name, vec![trait_name])))
+        .collect();
     for (qualifier, imported) in imports {
         derivable.extend(paco_hir::derivable_traits(imported).into_iter().map(|(trait_name, fn_name)| {
-            let fn_name = if qualifier.is_empty() {
+            let (fn_name, trait_path) = if qualifier.is_empty() {
                 let prefix = imported.name.as_ref().map_or("core", |decl| decl.name.as_str());
-                format!("{prefix}::{fn_name}")
+                (format!("{prefix}::{fn_name}"), vec![trait_name.clone()])
             } else {
-                format!("{qualifier}::{fn_name}")
+                let path = qualifier.split("::").chain([trait_name.as_str()]).map(str::to_string).collect();
+                (format!("{qualifier}::{fn_name}"), path)
             };
-            (trait_name, fn_name)
+            (trait_name, (fn_name, trait_path))
         }));
     }
     let mut requests = Vec::new();
     for item in &module.items {
-        let (attrs, ty) = match item {
-            Item::Struct(decl) => (&decl.attrs, paco_types::Type::Struct(decl.name.clone(), Vec::new())),
-            Item::Enum(decl) => (&decl.attrs, paco_types::Type::Enum(decl.name.clone(), Vec::new())),
+        let (attrs, name, generics, is_enum) = match item {
+            Item::Struct(decl) => (&decl.attrs, &decl.name, &decl.generics, false),
+            Item::Enum(decl) => (&decl.attrs, &decl.name, &decl.generics, true),
             _ => continue,
         };
+        let ty = paco_types::nominal_self_type(name, generics, is_enum);
         for attr in attrs.iter().filter(|attr| attr.name == "derive") {
             for arg in &attr.args {
                 let paco_syntax::ast::AttributeArg::Path(path, span) = arg else { continue };
@@ -2467,9 +2496,13 @@ fn expand_derives_with_output(
                     continue;
                 }
                 match derivable.get(trait_name) {
-                    Some(function) => {
-                        requests.push(DeriveRequest { function: function.clone(), ty: ty.clone(), span: *span })
-                    }
+                    Some((function, trait_path)) => requests.push(DeriveRequest {
+                        function: function.clone(),
+                        trait_path: trait_path.clone(),
+                        ty: ty.clone(),
+                        generics,
+                        span: *span,
+                    }),
                     None => reporter.push(Diagnostic::error(
                         "PACO-E0353",
                         *span,
@@ -2580,7 +2613,10 @@ fn derive_items(
         output.stderr.push_str(&evaluation.stderr);
         match evaluation.value {
             paco_mir::ComptimeValue::Code(body) => match *body {
-                paco_syntax::ast::QuoteBody::Item(item) => items.push(item),
+                paco_syntax::ast::QuoteBody::Item(mut item) => {
+                    request.declare_generics(&mut item);
+                    items.push(item);
+                }
                 _ => {
                     return Err(fail(reporter, format!("`{}` produced an expression, not an item", request.function)));
                 }
@@ -2661,6 +2697,8 @@ fn run_get(path: Option<PathBuf>) -> Result<DriverOutput, String> {
         let fetched =
             pkg_cache::fetch_into_cache(cache_root, dependency_path, key, ref_kind, &url, locked_commit.as_deref())?;
         stdout.push_str(&format!("{dependency_path} {key} => {}\n", fetched.commit));
+        let action = if locked_commit.as_ref() == Some(&fetched.commit) { "unchanged" } else { "fetched" };
+        push_dependency(dependency_path, Some(key), action);
         let (tag, branch, rev) = match source {
             manifest::DependencySource::Tag(tag) => (Some(tag.clone()), None, None),
             manifest::DependencySource::Branch(branch) => (None, Some(branch.clone()), None),
@@ -2679,6 +2717,11 @@ fn run_get(path: Option<PathBuf>) -> Result<DriverOutput, String> {
     }
     manifest::Lockfile { packages }.write(&lock_path)?;
     Ok(DriverOutput { stdout, stderr: String::new() })
+}
+
+/// One dependency in the output of `paco get` and `paco mod tidy` with `--json`.
+fn push_dependency(module: &str, version: Option<&str>, action: &str) {
+    json::push(&json!({"type": "dependency", "module": module, "version": version, "action": action}));
 }
 
 /// `paco new`: `<name>/` with the `paco.mod` `paco mod init <name>` writes
@@ -2760,17 +2803,27 @@ fn run_mod_tidy(path: Option<PathBuf>) -> Result<DriverOutput, String> {
     let project_dir =
         manifest_path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
 
-    let mut used_paths = Vec::new();
-    collect_domain_use_paths(project_dir, &mut used_paths)?;
+    let mut found = Vec::new();
+    collect_domain_use_paths(project_dir, &mut found)?;
+    // The project's own modules, which `project_module_dir` loads.
+    let own = manifest::key_segments(&manifest.module);
+    found.retain(|(path, _)| !path.starts_with(&own));
+    let (used_paths, written): (Vec<_>, Vec<_>) = found.into_iter().unzip();
 
     let mut stdout = String::new();
-    for (dependency_path, _source) in &manifest.dependencies {
-        if !manifest::is_used(dependency_path, &used_paths) {
+    for (dependency_path, source) in &manifest.dependencies {
+        let used = manifest::is_used(dependency_path, &used_paths);
+        push_dependency(dependency_path, source.cache_key(), if used { "unchanged" } else { "removed" });
+        if !used {
             stdout.push_str(&format!("unused dependency in paco.mod: {dependency_path}\n"));
         }
     }
-    for used_path in &used_paths {
+    let mut undeclared = HashSet::new();
+    for (used_path, written) in used_paths.iter().zip(&written) {
         if manifest::longest_prefix_match(&manifest.dependencies, used_path).is_none() {
+            if undeclared.insert(used_path) {
+                push_dependency(written, None, "added");
+            }
             stdout.push_str(&format!(
                 "undeclared dependency: `use {}` has no matching paco.mod entry\n",
                 used_path.join(".")
@@ -2780,11 +2833,11 @@ fn run_mod_tidy(path: Option<PathBuf>) -> Result<DriverOutput, String> {
     Ok(DriverOutput { stdout, stderr: String::new() })
 }
 
-/// Every `Domain`-kind `use` path in every `.paco` file under `dir`,
+/// Every `Domain`-kind `use` path, split and as written, in every `.paco` file under `dir`,
 /// scanned recursively. Files that fail to lex/parse are skipped (`paco
 /// mod tidy` reports usage, not correctness — `paco check`/`paco build`
 /// already own diagnosing a broken file).
-fn collect_domain_use_paths(dir: &std::path::Path, out: &mut Vec<Vec<String>>) -> Result<(), String> {
+fn collect_domain_use_paths(dir: &std::path::Path, out: &mut Vec<(Vec<String>, String)>) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|error| format!("failed to read `{}`: {error}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|error| format!("failed to read `{}`: {error}", dir.display()))?;
@@ -2809,7 +2862,10 @@ fn collect_domain_use_paths(dir: &std::path::Path, out: &mut Vec<Vec<String>>) -
             if let Item::Use(decl) = item
                 && decl.kind == UsePathKind::Domain
             {
-                out.push(decl.path.clone());
+                let text = sources.source(file_id).and_then(|text| text.get(decl.span.start()..decl.span.end()));
+                let written = text.unwrap_or("").trim_start_matches("use").trim_start();
+                let written = written.split(|c: char| c.is_whitespace() || c == ';').next().unwrap_or("");
+                out.push((decl.path.clone(), written.to_string()));
             }
         }
     }
@@ -2872,6 +2928,7 @@ fn run_fix(path: Option<PathBuf>) -> Result<DriverOutput, String> {
     let mut stdout = String::new();
     for file_path in &paco_files {
         if fix_paco_file(file_path, &project_dir, project.as_ref())? {
+            json::push(&json!({"type": "fixed", "file": file_path.display().to_string()}));
             stdout.push_str(&format!("fixed {}\n", file_path.display()));
         }
     }
@@ -3106,15 +3163,15 @@ fn locate_method_name(source: &str, receiver_end: usize, call_end: usize, method
     None
 }
 
-/// A discovered `_test.paco` file's own `#[test]`- (or `#[bench]`-) marked
-/// case, once its compiled binary has run: `message` is `None` for a pass,
-/// and the panic message (`TaskPanic.message()`, already isolated per spawned
-/// task by the runtime) for a failure. `detail` is what a passing benchmark
-/// measured, empty for a test.
+/// How one `#[test]` or `#[bench]` function ended: `message` is the panic
+/// message of a failure, and `output` what it printed before it.
 struct TestCaseReport {
     name: String,
     message: Option<String>,
+    /// What a passing benchmark measured, empty for a test.
     detail: String,
+    output: String,
+    duration_ns: u64,
 }
 
 /// `paco test [path] [filter]`: discovers every `_test.paco` file under
@@ -3130,22 +3187,11 @@ struct TestCaseReport {
 /// `compile`) exactly as built, with no second multi-module-union
 /// mechanism invented here.
 ///
-/// Disclosed limitation (investigated, not silently assumed away): every
-/// spawned test task in one binary shares that binary's real stdout, and
-/// grepping `stdlib/`/the runtime found no per-task output-capture primitive
-/// to isolate it. So an arbitrary `print()` call inside a `#[test]`
-/// function's own body is never captured or shown by `paco test`, whether
-/// the test passes or fails — only its pass/fail result and, on failure,
-/// its panic message (which genuinely IS isolated per task already, via
-/// `JoinHandle::join`'s `TaskPanic`, no invention needed) are. This
-/// satisfies spec.md's "a passing test's output SHALL NOT be shown"
-/// exactly, and satisfies "a failing test's panic message ... SHALL be
-/// shown" exactly, but not the "and any output it produced" half of that
-/// same sentence for incidental `print()`s — a real, correctly-scoped gap,
-/// not a workaround claiming full compliance.
+/// Each function runs in a process of its own, so what it prints is known to
+/// be its own and one that ends the process doesn't take the others with it.
 ///
 /// `bench` (`paco test --bench`) runs the `#[bench]` functions instead, one
-/// at a time so they don't compete for the CPU (`synthesize_bench_main`).
+/// at a time so they don't compete for the CPU.
 fn test_command(
     path: Option<PathBuf>,
     filter: Option<String>,
@@ -3224,6 +3270,36 @@ fn sibling_production_file(test_file: &std::path::Path) -> PathBuf {
     test_file.with_file_name(format!("{base}.paco"))
 }
 
+fn or_current(dir: &std::path::Path) -> &std::path::Path {
+    if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir }
+}
+
+fn parent_dir(file: &std::path::Path) -> &std::path::Path {
+    or_current(file.parent().unwrap_or(std::path::Path::new("")))
+}
+
+/// The files a colocated test is compiled with: `<name>.paco` and, in a
+/// project, every other file of its directory that declares the same module
+/// (spec §13: a directory is a module).
+fn tested_files(test_file: &std::path::Path, test_module: &Module, in_project: bool) -> Result<Vec<PathBuf>, String> {
+    let sibling = sibling_production_file(test_file);
+    let mut files: Vec<PathBuf> = sibling.is_file().then(|| sibling.clone()).into_iter().collect();
+    let Some(declared) = test_module.name.as_ref().filter(|_| in_project) else { return Ok(files) };
+    let dir = parent_dir(test_file);
+    let entries = fs::read_dir(dir).map_err(|error| format!("failed to read `{}`: {error}", dir.display()))?;
+    let mut others: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "paco") && !is_test_file(path))
+        .filter(|path| path.file_name() != sibling.file_name())
+        .filter(|path| {
+            parse_file_quietly(path).and_then(|module| module.name).is_none_or(|name| name.name == declared.name)
+        })
+        .collect();
+    others.sort();
+    files.extend(others);
+    Ok(files)
+}
+
 /// Every function tagged `#[<attribute>]` (`test` or `bench`) in `module`'s
 /// own items — task 5.2's collection step. `validate_test_attribute_placement`
 /// (Section 2) already guarantees every such function this can see is
@@ -3247,85 +3323,61 @@ fn has_attribute(function: &FnDecl, name: &str) -> bool {
 /// (spec §13: the attribute brings it into scope).
 const BENCHER_SOURCE: &str = include_str!("bencher.paco");
 
-/// `synthesize_test_main` for `paco test --bench`: one wrapper per benchmark
-/// hands it a fresh `Bencher` and prints `PACO_TEST <name> PASS
-/// <measurement>` from inside its task, and `main` joins each wrapper's task
-/// before spawning the next, so no two benchmarks run at once.
-fn synthesize_bench_main(names: &[String]) -> String {
-    if names.is_empty() {
-        return "fn main() -> i64 { 0 }\n".to_string();
-    }
+/// Starts the line in which a test process says how its function ended.
+const TEST_MARKER: &str = "PACO_TEST ";
+
+/// `TEST_ENTRY` for a test binary: runs the function of `names` whose index
+/// is the first argument in a task, and prints `PACO_TEST PASS <ns>
+/// <measurement>` or `PACO_TEST FAIL <ns> <message>` last, for
+/// `run_test_case` to read. A function in `should_panic` passes when its task
+/// panics and fails when it returns. A benchmark is handed a fresh `Bencher`.
+fn synthesize_test_main(names: &[String], should_panic: &[String], bench: bool) -> String {
     let mut source = String::new();
+    let mut entry = format!("fn {}() -> i64 {{\n    let paco_case = arg_at(1);\n", lowering::TEST_ENTRY);
     for (index, name) in names.iter().enumerate() {
-        // The task prints its own pass line: a `string` it returned would come back empty from `join()` (#183).
-        source.push_str(&format!(
-            "fn paco_bench_{index}() {{\n    \
-                 let mut b = Bencher {{ iterations: 0 as u64, nanos: 0 as u64 }};\n    \
-                 {name}(&mut b);\n    \
-                 print(string_concat(&\"PACO_TEST {name} PASS \", &b.report()));\n\
-             }}\n\n"
-        ));
-    }
-    source.push_str("fn main() -> i64 {\n    let mut failures: i64 = 0;\n");
-    for (index, name) in names.iter().enumerate() {
-        source.push_str(&format!(
-            "    let h{index} = spawn paco_bench_{index}();\n    \
-             match h{index}.join() {{\n        \
-                 Result::Ok(_) => {{}},\n        \
-                 Result::Err(e) => {{\n            \
-                     print(string_concat(&\"PACO_TEST {name} FAIL \", &e.message()));\n            \
-                     failures = failures + 1;\n        \
-                 }},\n    \
+        let task = if bench {
+            // The task prints its own pass line: a `string` it returned would come back empty from `join()` (#183).
+            source.push_str(&format!(
+                "fn paco_bench_{index}() {{\n    \
+                     let paco_start = rt_monotonic_ns();\n    \
+                     let mut paco_bencher = Bencher {{ iterations: 0 as u64, nanos: 0 as u64 }};\n    \
+                     {name}(&mut paco_bencher);\n    \
+                     paco_report(\"PASS\", paco_start, &paco_bencher.report());\n\
+                 }}\n\n"
+            ));
+            format!("paco_bench_{index}")
+        } else {
+            name.clone()
+        };
+        let (returned, panicked) = if should_panic.contains(name) {
+            (
+                "paco_report(\"FAIL\", paco_start, &\"returned without panicking, but it is tagged `#[should_panic]`\")",
+                "paco_report(\"PASS\", paco_start, &\"\")",
+            )
+        } else {
+            let returned = if bench { "{}" } else { "paco_report(\"PASS\", paco_start, &\"\")" };
+            (returned, "paco_report(\"FAIL\", paco_start, &paco_panic.message())")
+        };
+        entry.push_str(&format!(
+            "    if paco_case == \"{index}\" {{\n        \
+                 let paco_start = rt_monotonic_ns();\n        \
+                 let paco_task = spawn {task}();\n        \
+                 match paco_task.join() {{\n            \
+                     Result::Ok(_) => {returned},\n            \
+                     Result::Err(paco_panic) => {panicked},\n        \
+                 }}\n    \
              }}\n"
         ));
     }
-    source.push_str("    if failures > 0 { 1 } else { 0 }\n}\n");
-    source
-}
-
-/// The synthesized `fn main` a discovered test file's compiled binary
-/// runs: `spawn`s every one of `names` (a zero-argument call each, the
-/// only shape `#[test]` supports), then `.join()`s each in turn, printing
-/// one `PACO_TEST <name> PASS`/`PACO_TEST <name> FAIL <message>` line per
-/// result — `paco test`'s own reporting protocol, parsed back out by
-/// `execute_test_binary`. Every task is spawned before any is joined, so
-/// they run concurrently (task 5.2's "parallel by default"); a panicking
-/// task's isolation from its siblings is the runtime's own already-built
-/// per-task panic boundary (design.md's "no new scheduler" Decision), not
-/// anything this function adds. Returns `i64` so the process's own exit
-/// code (task 5.3's "non-zero exit if any test fails") needs no separate
-/// primitive, per the dispatch's own confirmed `fn main() -> i64` finding.
-/// A test named in `should_panic` passes when its task panics and fails
-/// when it returns.
-fn synthesize_test_main(names: &[String], should_panic: &[String]) -> String {
-    if names.is_empty() {
-        return "fn main() -> i64 { 0 }\n".to_string();
-    }
-    let mut source = String::from("fn main() -> i64 {\n    let mut failures: i64 = 0;\n");
-    for (index, name) in names.iter().enumerate() {
-        source.push_str(&format!("    let h{index} = spawn {name}();\n"));
-    }
-    for (index, name) in names.iter().enumerate() {
-        let arms = if should_panic.contains(name) {
-            format!(
-                "Result::Ok(_) => {{\n            \
-                     print(\"PACO_TEST {name} FAIL returned without panicking, but it is tagged `#[should_panic]`\");\n            \
-                     failures = failures + 1;\n        \
-                 }},\n        \
-                 Result::Err(_) => print(\"PACO_TEST {name} PASS\"),\n"
-            )
-        } else {
-            format!(
-                "Result::Ok(_) => print(\"PACO_TEST {name} PASS\"),\n        \
-                 Result::Err(e) => {{\n            \
-                     print(string_concat(&\"PACO_TEST {name} FAIL \", &e.message()));\n            \
-                     failures = failures + 1;\n        \
-                 }},\n"
-            )
-        };
-        source.push_str(&format!("    match h{index}.join() {{\n        {arms}    }}\n"));
-    }
-    source.push_str("    if failures > 0 { 1 } else { 0 }\n}\n");
+    entry.push_str("    0\n}\n");
+    source.push_str(&entry);
+    source.push_str(&format!(
+        "\nfn paco_report(status: string, start: u64, text: &string) {{\n    \
+             let time = uint_to_string(rt_monotonic_ns() - start);\n    \
+             let head = string_concat(&string_concat(&\"{TEST_MARKER}\", &status), &\" \");\n    \
+             print(string_concat(&string_concat(&head, &time), &string_concat(&\" \", text)));\n\
+         }}\n"
+    ));
     source
 }
 
@@ -3358,22 +3410,26 @@ fn compile_test_binary(
         .collect();
     let should_panic = test_function_names(&test_module, "should_panic");
 
-    let (mut module, use_resolution_dir) = if is_integration_test_file(test_file, project_dir) {
-        (test_module, Some(project_dir.to_path_buf()))
+    let (mut module, dirs) = if is_integration_test_file(test_file, project_dir) {
+        (test_module, ResolutionDirs::at(project_dir))
     } else {
-        let sibling = sibling_production_file(test_file);
-        if sibling.is_file() {
-            let (production_module, production_heads) = parse_file(&sibling, &mut sources, &mut reporter)?;
-            heads.extend(production_heads);
-            (merge_test_items(production_module, test_module), None)
-        } else {
-            (test_module, None)
+        let dir = parent_dir(test_file);
+        let project_root = dir.ancestors().map(or_current).find(|dir| dir.join("paco.mod").is_file());
+        let mut module = Module { name: None, items: Vec::new(), span: test_module.span };
+        for file in tested_files(test_file, &test_module, project_root.is_some())? {
+            let (tested, tested_heads) = parse_file(&file, &mut sources, &mut reporter)?;
+            module.name = module.name.or(tested.name);
+            module.items.extend(tested.items);
+            heads.extend(tested_heads);
         }
+        module.name = module.name.or(test_module.name.clone());
+        let manifest = project_root.unwrap_or(dir).to_path_buf();
+        (merge_test_items(module, test_module), ResolutionDirs { uses: dir.to_path_buf(), manifest })
     };
 
     let (main_module, main_heads) = parse_source(
         std::path::Path::new("<paco test main>"),
-        if bench { synthesize_bench_main(&selected) } else { synthesize_test_main(&selected, &should_panic) },
+        synthesize_test_main(&selected, &should_panic, bench),
         &mut sources,
         &mut reporter,
     )?;
@@ -3389,54 +3445,60 @@ fn compile_test_binary(
         search_dirs: Vec::new(),
         extra_objects: Vec::new(),
     };
-    compile_parsed_module(module, heads, test_file, sources, reporter, use_resolution_dir, options, output)?;
+    compile_parsed_module(module, heads, test_file, sources, reporter, Some(dirs), options, output)?;
     Ok(selected)
 }
 
-/// Runs `binary` and parses `synthesize_test_main`'s `PACO_TEST` lines out
-/// of its stdout, one `TestCaseReport` per name in `expected` — in the
-/// order `expected` gives, not stdout's (task order across concurrent
-/// tasks is not guaranteed). A name `synthesize_test_main` was told to
-/// spawn but whose line never appears (the binary crashed, or aborted,
-/// before reporting it) is still reported, as a failure naming what
-/// happened, rather than silently dropped.
-fn execute_test_binary(binary: &std::path::Path, expected: &[String]) -> Result<Vec<TestCaseReport>, String> {
+/// Runs function `index` of `binary` and reads how it ended. One whose
+/// process ended before saying so has failed.
+fn run_test_case(binary: &std::path::Path, index: usize, name: &str) -> Result<TestCaseReport, String> {
+    let start = std::time::Instant::now();
     let run = std::process::Command::new(binary)
+        .arg(index.to_string())
         .output()
         .map_err(|error| format!("failed to run `{}`: {error}", binary.display()))?;
+    let elapsed = start.elapsed().as_nanos() as u64;
     let stdout = String::from_utf8_lossy(&run.stdout);
-    let lines: Vec<&str> = stdout.lines().collect();
-    let mut reports = Vec::with_capacity(expected.len());
-    for name in expected {
-        let pass_line = format!("PACO_TEST {name} PASS");
-        let fail_prefix = format!("PACO_TEST {name} FAIL ");
-        // A benchmark's pass line carries its measurement after one more space.
-        let passed = lines.iter().find_map(|line| match line.strip_prefix(&pass_line)? {
-            "" => Some(""),
-            rest => rest.strip_prefix(' '),
-        });
-        if let Some(detail) = passed {
-            reports.push(TestCaseReport { name: name.clone(), message: None, detail: detail.to_string() });
-        } else if let Some(line) = lines.iter().find(|line| line.starts_with(&fail_prefix)) {
-            reports.push(TestCaseReport {
-                name: name.clone(),
-                message: Some(line[fail_prefix.len()..].to_string()),
-                detail: String::new(),
-            });
-        } else {
+    let report = |message, detail: &str, output: &str, duration_ns| TestCaseReport {
+        name: name.to_string(),
+        message,
+        detail: detail.to_string(),
+        output: output.to_string(),
+        duration_ns,
+    };
+    let ended = stdout.rfind(TEST_MARKER).and_then(|at| {
+        let mut words = stdout[at + TEST_MARKER.len()..].splitn(3, ' ');
+        Some((at, words.next()?, words.next()?.parse().ok()?, words.next()?.trim_end()))
+    });
+    Ok(match ended {
+        Some((at, "PASS", time, detail)) => report(None, detail, &stdout[..at], time),
+        Some((at, _, time, message)) => report(Some(message.to_string()), "", &stdout[..at], time),
+        None => {
             let status = run.status.code().map_or("a signal".to_string(), |code| format!("exit status {code}"));
             let stderr = String::from_utf8_lossy(&run.stderr);
-            reports.push(TestCaseReport {
-                name: name.clone(),
-                message: Some(format!(
-                    "the test binary ended ({status}) before reporting this test; stderr: {}",
-                    stderr.trim()
-                )),
-                detail: String::new(),
-            });
+            let message = format!("the test process ended ({status}) before the test did; stderr: {}", stderr.trim());
+            report(Some(message), "", &stdout, elapsed)
         }
-    }
-    Ok(reports)
+    })
+}
+
+/// Runs every function of `binary`, `jobs` at a time, in the order of `names`.
+fn run_test_cases(binary: &std::path::Path, names: &[String], jobs: usize) -> Result<Vec<TestCaseReport>, String> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(name) = names.get(index) else { return done };
+            done.push((index, run_test_case(binary, index, name)));
+        }
+    };
+    let mut done = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..jobs.min(names.len())).map(|_| scope.spawn(worker)).collect();
+        workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect::<Vec<_>>()
+    });
+    done.sort_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, report)| report).collect()
 }
 
 /// One discovered test file: compiles its binary (still compiling every
@@ -3458,7 +3520,8 @@ fn run_one_test_file(
         return Ok(Vec::new());
     }
     let relative = test_file.strip_prefix(project_dir).unwrap_or(test_file);
-    let mut reports = execute_test_binary(output, &selected)?;
+    let jobs = if bench { 1 } else { std::thread::available_parallelism().map_or(1, usize::from) };
+    let mut reports = run_test_cases(output, &selected, jobs)?;
     for report in &mut reports {
         report.name = format!("{}::{}", relative.display(), report.name);
     }
@@ -3475,6 +3538,11 @@ fn report_test_cases(cases: Vec<TestCaseReport>, bench: bool) -> Result<DriverOu
     let total = cases.len();
     let passed = cases.iter().filter(|case| case.message.is_none()).count();
     let failed = total - passed;
+    if json::active() {
+        cases.iter().for_each(|case| json::push(&test_case_object(case)));
+        json::result("passed", passed);
+        json::result("failed", failed);
+    }
     let (word, noun) = if bench { ("bench", "benchmark") } else { ("test", "test") };
 
     let mut summary = format!("running {total} {noun}{}\n", if total == 1 { "" } else { "s" });
@@ -3490,6 +3558,9 @@ fn report_test_cases(cases: Vec<TestCaseReport>, bench: bool) -> Result<DriverOu
         summary.push_str("\nfailures:\n");
         for case in cases.iter().filter(|case| case.message.is_some()) {
             summary.push_str(&format!("\n---- {} ----\n{}\n", case.name, case.message.as_deref().unwrap_or_default()));
+            if !case.output.is_empty() {
+                summary.push_str(&format!("output:\n{}", case.output));
+            }
         }
         summary.push('\n');
     }
@@ -3498,7 +3569,30 @@ fn report_test_cases(cases: Vec<TestCaseReport>, bench: bool) -> Result<DriverOu
         if failed == 0 { "ok" } else { "FAILED" }
     ));
 
+    if failed > 0 && json::active() {
+        return Err(String::new());
+    }
     if failed > 0 { Err(summary) } else { Ok(DriverOutput { stdout: summary, stderr: String::new() }) }
+}
+
+fn test_case_object(case: &TestCaseReport) -> serde_json::Value {
+    let mut object = json!({"type": "test", "name": case.name});
+    if let Some(message) = &case.message {
+        object["status"] = json!("fail");
+        object["message"] = json!(message);
+        object["output"] = json!(case.output);
+    } else if let Some((per_iteration, iterations)) =
+        case.detail.trim_end_matches(" iterations)").split_once(" ns/iter (")
+    {
+        object["status"] = json!("bench");
+        object["ns_per_iter"] = json!(per_iteration.parse::<u64>().ok());
+        object["iterations"] = json!(iterations.parse::<u64>().ok());
+        return object;
+    } else {
+        object["status"] = json!("pass");
+    }
+    object["duration_ns"] = json!(case.duration_ns);
+    object
 }
 
 fn not_implemented(name: &str) -> Result<DriverOutput, String> {

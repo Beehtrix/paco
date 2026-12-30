@@ -1,0 +1,22 @@
+true
+true
+true
+PACO_TEST_SET is [a value = 1]
+PACO_TEST_EMPTY is []
+PACO_TEST_MISSING is not set
+ is not set
+A=B is not set
+true
+elsewhere
+
+PACO_TEST_SET is [b]
+PACO_TEST_EMPTY is not set
+PACO_TEST_MISSING is not set
+ is not set
+A=B is not set
+true
+elsewhere
+
+true
+true
+true

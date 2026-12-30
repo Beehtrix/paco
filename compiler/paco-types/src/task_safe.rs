@@ -126,7 +126,10 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
-                if let Ty::Generic { args, .. } = ty {
+                // `Box<dyn Trait>` and `Arc<dyn Trait>` only hold a task-safe value.
+                if let Ty::Generic { args, .. } = ty
+                    && !matches!(args.as_slice(), [Ty::Dyn { .. }])
+                {
                     for arg in args {
                         self.read(arg, member, home, pointers_vouched, decl);
                     }
@@ -259,6 +262,11 @@ impl TaskTypes {
                             return unsafe_here(kind);
                         }
                     }
+                }
+                // What became a `Box<dyn Trait>` or an `Arc<dyn Trait>` was
+                // checked there.
+                if crate::dyn_owner(ty).is_some() {
+                    return Ok(());
                 }
                 args.iter().try_for_each(|arg| self.is_task_safe(arg, params))
             }

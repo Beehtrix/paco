@@ -15,6 +15,10 @@ enum Need {
     TaskSafe(String),
     /// Holds no borrow.
     Owned(String),
+    /// Hidden behind a trait object that says it holds no borrow.
+    HiddenOwned(String),
+    /// Hidden behind a trait object that says it is task-safe.
+    HiddenTaskSafe(String),
     /// Its method of this name is called, so what that method needs applies.
     Method(String, String),
 }
@@ -72,6 +76,70 @@ pub(super) fn item_key(function: &FnDecl, typed: &TypedModule<'_>) -> String {
         Some(owner) => format!("{owner}::{}", function.name),
         None => function.name.clone(),
     }
+}
+
+/// `PACO-E0602` for a `ty` hidden behind a trait object that owns it: `object`,
+/// when the place that makes it is known.
+fn holds_borrow_as_object(ty: &Type, object: Option<&str>, span: Span) -> Diagnostic {
+    let object = object.map_or("an owned trait object".to_string(), |object| format!("`{object}`"));
+    let verb = if matches!(ty, Type::Borrow { .. }) { "it is" } else { "it holds" };
+    let message = format!("`{}` cannot be hidden behind {object}: {verb} a borrow", ty.name());
+    Diagnostic::error("PACO-E0602", span, message)
+        .with_note("store an owned value or an `Arc`, or use `&dyn`, which may hide a borrow")
+}
+
+/// `PACO-E0505` for a `ty` hidden behind a trait object any task may use.
+fn unsafe_as_object(ty: &Type, object: Option<&str>, path: &UnsafePath, span: Span) -> Diagnostic {
+    let object = object.map_or("`Box<dyn Trait>` or `Arc<dyn Trait>`".to_string(), |object| format!("`{object}`"));
+    cannot_cross(&ty.name(), path, span).with_note(format!(
+        "{object} may cross into any task, so what it hides has to; share through `Arc` and `Mutex`"
+    ))
+}
+
+/// Checks each value `function` hides behind a trait object that owns it: the
+/// object's type says that the value holds no borrow and, except for an `Rc`,
+/// that it is task-safe (spec §6).
+pub(super) fn check_object_coercions(
+    function: &FnDecl,
+    typed: &TypedModule<'_>,
+    program: &Program,
+    reporter: &mut Reporter,
+) {
+    struct Coercions<'a> {
+        typed: &'a TypedModule<'a>,
+        program: &'a Program,
+        reporter: &'a mut Reporter,
+    }
+    impl Visit for Coercions<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            walk_expr(self, expr);
+            let Some(coercion) = self.typed.coercion(expr) else { return };
+            let (Some((owner, _)), Some(Type::Struct(_, args))) =
+                (paco_types::dyn_owner(&coercion.target), self.program.expr_types.get(&std::ptr::from_ref(expr)))
+            else {
+                return;
+            };
+            let Some(ty) = args.first() else { return };
+            let (object, span) = (coercion.target.name(), expr_span(expr));
+            let mut tasks = self.program.tasks.borrow_mut();
+            let item = self.program.item.borrow();
+            let mut params = HashSet::new();
+            if tasks.types.holds_borrow(ty, &mut params) || tasks.types.holds_borrow_or_fn(ty) {
+                self.reporter.push(holds_borrow_as_object(ty, Some(&object), span));
+                return;
+            }
+            tasks.require(&item, Need::HiddenOwned, params, span);
+            if owner == "Rc" {
+                return;
+            }
+            let mut params = HashSet::new();
+            match tasks.types.is_task_safe(ty, &mut params) {
+                Ok(()) => tasks.require(&item, Need::HiddenTaskSafe, params, span),
+                Err(path) => self.reporter.push(unsafe_as_object(ty, Some(&object), &path, span)),
+            }
+        }
+    }
+    Coercions { typed, program, reporter }.visit_block(&function.body);
 }
 
 fn cannot_cross(name: &str, path: &UnsafePath, span: Span) -> Diagnostic {
@@ -410,7 +478,11 @@ impl Solver<'_> {
     ) {
         let Some(needs) = self.needs[home].get(item).cloned() else { return };
         for (need, origin) in needs {
-            let (Need::TaskSafe(param) | Need::Owned(param) | Need::Method(param, _)) = &need;
+            let (Need::TaskSafe(param)
+            | Need::Owned(param)
+            | Need::HiddenOwned(param)
+            | Need::HiddenTaskSafe(param)
+            | Need::Method(param, _)) = &need;
             let Some((_, ty)) = substitutions.iter().find(|(name, _)| name == param) else { continue };
             let types = &self.modules[module].tasks.types;
             let mut params = HashSet::new();
@@ -430,16 +502,28 @@ impl Solver<'_> {
                     );
                     Diagnostic::error("PACO-E0505", call.span, message)
                 }),
+                Need::HiddenOwned(_) => (types.holds_borrow(ty, &mut params) || types.holds_borrow_or_fn(ty))
+                    .then(|| holds_borrow_as_object(ty, None, call.span)),
+                Need::HiddenTaskSafe(_) => {
+                    types.is_task_safe(ty, &mut params).err().map(|path| unsafe_as_object(ty, None, &path, call.span))
+                }
             };
             if let Some(diagnostic) = violation {
                 let key = (call.span.file_id().index(), call.span.start(), diagnostic.primary().message.clone());
-                self.found
-                    .entry(key)
-                    .or_insert(diagnostic.with_secondary(origin.0, format!("`{}` crosses into a task here", origin.1)));
+                let label = match need {
+                    Need::HiddenOwned(_) | Need::HiddenTaskSafe(_) => "is hidden behind a trait object here",
+                    _ => "crosses into a task here",
+                };
+                self.found.entry(key).or_insert(diagnostic.with_secondary(origin.0, format!("`{}` {label}", origin.1)));
                 continue;
             }
             for param in params {
-                let need = if matches!(need, Need::Owned(_)) { Need::Owned(param) } else { Need::TaskSafe(param) };
+                let need = match need {
+                    Need::Owned(_) => Need::Owned(param),
+                    Need::HiddenOwned(_) => Need::HiddenOwned(param),
+                    Need::HiddenTaskSafe(_) => Need::HiddenTaskSafe(param),
+                    _ => Need::TaskSafe(param),
+                };
                 self.add(module, &call.caller, need, origin.clone());
             }
         }

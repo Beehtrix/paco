@@ -13,6 +13,7 @@ use crate::{
         SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, UsePathKind,
         VariantFields,
     },
+    escape::literal_chars,
     lex::{Token, TokenKind},
 };
 
@@ -2041,30 +2042,41 @@ impl Parser<'_, '_> {
         Ok((args, end))
     }
 
+    /// Whether the `<` here opens generic arguments rather than comparing: it
+    /// has a matching `>`, with `{`, `::` or `(` after it and nothing between
+    /// the two that a list of types and const expressions can't hold.
     fn starts_generic_type_application(&self) -> bool {
         if !self.check(TokenKind::Less) {
             return false;
         }
         let mut depth = 0usize;
+        let mut brackets = 0usize;
         for index in self.current..self.tokens.len() {
-            let token = &self.tokens[index];
-            match token.kind {
+            match self.tokens[index].kind {
                 TokenKind::Less => depth += 1,
                 TokenKind::Greater => {
                     depth = depth.saturating_sub(1);
                     if depth == 0 {
-                        let Some(next) = self.tokens.get(index + 1) else {
-                            return false;
-                        };
-                        return matches!(
-                            next.kind,
-                            TokenKind::LeftBrace | TokenKind::ColonColon | TokenKind::LeftParen
-                        );
+                        return self.tokens.get(index + 1).is_some_and(|next| {
+                            matches!(next.kind, TokenKind::LeftBrace | TokenKind::ColonColon | TokenKind::LeftParen)
+                        });
                     }
                 }
-                TokenKind::Eof | TokenKind::LeftBrace | TokenKind::RightBrace if depth == 0 => {
-                    return false;
-                }
+                TokenKind::LeftParen | TokenKind::LeftBracket => brackets += 1,
+                TokenKind::RightParen | TokenKind::RightBracket if brackets == 0 => return false,
+                TokenKind::RightParen | TokenKind::RightBracket => brackets -= 1,
+                TokenKind::LeftBrace
+                | TokenKind::RightBrace
+                | TokenKind::Semicolon
+                | TokenKind::Equal
+                | TokenKind::AndAnd
+                | TokenKind::OrOr
+                | TokenKind::EqualEqual
+                | TokenKind::BangEqual
+                | TokenKind::LessEqual
+                | TokenKind::GreaterEqual
+                | TokenKind::FatArrow
+                | TokenKind::Eof => return false,
                 _ => {}
             }
         }
@@ -2748,21 +2760,7 @@ pub fn ty_span(ty: &Ty) -> Span {
 }
 
 fn decode_char(source: &str) -> char {
-    let inner = source.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(source);
-    let mut chars = inner.chars();
-    match chars.next() {
-        Some('\\') => match chars.next() {
-            Some('n') => '\n',
-            Some('t') => '\t',
-            Some('r') => '\r',
-            Some('\'') => '\'',
-            Some('\\') => '\\',
-            Some(other) => other,
-            None => '\\',
-        },
-        Some(ch) => ch,
-        None => '\0',
-    }
+    literal_chars(source, '\'').next().unwrap_or('\0')
 }
 
 /// A lexed integer literal's value: strips `_` separators, then a
@@ -2780,23 +2778,5 @@ pub(crate) fn parse_int_literal(lexeme: &str) -> Result<i128, ParseIntError> {
 }
 
 fn decode_string(source: &str) -> String {
-    let inner = source.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(source);
-    let mut output = String::new();
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            output.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => output.push('\n'),
-            Some('t') => output.push('\t'),
-            Some('r') => output.push('\r'),
-            Some('"') => output.push('"'),
-            Some('\\') => output.push('\\'),
-            Some(other) => output.push(other),
-            None => output.push('\\'),
-        }
-    }
-    output
+    literal_chars(source, '"').collect()
 }

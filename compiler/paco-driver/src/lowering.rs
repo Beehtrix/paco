@@ -13,6 +13,21 @@ use super::{
     ModuleContext, function_is_generic, in_generic_block, module_owns_method, qualified_module_functions, resolve_key,
 };
 
+/// The entry `paco test` generates. It isn't `main`, so the program's own
+/// `main` stays in the module as an ordinary function.
+pub(crate) const TEST_ENTRY: &str = "paco_test_main";
+
+/// The function of the root module that a binary starts at.
+pub(crate) fn entry_function(module: &Module) -> Option<&FnDecl> {
+    let function = |name: &str| {
+        module.items.iter().find_map(|item| match item {
+            Item::Fn(function) if function.name == name => Some(function),
+            _ => None,
+        })
+    };
+    function(TEST_ENTRY).or_else(|| function("main"))
+}
+
 /// Lowers a checked program's functions to MIR, eagerly for what the
 /// program runs and on demand for what compile-time evaluation calls.
 pub(crate) struct Session<'s, 'm> {
@@ -20,6 +35,8 @@ pub(crate) struct Session<'s, 'm> {
     profile: Profile,
     pub(crate) instantiations: InstantiationRegistry,
     pub(crate) done: RefCell<HashSet<(String, Vec<Type>)>>,
+    /// The generic types whose `drop` is already recorded, by canonical type.
+    dropped: RefCell<HashSet<Type>>,
     /// Raw source text for a `stdlib::test` assertion call's own argument
     /// sub-expressions (`unit-testing`'s design.md); empty wherever a
     /// caller has no `SourceMap` in hand (task 3.2's `Lowerer::source_text`
@@ -58,6 +75,7 @@ impl<'s, 'm> Session<'s, 'm> {
             profile,
             instantiations: InstantiationRegistry::new(),
             done: RefCell::new(HashSet::new()),
+            dropped: RefCell::new(HashSet::new()),
             source_text,
             layouts,
         }
@@ -116,7 +134,9 @@ impl<'s, 'm> Session<'s, 'm> {
                     continue;
                 }
                 let (body, outlined) = self.lower(function, context, &empty, &[]);
-                let name = if context.qualifier.is_empty() && function.name == "main" {
+                let name = if context.qualifier.is_empty()
+                    && entry_function(context.module).is_some_and(|entry| std::ptr::eq(entry, function))
+                {
                     paco_mir::ENTRY_SYMBOL.to_string()
                 } else {
                     qualified_name
@@ -126,7 +146,37 @@ impl<'s, 'm> Session<'s, 'm> {
             }
         }
         bodies.extend(self.drain());
+        let mut seen = HashSet::new();
+        let mut from = 0;
+        while from < bodies.len() {
+            let types = paco_mir::glue::reachable_types(&bodies[from..], self.layouts, &mut seen);
+            from = bodies.len();
+            self.record_drops(&types);
+            bodies.extend(self.drain());
+        }
         Lowered { bodies, differentiated: false }
+    }
+
+    /// Records the `drop` of each instance of a generic type in `types`. Only
+    /// generated code calls it, so no call in the program does.
+    fn record_drops(&self, types: &[Type]) {
+        for ty in types {
+            let (Type::Struct(name, args) | Type::Enum(name, args)) = ty else { continue };
+            if args.is_empty() || self.layouts.live_offset(ty).is_none() {
+                continue;
+            }
+            let owner = self.contexts.iter().find_map(|context| {
+                let local = self.layouts.declared_in(name, context.module)?;
+                module_owns_method(context.module, local, "drop")?;
+                let prefix = if context.qualifier.is_empty() { &context.symbol_prefix } else { &context.qualifier };
+                Some(resolve_key(prefix, local))
+            });
+            if let Some(owner) = owner
+                && self.dropped.borrow_mut().insert(self.layouts.canonical(ty))
+            {
+                self.instantiations.record(&format!("{owner}::drop"), args);
+            }
+        }
     }
 
     /// Lowers every generic instance recorded so far, and the instances
@@ -379,11 +429,11 @@ pub(crate) fn lower_evaluating_comptime(
     let first = evaluation.lower_program();
     if !evaluation.instantiations.has_comptime_sites() {
         return if profile == Profile::Debug {
-            differentiate(&evaluation, first, layouts, externs, reporter)
+            finish(&evaluation, first, layouts, externs, reporter)
         } else {
             let session = Session::with_source_text(contexts, layouts, profile, source_text);
             let lowered = session.lower_program();
-            differentiate(&session, lowered, layouts, externs, reporter)
+            finish(&session, lowered, layouts, externs, reporter)
         };
     }
     let (structs, enums) = type_decls(modules);
@@ -393,18 +443,25 @@ pub(crate) fn lower_evaluating_comptime(
     let session = Session::with_source_text(contexts, layouts, profile, source_text);
     session.instantiations.set_comptime_values(values);
     let lowered = session.lower_program();
-    differentiate(&session, lowered, layouts, externs, reporter)
+    finish(&session, lowered, layouts, externs, reporter)
 }
 
-/// Expands every `grad` call in `lowered` (RFC 0021, automatic differentiation), reporting what cannot
+/// Checks the instantiated bodies, then expands every `grad` call in `lowered` (RFC 0021, automatic differentiation), reporting what cannot
 /// be differentiated.
-fn differentiate(
+fn finish(
     session: &Session<'_, '_>,
     mut lowered: Lowered,
     layouts: &paco_mir::TypeLayouts<'_>,
     externs: &[(String, Vec<Type>, Type)],
     reporter: &mut Reporter,
 ) -> Result<Lowered, ()> {
+    let replacements = paco_mir::views::check_replacements(&lowered.bodies, layouts);
+    if !replacements.is_empty() {
+        for error in replacements {
+            reporter.push(error);
+        }
+        return Err(());
+    }
     if !paco_mir::autodiff::has_grad_sites(&lowered.bodies) {
         return Ok(lowered);
     }
@@ -544,6 +601,32 @@ impl paco_mir::autodiff::Host for SessionHost<'_, '_, '_> {
         }
         std::mem::take(&mut self.pending)
     }
+}
+
+/// Whether an instance of a generic function may replace a `[]T` through a
+/// `&mut` borrow, which only its lowered body tells: the program assigns
+/// through a dereference or uses `mem::replace`.
+pub(crate) fn may_replace_view(modules: &[&Module]) -> bool {
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Assign { target, .. } => {
+                    self.0 |= matches!(target.as_ref(), Expr::Unary { op: paco_syntax::ast::UnaryOp::Deref, .. })
+                }
+                Expr::AssociatedCall { function, .. } => self.0 |= function == "replace",
+                _ => {}
+            }
+            if !self.0 {
+                paco_syntax::ast::walk_expr(self, expr);
+            }
+        }
+    }
+    modules.iter().any(|module| {
+        let mut finder = Finder(false);
+        module.items.iter().for_each(|item| finder.visit_item(item));
+        finder.0
+    })
 }
 
 /// Whether any of `modules` runs code at compile time: a `comptime { .. }`

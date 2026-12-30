@@ -1,0 +1,25 @@
+module main;
+
+comptime fn fill(xs: &mut []i64, value: i64) {
+    for i in 0..xs.len() {
+        xs[i] = value;
+    }
+}
+
+comptime fn painted() -> i64 {
+    let mut buf = slice_of_zeros<i64>(5);
+    fill(&mut buf[1..4], 2);
+    let tail = &mut buf[3..5];
+    tail[1] = 7;
+    let mut total = 0;
+    for i in 0..buf.len() {
+        total = total * 10 + buf[i];
+    }
+    total
+}
+
+const PAINTED: i64 = comptime { painted() };
+
+fn main() {
+    print(PAINTED);
+}

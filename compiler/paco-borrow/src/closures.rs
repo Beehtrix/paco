@@ -47,7 +47,7 @@ impl Program {
 
     fn env_owner(&self, closure: &Expr) -> Owner {
         let id = *self.envs.borrow_mut().entry(std::ptr::from_ref(closure)).or_insert_with(|| self.hidden_local());
-        Owner { id: Some(id), name: CLOSURE_ENV.to_string() }
+        Owner::local(Some(id), CLOSURE_ENV.to_string())
     }
 
     fn captures_of(&self, closure: &Expr, body: &Expr, state: &OwnershipState) -> Vec<(LocalId, CaptureMode)> {
@@ -123,7 +123,7 @@ pub(super) fn closure_origins(
     for (id, mode) in program.captures_of(closure, body, state) {
         let Some(binding) = state.binding_by_id(Some(id)) else { continue };
         if matches!(mode, CaptureMode::Ref | CaptureMode::RefMut) {
-            let owner = Owner { id: Some(id), name: binding.name.clone() };
+            let owner = Owner::local(Some(id), binding.name.clone());
             origins.push(origin(owner, mode == CaptureMode::RefMut));
         }
         origins.extend(binding.borrows.iter().map(|borrow| BorrowOrigin {
@@ -155,7 +155,7 @@ pub(super) fn check_closure(closure: &Expr, program: &Program, state: &mut Owner
         .filter(|(_, mode)| *mode == CaptureMode::RefMut)
         .filter_map(|(id, _)| state.binding_by_id(Some(*id)))
         .flat_map(|binding| {
-            let own = Owner { id: Some(binding.id), name: binding.name.clone() };
+            let own = Owner::local(Some(binding.id), binding.name.clone());
             std::iter::once(own).chain(binding.borrows.iter().map(|borrow| borrow.owner.clone()))
         })
         .collect();
@@ -186,7 +186,7 @@ pub(super) fn check_closure(closure: &Expr, program: &Program, state: &mut Owner
             let Some(binding) = state.binding_by_id(Some(id)) else { continue };
             if matches!(mode, CaptureMode::Ref | CaptureMode::RefMut) {
                 let borrow = BorrowBinding {
-                    owner: Owner { id: Some(id), name: binding.name.clone() },
+                    owner: Owner::local(Some(id), binding.name.clone()),
                     mutable: mode == CaptureMode::RefMut,
                     created_at: span,
                     last_use: forever_span(),
@@ -227,7 +227,7 @@ fn bind_params(closure: &Expr, params: &[ClosureParam], program: &Program, state
             Pat::Ident(name, _) | Pat::Binding { name, .. } => name.clone(),
             _ => "the parameter".to_string(),
         };
-        let owner = Owner { id: Some(program.hidden_local()), name };
+        let owner = Owner::local(Some(program.hidden_local()), name);
         owners.extend(owner.id);
         state.define_hidden(owner.clone());
         let mutable = !matches!(known, Some(Type::Borrow { mutable: false, .. }));
@@ -272,7 +272,7 @@ pub(super) fn check_closure_result(
                 format!("a `move` closure cannot return a borrow of `{}`, which it owns", owner.name),
                 "the borrow would dangle once the closure is dropped; return an owned value",
             )
-        } else if frame.exclusive.contains(owner) {
+        } else if frame.exclusive.iter().any(|changed| changed.overlaps(owner)) {
             (
                 format!("a closure that changes `{}` cannot return a borrow of it", owner.name),
                 "the next call could change it while the first result is still held; return an owned value",
@@ -470,6 +470,7 @@ pub(super) fn type_to_ty(ty: &Type, span: Span) -> Option<Ty> {
             is_move: *is_move,
             span,
         },
+        Type::Dyn(name) => Ty::Dyn { trait_path: path(name), span },
         _ => return None,
     })
 }

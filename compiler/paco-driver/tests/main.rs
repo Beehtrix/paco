@@ -9,6 +9,7 @@ mod check_ownership;
 mod check_slices;
 mod check_std;
 mod cli;
+mod code_size;
 mod comptime_commands;
 mod comptime_reentry;
 mod concurrency_codegen_differential;

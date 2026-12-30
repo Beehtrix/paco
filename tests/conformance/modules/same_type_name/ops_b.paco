@@ -1,0 +1,47 @@
+module ops_b;
+
+pub struct Op {
+    pub y: string,
+    pub z: i64,
+    pub w: i64,
+
+    pub fn eq(&self, other: &Op) -> bool { self.y == other.y }
+
+    pub fn clone(&self) -> Op { Op { y: self.y.clone(), z: self.z, w: self.w } }
+
+    pub fn display(&self) -> string { "Op(" + self.y + ")" }
+}
+
+methods Op {
+    pub fn show(&self) -> string { "b" + self.y }
+}
+
+pub enum Kind {
+    Text(string, i64),
+    Small,
+}
+
+struct Hidden {
+    s: string,
+    n: i64,
+}
+
+pub fn f() -> string {
+    let o = Op { y: "hi", z: 1, w: 2 };
+    let h = Hidden { s: "there", n: 1 };
+    o.y + h.s
+}
+
+pub fn list() -> Vec<Op> {
+    let mut v = Vec::new();
+    v.push(Op { y: "one" + "!", z: 1, w: 2 });
+    v.push(Op { y: "two" + "!", z: 3, w: 4 });
+    v
+}
+
+pub fn kind(k: &Kind) -> string {
+    match k {
+        Kind::Small => "small",
+        Kind::Text(s, _) => s.clone(),
+    }
+}

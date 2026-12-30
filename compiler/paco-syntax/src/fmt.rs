@@ -4,8 +4,9 @@ use crate::ast::{
     AssocTypeDecl, Attribute, AttributeArg, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, Expr, ExternBlock,
     FnDecl, GenericParam, GenericParamKind, Item, Literal, MatchArm, MethodsBlock, Module, Param, Pat, QuoteBody,
     SPLICED_LIST, SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl,
-    VariantFields, base_method_name,
+    VariantFields, base_method_name, written_name,
 };
+use crate::escape::literal_chars;
 use crate::lex::{Comment, Token, lex, lex_with_comments};
 use crate::parse::{expr_span, is_block_like};
 use paco_diag::Reporter;
@@ -409,23 +410,30 @@ impl<'a> Formatter<'a> {
                 }
                 match arg {
                     AttributeArg::Literal(literal, span) => self.format_literal(literal, *span),
-                    AttributeArg::Path(path, _) => self.write(&path.join("::")),
+                    AttributeArg::Path(path, _) => self.write(&written_name(&path.join("::"))),
                     AttributeArg::Nested(nested) => self.format_attribute(nested),
                     AttributeArg::Assign(key, path, _) => {
                         self.write(key);
                         self.write(" = ");
-                        self.write(&path.join("::"));
+                        self.write(&written_name(&path.join("::")));
                     }
                     AttributeArg::AssignLiteral(key, literal, span) => {
                         self.write(key);
                         self.write(" = ");
-                        self.format_literal(literal, *span);
+                        self.format_literal(literal, self.assigned_span(*span));
                     }
                 }
             }
             self.write(")");
         }
         self.write("]");
+    }
+
+    /// The span of `value` in an attribute's `key = value`.
+    fn assigned_span(&self, span: Span) -> Span {
+        let text = self.source.and_then(|source| source.get(span.start()..span.end())).unwrap_or_default();
+        let value = text.split_once('=').map_or(text, |(_, value)| value.trim_start());
+        Span::new(span.file_id(), span.end() - value.len(), span.end())
     }
 
     fn format_pub(&mut self, is_pub: bool) {
@@ -921,33 +929,35 @@ impl<'a> Formatter<'a> {
                 }
             }
             Literal::Bool(b) => self.write(if *b { "true" } else { "false" }),
-            Literal::String(s) => {
-                self.write("\"");
-                for c in s.chars() {
-                    match c {
-                        '\n' => self.write("\\n"),
-                        '\r' => self.write("\\r"),
-                        '\t' => self.write("\\t"),
-                        '\\' => self.write("\\\\"),
-                        '"' => self.write("\\\""),
-                        _ => self.output.push(c),
-                    }
+            Literal::String(s) => self.format_quoted(s, '"', span),
+            Literal::Char(c) => self.format_quoted(c.encode_utf8(&mut [0; 4]), '\'', span),
+        }
+    }
+
+    /// A string or `char` literal, in its own source text when that is
+    /// available, so an escape stays as it was written.
+    fn format_quoted(&mut self, value: &str, quote: char, span: Span) {
+        let source = self.source.and_then(|source| source.get(span.start()..span.end())).unwrap_or_default();
+        if source.starts_with(quote) && literal_chars(source, quote).eq(value.chars()) {
+            self.write(source);
+            return;
+        }
+        self.output.push(quote);
+        for ch in value.chars() {
+            match ch {
+                '\n' => self.write("\\n"),
+                '\r' => self.write("\\r"),
+                '\t' => self.write("\\t"),
+                '\0' => self.write("\\0"),
+                '\\' => self.write("\\\\"),
+                _ if ch == quote => {
+                    self.write("\\");
+                    self.output.push(ch);
                 }
-                self.write("\"");
-            }
-            Literal::Char(c) => {
-                self.write("'");
-                match c {
-                    '\n' => self.write("\\n"),
-                    '\r' => self.write("\\r"),
-                    '\t' => self.write("\\t"),
-                    '\\' => self.write("\\\\"),
-                    '\'' => self.write("\\'"),
-                    _ => self.output.push(*c),
-                }
-                self.write("'");
+                _ => self.output.push(ch),
             }
         }
+        self.output.push(quote);
     }
 
     /// An integer literal's own source text (`0xFF`, `1_000_000`), so its
@@ -991,7 +1001,7 @@ impl<'a> Formatter<'a> {
                 self.write(")");
             }
             Pat::Struct { path, fields, rest, .. } => {
-                self.write(&path.join("::"));
+                self.write(&written_name(&path.join("::")));
                 self.write(" { ");
                 for (i, (name, p)) in fields.iter().enumerate() {
                     if i > 0 {
@@ -1009,7 +1019,7 @@ impl<'a> Formatter<'a> {
                 self.write(" }");
             }
             Pat::Enum { path, fields, .. } => {
-                self.write(&path.join("::"));
+                self.write(&written_name(&path.join("::")));
                 if !fields.is_empty() {
                     self.write("(");
                     for (i, p) in fields.iter().enumerate() {
@@ -1053,9 +1063,9 @@ impl<'a> Formatter<'a> {
 
     fn format_ty(&mut self, ty: &Ty) {
         match ty {
-            Ty::Path(path, _) => self.write(&path.join("::")),
+            Ty::Path(path, _) => self.write(&written_name(&path.join("::"))),
             Ty::Generic { path, args, .. } => {
-                self.write(&path.join("::"));
+                self.write(&written_name(&path.join("::")));
                 self.write("<");
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {

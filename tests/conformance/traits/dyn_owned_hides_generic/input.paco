@@ -1,0 +1,28 @@
+trait Shape {
+    fn area(&self) -> i64;
+}
+
+struct Wrap<T> {
+    value: T,
+
+    pub fn area(&self) -> i64 {
+        1
+    }
+}
+
+fn hide<T>(value: T) -> Box<dyn Shape> {
+    Box::new(Wrap { value })
+}
+
+fn hide_here<T>(value: T) -> Rc<dyn Shape> {
+    Rc::new(Wrap { value })
+}
+
+fn main() {
+    let x = 1;
+    let a = hide(&x);
+    let b = hide(Rc::new(1));
+    let c = hide(3);
+    let d = hide_here(&x);
+    let e = hide_here(Rc::new(1));
+}

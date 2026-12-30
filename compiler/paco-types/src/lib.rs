@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 use std::marker::PhantomData;
 
+mod boxes;
 mod captures;
 mod dims;
 mod floats;
@@ -12,6 +13,7 @@ mod repr;
 mod task_safe;
 mod traits;
 
+pub use boxes::{BOX, Coercion, CoercionKind, SeeThrough, dyn_owner};
 pub use captures::{CaptureMode, Captures};
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
@@ -258,7 +260,8 @@ pub struct TypedModule<'a> {
     call_generics: HashMap<*const Expr, Vec<Type>>,
     call_targets: HashMap<*const Expr, Type>,
     self_types: HashMap<*const FnDecl, Type>,
-    coercions: HashMap<*const Expr, String>,
+    coercions: HashMap<*const Expr, Coercion>,
+    see_through: HashMap<*const Expr, SeeThrough>,
     dyn_methods: HashMap<String, Vec<String>>,
     referent_matches: HashSet<*const Expr>,
     borrowed_matches: HashMap<*const Expr, bool>,
@@ -312,10 +315,20 @@ impl<'a> TypedModule<'a> {
         self.call_targets.get(&(call as *const Expr))
     }
 
-    /// The trait a `&T`/`&mut T` expression coerces to `&dyn Trait` for,
-    /// where it is passed or bound as one.
-    pub fn coercion(&self, expr: &Expr) -> Option<&str> {
-        self.coercions.get(&(expr as *const Expr)).map(String::as_str)
+    /// The trait object `expr` coerces to where it is passed or bound as one.
+    pub fn coercion(&self, expr: &Expr) -> Option<&Coercion> {
+        self.coercions.get(&(expr as *const Expr))
+    }
+
+    /// Every expression [`TypedModule::see_through`] has an answer for.
+    pub fn opened(&self) -> &HashMap<*const Expr, SeeThrough> {
+        &self.see_through
+    }
+
+    /// The boxes the place `expr` is used in looks through. Its recorded type
+    /// is what they hold.
+    pub fn see_through(&self, expr: &Expr) -> Option<&SeeThrough> {
+        self.see_through.get(&(expr as *const Expr))
     }
 
     /// The trait a call, an operator, an index or a `?` reaches its method
@@ -352,7 +365,7 @@ impl<'a> TypedModule<'a> {
 
     /// A trait's methods in vtable order (declaration order).
     pub fn dyn_methods(&self, trait_name: &str) -> &[String] {
-        self.dyn_methods.get(trait_name).map_or(&[], Vec::as_slice)
+        self.dyn_methods.get(trait_name).unwrap_or_else(|| panic!("no trait `{trait_name}` to take a vtable from"))
     }
 
     /// The `Self` type a struct/enum/`methods` function was declared on,
@@ -423,14 +436,28 @@ pub fn dyn_pair() -> Type {
     Type::Tuple(vec![address.clone(), address])
 }
 
+/// The name code generation gives `owner<dyn Trait>`: a struct of two
+/// addresses, the value (for `Box`) or its counted block, then the vtable.
+pub fn dyn_owner_name(owner: &str) -> String {
+    format!("{owner}#dyn")
+}
+
+/// The pointer a [`dyn_owner_name`] is made of.
+pub fn dyn_owner_of(name: &str) -> Option<&str> {
+    name.strip_suffix("#dyn")
+}
+
 /// `ty` as code generation sees it: every dimension known only at run time
 /// (a name, an existential, an expression over names) is `Dyn`, so all of
-/// them share one layout and one instance, and every `&dyn Trait` is its
-/// [`dyn_pair`].
+/// them share one layout and one instance, every `&dyn Trait` is its
+/// [`dyn_pair`], and every owned one its [`dyn_owner_name`].
 pub fn erase_symbolic(ty: &Type) -> Type {
     let symbolic = |name: &str| is_atom(name) || is_existential(name);
     match ty {
         Type::Borrow { ty, .. } if matches!(ty.as_ref(), Type::Dyn(_)) => dyn_pair(),
+        Type::Struct(owner, args) if matches!(args.as_slice(), [Type::Dyn(_)]) => {
+            Type::Struct(dyn_owner_name(owner), Vec::new())
+        }
         Type::Generic(name) if symbolic(name) => Type::Dim(Dim::Dyn),
         Type::Dim(Dim::Const(expr)) if expr.any_name(symbolic) => Type::Dim(Dim::Dyn),
         Type::Struct(name, items) => Type::Struct(name.clone(), items.iter().map(erase_symbolic).collect()),
@@ -526,6 +553,7 @@ pub fn infer_module_with_imports<'a>(
             call_generics: program.call_generics.into_inner(),
             call_targets: program.call_targets.into_inner(),
             coercions: program.coercions.into_inner(),
+            see_through: program.see_through.into_inner(),
             dyn_methods: program.traits.iter().map(|(name, info)| (name.clone(), info.method_order.clone())).collect(),
             self_types: program.self_types.into_inner(),
             referent_matches: program.referent_matches.into_inner(),
@@ -869,6 +897,22 @@ struct TraitInfo {
     vtable_unsafe: Option<(String, &'static str)>,
 }
 
+impl TraitInfo {
+    /// What `decl` says without resolving a type; `method_sigs` comes later.
+    fn declared(id: TraitId, decl: &ast::TraitDecl) -> Self {
+        Self {
+            id,
+            required: decl.methods.iter().filter(|m| m.body.is_none()).map(|m| m.name.clone()).collect(),
+            generics: ast::generic_names(&decl.generics),
+            methods: decl.methods.iter().map(|method| method.name.clone()).collect(),
+            method_order: decl.methods.iter().map(|method| method.name.clone()).collect(),
+            method_sigs: HashMap::new(),
+            assoc_types: decl.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
+            vtable_unsafe: vtable_unsafe_method(decl),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Program {
     /// User types marked `#[derive(Copy)]`, by plain and qualified name.
@@ -916,8 +960,10 @@ struct Program {
     call_generics: RefCell<HashMap<*const Expr, Vec<Type>>>,
     call_targets: RefCell<HashMap<*const Expr, Type>>,
     generic_calls: RefCell<task_safe::GenericCalls>,
-    /// Each `&T` expression coerced to `&dyn Trait`, with the trait.
-    coercions: RefCell<HashMap<*const Expr, String>>,
+    /// Each expression coerced to a trait object.
+    coercions: RefCell<HashMap<*const Expr, Coercion>>,
+    /// Each expression used as what its `Box`es hold.
+    see_through: RefCell<HashMap<*const Expr, SeeThrough>>,
     self_types: RefCell<HashMap<*const FnDecl, Type>>,
     /// Scrutinees of `match`es on a borrow whose arms look inside it: they
     /// match the referent, as `match *e` would.
@@ -1019,6 +1065,10 @@ pub fn is_copy(ty: &Type, copy_types: &HashSet<String>) -> bool {
 
 /// Whether `ty` satisfies the prelude trait `trait_name`, which has no
 /// type parameters.
+fn satisfies_bound(ty: &Type, bound: &Bound, program: &Program, context: &FunctionContext<'_>) -> bool {
+    program.unmet(ty, bound, Some(context)).is_ok()
+}
+
 fn satisfies(ty: &Type, trait_name: &str, program: &Program, context: Option<&FunctionContext<'_>>) -> bool {
     program.unmet(ty, &Bound::plain(trait_name), context).is_ok()
 }
@@ -1167,6 +1217,9 @@ impl Program {
         };
         program.register_prelude();
         program.own_types = declared_types(module).into_keys().map(str::to_string).collect();
+        if !program.own_types.contains(BOX) {
+            program.register_box();
+        }
         program.collect_trait_heads(module, imports);
         *program.deferred_bounds.borrow_mut() = DeferredBounds::Imported;
         program.detached = paco_syntax::iteration::detached_iterators(
@@ -1199,6 +1252,8 @@ impl Program {
         for (qualifier, imported_module) in imports {
             program.import_type_shapes(imported_module, qualifier, &mut imported_shapes);
         }
+        // Before the functions, whose signatures may name a trait.
+        program.import_traits(imports);
         for (qualifier, imported_module) in imports {
             program.import_struct_bounds(imported_module, qualifier);
         }
@@ -1208,9 +1263,6 @@ impl Program {
         }
         *program.import_qualifier.borrow_mut() = None;
         program.collect_types(module, &imported_shapes, reporter);
-        for (qualifier, imported_module) in imports {
-            program.import_traits(imported_module, qualifier);
-        }
         *program.deferred_bounds.borrow_mut() = DeferredBounds::Pending(Vec::new());
         program.collect_struct_bounds(module);
         program.collect_traits(module, reporter);
@@ -1363,7 +1415,11 @@ impl Program {
                     if imported_shapes.contains(&key(name)) =>
                 {
                     let is_enum = matches!(item, Item::Enum(_));
-                    let names = if qualifier.is_empty() { vec![name.clone()] } else { vec![key(name), name.clone()] };
+                    let mut names = vec![key(name)];
+                    // The bare name of a prelude type keeps the prelude's methods.
+                    if !qualifier.is_empty() && !self.prelude_types.contains(name) {
+                        names.push(name.clone());
+                    }
                     for name in names {
                         let owner = Owner {
                             self_ty: nominal_self_type(&name, generics, is_enum),
@@ -1391,7 +1447,9 @@ impl Program {
                 Item::Methods(block) => {
                     let env = generic_substitutions(&ast::generic_names(&block.generics));
                     let target_ty = self.ty_from_ast(&block.target, &env, reporter);
-                    if let Some(type_name) = target_type_name(&target_ty) {
+                    if let Some(type_name) = target_type_name(&target_ty)
+                        && !(type_name == BOX && self.own_types.contains(BOX))
+                    {
                         let owner = Owner {
                             home: home_visibility(&declared, &block.target, qualifier.is_empty()),
                             self_ty: target_ty,
@@ -1464,6 +1522,7 @@ impl Program {
         self.register_prelude_runtime_builtins();
         self.register_prelude_pointer_builtins();
         self.register_prelude_tcp();
+        self.register_prelude_system();
         self.register_prelude_handle_methods();
         self.register_prelude_task_panic_methods();
         self.register_shared_cell("Rc", "get", None, true);
@@ -1512,16 +1571,7 @@ impl Program {
     fn register_prelude_structs(&mut self) {
         for name in ["Sender", "Receiver", "JoinHandle", "Arc", "Generator", "Rc", "Cell", "RefCell", "Mutex", "RwLock"]
         {
-            self.prelude_types.insert(name.to_string());
-            self.structs.insert(
-                name.to_string(),
-                StructInfo {
-                    generics: vec!["T".to_string()],
-                    kinds: vec![ParamKind::Type],
-                    fields: Vec::new(),
-                    assoc: Vec::new(),
-                },
-            );
+            self.register_handle_struct(name);
         }
         for name in ["SendError", "RecvError", "TcpListener", "TcpStream"] {
             self.prelude_types.insert(name.to_string());
@@ -1923,6 +1973,14 @@ impl Program {
                 vec![Type::Borrow { mutable: true, ty: Box::new(bytes) }, Type::Int(IntWidth::I64), string_ref.clone()],
                 Type::Bool,
             ),
+            (
+                "string_join",
+                vec![
+                    Type::Borrow { mutable: false, ty: Box::new(Type::Slice(Box::new(Type::String))) },
+                    string_ref.clone(),
+                ],
+                Type::String,
+            ),
             ("string_hash", vec![string_ref.clone()], Type::Int(IntWidth::U64)),
             (
                 "string_parse_float",
@@ -2113,6 +2171,70 @@ impl Program {
         }
     }
 
+    /// The intrinsics that `stdlib::fs`, `stdlib::process`, `stdlib::env` and
+    /// `stdlib::path` wrap. A fallible one
+    /// returns `Result<T, i64>`, with the error codes of the TCP ones.
+    fn register_prelude_system(&mut self) {
+        let borrow = |ty: &Type| Type::Borrow { mutable: false, ty: Box::new(ty.clone()) };
+        let or_code = |ok: Type| Type::Enum("Result".to_string(), vec![ok, Type::Int(IntWidth::I64)]);
+        let path = borrow(&Type::String);
+        let strings = Type::Slice(Box::new(Type::String));
+        let bytes = Type::Slice(Box::new(Type::Int(IntWidth::U8)));
+        let (i64_ty, u64_ty) = (Type::Int(IntWidth::I64), Type::Int(IntWidth::U64));
+        let maybe_text = Type::Enum("Option".to_string(), vec![Type::String]);
+        let environment = [
+            ("rt_env_var", vec![path.clone()], maybe_text.clone()),
+            ("rt_env_current_dir", Vec::new(), or_code(Type::String)),
+            ("rt_env_current_exe", Vec::new(), or_code(Type::String)),
+            ("rt_env_os", Vec::new(), Type::String),
+            ("rt_env_arch", Vec::new(), Type::String),
+            ("rt_path_join", vec![path.clone(), path.clone()], Type::String),
+            ("rt_path_is_absolute", vec![path.clone()], Type::Bool),
+            ("rt_path_part", vec![path.clone(), i64_ty.clone()], maybe_text),
+            ("rt_path_split_list", vec![path.clone()], strings.clone()),
+        ];
+        let builtins = [
+            ("rt_fs_read", vec![path.clone()], bytes.clone()),
+            ("rt_fs_write", vec![path.clone(), borrow(&bytes)], Type::Unit),
+            ("rt_fs_list", vec![path.clone()], strings.clone()),
+            ("rt_fs_create_dir", vec![path.clone()], Type::Unit),
+            ("rt_fs_create_new_dir", vec![path.clone()], Type::Unit),
+            ("rt_fs_remove_file", vec![path.clone()], Type::Unit),
+            ("rt_fs_remove_dir_all", vec![path.clone()], Type::Unit),
+            ("rt_fs_rename", vec![path.clone(), path.clone()], Type::Unit),
+            ("rt_fs_metadata", vec![path.clone()], Type::Tuple(vec![i64_ty.clone(), i64_ty.clone(), u64_ty])),
+            ("rt_fs_canonical", vec![path.clone()], Type::String),
+            ("rt_fs_set_executable", vec![path], Type::Unit),
+        ];
+        // The program with its arguments, the variables, the directory.
+        let command = vec![borrow(&strings), borrow(&strings), borrow(&Type::String)];
+        let with = |more: &[Type]| [command.as_slice(), more].concat();
+        let process = [
+            (
+                "rt_process_run",
+                with(&[borrow(&Type::String), i64_ty.clone()]),
+                or_code(Type::Tuple(vec![i64_ty.clone(), i64_ty.clone(), bytes.clone(), bytes])),
+            ),
+            ("rt_process_replace", with(std::slice::from_ref(&i64_ty)), i64_ty),
+        ];
+        let builtins = builtins.map(|(name, params, ok)| (name, params, or_code(ok)));
+        for (name, params, return_ty) in builtins.into_iter().chain(process).chain(environment) {
+            self.functions.insert(
+                name.to_string(),
+                FunctionSig {
+                    generics: Vec::new(),
+                    params: params.clone(),
+                    body_params: params,
+                    return_ty,
+                    receiver: None,
+                    requires_unsafe: false,
+                    requires_comptime: false,
+                    extern_abi: None,
+                },
+            );
+        }
+    }
+
     /// Methods on the prelude's channel, task and generator handles.
     fn register_prelude_handle_methods(&mut self) {
         let sender_self = Type::Struct("Sender".to_string(), vec![Type::Generic("T".to_string())]);
@@ -2226,6 +2348,39 @@ impl Program {
         );
     }
 
+    /// `Box<T>`; the rest of its methods are written in `stdlib::core`.
+    fn register_box(&mut self) {
+        self.register_handle_struct(BOX);
+        let value = Type::Generic("T".to_string());
+        self.associated.insert(
+            (BOX.to_string(), "new".to_string()),
+            FunctionSig {
+                generics: vec!["T".to_string()],
+                params: vec![value.clone()],
+                body_params: vec![value.clone()],
+                return_ty: Type::Struct(BOX.to_string(), vec![value]),
+                receiver: None,
+                requires_unsafe: false,
+                requires_comptime: false,
+                extern_abi: None,
+            },
+        );
+    }
+
+    /// A built-in type of one type parameter, with no fields to name.
+    fn register_handle_struct(&mut self, name: &str) {
+        self.prelude_types.insert(name.to_string());
+        self.structs.insert(
+            name.to_string(),
+            StructInfo {
+                generics: vec!["T".to_string()],
+                kinds: vec![ParamKind::Type],
+                fields: Vec::new(),
+                assoc: Vec::new(),
+            },
+        );
+    }
+
     fn register_shared_cell(
         &mut self,
         name: &str,
@@ -2276,6 +2431,7 @@ impl Program {
             );
         }
         if has_clone_and_count {
+            self.templates.insert((name.to_string(), "clone".to_string()), self_ty.clone());
             self.methods.insert(
                 (name.to_string(), "clone".to_string()),
                 FunctionSig {
@@ -2529,8 +2685,10 @@ impl Program {
     }
 
     fn collect_traits(&mut self, module: &Module, reporter: &mut Reporter) {
+        let mut own: Vec<&ast::TraitDecl> = Vec::new();
         for item in &module.items {
             let Item::Trait(decl) = item else { continue };
+            // An imported trait of the same name is shadowed instead.
             if self.structs.contains_key(&decl.name)
                 || self.enums.contains_key(&decl.name)
                 || self.trait_infos.contains_key(&format!("self::{}", decl.name))
@@ -2563,29 +2721,27 @@ impl Program {
             }
 
             let id = if self.is_prelude { decl.name.clone() } else { format!("self::{}", decl.name) };
-            let info = self.trait_info_of(id.clone(), decl, reporter);
+            let info = TraitInfo::declared(id.clone(), decl);
             self.traits.insert(decl.name.clone(), info.clone());
             self.trait_infos.insert(id, info);
+            own.push(decl);
+        }
+        for decl in own {
+            let method_sigs = self.trait_method_sigs(decl, reporter);
+            let info = self.traits.get_mut(&decl.name).expect("declared above");
+            info.method_sigs = method_sigs;
+            self.trait_infos.insert(info.id.clone(), info.clone());
         }
     }
 
-    fn trait_info_of(&self, id: TraitId, decl: &ast::TraitDecl, reporter: &mut Reporter) -> TraitInfo {
+    /// The signature of each method of `decl`. Every trait must be declared
+    /// by now, since a signature may name any of them as `&dyn Trait`.
+    fn trait_method_sigs(&self, decl: &ast::TraitDecl, reporter: &mut Reporter) -> HashMap<String, FunctionSig> {
         let generics = ast::generic_names(&decl.generics);
-        let names = || decl.methods.iter().map(|method| method.name.clone());
-        TraitInfo {
-            id,
-            methods: names().collect(),
-            required: decl.methods.iter().filter(|m| m.body.is_none()).map(|m| m.name.clone()).collect(),
-            method_order: names().collect(),
-            method_sigs: decl
-                .methods
-                .iter()
-                .map(|method| (method.name.clone(), self.trait_method_sig(method, &generics, reporter)))
-                .collect(),
-            assoc_types: decl.assoc_types.iter().map(|assoc| assoc.name.clone()).collect(),
-            vtable_unsafe: vtable_unsafe_method(decl),
-            generics,
-        }
+        decl.methods
+            .iter()
+            .map(|method| (method.name.clone(), self.trait_method_sig(method, &generics, reporter)))
+            .collect()
     }
 
     /// Resolves a trait method's parameter and return types with `Self`,
@@ -2634,27 +2790,74 @@ impl Program {
         }
     }
 
-    /// An imported module's public traits, so bounds naming them are checked
+    /// The imported modules' public traits, so bounds naming them are checked
     /// and provide their methods (`T: Clone` gives `x.clone()`); a trait the
-    /// importing module declares itself shadows them.
-    fn import_traits(&mut self, module: &Module, qualifier: &str) {
-        *self.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.to_string());
-        for item in &module.items {
-            let Item::Trait(decl) = item else { continue };
-            if !decl.is_pub {
-                continue;
+    /// importing module declares itself shadows them. A private one is kept
+    /// too, for the signatures of its module that name it.
+    fn import_traits(&mut self, imports: &[(String, &Module)]) {
+        let mut declared = Vec::new();
+        for (qualifier, module) in imports {
+            for item in &module.items {
+                let Item::Trait(decl) = item else { continue };
+                let key = if qualifier.is_empty() { decl.name.clone() } else { format!("{qualifier}::{}", decl.name) };
+                let id = key.strip_prefix("core::").unwrap_or(&key).to_string();
+                let info = TraitInfo::declared(id.clone(), decl);
+                let bare = decl.is_pub && !self.traits.contains_key(&decl.name);
+                if bare {
+                    self.traits.insert(decl.name.clone(), info.clone());
+                }
+                let qualified = !qualifier.is_empty() && !self.traits.contains_key(&key);
+                if qualified {
+                    self.traits.insert(key.clone(), info.clone());
+                    if !decl.is_pub {
+                        self.private_imports.insert(key.clone());
+                    }
+                }
+                let names = [bare.then(|| decl.name.clone()), qualified.then_some(key)];
+                let first = !self.trait_infos.contains_key(&id);
+                if first {
+                    self.trait_infos.insert(id.clone(), info);
+                }
+                declared.push((qualifier, first.then_some(id), decl, names));
             }
-            let name = if qualifier.is_empty() { decl.name.clone() } else { format!("{qualifier}::{}", decl.name) };
-            let id = name.strip_prefix("core::").unwrap_or(&name).to_string();
+        }
+        for (qualifier, id, decl, names) in declared {
+            *self.import_qualifier.borrow_mut() = (!qualifier.is_empty()).then(|| qualifier.clone());
             // The imported module reported its own signature errors when it was checked.
-            let info = self.trait_info_of(id.clone(), decl, &mut Reporter::new());
-            self.trait_infos.entry(id).or_insert_with(|| info.clone());
-            if !qualifier.is_empty() {
-                self.traits.entry(format!("{qualifier}::{}", decl.name)).or_insert_with(|| info.clone());
+            let method_sigs = self.trait_method_sigs(decl, &mut Reporter::new());
+            for name in names.into_iter().flatten() {
+                self.traits.get_mut(&name).expect("declared above").method_sigs = method_sigs.clone();
             }
-            self.traits.entry(decl.name.clone()).or_insert(info);
+            if let Some(id) = id {
+                self.trait_infos.get_mut(&id).expect("declared above").method_sigs = method_sigs;
+            }
         }
         *self.import_qualifier.borrow_mut() = None;
+    }
+
+    /// The key in `traits` of the trait that `path` names, in the imported
+    /// module whose names are being resolved if there is one.
+    fn trait_key(&self, path: &[String]) -> Option<String> {
+        let name = path.join("::");
+        let known = self.traits.contains_key(&name);
+        let import_qualifier = self.import_qualifier.borrow();
+        let Some(qualifier) = import_qualifier.as_deref() else {
+            return (known && !self.is_private_import(&name)).then_some(name);
+        };
+        if let [name] = path {
+            let own = format!("{qualifier}::{name}");
+            if self.traits.contains_key(&own) {
+                return Some(own);
+            }
+        }
+        if known {
+            return Some(name);
+        }
+        // The imported module knows the trait's module by a name that this
+        // one doesn't (`use b as z`), so the trait's own name must do.
+        let suffix = format!("::{}", path.last()?);
+        let mut candidates = self.traits.keys().filter(|key| key.ends_with(&suffix));
+        candidates.next().filter(|_| candidates.next().is_none()).cloned()
     }
 
     /// Reports every bound in the module that `check_bounds_declared` rejects,
@@ -3183,15 +3386,7 @@ impl Program {
                 }),
             },
             Ty::Dyn { trait_path, span } => {
-                let name = trait_path.join("::");
-                reporter.push(
-                    Diagnostic::error(
-                        "PACO-E0361",
-                        *span,
-                        format!("`dyn {name}` is only usable behind a borrow: `&dyn {name}` or `&mut dyn {name}`"),
-                    )
-                    .with_note("its size depends on the value's concrete type, known only at run time"),
-                );
+                reporter.push(boxes::unsized_dyn(&trait_path.join("::"), *span));
                 Type::Error
             }
             Ty::Slice(ty, _) => Type::Slice(Box::new(self.ty_from_ast_omitted(ty, generics, allow_omitted, reporter))),
@@ -3232,11 +3427,12 @@ impl Program {
 
     /// The trait `dyn path` names, checked to fit a vtable.
     fn dyn_trait(&self, path: &[String], span: Span, reporter: &mut Reporter) -> Type {
-        let name = path.join("::");
-        let Some(info) = self.traits.get(&name) else {
+        let Some(name) = self.trait_key(path) else {
+            let name = path.join("::");
             reporter.push(Diagnostic::error("PACO-E0349", span, format!("`{name}` is not a trait")));
             return Type::Error;
         };
+        let info = &self.traits[&name];
         let reason = if info.generics.is_empty() {
             info.vtable_unsafe.as_ref().map(|(method, why)| format!("method `{method}` {why}"))
         } else {
@@ -3316,6 +3512,14 @@ impl Program {
         reporter: &mut Reporter,
     ) -> Type {
         let key = self.resolve_type_key(path);
+        if let [Ty::Dyn { trait_path, span }] = args
+            && self.owns_dyn(&key)
+        {
+            return match self.dyn_trait(trait_path, *span, reporter) {
+                Type::Error => Type::Error,
+                object => Type::Struct(key, vec![object]),
+            };
+        }
         if let Some(info) = self.structs.get(&key) {
             let args =
                 self.generic_args_from_ast(&key, &info.kinds, args, generics, allow_omitted, ty_span(ty), reporter);
@@ -3556,53 +3760,77 @@ impl Program {
     }
 
     fn check_recursive_value_layout(&self, reporter: &mut Reporter) {
-        for name in self.structs.keys() {
-            let mut visiting = HashSet::new();
-            let current = Type::Struct(name.clone(), Vec::new());
-            if let Some(span) = self.find_recursive_value_field(name, &current, &mut visiting) {
-                reporter.push(Diagnostic::error("PACO-E0315", span, format!("recursive by-value field in `{name}`")));
+        let mut names: Vec<&String> = self.own_types.iter().collect();
+        names.sort();
+        for name in names {
+            let current = if self.structs.contains_key(name) {
+                Type::Struct(name.clone(), Vec::new())
+            } else {
+                Type::Enum(name.clone(), Vec::new())
+            };
+            if let Some(span) = self.find_recursive_value_field(name, &current, &mut Vec::new()) {
+                reporter.push(
+                    Diagnostic::error("PACO-E0315", span, format!("recursive by-value field in `{name}`"))
+                        .with_note(format!("put it behind a pointer that owns it: `Box<{name}>`")),
+                );
             }
         }
     }
 
-    fn find_recursive_value_field(&self, root: &str, current: &Type, visiting: &mut HashSet<String>) -> Option<Span> {
-        let Type::Struct(current_name, _) = current else {
-            return None;
-        };
+    /// The field or payload through which a value of `current` would hold a
+    /// `root` with no pointer between them.
+    fn find_recursive_value_field(&self, root: &str, current: &Type, visiting: &mut Vec<String>) -> Option<Span> {
+        /// Deeper than this, a type grows with each of its own fields.
+        const MAX_DEPTH: usize = 64;
+        let (Type::Struct(name, _) | Type::Enum(name, _)) = current else { return None };
         let key = current.name();
-        if !visiting.insert(key.clone()) {
+        if visiting.contains(&key) || visiting.len() > MAX_DEPTH {
             return None;
         }
-        let info = self.structs.get(current_name)?;
+        let members: Vec<(&Ty, Span)> = match (self.structs.get(name), self.enums.get(name)) {
+            (Some(info), _) => info.fields.iter().map(|(_, ty, span)| (ty, *span)).collect(),
+            (None, Some(info)) => info
+                .variants
+                .iter()
+                .flat_map(|variant| match &variant.fields {
+                    VariantFields::Unit => Vec::new(),
+                    VariantFields::Tuple(types) => types.iter().map(|ty| (ty, variant.span)).collect(),
+                    VariantFields::Struct(fields) => fields.iter().map(|field| (&field.ty, field.span)).collect(),
+                })
+                .collect(),
+            (None, None) => return None,
+        };
         let generics = self.layout_env(current);
-        for (_, field_ty, span) in &info.fields {
-            let field_ty = self.ty_from_ast_for_layout(field_ty, &generics);
-            let Type::Struct(field_name, _) = &field_ty else {
-                continue;
-            };
-            if field_name == root {
-                visiting.remove(&key);
-                return Some(*span);
+        visiting.push(key);
+        let found = members.into_iter().find_map(|(ty, span)| {
+            let mut parts = vec![self.ty_from_ast_for_layout(ty, &generics)];
+            while let Some(part) = parts.pop() {
+                match &part {
+                    Type::Tuple(items) => parts.extend(items.iter().cloned()),
+                    Type::Struct(name, _) | Type::Enum(name, _)
+                        if name == root || self.find_recursive_value_field(root, &part, visiting).is_some() =>
+                    {
+                        return Some(span);
+                    }
+                    _ => {}
+                }
             }
-            if self.structs.contains_key(field_name)
-                && let Some(span) = self.find_recursive_value_field(root, &field_ty, visiting)
-            {
-                visiting.remove(&key);
-                return Some(span);
-            }
-        }
-        visiting.remove(&key);
-        None
+            None
+        });
+        visiting.pop();
+        found
     }
 
     fn layout_env(&self, ty: &Type) -> HashMap<String, Type> {
-        let Type::Struct(name, args) = ty else {
+        let (Type::Struct(name, args) | Type::Enum(name, args)) = ty else {
             return HashMap::new();
         };
-        let Some(info) = self.structs.get(name) else {
-            return HashMap::new();
+        let generics = match (self.structs.get(name), self.enums.get(name)) {
+            (Some(info), _) => &info.generics,
+            (None, Some(info)) => &info.generics,
+            (None, None) => return HashMap::new(),
         };
-        info.generics.iter().cloned().zip(args.iter().cloned()).collect()
+        generics.iter().cloned().zip(args.iter().cloned()).collect()
     }
 
     /// `stdlib::core` is the only source of the prelude (`paco-driver` always
@@ -3655,6 +3883,9 @@ impl Program {
                 } else {
                     Type::Unknown
                 }
+            }
+            Ty::Tuple(items, _) => {
+                Type::Tuple(items.iter().map(|item| self.ty_from_ast_for_layout(item, generics)).collect())
             }
             _ => Type::Unknown,
         }
@@ -4151,8 +4382,8 @@ fn infer_test_assert_call(
             }
         }
         "assert_eq" | "assert_ne" => {
-            let left = infer_expr(&main_args[0], program, context, reporter);
-            let right = infer_expr(&main_args[1], program, context, reporter);
+            let (left, right) =
+                infer_operands(call, BinaryOp::Eq, &main_args[0], &main_args[1], program, context, reporter);
             let mut substitutions = HashMap::new();
             if matches!(&left, Type::Struct(..) | Type::Enum(..)) {
                 infer_equality(call, left, right, span, program, context, reporter);
@@ -4182,7 +4413,8 @@ fn infer_test_assert_call(
     Type::Unit
 }
 
-fn nominal_self_type(name: &str, params: &[ast::GenericParam], is_enum: bool) -> Type {
+/// The type `Self` names in the declaration of `name`: `Pair<T>`.
+pub fn nominal_self_type(name: &str, params: &[ast::GenericParam], is_enum: bool) -> Type {
     let args = ast::generic_names(params).into_iter().map(Type::Generic).collect();
     if is_enum { Type::Enum(name.to_string(), args) } else { Type::Struct(name.to_string(), args) }
 }
@@ -4575,6 +4807,35 @@ fn forward_tuple_hints(tuple: &Expr, items: &[Expr], context: &mut FunctionConte
     }
 }
 
+/// Types a tuple. A `self` the method takes by borrow has its declared type as
+/// an element, `&Self`, like any other parameter, unless the tuple is expected
+/// to hold the value itself.
+fn infer_tuple(
+    tuple: &Expr,
+    items: &[Expr],
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    forward_tuple_hints(tuple, items, context);
+    let expected = match named::peek_hint(tuple, context) {
+        Some(Type::Tuple(expected)) if expected.len() == items.len() => expected,
+        _ => Vec::new(),
+    };
+    let mut types = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let mut ty = infer_expr(item, program, context, reporter);
+        let borrowed_self = context.borrows_self && matches!(item, Expr::Ident(name, _) if name == "self");
+        if borrowed_self && !matches!(ty, Type::Borrow { .. } | Type::Error) && expected.get(index) != Some(&ty) {
+            let mutable = lookup(program, &context.scopes, item).is_some_and(|binding| binding.mutable);
+            ty = Type::Borrow { mutable, ty: Box::new(ty) };
+            program.types.borrow_mut().insert(std::ptr::from_ref(item), ty.clone());
+        }
+        types.push(ty);
+    }
+    Type::Tuple(types)
+}
+
 /// Passes the type an `if` is expected to have on to both branches.
 fn forward_if_hints(expr: &Expr, then_branch: &Block, else_branch: Option<&Expr>, context: &mut FunctionContext<'_>) {
     if let Some(hint) = named::peek_hint(expr, context) {
@@ -4727,6 +4988,7 @@ fn seed_closure_params(value: &Expr, expected: Option<&Type>, context: &mut Func
 
 fn infer_expr(expr: &Expr, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
     let ty = infer_expr_uncached(expr, program, context, reporter);
+    program.see_through.borrow_mut().remove(&(expr as *const Expr));
     program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
     ty
 }
@@ -4739,10 +5001,7 @@ fn infer_expr_uncached(
 ) -> Type {
     match expr {
         Expr::Tuple(items, _) if items.is_empty() => Type::Unit,
-        Expr::Tuple(items, _) => {
-            forward_tuple_hints(expr, items, context);
-            Type::Tuple(items.iter().map(|item| infer_expr(item, program, context, reporter)).collect())
-        }
+        Expr::Tuple(items, _) => infer_tuple(expr, items, program, context, reporter),
         Expr::Literal(Literal::Int(value), span) => infer_int_literal(expr, *value, *span, context, reporter),
         Expr::Literal(Literal::Float(_), _) => infer_float_literal(expr, context),
         Expr::Literal(Literal::Bool(_), _) => Type::Bool,
@@ -4811,7 +5070,7 @@ fn infer_expr_uncached(
         }
         Expr::Cast { expr, ty, span } => infer_cast(expr, ty, *span, program, context, reporter),
         Expr::Index { base, index, span } => {
-            infer_index(expr, base, index, "Index", *span, None, program, context, reporter)
+            infer_index(expr, base, index, "Index", *span, false, program, context, reporter)
         }
         Expr::Closure { is_move, params, body, .. } => {
             infer_closure(expr, *is_move, params, body, program, context, reporter)
@@ -4836,7 +5095,9 @@ fn infer_expr_uncached(
             Type::Code
         }
         Expr::Yield(expr, span) => infer_yield(expr, *span, program, context, reporter),
-        Expr::Borrow { mutable, expr, span } => infer_borrow(*mutable, expr, *span, program, context, reporter),
+        Expr::Borrow { mutable, expr: operand, span } => {
+            infer_borrow(expr, *mutable, operand, *span, program, context, reporter)
+        }
     }
 }
 
@@ -4852,7 +5113,10 @@ fn infer_ident(
         .map(|binding| binding.ty)
         .or_else(|| program.consts.get(name).map(|info| info.ty.clone()))
         .or_else(|| context.const_values.get(name).cloned())
-        .or_else(|| find_zero_field_variant_enum(name, program))
+        .or_else(|| {
+            let variant = find_zero_field_variant_enum(name, program)?;
+            Some(expected_variant(expr, variant, context))
+        })
         .or_else(|| c_function_pointer_value(name, program))
         .or_else(|| fn_item_value(name, span, program, reporter))
         .unwrap_or_else(|| {
@@ -5058,6 +5322,7 @@ fn infer_yield(
 }
 
 fn infer_borrow(
+    borrow: &Expr,
     mutable: bool,
     expr: &Expr,
     span: Span,
@@ -5065,22 +5330,44 @@ fn infer_borrow(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
+    // `&value` where a `&dyn Trait` is expected says nothing about the value.
+    if let Some(Type::Borrow { ty, .. }) = named::peek_hint(borrow, context)
+        && !matches!(*ty, Type::Dyn(_))
+    {
+        named::set_hint(expr, *ty, context);
+    }
+    let ty = match expr {
+        Expr::Index { base, index, span } => {
+            let trait_id = if mutable { "IndexMut" } else { "Index" };
+            let ty = infer_index(expr, base, index, trait_id, *span, true, program, context, reporter);
+            program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
+            ty
+        }
+        _ => infer_expr(expr, program, context, reporter),
+    };
     if mutable && !is_mutable_place(expr, program, context) {
         let name = place_name(expr).unwrap_or("place");
         let message = format!("cannot take a mutable borrow of immutable `{name}`");
         let diagnostic = Diagnostic::error("PACO-E0307", span, message);
         reporter.push(frozen_capture_note(diagnostic, expr, program, context));
     }
-    let ty = match expr {
-        Expr::Index { base, index, span } => {
-            let trait_id = if mutable { "IndexMut" } else { "Index" };
-            let ty = infer_index(expr, base, index, trait_id, *span, Some(mutable), program, context, reporter);
-            program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
-            ty
-        }
-        _ => infer_expr(expr, program, context, reporter),
-    };
     Type::Borrow { mutable, ty: Box::new(ty) }
+}
+
+fn is_slice_or_view(ty: &Type) -> bool {
+    match ty {
+        Type::Borrow { ty, .. } => is_slice_or_view(ty),
+        ty => matches!(ty, Type::Slice(_)),
+    }
+}
+
+/// `PACO-E0307` for a write that would replace a whole `[]T` through a borrow.
+fn replaces_view(span: Span, instead: &str) -> Diagnostic {
+    Diagnostic::error(
+        "PACO-E0307",
+        span,
+        format!("cannot replace a `[]T` through a `&mut` borrow: a `&mut []T` only changes elements; {instead}"),
+    )
 }
 
 /// The type of the bounds of a prelude `Range`, what `a..b` makes.
@@ -5298,14 +5585,25 @@ fn is_movable_place(expr: &Expr, program: &Program, context: &FunctionContext<'_
             let through_borrow = matches!(base.as_ref(), Expr::Ident(..))
                 && lookup(program, &context.scopes, base)
                     .is_some_and(|binding| matches!(binding.ty, Type::Borrow { .. } | Type::RawPointer { .. }));
-            owned && !through_borrow && is_movable_place(base, program, context)
+            let through_box = program.see_through.borrow().contains_key(&std::ptr::from_ref(base.as_ref()));
+            owned && !through_borrow && !through_box && is_movable_place(base, program, context)
         }
-        Expr::Index { .. } | Expr::Unary { op: UnaryOp::Deref, .. } => false,
+        Expr::Unary { op: UnaryOp::Deref, expr: pointer, .. } => {
+            boxed_place(pointer, program, context) && is_movable_place(pointer, program, context)
+        }
+        Expr::Index { .. } => false,
         Expr::Ident(name, _) => {
             !starts_from_capture(expr, program, context) && (name != "self" || !context.borrows_self)
         }
         _ => true,
     }
+}
+
+/// Whether `expr`, already checked, is a `Box` itself and not a borrow of one.
+fn boxed_place(expr: &Expr, program: &Program, context: &FunctionContext<'_>) -> bool {
+    let borrowed = lookup(program, &context.scopes, expr).map(|binding| binding.ty);
+    let ty = borrowed.or_else(|| program.types.borrow().get(&std::ptr::from_ref(expr)).cloned());
+    ty.is_some_and(|ty| program.boxed(&ty).is_some())
 }
 
 /// Whether the place `expr` belongs to a local the closure being checked
@@ -5383,6 +5681,21 @@ fn find_zero_field_variant_enum(name: &str, program: &Program) -> Option<Type> {
         let args = info.generics.iter().cloned().map(Type::Generic).collect();
         fresh_enum_params(Type::Enum((*enum_name).clone(), args))
     })
+}
+
+/// The type of a bare variant such as `None`: the enum with the type arguments
+/// the context expects, when it expects that enum.
+fn expected_variant(expr: &Expr, variant: Type, context: &FunctionContext<'_>) -> Type {
+    let mut substitutions = HashMap::new();
+    match named::peek_hint(expr, context) {
+        Some(hint)
+            if !type_has_foreign_generic(&hint, &context.generics)
+                && unify_type(&variant, &hint, &mut substitutions) =>
+        {
+            substitute_generics(&variant, &substitutions)
+        }
+        _ => variant,
+    }
 }
 
 fn is_zero_field_variant(expected: &Type, name: &str, program: &Program) -> bool {
@@ -6515,6 +6828,7 @@ fn infer_function_signature_call(
     named::check_const_params(name, &substitutions, span, program, reporter);
     record_instantiation(call, name, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
+    boxes::check_sized(&substitutions, name, span, reporter);
     check_bounds(bounds, &substitutions, name, span, program, Some(context), reporter);
     let item_ty = substitute_generics(&signature.return_ty, &substitutions);
     let item_ty = named::open_existentials(item_ty, name, span, program, context);
@@ -6576,6 +6890,78 @@ fn infer_fn_clone(
     ty
 }
 
+/// The receiver a method call sees once the boxes around it are looked through,
+/// and the method it names. `Err` is the type of a call that needs neither.
+fn open_receiver<'a>(
+    receiver: &Expr,
+    ty: Type,
+    method: &'a str,
+    span: Span,
+    program: &Program,
+    reporter: &mut Reporter,
+) -> Result<(Type, &'a str), Type> {
+    if method != ast::FOR_ITER_METHOD {
+        let boxes = program.peel_while(&ty, &mut |ty| program.has_member(ty, method));
+        return Ok((program.see_through(receiver, ty, boxes), method));
+    }
+    let boxes = program.peel_while(&ty, &mut |ty| checked_for_iter_method(ty, program).is_ok());
+    let ty = program.see_through(receiver, ty, boxes);
+    match checked_for_iter_method(&ty, program) {
+        Ok(None) => Err(ty),
+        Ok(Some(method)) => Ok((ty, method)),
+        Err(diagnostic) => {
+            reporter.push(diagnostic(span));
+            Err(Type::Error)
+        }
+    }
+}
+
+/// A method call on a trait object, borrowed or owned.
+#[allow(clippy::too_many_arguments)]
+fn infer_object_call(
+    receiver: &Expr,
+    receiver_ty: &Type,
+    receiver_borrow: Option<bool>,
+    method: &str,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Option<Type> {
+    if let Some((trait_name, mutable)) = dyn_receiver(receiver_ty, receiver_borrow) {
+        return Some(infer_dyn_method_call(
+            receiver,
+            &trait_name,
+            "&",
+            mutable,
+            method,
+            args,
+            span,
+            program,
+            context,
+            reporter,
+        ));
+    }
+    let (owner, trait_name) = dyn_owner(receiver_ty)?;
+    if owner != BOX && matches!(method, "clone" | "strong_count") {
+        return None;
+    }
+    let declares = program.traits.get(trait_name).is_some_and(|info| info.methods.contains(method));
+    if !declares && program.has_member(receiver_ty, method) {
+        for arg in args {
+            infer_expr(arg, program, context, reporter);
+        }
+        reporter.push(
+            boxes::unsized_dyn(trait_name, span)
+                .with_note(format!("`{owner}::{method}` handles the value itself, whose size is not known here")),
+        );
+        return Some(Type::Error);
+    }
+    let mutable = owner == BOX && receiver_borrow.unwrap_or_else(|| is_mutable_place(receiver, program, context));
+    Some(infer_dyn_method_call(receiver, trait_name, owner, mutable, method, args, span, program, context, reporter))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_method_call(
     call: &Expr,
@@ -6591,17 +6977,9 @@ fn infer_method_call(
         named::forward_hint(call, receiver, context);
     }
     let receiver_ty = infer_expr(receiver, program, context, reporter);
-    let method = if method == ast::FOR_ITER_METHOD {
-        match checked_for_iter_method(&receiver_ty, program) {
-            Ok(None) => return receiver_ty,
-            Ok(Some(method)) => method,
-            Err(diagnostic) => {
-                reporter.push(diagnostic(span));
-                return Type::Error;
-            }
-        }
-    } else {
-        method
+    let (receiver_ty, method) = match open_receiver(receiver, receiver_ty, method, span, program, reporter) {
+        Ok(opened) => opened,
+        Err(ty) => return ty,
     };
     let (receiver_ty, receiver_borrow) = match receiver_ty {
         Type::Borrow { mutable, ty } => (*ty, Some(mutable)),
@@ -6613,8 +6991,10 @@ fn infer_method_call(
     if matches!(receiver_ty, Type::Fn(_, _, None, ..)) && method == "clone" {
         return infer_fn_clone(receiver, receiver_ty, args, span, program, context, reporter);
     }
-    if let Some((trait_name, mutable)) = dyn_receiver(&receiver_ty, receiver_borrow) {
-        return infer_dyn_method_call(receiver, &trait_name, mutable, method, args, span, program, context, reporter);
+    if let Some(ty) =
+        infer_object_call(receiver, &receiver_ty, receiver_borrow, method, args, span, program, context, reporter)
+    {
+        return ty;
     }
     if let Type::RawPointer { mutable, ty: pointee } = &receiver_ty {
         return infer_pointer_method(&receiver_ty, *mutable, pointee, method, args, span, program, context, reporter);
@@ -6640,6 +7020,9 @@ fn infer_method_call(
                 context,
                 reporter,
             );
+        }
+        if let Some(ty) = infer_primitive_method(receiver_ty, method, args, span, program, context, reporter) {
+            return ty;
         }
         reporter.push(Diagnostic::error("PACO-E0314", span, format!("method `{method}` not found")));
         return Type::Error;
@@ -6772,6 +7155,9 @@ fn infer_member_call(
     record_instantiation(call, &callee, &substitutions, span, program, context);
     record_call_generics(call, &signature.generics, &substitutions, program);
     program.refine_trait_call(call, &substitutions);
+    if dyn_owner(receiver_ty).is_none() {
+        boxes::check_sized(&substitutions, &callee, span, reporter);
+    }
     check_bounds(bounds, &substitutions, &callee, span, program, Some(context), reporter);
     let result = substitute_generics(&signature.return_ty, &substitutions);
     named::open_existentials(result, ast::base_method_name(method), span, program, context)
@@ -6828,9 +7214,9 @@ fn checked_for_iter_method(
     }))
 }
 
-/// `to_string`, `clone` (a copy), the explicit integer-overflow family, and
-/// the float math methods on a primitive receiver; `None` when `method` is
-/// none of them.
+/// `to_string`, `clone` (a copy), `hash`, `eq`, `cmp`, the explicit
+/// integer-overflow family, and the float math methods on a primitive receiver,
+/// and the ones a tuple has; `None` when `method` is none of them.
 fn infer_primitive_method(
     receiver_ty: Type,
     method: &str,
@@ -6847,6 +7233,20 @@ fn infer_primitive_method(
     if matches!(receiver_ty, Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char) && method == "clone" {
         check_args(args, &[], span, program, context, reporter, &mut HashMap::new(), None);
         return Some(receiver_ty);
+    }
+    if let Some(id) = traits::native_trait(&receiver_ty, method) {
+        let bounds = [("Self".to_string(), vec![Bound::plain(id)])];
+        let substitutions = HashMap::from([("Self".to_string(), receiver_ty.clone())]);
+        check_bounds(&bounds, &substitutions, &format!("{id}::{method}"), span, program, Some(context), reporter);
+        let other = Type::Borrow { mutable: false, ty: Box::new(receiver_ty.clone()) };
+        let params = if matches!(method, "eq" | "cmp") { std::slice::from_ref(&other) } else { &[][..] };
+        check_args(args, params, span, program, context, reporter, &mut HashMap::new(), None);
+        return Some(match method {
+            "hash" => Type::Int(IntWidth::U64),
+            "eq" => Type::Bool,
+            "clone" => receiver_ty,
+            _ => Type::Int(IntWidth::I64),
+        });
     }
     if let Type::Int(_) = receiver_ty
         && let Some((family, _)) = int_overflow_method(method)
@@ -7143,7 +7543,9 @@ fn infer_trait_path_call(
     let Some((receiver, rest)) = args.split_first() else {
         return fail("PACO-E0305", format!("`{trait_text}::{method}` takes the value it is called on first"), context);
     };
-    let (receiver_ty, borrow) = match infer_expr(receiver, program, context, reporter) {
+    let receiver_ty = infer_expr(receiver, program, context, reporter);
+    let boxes = program.peel_while(&receiver_ty, &mut |ty| satisfies_bound(ty, &bound, program, context));
+    let (receiver_ty, borrow) = match program.see_through(receiver, receiver_ty, boxes) {
         Type::Error => return Type::Error,
         Type::Borrow { mutable, ty } => (*ty, Some(mutable)),
         other => (other, None),
@@ -7216,6 +7618,7 @@ fn dyn_receiver(ty: &Type, borrow: Option<bool>) -> Option<(String, bool)> {
 fn infer_dyn_method_call(
     receiver: &Expr,
     trait_name: &str,
+    pointer: &str,
     mutable: bool,
     method: &str,
     args: &[Expr],
@@ -7236,9 +7639,14 @@ fn infer_dyn_method_call(
         return Type::Error;
     };
     if signature.receiver.as_ref().is_some_and(|receiver| receiver.mutable) && !mutable {
+        let need = match pointer {
+            "&" => format!("a `&mut dyn {trait_name}`"),
+            BOX => format!("a `mut` binding of the `Box<dyn {trait_name}>`"),
+            shared => format!("a `&mut dyn {trait_name}` or a `Box<dyn {trait_name}>`; `{shared}` shares its value"),
+        };
         reporter.push(
             Diagnostic::error("PACO-E0307", span, "mutable method receiver requires a mutable binding")
-                .with_note(format!("`{method}` takes `&mut self`, so it needs a `&mut dyn {trait_name}`")),
+                .with_note(format!("`{method}` takes `&mut self`, so it needs {need}")),
         );
     }
     if let Some(by) = &signature.receiver {
@@ -7272,6 +7680,29 @@ fn infer_module_function_call(
         return Some(Type::Error);
     }
     None
+}
+
+/// Builds a variant of `target_ty` from the call's arguments.
+#[allow(clippy::too_many_arguments)]
+fn infer_variant_call(
+    call: &Expr,
+    variant: &VariantInfo,
+    target_ty: &Type,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    let mut substitutions = HashMap::new();
+    if let Some(hint) = named::peek_hint(call, context)
+        && !type_has_foreign_generic(&hint, &context.generics)
+    {
+        unify_type(target_ty, &hint, &mut substitutions);
+    }
+    let enum_ty = substitute_generics(target_ty, &substitutions);
+    check_variant_args(variant, args, &enum_ty, span, program, context, reporter, &mut substitutions);
+    substitute_generics(&enum_ty, &substitutions)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7309,15 +7740,7 @@ fn infer_associated_call(
         && let Some(variant) = enum_info.variants.iter().find(|variant| variant.name == function)
     {
         let target_ty = if matches!(ty, Ty::Path(..)) { fresh_enum_params(target_ty) } else { target_ty };
-        let mut substitutions = HashMap::new();
-        if let Some(hint) = named::peek_hint(call, context)
-            && !type_has_foreign_generic(&hint, &context.generics)
-        {
-            unify_type(&target_ty, &hint, &mut substitutions);
-        }
-        let enum_ty = substitute_generics(&target_ty, &substitutions);
-        check_variant_args(variant, args, &enum_ty, span, program, context, reporter, &mut substitutions);
-        return substitute_generics(&enum_ty, &substitutions);
+        return infer_variant_call(call, variant, &target_ty, args, span, program, context, reporter);
     }
 
     let mut arg_types = || scratch_types(args, program, context);
@@ -7389,6 +7812,7 @@ fn infer_associated_call(
     } else if matches!(ty, Ty::Generic { .. }) {
         program.call_targets.borrow_mut().insert(call as *const Expr, target_ty.clone());
     }
+    boxes::check_sized(&substitutions, &callee, span, reporter);
     check_bounds(bounds, &substitutions, &callee, span, program, Some(context), reporter);
     let result = substitute_generics(&signature.return_ty, &substitutions);
     named::open_existentials(result, function, span, program, context)
@@ -7519,7 +7943,9 @@ fn infer_struct_literal(
         // `Vec`'s `T` share a name, and unifying with `actual_ty` would
         // rebind the struct's `T` to the callee's.
         let resolved_ty = resolve_against_expected(&expected_now, actual_ty, context);
-        recache(program, value, &resolved_ty);
+        if !program.coercions.borrow().contains_key(&std::ptr::from_ref(value)) {
+            recache(program, value, &resolved_ty);
+        }
     }
     let mut missing: Vec<&String> = expected_fields.keys().filter(|field| !provided.contains(*field)).collect();
     missing.sort();
@@ -7566,7 +7992,8 @@ fn infer_field(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    let base_ty = match infer_expr(base, program, context, reporter) {
+    let base_ty = infer_expr(base, program, context, reporter);
+    let base_ty = match program.see_through_all(base, base_ty) {
         Type::Borrow { ty, .. } => *ty,
         ty => ty,
     };
@@ -7602,14 +8029,13 @@ fn report_private_field(struct_name: &str, field: &str, span: Span, reporter: &m
     reporter.push(Diagnostic::error("PACO-E0333", span, format!("field `{field}` is private in `{module}`")));
 }
 
-/// Why a slice can't be indexed by `range`, whose bounds are `bound`, under
-/// this `borrow`.
-fn range_problem(bound: &Type, range: &Type, borrow: Option<bool>) -> Option<String> {
-    match borrow {
-        Some(false) if compatible(bound, &Type::Int(IntWidth::I64)) => None,
-        Some(false) => Some(format!("a slice range must be `Range<i64>`, found {}", range.name())),
-        Some(true) => Some("a range of a slice can only be borrowed with `&`, not `&mut`".to_string()),
-        None => Some("a range of a slice must be borrowed: write `&` before it".to_string()),
+/// Why a slice can't be indexed by `range`, whose bounds are `bound`, when the
+/// index is `borrowed` or not.
+fn range_problem(bound: &Type, range: &Type, borrowed: bool) -> Option<String> {
+    match borrowed {
+        true if compatible(bound, &Type::Int(IntWidth::I64)) => None,
+        true => Some(format!("a slice range must be `Range<i64>`, found {}", range.name())),
+        false => Some("a range of a slice must be borrowed: write `&` or `&mut` before it".to_string()),
     }
 }
 
@@ -7619,8 +8045,8 @@ fn range_problem(bound: &Type, range: &Type, borrow: Option<bool>) -> Option<Str
 /// other type through its `methods T: Index<Idx>` block, the one whose `Idx`
 /// is the index's type (spec §6).
 ///
-/// `borrow` is the mutability of the `&` written right before the index, if
-/// any: only there may a slice be indexed by a range, which gives a `[]T`
+/// `borrowed` says that a `&` or `&mut` is written right before the index: only
+/// there may a slice be indexed by a range, which gives a `[]T`
 /// place that exists only as the view.
 #[allow(clippy::too_many_arguments)]
 fn infer_index(
@@ -7629,12 +8055,14 @@ fn infer_index(
     index: &[Expr],
     trait_id: &str,
     span: Span,
-    borrow: Option<bool>,
+    borrowed: bool,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
     let base_ty = infer_expr(base, program, context, reporter);
+    let boxes = program.peel_while(&base_ty, &mut |ty| !program.index_members(ty, trait_id).is_empty());
+    let base_ty = program.see_through(base, base_ty, boxes);
     let receiver_ty = match &base_ty {
         Type::Borrow { ty, .. } => ty.as_ref().clone(),
         other => other.clone(),
@@ -7652,7 +8080,7 @@ fn infer_index(
             return Type::Error;
         }
         if let Some(bound) = range_bound(&index_tys[0]) {
-            let Some(problem) = range_problem(bound, &index_tys[0], borrow) else { return receiver_ty };
+            let Some(problem) = range_problem(bound, &index_tys[0], borrowed) else { return receiver_ty };
             reporter.push(Diagnostic::error("PACO-E0331", span, problem));
             return Type::Error;
         }
@@ -7915,20 +8343,21 @@ fn infer_assign(
             binding.map(|binding| binding.ty).unwrap_or(Type::Unknown)
         }
         Expr::Field { base, field, .. } => {
+            let field_ty = infer_field(base, field, span, program, context, reporter);
             if !is_assignable_field_base(base, program, context) {
                 let message = "cannot assign through immutable binding or shared borrow";
                 let diagnostic = Diagnostic::error("PACO-E0307", span, message);
                 reporter.push(frozen_capture_note(diagnostic, target, program, context));
             }
-            infer_field(base, field, span, program, context, reporter)
+            field_ty
         }
         Expr::Index { base, index, .. } => {
+            let index_ty = infer_index(target, base, index, "IndexMut", span, false, program, context, reporter);
             if !is_assignable_field_base(base, program, context) {
                 let message = "cannot assign through immutable binding or shared borrow";
                 let diagnostic = Diagnostic::error("PACO-E0307", span, message);
                 reporter.push(frozen_capture_note(diagnostic, target, program, context));
             }
-            let index_ty = infer_index(target, base, index, "IndexMut", span, None, program, context, reporter);
             // `infer_index` is called directly here rather than through
             // `infer_expr` (an assignment target isn't an ordinary
             // sub-expression), so it misses `infer_expr`'s own caching of
@@ -7936,16 +8365,39 @@ fn infer_assign(
             // lowering needs for this same `Expr::Index` node when the
             // receiver isn't a native slice. Cache it the same way.
             program.types.borrow_mut().insert(target as *const Expr, index_ty.clone());
+            let base_ty = program.types.borrow().get(&(base.as_ref() as *const Expr)).cloned();
+            if matches!(index_ty, Type::Slice(_)) && !base_ty.is_some_and(|ty| is_slice_or_view(&ty)) {
+                reporter.push(replaces_view(span, "use a method that takes the new element, such as `Vec::set`"));
+                return Type::Unit;
+            }
             index_ty
         }
         Expr::Unary { op: UnaryOp::Deref, expr: pointer, .. } => {
-            match infer_expr(pointer, program, context, reporter) {
+            let pointee = match infer_expr(pointer, program, context, reporter) {
+                Type::Borrow { mutable: true, ty } if matches!(*ty, Type::Slice(_)) => {
+                    reporter.push(replaces_view(span, "assign to the owner instead"));
+                    Type::Error
+                }
                 Type::Borrow { mutable: true, ty } => *ty,
                 Type::RawPointer { mutable: true, ty } => {
                     require_unsafe(reporter, span, context.in_unsafe, "dereferencing a raw pointer");
                     *ty
                 }
                 Type::Error | Type::Unknown => Type::Error,
+                ty if program.boxed(&ty).is_some() => {
+                    if !is_mutable_place(pointer, program, context) {
+                        reporter.push(Diagnostic::error(
+                            "PACO-E0307",
+                            span,
+                            "cannot assign through immutable binding or shared borrow",
+                        ));
+                    }
+                    program.boxed(&ty).cloned().unwrap_or(Type::Error)
+                }
+                Type::Struct(name, args) if dyn_owner(&Type::Struct(name.clone(), args.clone())).is_some() => {
+                    reporter.push(boxes::unsized_dyn(&args[0].name()["dyn ".len()..], span));
+                    Type::Error
+                }
                 other => {
                     reporter.push(Diagnostic::error(
                         "PACO-E0307",
@@ -7954,7 +8406,9 @@ fn infer_assign(
                     ));
                     Type::Error
                 }
-            }
+            };
+            program.types.borrow_mut().insert(std::ptr::from_ref(target), pointee.clone());
+            pointee
         }
         _ => unsupported_expr(
             "assignment targets other than identifiers, fields, indexing, or dereferences",
@@ -8095,6 +8549,19 @@ fn infer_binary(
     }
 }
 
+/// Whether `expr` may be a value of a generic type that says nothing about the
+/// type arguments: `None`, `Option::None`, `Vec::new()`, or a borrow or a tuple
+/// that holds one.
+fn is_empty_value(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(name, _) => name.starts_with(char::is_uppercase),
+        Expr::AssociatedCall { ty: Ty::Path(..), args, .. } => args.is_empty(),
+        Expr::Borrow { expr, .. } => is_empty_value(expr),
+        Expr::Tuple(items, _) => items.iter().any(is_empty_value),
+        _ => false,
+    }
+}
+
 /// Whether `expr` is a numeric literal, or arithmetic over them, and so has
 /// no type of its own until its context gives it one.
 fn is_untyped_literal(expr: &Expr) -> bool {
@@ -8162,11 +8629,59 @@ fn infer_operands(
             if right_untyped {
                 hint(right, numeric(left_ty.clone()).or(expected), context);
             }
+            if result_is_operand || !matches!(left_ty, Type::Struct(..) | Type::Enum(..)) {
+                return (left_ty, infer_expr(right, program, context, reporter));
+            }
+            if !type_has_foreign_generic(&left_ty, &context.generics) {
+                hint(right, Some(left_ty.clone()), context);
+            }
             let right_ty = infer_expr(right, program, context, reporter);
+            let left_ty = settle_operand(left, left_ty, &right_ty, program, context, reporter);
+            let right_ty = settle_operand(right, right_ty, &left_ty, program, context, reporter);
             return (left_ty, right_ty);
         }
     }
     (infer_expr(left, program, context, reporter), infer_expr(right, program, context, reporter))
+}
+
+/// The type of a compared operand that says only part of it, like
+/// `Option::None` or `Result::Ok(1)`, completed from the other operand's.
+fn settle_operand(
+    operand: &Expr,
+    ty: Type,
+    other: &Type,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    if !type_has_foreign_generic(&ty, &context.generics) || !unify_type(other, &ty, &mut HashMap::new()) {
+        return ty;
+    }
+    let settled = resolve_against_expected(other, ty, context);
+    if !type_has_foreign_generic(&settled, &context.generics) {
+        // Inferred again so that what is inside it, such as the `None` of
+        // `Some(None)`, is typed too. Its errors are already reported.
+        named::set_hint(operand, settled.clone(), context);
+        infer_expr(operand, program, context, &mut Reporter::new());
+        recache(program, operand, &settled);
+        return settled;
+    }
+    let mut unknown = Vec::new();
+    foreign_generics(&settled, &context.generics, &mut unknown);
+    // An open `let` is solved, or reported, once the whole function is read.
+    if unknown.iter().any(|name| is_open_var(name)) {
+        return settled;
+    }
+    let blanks = unknown.into_iter().map(|name| (name, Type::Generic("_".to_string()))).collect();
+    reporter.push(Diagnostic::error(
+        "PACO-E0360",
+        paco_syntax::parse::expr_span(operand),
+        format!(
+            "cannot infer the type of this operand (`{}`); bind it with a type annotation first",
+            substitute_generics(&settled, &blanks).name()
+        ),
+    ));
+    Type::Error
 }
 
 fn infer_bitwise(op: BinaryOp, left_ty: Type, right_ty: Type, span: Span, reporter: &mut Reporter) -> Type {
@@ -8230,6 +8745,16 @@ fn infer_equality(
                 Type::Error
             }
         };
+    }
+    if matches!(&left_ty, Type::Tuple(_)) && compatible(&left_ty, &right_ty) {
+        let Err(note) = program.unmet(&left_ty, &Bound::plain("Eq"), Some(context)) else { return Type::Bool };
+        let message = format!("`{}` cannot be compared: it does not satisfy `Eq`", left_ty.name());
+        let diagnostic = Diagnostic::error("PACO-E0334", span, message);
+        reporter.push(match note {
+            Some(note) => diagnostic.with_note(note),
+            None => diagnostic,
+        });
+        return Type::Error;
     }
     let is_borrow = |ty: &Type| matches!(ty, Type::Borrow { .. });
     let borrowed = is_borrow(&left_ty) || is_borrow(&right_ty);
@@ -8435,6 +8960,12 @@ fn infer_unary(
                 *pointee
             }
             Type::Borrow { ty: pointee, .. } => *pointee,
+            ty if program.boxed(&ty).is_some() => program.boxed(&ty).cloned().unwrap_or(Type::Error),
+            ty if dyn_owner(&ty).is_some() => {
+                let name = dyn_owner(&ty).map_or("", |(_, name)| name);
+                reporter.push(boxes::unsized_dyn(name, span));
+                Type::Error
+            }
             _ => {
                 reporter.push(Diagnostic::error(
                     "PACO-E0301",
@@ -8487,9 +9018,10 @@ fn check_args_with_secondary(
     }
     let (closures, mut others): (Vec<_>, Vec<_>) =
         args.iter().zip(expected).partition(|(arg, _)| matches!(arg, Expr::Closure { .. }));
-    // An untyped literal goes last, so a generic parameter (`max(x, 0)`) is
-    // already bound by the typed arguments when the literal needs its type.
-    others.sort_by_key(|(arg, _)| is_untyped_literal(arg));
+    // What needs its type from the context goes last, so a generic parameter
+    // (`max(x, 0)`, `get_or(&None, x)`) is already bound by the typed arguments:
+    // literals, which have a default, and then empty values, which have none.
+    others.sort_by_key(|(arg, _)| (is_empty_value(arg), is_untyped_literal(arg)));
     let mut deferred = Vec::new();
     let mut conflicts = Vec::new();
     for (arg, expected) in others.into_iter().chain(closures) {
@@ -8922,8 +9454,12 @@ fn instantiated_struct_fields(ty: &Type, program: &Program, reporter: &mut Repor
         ));
         return Some(HashMap::new());
     }
-    let env = info.generics.iter().cloned().zip(args.iter().cloned()).collect::<HashMap<_, _>>();
-    Some(info.fields.iter().map(|(name, ty, _)| (name.clone(), program.ty_from_ast(ty, &env, reporter))).collect())
+    Some(
+        info.fields
+            .iter()
+            .map(|(name, field, _)| (name.clone(), instantiate_ty(field, ty, program, reporter)))
+            .collect(),
+    )
 }
 
 fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Reporter) -> Type {
@@ -8983,6 +9519,18 @@ fn type_has_foreign_generic(ty: &Type, known: &HashMap<String, Type>) -> bool {
         Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => type_has_foreign_generic(ty, known),
         Type::Tuple(items) => items.iter().any(|item| type_has_foreign_generic(item, known)),
         _ => false,
+    }
+}
+
+/// The type parameters that make `type_has_foreign_generic` true of `ty`.
+fn foreign_generics(ty: &Type, known: &HashMap<String, Type>, out: &mut Vec<String>) {
+    match ty {
+        Type::Generic(name) if type_has_foreign_generic(ty, known) => out.push(name.clone()),
+        Type::Struct(_, items) | Type::Enum(_, items) | Type::Tuple(items) => {
+            items.iter().for_each(|item| foreign_generics(item, known, out));
+        }
+        Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } | Type::Slice(ty) => foreign_generics(ty, known, out),
+        _ => {}
     }
 }
 
@@ -9309,7 +9857,9 @@ fn is_mutable_place(expr: &Expr, program: &Program, context: &FunctionContext<'_
         Expr::Unary { op: UnaryOp::Deref, expr: pointer, .. } => match pointer.as_ref() {
             Expr::Ident(..) => lookup(program, &context.scopes, pointer).is_some_and(|binding| {
                 matches!(binding.ty, Type::Borrow { mutable: true, .. } | Type::RawPointer { mutable: true, .. })
+                    || binding.mutable && program.boxed(&binding.ty).is_some()
             }),
+            _ if boxed_place(pointer, program, context) => is_mutable_place(pointer, program, context),
             _ => false,
         },
         _ => false,
@@ -9458,11 +10008,10 @@ fn bind_local(pattern: &Pat, ty: Type, mutable: bool, program: &Program, context
     }
 }
 
-/// `actual` as the `&dyn Trait` that `expected` asks for (spec §6): a
-/// borrow of a type that satisfies the trait coerces to it, and `expr` is
-/// recorded for code generation to attach the vtable. Anything else comes
-/// back unchanged, for the caller's own mismatch check. A `move fn` coerces to
-/// the `fn` expected of it the same way, with nothing to record.
+/// `actual` as `expected` asks for it, where one of the implicit conversions
+/// (spec §3 and §6) gives it: a `move fn` to `fn`, `&Box<T>` to `&T`, then to a
+/// trait object.
+/// Anything else comes back unchanged, for the caller's own mismatch check.
 fn coerce(
     expr: &Expr,
     expected: &Type,
@@ -9471,20 +10020,55 @@ fn coerce(
     context: &FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
+    program.coercions.borrow_mut().remove(&std::ptr::from_ref(expr));
     if expected.is_exclusive_fn()
         && let Type::Fn(params, ret, None, _, true) = actual
     {
         return Type::Fn(params, ret, None, false, false);
     }
-    let (Type::Borrow { mutable, ty: target }, Type::Borrow { mutable: actual_mutable, ty: pointee }) =
-        (expected, &actual)
-    else {
-        return actual;
-    };
-    let Type::Dyn(trait_name) = target.as_ref() else { return actual };
-    if mutable != actual_mutable
-        || matches!(pointee.as_ref(), Type::Dyn(_) | Type::Generic(_) | Type::Error | Type::Unknown)
-    {
+    let actual = boxes::unbox_to(expr, expected, actual, program, context);
+    coerce_to_dyn(expr, expected, actual, program, context, reporter)
+}
+
+/// The kind of trait object `expected` is, its trait, and the type of the
+/// value that `actual`, a pointer of the same sort, would hide behind it.
+fn dyn_coercion<'t>(expected: &'t Type, actual: &'t Type) -> Option<(CoercionKind, &'t str, &'t Type)> {
+    match (expected, actual) {
+        (Type::Borrow { mutable, ty: target }, Type::Borrow { mutable: actual_mutable, ty: pointee })
+            if mutable == actual_mutable =>
+        {
+            let Type::Dyn(trait_name) = target.as_ref() else { return None };
+            match dyn_owner(pointee) {
+                Some((BOX, held)) if held == trait_name => Some((CoercionKind::View, trait_name, pointee)),
+                _ => Some((CoercionKind::Borrow, trait_name, pointee)),
+            }
+        }
+        (Type::Struct(owner, _), Type::Struct(actual_owner, args)) if owner == actual_owner => {
+            let (_, trait_name) = dyn_owner(expected)?;
+            Some((CoercionKind::Owned, trait_name, args.first()?))
+        }
+        _ => None,
+    }
+}
+
+/// `actual` as the trait object that `expected` asks for (spec §6): a pointer
+/// to a type that satisfies the trait coerces to it, and `expr` is recorded
+/// for code generation to attach the vtable.
+fn coerce_to_dyn(
+    expr: &Expr,
+    expected: &Type,
+    actual: Type,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    let Some((kind, trait_name, pointee)) = dyn_coercion(expected, &actual) else { return actual };
+    let coercion = Coercion { kind, trait_name: trait_name.to_string(), target: expected.clone() };
+    if kind == CoercionKind::View {
+        program.coercions.borrow_mut().insert(expr as *const Expr, coercion);
+        return expected.clone();
+    }
+    if matches!(pointee, Type::Dyn(_) | Type::Generic(_) | Type::Error | Type::Unknown) {
         return actual;
     }
     let id = program.traits.get(trait_name).map_or(trait_name, |info| &info.id);
@@ -9505,7 +10089,7 @@ fn coerce(
         });
         return expected.clone();
     }
-    if matches!(pointee.as_ref(), Type::Slice(_)) {
+    if matches!(pointee, Type::Slice(_)) {
         reporter.push(
             Diagnostic::error(
                 "PACO-E0364",
@@ -9536,9 +10120,9 @@ fn coerce(
         );
         return expected.clone();
     }
-    program.coercions.borrow_mut().insert(expr as *const Expr, trait_name.clone());
+    program.coercions.borrow_mut().insert(expr as *const Expr, coercion);
     let names = program.traits.get(trait_name).map(|info| info.method_order.clone()).unwrap_or_default();
-    let callee = Callee::Methods { on: pointee.as_ref().clone(), names };
+    let callee = Callee::Methods { on: pointee.clone(), names };
     record_generic_call(expr, callee, Vec::new(), paco_syntax::parse::expr_span(expr), program, context);
     expected.clone()
 }
@@ -9660,6 +10244,18 @@ fn refine_children(program: &Program, expr: &Expr, target: &Type) {
         Expr::Match { arms, .. } => {
             for arm in arms {
                 refine_branch(program, &arm.body, target);
+            }
+        }
+        Expr::Borrow { expr, .. } => {
+            if let Type::Borrow { ty, .. } = target {
+                refine_branch(program, expr, ty);
+            }
+        }
+        Expr::Tuple(items, _) => {
+            if let Type::Tuple(types) = target {
+                for (item, ty) in items.iter().zip(types) {
+                    refine_branch(program, item, ty);
+                }
             }
         }
         _ => {}

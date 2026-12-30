@@ -1,4 +1,5 @@
-//! The error-code vocabulary shared by `stdlib::io` and `stdlib::net`.
+//! The error-code vocabulary shared by `stdlib::io`, `stdlib::fs`,
+//! `stdlib::process` and `stdlib::net`.
 //!
 //! A fallible operation returns `0` on success or an error code: a positive
 //! code is the OS error number, and the negative ones below name conditions
@@ -20,15 +21,23 @@ pub(crate) const EMPTY_HOST: i64 = -6;
 pub(crate) const INVALID_CONNECT_PORT: i64 = -7;
 /// A host name the system resolver could not turn into an address.
 pub(crate) const NAME_NOT_RESOLVED: i64 = -8;
+/// A program name, argument or variable with a NUL byte.
+pub(crate) const INVALID_ARGUMENT: i64 = -9;
+/// An environment variable whose name is empty or has a `=`.
+pub(crate) const INVALID_VARIABLE: i64 = -10;
+/// Text for the stdin of a program that replaces the process writing it.
+pub(crate) const STDIN_WITH_REPLACE: i64 = -11;
 /// An error with no OS error number is `KIND_BASE - kind_index(kind)`.
 const KIND_BASE: i64 = -100;
 
 /// `stdlib::io::ErrorKind`'s variants, in order. Keep the two in step.
-const KINDS: [ErrorKind; 16] = [
+const KINDS: [ErrorKind; 18] = [
     ErrorKind::NotFound,
     ErrorKind::PermissionDenied,
     ErrorKind::AlreadyExists,
     ErrorKind::IsADirectory,
+    ErrorKind::NotADirectory,
+    ErrorKind::DirectoryNotEmpty,
     ErrorKind::AddrInUse,
     ErrorKind::AddrNotAvailable,
     ErrorKind::ConnectionRefused,
@@ -55,9 +64,8 @@ pub(crate) fn code_of(error: &io::Error) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn paco_rt_os_error_kind(code: i64) -> i64 {
     match code {
-        INVALID_PORT | NEGATIVE_LENGTH | INVALID_PATH | EMPTY_HOST | INVALID_CONNECT_PORT => {
-            kind_index(ErrorKind::InvalidInput)
-        }
+        INVALID_PORT | NEGATIVE_LENGTH | INVALID_PATH | EMPTY_HOST | INVALID_CONNECT_PORT | INVALID_ARGUMENT
+        | INVALID_VARIABLE | STDIN_WITH_REPLACE => kind_index(ErrorKind::InvalidInput),
         NAME_NOT_RESOLVED => kind_index(ErrorKind::NotFound),
         INVALID_UTF8 => kind_index(ErrorKind::InvalidData),
         WRITE_ZERO => kind_index(ErrorKind::Other),
@@ -82,6 +90,9 @@ pub unsafe extern "C" fn paco_rt_os_error_message(code: i64, out: *mut PacoStr) 
         EMPTY_HOST => "the host is empty".to_string(),
         INVALID_CONNECT_PORT => "the port is not between 1 and 65535".to_string(),
         NAME_NOT_RESOLVED => "the host name could not be resolved".to_string(),
+        INVALID_ARGUMENT => "a program name, argument or variable has a NUL byte".to_string(),
+        INVALID_VARIABLE => "the name of an environment variable is empty or has `=`".to_string(),
+        STDIN_WITH_REPLACE => "a program that replaces this one can't be given text for stdin".to_string(),
         _ if code <= KIND_BASE => format!("{:?}", KINDS[paco_rt_os_error_kind(code) as usize]),
         _ => i32::try_from(code)
             .map_or_else(|_| format!("error {code}"), |os| io::Error::from_raw_os_error(os).to_string()),
@@ -102,6 +113,9 @@ mod tests {
         assert_eq!(paco_rt_os_error_kind(INVALID_PORT), kind_index(ErrorKind::InvalidInput));
         assert_eq!(paco_rt_os_error_kind(EMPTY_HOST), kind_index(ErrorKind::InvalidInput));
         assert_eq!(paco_rt_os_error_kind(INVALID_CONNECT_PORT), kind_index(ErrorKind::InvalidInput));
+        for code in [INVALID_ARGUMENT, INVALID_VARIABLE, STDIN_WITH_REPLACE] {
+            assert_eq!(paco_rt_os_error_kind(code), kind_index(ErrorKind::InvalidInput));
+        }
         assert_eq!(paco_rt_os_error_kind(NAME_NOT_RESOLVED), kind_index(ErrorKind::NotFound));
         assert_eq!(paco_rt_os_error_kind(WRITE_ZERO), kind_index(ErrorKind::Other));
     }

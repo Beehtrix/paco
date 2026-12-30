@@ -153,3 +153,30 @@ pub comptime fn derive_eq(t: type) -> Code {
         quote { methods #(t) { pub fn eq(&self, other: &#(t)) -> bool { #(body) } } }
     }
 }
+
+/// `#[derive(Hash)]`: every field `#[derive(Eq)]` compares, in order, after the
+/// variant for an enum, so equal values hash equally. A field whose type has no
+/// `hash` is a normal unresolved-method error at the generated call.
+pub comptime fn derive_hash(t: type) -> Code {
+    if is_enum(t) {
+        let mut arms: Vec<Code> = Vec::new();
+        let mut index = 0;
+        for v in variants_of(t) {
+            let binds = variant_binds(&v, &"a_");
+            let mut acc = quote { #(index).hash() };
+            for bind in &binds {
+                acc = quote { (#(acc), #(bind).hash()).hash() };
+            }
+            let pattern = variant_code(t, &v, &binds);
+            arms.push(quote { #(pattern) => #(acc) });
+            index = index + 1;
+        }
+        quote { methods #(t) { pub fn hash(&self) -> u64 { match self { #(&arms) } } } }
+    } else {
+        let mut acc = quote { 0.hash() };
+        for f in fields_of(t) {
+            acc = quote { (#(acc), self.#(&f.name).hash()).hash() };
+        }
+        quote { methods #(t) { pub fn hash(&self) -> u64 { #(acc) } } }
+    }
+}

@@ -43,8 +43,15 @@ impl<'a> Lowerer<'a> {
     }
 
     pub(super) fn symbolic_type_of(&self, expr: &Expr) -> Type {
-        let ty = self.typed.type_of(expr).unwrap_or_else(|| panic!("expression has no recorded type: {expr:?}"));
-        self.symbolic(ty)
+        let key = std::ptr::from_ref(expr);
+        let coercion = self.typed.coercion(expr).filter(|_| self.uncoerced != Some(key));
+        let seen = self.typed.see_through(expr).filter(|_| self.unopened == Some(key));
+        let ty = match (seen, coercion) {
+            (Some(seen), _) => Some(&seen.raw),
+            (None, Some(coercion)) => Some(&coercion.target),
+            (None, None) => self.typed.type_of(expr),
+        };
+        self.symbolic(ty.unwrap_or_else(|| panic!("expression has no recorded type: {expr:?}")))
     }
 
     /// The instance a call with these type arguments reaches, and the hidden

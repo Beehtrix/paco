@@ -583,6 +583,11 @@ A reviewer reading MIR can answer: *where does this destructor run?* and
 *what does this dispatch cost?* — directly from the IR, without consulting the
 source.
 
+Lowering gives every exit its own `Return` and its own `drop`s. Right before
+code generation, `paco_mir::share_exits` merges the exits of a function that has
+many values to drop: they jump to one `Return` through the `drop`s they have in
+common, in the same order.
+
 ### 13.3 Layout decisions
 
 - **Sized only.** All MIR locals have statically known sizes. Unsized values
@@ -965,12 +970,10 @@ struct Diagnostic {
 }
 ```
 
-`paco check`, `paco build` and `paco run` take `--format=json`, which writes one
-object per diagnostic and line (`code`, `severity`, `message`, `file`, `line`,
-`column`, `notes`, `fixes`); applying a fix's edits to the unchanged source
-yields the repaired program. `paco explain <code>` prints a code's registry
-entry (embedded at build time), and `paco shapes <file>` prints the type of
-every `let` with dimensions and where each name in it was bound.
+`paco explain <code>` prints a code's registry entry (embedded at build time),
+and `paco shapes <file>` prints the type of every `let` with dimensions and where
+each name in it was bound. Every command but `paco run` has a form for tools
+(§17.3).
 
 Rendering is delegated to `ariadne`.
 The compiler never prints diagnostics from inside a phase; it collects them in
@@ -991,6 +994,58 @@ unhandled `Result` arm, the moved binding to clone — the diagnostic carries a
 structured `Suggestion`. `paco fmt --fix` (future) consumes suggestions to
 apply them automatically. This is the operational form of spec §16's promise:
 "error messages suggest the exact annotation to paste".
+
+### 17.3 Output for tools: `--json`
+
+With `--json`, stdout is JSON Lines: one object per line and nothing else. Text
+for a person isn't printed there, and exit statuses don't change. Every object
+has a `type`.
+
+- The first line is `{"type":"paco","version":"0.1.0","schema":1}`.
+- The last line is `{"type":"result","ok":true}`, with more fields for some
+  commands. It is printed on every path, a usage error and a compiler panic
+  included, so output without one means the process died.
+- A failure of the command itself is `{"type":"error","message":"..."}`, before
+  the result.
+
+`paco run` rejects the flag with exit status 2, because its stdout is the
+program's.
+
+| Command | Objects | Fields of the result |
+|---|---|---|
+| any that compiles | `diagnostic` | |
+| `check` | | `errors`, `warnings` |
+| `build` | | `errors`, `warnings`, `artifact` (absolute path) |
+| `test` | `test`: `name`, `status`, `duration_ns`; a failure adds `message` and `output` | `passed`, `failed` |
+| `test --bench` | `test`: `name`, `status`, `ns_per_iter`, `iterations` | `passed`, `failed` |
+| `fmt` | `format`: `file`, `changed`, and `formatted` without `--write` | |
+| `explain` | `explain`: `code`, `message_template`, `severity`, `explanation`, `cause`, `fix`, `spec_ref`, `status` | |
+| `shapes` | `shape`: `file`, `line`, `name`, `ty`, `names` | |
+| `get`, `mod tidy` | `dependency`: `module`, `version`, `action` | |
+| `fix` | `fixed`: `file` | |
+| `new`, `clean`, `mod init` | none | |
+
+A test's `status` is `pass`, `fail` or `bench`. A dependency's `action` is
+`fetched` or `unchanged` for `get`; for `mod tidy`, `added` is one the code uses
+and `paco.mod` doesn't declare, and `removed` one that nothing uses.
+
+A diagnostic:
+
+```json
+{"type":"diagnostic","code":"PACO-E0501","severity":"error","message":"use of moved value `s`",
+ "file":"main.paco","line":8,"column":11,"end_line":8,"end_column":12,"start":92,"end":93,
+ "labels":[{"message":"value moved here","file":"main.paco","line":7,"column":10,"end_line":7,"end_column":11,"start":79,"end":80}],
+ "notes":["..."],
+ "fixes":[{"rank":1,"title":"...","applicability":"review","edits":[{"file":"main.paco","start":79,"end":80,"replacement":"s.clone()"}]}]}
+```
+
+It is one line in the output. Lines and columns start at 1 and columns count
+bytes; `start` and `end` are byte offsets. Applying a fix's edits to the
+unchanged source yields the repaired program. `applicability` is always `review`
+until #285.
+
+Adding a field or a `type` is compatible, so a reader skips what it doesn't know.
+Removing or renaming a field, or changing what one means, raises `schema`.
 
 ---
 

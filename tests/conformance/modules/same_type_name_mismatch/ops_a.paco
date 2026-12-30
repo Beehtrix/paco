@@ -1,0 +1,5 @@
+module ops_a;
+
+pub struct Op {
+    pub x: i64,
+}

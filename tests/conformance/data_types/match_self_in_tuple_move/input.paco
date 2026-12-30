@@ -1,0 +1,15 @@
+enum A {
+    V(Vec<i64>),
+    N,
+
+    fn take(&self, other: &A) -> Vec<i64> {
+        match (self, other) {
+            (A::V(a), A::N) => *a,
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn main() {
+    print(A::N.take(&A::N).len());
+}

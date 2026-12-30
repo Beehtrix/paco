@@ -1,0 +1,23 @@
+own 0
+drop item 0
+take 1
+drop item 1
+end structs
+drop item 2
+end enums
+drop empty
+drop slot 3
+end generics
+drop holder outer
+drop holder inner
+drop mine
+drop item 6
+drop holder item
+drop item 5
+drop holder number
+end containers
+drop item 10
+drop item 8
+drop item 9
+drop item 7
+drop slot 7

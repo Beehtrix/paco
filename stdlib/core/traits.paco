@@ -25,6 +25,8 @@ pub trait Drop {
     fn drop(&mut self);
 }
 
+/// Satisfied natively by every arithmetic type, `bool`, `char` and `string`,
+/// and by a tuple whose elements satisfy it.
 #[derivable(derive_eq)]
 pub trait Eq {
     fn eq(&self, other: &Self) -> bool;
@@ -34,7 +36,9 @@ pub trait Ord {
     fn cmp(&self, other: &Self) -> i64;
 }
 
-/// Satisfied natively by every integer type, `bool`, `char` and `string`.
+/// Satisfied natively by every integer type, `bool`, `char` and `string`, and
+/// by a tuple whose elements satisfy it. Equal values must hash equally.
+#[derivable(derive_hash)]
 pub trait Hash {
     fn hash(&self) -> u64;
 }
