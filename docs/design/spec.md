@@ -1476,9 +1476,9 @@ A template holds an item (`methods T { .. }`), an expression, a match arm
 (`quote { p => e }`) or a struct-literal field (`quote { name: e }`); the last
 two are what a `Vec<Code>` of arms or fields holds. `Code::ident(name)` is the
 expression naming `name`, to bind or read a name the generator makes up, and
-`Code::join(pieces, sep)` joins expressions. A spliced `Code` is a value, never
-source text that is parsed again: there is no way to turn an arbitrary string
-into code
+`Code::join(pieces, sep)` joins expressions with the text `sep` between them, which
+cannot bring in `unsafe` or `extern` (§18). A string spliced as a name must be a name.
+A spliced `Code` is a value, never source text that is parsed again
 ([RFC 0016, compile-time execution](https://github.com/pacolang/rfcs/blob/main/text/0016-comptime.md)).
 
 ```paco
