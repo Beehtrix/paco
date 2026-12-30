@@ -369,6 +369,7 @@ pub struct MethodsBlock {
     pub consts: Vec<ConstDecl>,
     /// `type Name = Ty;` members, which only a qualified block may have.
     pub assoc_types: Vec<AssocTypeDecl>,
+    pub attrs: Vec<Attribute>,
     pub span: Span,
 }
 

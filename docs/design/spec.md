@@ -2185,6 +2185,10 @@ reduction over `[]bf16` does not implicitly accumulate in `bf16`; a standard
 library `sum` over `[]bf16` returning `f32` is the expected shape, not a special
 case.
 
+**`f16` and `bf16` arithmetic is emulated.** No backend uses native instructions for
+them yet, so each operation widens, computes and rounds. The lint `emulated_float`
+(§13) says so once per type.
+
 ### Printing floats
 
 `print`, `display` and `float_to_string` render every float type the same way,
@@ -2627,6 +2631,8 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
 - `--json` — every command except `paco run` prints JSON Lines for tools: a
   header, one object per diagnostic, test or other result, and a final `result`.
   The schema is versioned; `docs/compiler/architecture.md` §17.3 describes it.
+- `--deny-warnings` — `paco check`, `build`, `run` and `test` print the warnings and
+  fail when there is one, without making or running a program.
 - `paco --version` — the version the compiler, runtime and stdlib share.
 - `paco doc` — documentation from comments: planned, not yet implemented (the
   subcommand says so; `context.md` tracks it as an open question).
@@ -2636,6 +2642,36 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   imported by their URL-like module path (`use example.com/team/json`). A
   dependency that uses `extern` or `unsafe` must be listed in `ffi` (§18). See
   [RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md).
+
+### Lints
+
+A lint is a warning with a name. The compiler reports it in the project's own code,
+not in the standard library or a dependency.
+
+| Lint | Code | Reported for |
+|---|---|---|
+| `blocking_call_on_worker` | `PACO-L0003` | an `extern` function called directly in a task (§18) |
+| `opaque_struct_pointer` | `PACO-L0006` | an `extern` signature with a pointer to a struct that is not `#[repr(C)]` (§18) |
+| `unhandled_result` | `PACO-L0007` | a `Result` that is a statement's value; `let _ = f();` discards it on purpose |
+| `needless_move_self` | `PACO-L0008` | a method that takes `self` and only reads it |
+| `string_byte_boundary` | `PACO-L0009` | `s.get(a, b)` on a constant string with constant bounds, one of them out of range or inside a character |
+| `needless_unsafe` | `PACO-L0010` | an `unsafe` block with no operation that needs it |
+| `unused_allow` | `PACO-L0011` | a name in an `#[allow]` that silences nothing |
+| `emulated_float` | `PACO-L0012` | the first arithmetic operation on `f16`, and on `bf16`, in each build (§9) |
+
+`needless_move_self` is not reported for a method called `drop` or `into_..`, one
+that a trait declares with `self`, one of a `Copy` type, of an iterator or of a type
+with associated types, or one whose type has a `drop` or a field with one: taking
+`self` is then how the value ends.
+
+`#[allow(name, ...)]` goes on a function, a method, a `struct`, an `enum`, a `trait`,
+or a `methods` or `extern` block. It silences the lints it names inside that item. It
+takes names of lints only, so an error can't be silenced; anything else, or an
+`#[allow]` elsewhere, is `PACO-E0378`.
+
+A `pub` function, method or field whose type mentions a type of the module that is
+not `pub` is an error, `PACO-E0377`: no other module could write its type. An
+`extern "C" fn` may, since C has no use for the name.
 
 ---
 
