@@ -36,7 +36,7 @@
 
 ## Sobre
 
-Serviços, CLIs, jogos, fluxos críticos, compiladores e sistemas de IA compartilham uma mesma base; construir sistemas de IA de ponta a ponta é o critério de desempate quando dois designs conflitam ([RFC 0013](https://github.com/pacolang/rfcs/blob/main/text/0013-ai-systems-north-star.md), [RFC 0028](https://github.com/pacolang/rfcs/blob/main/text/0028-general-purpose-ai-tie-breaker.md)).
+Serviços, CLIs, jogos, fluxos críticos, compiladores e sistemas de IA compartilham uma mesma base; construir sistemas de IA de ponta a ponta é o critério de desempate quando dois designs conflitam.
 
 `AGENTS.md` é a referência rápida da linguagem; `docs/design/spec.md` é a especificação completa (o "o quê"); `docs/implementation/requirements.md` é o roteiro (o "como construir").
 
@@ -48,7 +48,7 @@ Serviços, CLIs, jogos, fluxos críticos, compiladores e sistemas de IA comparti
 
 ## Ecossistema
 
-Uma organização, `github.com/pacolang`, um repositório por projeto. Este repositório, `pacolang/paco`, é o núcleo: compilador, runtime e `stdlib`, uma única versão. Cada biblioteca de domínio oficial — `pacolang/tensor`, `pacolang/math`, `pacolang/blas`, e outras conforme forem propostas — recebe seu próprio repositório, sua própria versão semântica, e sua própria declaração de faixa de versão do compilador no seu `paco.mod`; nenhuma delas é distribuída junto com este repositório. Um programa obtém uma com `paco get github.com/pacolang/<nome>@<versão>`, da mesma forma que obtém qualquer outra dependência. `docs/ecosystem.md` tem os critérios de admissão, as regras de dependência e a lista completa atual ([RFC 0030](https://github.com/pacolang/rfcs/blob/main/text/0030-repository-organization-and-stdlib-scope.md)).
+Uma organização, `github.com/pacolang`, um repositório por projeto. Este repositório, `pacolang/paco`, é o núcleo: compilador, runtime e `stdlib`, uma única versão. Cada biblioteca de domínio oficial — `pacolang/tensor`, `pacolang/math`, `pacolang/blas`, e outras conforme forem propostas — recebe seu próprio repositório, sua própria versão semântica, e sua própria declaração de faixa de versão do compilador no seu `paco.mod`; nenhuma delas é distribuída junto com este repositório. Um programa lista uma em `[dependencies]` no seu `paco.mod` e a obtém com `paco get`, da mesma forma que obtém qualquer outra dependência. `docs/ecosystem.md` tem os critérios de admissão, as regras de dependência e a lista completa atual ([RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md)).
 
 `stdlib/numerics.paco`, `stdlib/math.paco` e `stdlib/blas.paco` (`Tensor`, `Matrix`, `DataFrame` e o binding de BLAS) ainda vivem neste repositório hoje — estão marcados para extração para `pacolang/tensor`, `pacolang/math` e `pacolang/blas` respectivamente, numa mudança futura e dependente.
 
@@ -142,7 +142,7 @@ Veja `docs/implementation/requirements.md` para o plano de construção, e as [i
 3. Leia `AGENTS.md` antes de mexer em qualquer arquivo `.paco` ou no código do compilador.
 4. Faça commits no padrão [Conventional Commits](https://www.conventionalcommits.org/) e abra um pull request que feche a issue.
 
-Para uma mudança de design de linguagem ou de ecossistema, abra uma RFC em [`pacolang/rfcs`](https://github.com/pacolang/rfcs) primeiro.
+Para uma mudança de design de linguagem ou de ecossistema, abra primeiro uma issue "Design change"; uma RFC em [`pacolang/rfcs`](https://github.com/pacolang/rfcs) fica para a decisão que precisa de mais argumentação do que cabe numa issue.
 
 ## Licença
 

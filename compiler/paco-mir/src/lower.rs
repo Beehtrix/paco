@@ -362,7 +362,7 @@ impl<'a> TypeRegistry<'a> {
                 }
                 "bool" => Type::Bool,
                 "string" => Type::String,
-                // ADR 0022 prelude structs with no source `Item::Struct`
+                // Prelude structs (RFC 0013, the prelude) with no source `Item::Struct`
                 // declaration (`paco-types::register_prelude` registers
                 // these for type-checking; this registry only walks the
                 // AST, so it never sees that registration) — needed so a
@@ -1218,7 +1218,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Materializes a field-less prelude error struct (`SendError`/
-    /// `RecvError` — ADR 0022, no source `Item::Struct` declaration, but
+    /// `RecvError` — RFC 0013, the prelude, no source `Item::Struct` declaration, but
     /// `paco-mir::TypeLayouts` seeds a real zero-size layout for both; see
     /// its own doc comment) as an `Rvalue::Aggregate` value.
     fn lower_empty_error_struct(&mut self, name: &str) -> Operand {
@@ -3950,7 +3950,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Calls a structurally-dispatched `index(&self, i: Idx) -> &Output`
-    /// method (Paco has no `impl Trait for Type` — ADR 0002's structural
+    /// method (Paco has no `impl Trait for Type` — the structural
     /// trait satisfaction, same `program.methods`-by-name lookup
     /// `lower_method_call` already uses for ordinary calls) and returns its
     /// pointer result as an `Operand`, for `lower_place` to wrap in

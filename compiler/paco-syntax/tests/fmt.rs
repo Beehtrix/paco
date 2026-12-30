@@ -195,3 +195,19 @@ fn quote_splices_of_names_lists_patterns_and_arms_survive_a_format_round_trip() 
     }
     assert_eq!(format_module(&parse_source(&first), Some(&first)), first);
 }
+
+#[test]
+fn struct_literal_fields_use_the_shorthand_when_the_value_is_the_same_name() {
+    let source = "fn main() {\n    let l = Linear { w: w, b, n: m, k: k.v };\n}\n";
+    let formatted = format_module(&parse_source(source), Some(source));
+    assert!(formatted.contains("Linear { w, b, n: m, k: k.v }"), "{formatted}");
+    assert_eq!(format_module(&parse_source(&formatted), Some(&formatted)), formatted);
+}
+
+#[test]
+fn a_quoted_field_keeps_its_long_form() {
+    let source = "comptime fn f(t: type) -> Code {\n    quote { w: w }\n}\n";
+    let formatted = format_module(&parse_source(source), Some(source));
+    assert!(formatted.contains("w: w"), "{formatted}");
+    assert_eq!(format_module(&parse_source(&formatted), Some(&formatted)), formatted);
+}

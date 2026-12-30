@@ -40,8 +40,8 @@ rearranged later.
 ## Required fields
 
 Every entry carries `message_template`, `severity`, `explanation`, `cause`,
-`fix`, `spec_ref`, `introduced_in` and `status`. `adr_ref` and `lint` are
-optional. A retired entry (`status = "retired"`) names its successor in
+`fix`, `spec_ref`, `introduced_in` and `status`. `adr_ref`
+(the URL of the governing RFC) and `lint` are optional. A retired entry (`status = "retired"`) names its successor in
 `superseded_by`, which `paco explain` prints instead of the explanation; an
 entry retired because the check itself disappeared has no successor, and
 `paco explain` prints why. A code with no `spec_ref` is a bug: if no written rule is being

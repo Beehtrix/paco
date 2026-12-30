@@ -1,0 +1,25 @@
+struct Linear {
+    w: i64,
+    b: i64
+}
+
+struct Named {
+    name: string,
+    layer: Linear
+}
+
+fn main() {
+    let w = 1;
+    let b = 2;
+    let l = Linear { w, b };
+    print(l.w);
+    print(l.b);
+    let mixed = Linear { w, b: 3 };
+    print(mixed.w);
+    print(mixed.b);
+    let name = "dense";
+    let layer = Linear { b, w: 7 };
+    let n = Named { name, layer };
+    print(n.name);
+    print(n.layer.w + n.layer.b);
+}

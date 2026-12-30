@@ -1,8 +1,8 @@
 # The Paco ecosystem
 
 What may live in `stdlib`, what an official library is, and the rules that keep
-the compiler from depending on either. The decision and its rationale are
-[RFC 0030](https://github.com/pacolang/rfcs/blob/main/text/0030-repository-organization-and-stdlib-scope.md);
+the compiler from depending on either. What `stdlib` admits is decided in
+[RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md);
 this page is the checklist contributors and CI use.
 
 ## Repositories
@@ -53,12 +53,12 @@ them is a reason to keep a specific type in `stdlib`.
 | `net` | `stdlib/net.paco` | 3 | `listen`/`Listener`/`Stream`/`connect` wrap the runtime intrinsics `rt_tcp_listen`, `rt_tcp_port`, `rt_tcp_connect`, `rt_tcp_accept`, `rt_tcp_read`, `rt_tcp_read_string` and `rt_tcp_write`. `connect` takes an IPv4 or IPv6 literal or a DNS name, resolves names on the blocking pool and tries every address in order. Every operation returns a `Result` whose `NetError` carries the OS error's kind and message; none prints anything. |
 | `sync` | `stdlib/sync.paco` | 2 | No content of its own: every type it would hold (`Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`RwLock`, `channel`/`Sender`/`Receiver`/`spawn_blocking`/`TaskPanic`) is already a compiler-registered prelude type (`paco-types`), not `.paco` source. The module exists so `use stdlib::sync;` resolves for code that wants an explicit, qualified import of prelude-level synchronization primitives. |
 | `collections` | `stdlib/collections.paco` | 2 | Same shape as `sync`: `Vec`/`Map`/`Set`/`StringBuf` are prelude entries (defined in `stdlib/core/collections.paco`); this module reserves `stdlib::collections` as their explicit-import path. |
-| `dims` | `stdlib/dims.paco` | 1 | `Shaped` and `DimError` are hardcoded by name in `paco-types` (the named-dimension diagnostics, e.g. `PACO-E0345`, name `Shaped` directly); `dim`/`with_dims`/`as_dims`/`assume_dims`/`erase_dims` are the fixed intrinsic set `paco-mir`'s lowering recognizes (RFC 0029). Only `witness`'s implementation is ordinary Paco code — the trait and intrinsics it supports are not. |
-| `autodiff` | `stdlib/autodiff.paco` | 1 | `grad` carries the literal `#[builtin(grad)]` attribute (RFC 0026). |
+| `dims` | `stdlib/dims.paco` | 1 | `Shaped` and `DimError` are hardcoded by name in `paco-types` (the named-dimension diagnostics, e.g. `PACO-E0345`, name `Shaped` directly); `dim`/`with_dims`/`as_dims`/`assume_dims`/`erase_dims` are the fixed intrinsic set `paco-mir`'s lowering recognizes ([RFC 0020, shape generics](https://github.com/pacolang/rfcs/blob/main/text/0020-shape-generics.md)). Only `witness`'s implementation is ordinary Paco code — the trait and intrinsics it supports are not. |
+| `autodiff` | `stdlib/autodiff.paco` | 1 | `grad` carries the literal `#[builtin(grad)]` attribute ([RFC 0021, automatic differentiation](https://github.com/pacolang/rfcs/blob/main/text/0021-automatic-differentiation.md)). |
 | `test` | `stdlib/test.paco` | 1 | Every assertion (`assert`, `assert_eq`, `assert_ne`, `assert_true`, `assert_false`, `assert_some`, `assert_none`, `assert_ok`, `assert_err`) carries its own `#[builtin(name)]` attribute; the compiler replaces the call, not the written body. |
 | `numerics` | `stdlib/numerics.paco` | — | **Marked for extraction.** `Tensor` and `ShapeError` satisfy none of reasons 1–4; the compiler's const-generic shape checking works on any type. Moves to `pacolang/tensor`. |
-| `math` | `stdlib/math.paco` | — | **Marked for extraction.** `Matrix`, `DataFrame` and `Schema` satisfy none of reasons 1–4 (amends RFC 0011). Moves to `pacolang/math`. |
-| `blas` | `stdlib/blas.paco` | — | **Marked for extraction.** An `extern "C"` binding to the system `libblas` — reason 3's structural form is present, but the binding exists only to serve `Matrix`, which is itself leaving; forcing dynamic linking on every program that merely imports `stdlib::math` is exactly what RFC 0030 stops. Moves to `pacolang/blas`. |
+| `math` | `stdlib/math.paco` | — | **Marked for extraction.** `Matrix`, `DataFrame` and `Schema` satisfy none of reasons 1–4 ([RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md)). Moves to `pacolang/math`. |
+| `blas` | `stdlib/blas.paco` | — | **Marked for extraction.** An `extern "C"` binding to the system `libblas` — reason 3's structural form is present, but the binding exists only to serve `Matrix`, which is itself leaving; forcing dynamic linking on every program that merely imports `stdlib::math` is exactly what [RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md), stops. Moves to `pacolang/blas`. |
 
 `scripts/check_std_scope.py` verifies this table's module set matches the real
 `stdlib/` tree (every `.paco` file directly under `stdlib/` by its file stem, plus
@@ -74,22 +74,22 @@ table; the job's exclusion list then shrinks to nothing.
 
 ## Official library admission
 
-Proposed the same way any language change is: an RFC, reviewed
+Proposed the same way any language change is: a design issue, settled
 before a repository is created. A library is official when:
 
 - It satisfies none of the `stdlib` admission reasons above (if it did, it would be
   in `stdlib`, not a library) — it is domain code, not language-core code.
 - It depends only on `stdlib` and other official libraries: never on community
   code, and never in a cycle with another official library.
-- Its `paco.mod` declares the range of core compiler versions it supports (RFC
-  0005's compiler-range field).
+- Its `paco.mod` declares the range of core compiler versions it supports
+  ([RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md)).
 - It has an owner who commits to the compatibility and versioning rules below.
 
 A library is retired by archiving its repository and removing its row from this
 page and from `README.md`; nothing about retirement is compiler- or
 CI-enforced — a retired library simply stops being listed as official, and
-existing imports keep resolving to the tag they were pinned to (RFC 0005:
-decentralized, no registry to remove an entry from).
+existing imports keep resolving to the tag they were pinned to
+([RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md): decentralized, no registry to remove an entry from).
 
 ## Dependency rules
 

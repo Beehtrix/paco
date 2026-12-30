@@ -36,7 +36,7 @@
 
 ## About
 
-Services, CLIs, games, critical flows, compilers and AI systems share one foundation; building AI systems end to end is the tie-breaker when two designs conflict ([RFC 0013](https://github.com/pacolang/rfcs/blob/main/text/0013-ai-systems-north-star.md), [RFC 0028](https://github.com/pacolang/rfcs/blob/main/text/0028-general-purpose-ai-tie-breaker.md)).
+Services, CLIs, games, critical flows, compilers and AI systems share one foundation; building AI systems end to end is the tie-breaker when two designs conflict.
 
 `AGENTS.md` is the language quick-reference; `docs/design/spec.md` is the full specification (the "what"); `docs/implementation/requirements.md` is the roadmap (the "how to build").
 
@@ -48,7 +48,7 @@ Services, CLIs, games, critical flows, compilers and AI systems share one founda
 
 ## Ecosystem
 
-One organization, `github.com/pacolang`, one repository per project. This repository, `pacolang/paco`, is the core: compiler, runtime and `stdlib`, one version. Each official domain library — `pacolang/tensor`, `pacolang/math`, `pacolang/blas`, and so on as they are proposed — gets its own repository, its own semantic version, and its own compiler-version-range declaration in its `paco.mod`; none of them ships with this repository or its distribution. A program fetches one with `paco get github.com/pacolang/<name>@<version>`, the same way it fetches any other dependency. `docs/ecosystem.md` has the admission criteria, the dependency rules and the full current list ([RFC 0030](https://github.com/pacolang/rfcs/blob/main/text/0030-repository-organization-and-stdlib-scope.md)).
+One organization, `github.com/pacolang`, one repository per project. This repository, `pacolang/paco`, is the core: compiler, runtime and `stdlib`, one version. Each official domain library — `pacolang/tensor`, `pacolang/math`, `pacolang/blas`, and so on as they are proposed — gets its own repository, its own semantic version, and its own compiler-version-range declaration in its `paco.mod`; none of them ships with this repository or its distribution. A program lists one under `[dependencies]` in its `paco.mod` and fetches it with `paco get`, the same way it fetches any other dependency. `docs/ecosystem.md` has the admission criteria, the dependency rules and the full current list ([RFC 0015, standard library scope](https://github.com/pacolang/rfcs/blob/main/text/0015-standard-library-scope.md)).
 
 `stdlib/numerics.paco`, `stdlib/math.paco` and `stdlib/blas.paco` (`Tensor`, `Matrix`, `DataFrame` and the BLAS binding) still live in this repository today — they are marked for extraction to `pacolang/tensor`, `pacolang/math` and `pacolang/blas` respectively, moving in a later, dependent change.
 
@@ -143,7 +143,7 @@ See `docs/implementation/requirements.md` for the build plan, and this repositor
 3. Read `AGENTS.md` before touching any `.paco` file or compiler code.
 4. Commit with [Conventional Commits](https://www.conventionalcommits.org/) and open a pull request that closes the issue.
 
-For a language or ecosystem design change, open an RFC in [`pacolang/rfcs`](https://github.com/pacolang/rfcs) first.
+For a language or ecosystem design change, open a "Design change" issue first; an RFC in [`pacolang/rfcs`](https://github.com/pacolang/rfcs) is only for a decision that needs more argument than an issue holds.
 
 ## License
 
