@@ -127,6 +127,10 @@ fn run_checks(
         program.expr_types = Rc::new(typed.expr_types().clone());
         program.referent_matches = Rc::new(typed.referent_matches().clone());
         program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
+        let mut calls = TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new() };
+        calls.visit_module(module);
+        program.trait_calls = Rc::new(calls.resolved);
+        program.trait_paths = Rc::new(calls.trait_paths);
         program.tasks = RefCell::new(TaskSummary::new(module, typed));
     }
     let check_function = |function: &FnDecl, owner: Option<&str>, generics: &[_], reporter: &mut Reporter| {
@@ -159,11 +163,45 @@ fn run_checks(
     program
 }
 
+/// What the type checker resolved each trait method call to, by the address
+/// of the call's receiver, or of its type when it has none.
+struct TraitCalls<'t> {
+    typed: &'t paco_types::TypedModule<'t>,
+    resolved: HashMap<*const (), paco_types::TraitCall>,
+    trait_paths: HashSet<*const Ty>,
+}
+
+impl Visit for TraitCalls<'_> {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Some(call) = self.typed.trait_call(expr) {
+            let key: Option<*const ()> = match expr {
+                Expr::MethodCall { receiver, .. } => Some(std::ptr::from_ref(receiver.as_ref()).cast()),
+                Expr::Binary { left, .. } => Some(std::ptr::from_ref(left.as_ref()).cast()),
+                Expr::AssociatedCall { ty, args, .. } if call.receiver_is_argument => {
+                    self.trait_paths.insert(ty);
+                    args.first().map(|receiver| std::ptr::from_ref(receiver).cast())
+                }
+                Expr::AssociatedCall { ty, .. } => Some(std::ptr::from_ref(ty).cast()),
+                _ => None,
+            };
+            self.resolved.extend(key.map(|key| (key, call.clone())));
+        }
+        walk_expr(self, expr);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Program {
     functions: HashMap<String, FunctionSignature>,
     iter_functions: HashSet<String>,
     methods: HashMap<(String, String), FunctionSignature>,
+    /// The names `methods` has the methods of qualified blocks under, by type
+    /// and by the name a call writes.
+    block_methods: HashMap<(String, String), Vec<String>>,
+    /// See [`TraitCalls`].
+    trait_calls: Rc<HashMap<*const (), paco_types::TraitCall>>,
+    /// The types of the calls written `Trait::method(receiver, ..)`.
+    trait_paths: Rc<HashSet<*const Ty>>,
     fields: HashMap<(String, String), Ty>,
     /// The field names of each variant that names its fields, in the order of
     /// `variants`.
@@ -214,9 +252,37 @@ impl Program {
             std::iter::once(("", module))
                 .chain(imports.iter().map(|(qualifier, module)| (qualifier.as_str(), *module))),
         );
+        for (ty, method) in program.methods.keys() {
+            let base = ast::base_method_name(method);
+            if base != method {
+                program.block_methods.entry((ty.clone(), base.to_string())).or_default().push(method.clone());
+            }
+        }
+        program.block_methods.values_mut().for_each(|names| names.sort());
         // `Receiver` and `Generator` move each item out.
         program.detached.extend(["Receiver", "Generator"].map(String::from));
         program
+    }
+
+    /// `method` of the type `name`; `site` is the receiver of the call, or the
+    /// type an associated call names.
+    fn method(&self, name: &str, method: &str, site: *const ()) -> Option<&FunctionSignature> {
+        let get = |method: &str| self.methods.get(&(name.to_string(), method.to_string()));
+        let resolved = self.trait_calls.get(&site).filter(|call| call.method == method);
+        resolved.and_then(|call| get(call.target.as_deref()?)).or_else(|| get(method)).or_else(|| {
+            self.block_methods.get(&(name.to_string(), method.to_string()))?.iter().find_map(|key| get(key))
+        })
+    }
+
+    /// `function` as `ty::function(..)` calls it.
+    fn associated(&self, ty: &Ty, function: &str) -> Option<&FunctionSignature> {
+        self.method(&type_name(ty)?, function, std::ptr::from_ref(ty).cast())
+    }
+
+    /// The receiver and arguments of `Trait::method(receiver, ..)`, which is
+    /// checked as `receiver.method(..)`.
+    fn trait_path_receiver<'e>(&self, ty: &Ty, args: &'e [Expr]) -> Option<(&'e Expr, &'e [Expr])> {
+        self.trait_paths.contains(&std::ptr::from_ref(ty)).then(|| args.split_first())?
     }
 
     fn note_grad(&mut self, name: &str, function: &FnDecl) {
@@ -289,6 +355,13 @@ impl Program {
         if let Some(tangent) =
             decl.assoc_types.iter().find(|assoc| assoc.name == "Tangent").and_then(|assoc| assoc.default.clone())
         {
+            self.tangents.insert(name.to_string(), tangent);
+        }
+    }
+
+    fn note_block_tangent(&mut self, name: &str, block: &ast::MethodsBlock) {
+        let tangent = block.assoc_types.iter().find(|assoc| assoc.name == "Tangent");
+        if let Some(tangent) = tangent.and_then(|assoc| assoc.default.clone()) {
             self.tangents.insert(name.to_string(), tangent);
         }
     }
@@ -371,6 +444,7 @@ impl Program {
                 Item::Methods(block) => {
                     if let Some(name) = type_name(&block.target) {
                         let name = key(&name);
+                        self.note_block_tangent(&name, block);
                         if block.methods.iter().any(|method| method.name == "drop") {
                             self.drop_types.insert(name.clone());
                             self.drop_types.insert(type_name(&block.target).unwrap_or_default());
@@ -451,6 +525,8 @@ impl Program {
                 Item::Methods(block) => {
                     if let Some(name) = type_name(&block.target) {
                         let qualified = key(&name);
+                        self.note_block_tangent(&name, block);
+                        self.note_block_tangent(&qualified, block);
                         if block.methods.iter().any(|method| method.name == "drop") {
                             self.drop_types.insert(name.clone());
                             self.drop_types.insert(qualified.clone());
@@ -1067,13 +1143,19 @@ fn escape_expr_ty(expr: &Expr, scope: &EscapeScope, program: &Program) -> Option
             };
             program.functions.get(function_name).and_then(|signature| signature.return_ty.clone())
         }
-        Expr::AssociatedCall { ty, function, .. } => type_name(ty)
-            .and_then(|name| program.methods.get(&(name, function.clone())))
+        Expr::AssociatedCall { ty, function, args, .. } if program.trait_path_receiver(ty, args).is_some() => {
+            let (receiver, _) = program.trait_path_receiver(ty, args)?;
+            local_method_signature(receiver, function, scope, program)?.return_ty.clone()
+        }
+        Expr::AssociatedCall { ty, function, .. } => program
+            .associated(ty, function)
             .and_then(|signature| signature.return_ty.clone())
             .or_else(|| Some(ty.clone())),
         Expr::MethodCall { receiver, method, .. } => {
             let receiver_ty = receiver_type_name_from_expr(receiver, scope, program)?;
-            program.methods.get(&(receiver_ty, method.clone())).and_then(|signature| signature.return_ty.clone())
+            program
+                .method(&receiver_ty, method, std::ptr::from_ref(receiver.as_ref()).cast())
+                .and_then(|signature| signature.return_ty.clone())
         }
         Expr::Block(block) => block.tail.as_deref().and_then(|tail| escape_expr_ty(tail, scope, program)),
         _ => None,
@@ -1105,6 +1187,10 @@ fn local_borrow_owner_from_expr(expr: &Expr, scope: &EscapeScope, program: &Prog
         }
         Expr::MethodCall { receiver, method, args, .. } => {
             local_borrow_owner_from_method_call(receiver, method, args, scope, program)
+        }
+        Expr::AssociatedCall { ty, function, args, .. } => {
+            let (receiver, args) = program.trait_path_receiver(ty, args)?;
+            local_borrow_owner_from_method_call(receiver, function, args, scope, program)
         }
         Expr::Block(block) => returned_local_borrow_owner(block, program, scope),
         Expr::If { then_branch, else_branch, .. } => returned_local_borrow_owner(then_branch, program, scope)
@@ -1183,7 +1269,7 @@ fn local_method_signature<'a>(
     program: &'a Program,
 ) -> Option<&'a FunctionSignature> {
     let receiver_ty = receiver_type_name_for_escape(receiver, scope, program)?;
-    program.methods.get(&(receiver_ty, method.to_string()))
+    program.method(&receiver_ty, method, std::ptr::from_ref(receiver).cast())
 }
 
 fn receiver_type_name_for_escape(receiver: &Expr, scope: &EscapeScope, program: &Program) -> Option<String> {
@@ -1743,6 +1829,9 @@ fn check_associated_call(
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
+    if let Some((receiver, args)) = program.trait_path_receiver(ty, args) {
+        return check_method_call(receiver, function, args, program, state, reporter);
+    }
     let temporaries = check_argument_temporary_borrow_conflicts(args, program, state, reporter);
     if type_name(ty).is_some_and(|name| program.test_asserts.contains(&format!("{name}::{function}"))) {
         for arg in args {
@@ -3254,13 +3343,16 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
             origins
         }
         Expr::AssociatedCall { ty, function, args, .. } => {
+            if let Some((receiver, args)) = program.trait_path_receiver(ty, args) {
+                return method_call_borrow_origins(expr, receiver, function, args, program, state);
+            }
             let Some(name) = type_name(ty) else {
                 return Vec::new();
             };
             if program.variants.contains_key(&(name.clone(), function.clone())) {
                 return args.iter().flat_map(|arg| borrow_origins_from_expr(arg, program, state)).collect();
             }
-            match program.methods.get(&(name, function.clone())) {
+            match program.associated(ty, function) {
                 Some(signature) if !matches!(signature.return_ty, Some(Ty::Borrow { .. })) => {
                     held_borrow_origins(expr, None, signature, args, program, state)
                 }
@@ -4026,25 +4118,7 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
         Expr::AssociatedCall { ty, function, args, span } => {
             associated_call_ty(ty, function, args, *span, program, state)
         }
-        Expr::MethodCall { receiver, method, args, .. } => {
-            method_signature(receiver, method, program, state).and_then(|signature| {
-                signature.return_ty.clone().map(|ty| {
-                    let mut substitutions = method_call_substitutions(signature, args, program, state);
-                    if let Some(receiver_ty) = expr_ty(receiver, program, state) {
-                        let receiver_ty = match receiver_ty {
-                            Ty::Borrow { ty, .. } => *ty,
-                            other => other,
-                        };
-                        // The receiver's own type arguments: `T` is `i64` in `SliceIter<i64>`'s `next`.
-                        for (param, arg) in type_substitutions(&receiver_ty, program) {
-                            substitutions.entry(param).or_insert(arg);
-                        }
-                        substitutions.insert("Self".to_string(), receiver_ty);
-                    }
-                    substitute_ty(ty, &substitutions)
-                })
-            })
-        }
+        Expr::MethodCall { receiver, method, args, .. } => method_call_ty(receiver, method, args, program, state),
         Expr::Field { base, field, .. } => field_ty(base, field, program, state),
         Expr::Borrow { mutable, expr, span } => Some(Ty::Borrow {
             mutable: *mutable,
@@ -4079,6 +4153,32 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
     }
 }
 
+fn method_call_ty(
+    receiver: &Expr,
+    method: &str,
+    args: &[Expr],
+    program: &Program,
+    state: &OwnershipState,
+) -> Option<Ty> {
+    method_signature(receiver, method, program, state).and_then(|signature| {
+        signature.return_ty.clone().map(|ty| {
+            let mut substitutions = method_call_substitutions(signature, args, program, state);
+            if let Some(receiver_ty) = expr_ty(receiver, program, state) {
+                let receiver_ty = match receiver_ty {
+                    Ty::Borrow { ty, .. } => *ty,
+                    other => other,
+                };
+                // The receiver's own type arguments: `T` is `i64` in `SliceIter<i64>`'s `next`.
+                for (param, arg) in type_substitutions(&receiver_ty, program) {
+                    substitutions.entry(param).or_insert(arg);
+                }
+                substitutions.insert("Self".to_string(), receiver_ty);
+            }
+            substitute_ty(ty, &substitutions)
+        })
+    })
+}
+
 fn associated_call_ty(
     ty: &Ty,
     function: &str,
@@ -4087,6 +4187,9 @@ fn associated_call_ty(
     program: &Program,
     state: &OwnershipState,
 ) -> Option<Ty> {
+    if let Some((receiver, args)) = program.trait_path_receiver(ty, args) {
+        return method_call_ty(receiver, function, args, program, state);
+    }
     if let Ty::Path(path, _) = ty
         && path.len() == 1
         && let Some(signature) = program.functions.get(&format!("{}::{function}", path[0]))
@@ -4096,17 +4199,16 @@ fn associated_call_ty(
         }
         return signature.return_ty.clone();
     }
-    type_name(ty)
-        .and_then(|name| {
-            program.methods.get(&(name, function.to_string())).and_then(|signature| {
-                signature.return_ty.clone().map(|return_ty| match return_ty {
-                    Ty::Path(path, _) if path == ["Self"] => ty.clone(),
-                    return_ty => {
-                        let mut substitutions = call_substitutions(signature, args, program, state);
-                        substitutions.insert("Self".to_string(), ty.clone());
-                        substitute_ty(return_ty, &substitutions)
-                    }
-                })
+    program
+        .associated(ty, function)
+        .and_then(|signature| {
+            signature.return_ty.clone().map(|return_ty| match return_ty {
+                Ty::Path(path, _) if path == ["Self"] => ty.clone(),
+                return_ty => {
+                    let mut substitutions = call_substitutions(signature, args, program, state);
+                    substitutions.insert("Self".to_string(), ty.clone());
+                    substitute_ty(return_ty, &substitutions)
+                }
             })
         })
         .or_else(|| Some(ty.clone()))
@@ -4379,7 +4481,8 @@ fn method_signature<'a>(
 ) -> Option<&'a FunctionSignature> {
     // `for_iter_value` has already turned an iterator's `$iter` into the iterator itself.
     let method = if method == ast::FOR_ITER_METHOD { for_iter_method(receiver, program, state) } else { method };
-    let lookup = |name: String| program.methods.get(&(name, method.to_string()));
+    let site = std::ptr::from_ref(receiver).cast();
+    let lookup = |name: String| program.method(&name, method, site);
     expr_ty(receiver, program, state)
         .as_ref()
         .and_then(type_name)
@@ -4388,23 +4491,31 @@ fn method_signature<'a>(
         .or_else(|| typed_type_name(receiver, program).and_then(lookup))
         .or_else(|| program.intrinsics.get(method))
         .or_else(|| match program.expr_types.get(&std::ptr::from_ref(receiver))? {
-            paco_types::Type::Generic(name) => bound_method(name, method, program, state),
+            paco_types::Type::Generic(name) => bound_method(name, method, site, program, state),
             paco_types::Type::Borrow { ty, .. } => match ty.as_ref() {
-                paco_types::Type::Generic(name) => bound_method(name, method, program, state),
+                paco_types::Type::Generic(name) => bound_method(name, method, site, program, state),
                 _ => None,
             },
             _ => None,
         })
 }
 
-/// `method` as the first bound of the type parameter `param` that has it
-/// declares it, which is the one the type checker resolves the call to.
+/// `method` as the trait the type checker resolved the call at `site` to
+/// declares it, or else the first bound of the type parameter `param` that
+/// has it.
 fn bound_method<'a>(
     param: &str,
     method: &str,
+    site: *const (),
     program: &'a Program,
     state: &OwnershipState,
 ) -> Option<&'a FunctionSignature> {
+    let resolved = program.trait_calls.get(&site).filter(|call| call.method == method);
+    if let Some(found) =
+        resolved.and_then(|call| program.traits.get(paco_types::trait_name(&call.trait_id))?.get(method))
+    {
+        return Some(found);
+    }
     state.bounds.get(param)?.iter().find_map(|bound| program.traits.get(bound)?.get(method))
 }
 
@@ -4439,8 +4550,7 @@ fn associated_function_params<'a>(ty: &Ty, function: &str, program: &'a Program)
     {
         return Some(&signature.params);
     }
-    let name = type_name(ty)?;
-    program.methods.get(&(name, function.to_string())).map(|signature| signature.params.as_slice())
+    program.associated(ty, function).map(|signature| signature.params.as_slice())
 }
 
 fn type_name(ty: &Ty) -> Option<String> {
@@ -4509,6 +4619,7 @@ fn ty_to_type(ty: &Ty, copy_names: &HashSet<String>) -> Option<paco_types::Type>
         | Ty::Const(_, _)
         | Ty::DynDim(_)
         | Ty::Expand(_, _)
+        | Ty::AssocBinding(..)
         | Ty::Existential(_, _)
         | Ty::Splice(_, _) => {
             return None;

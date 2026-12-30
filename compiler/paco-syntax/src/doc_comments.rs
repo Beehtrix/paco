@@ -78,6 +78,9 @@ fn collect_module(module: &Module, starts: &[usize], documentable: &mut HashSet<
                 for constant in &decl.consts {
                     add(constant.span, starts, documentable);
                 }
+                for assoc in &decl.assoc_types {
+                    add(assoc.span, starts, documentable);
+                }
             }
             Item::Trait(decl) => {
                 add(decl.span, starts, documentable);
@@ -98,6 +101,9 @@ fn collect_module(module: &Module, starts: &[usize], documentable: &mut HashSet<
                 }
                 for constant in &block.consts {
                     add(constant.span, starts, documentable);
+                }
+                for assoc in &block.assoc_types {
+                    add(assoc.span, starts, documentable);
                 }
             }
             Item::Use(decl) => add(decl.span, starts, documentable),

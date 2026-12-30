@@ -1,0 +1,2 @@
+error[PACO-E0340] input.paco:18:11: `Vec<i64>` does not satisfy `Total`, required by `T` in `read`
+  note: its method `total` is added by a `methods` block outside the type's module, which does not count

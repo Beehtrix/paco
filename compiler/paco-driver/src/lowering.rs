@@ -5,11 +5,13 @@ use std::rc::Rc;
 use paco_diag::{Diagnostic, Reporter};
 use paco_mir::{Body, ComptimeKey, ComptimeSite, ComptimeValue, InstantiationRegistry, Profile};
 use paco_span::{SourceMap, Span};
-use paco_syntax::ast::{BinaryOp, Expr, FOR_ITER_METHOD, FnDecl, Item, Module, Visit};
+use paco_syntax::ast::{BinaryOp, Expr, FOR_ITER_METHOD, FnDecl, Item, MethodsBlock, Module, Visit, base_method_name};
 
 use paco_types::Type;
 
-use super::{ModuleContext, function_is_generic, module_owns_method, qualified_module_functions, resolve_key};
+use super::{
+    ModuleContext, function_is_generic, in_generic_block, module_owns_method, qualified_module_functions, resolve_key,
+};
 
 /// Lowers a checked program's functions to MIR, eagerly for what the
 /// program runs and on demand for what compile-time evaluation calls.
@@ -107,7 +109,10 @@ impl<'s, 'm> Session<'s, 'm> {
                 if !names.insert(qualified_name.clone()) {
                     continue;
                 }
-                if paco_mir::is_comptime_only(function) || function_is_generic(&context.typed, function) {
+                if paco_mir::is_comptime_only(function)
+                    || function_is_generic(&context.typed, function)
+                    || in_generic_block(context.module, function)
+                {
                     continue;
                 }
                 let (body, outlined) = self.lower(function, context, &empty, &[]);
@@ -164,7 +169,10 @@ impl<'s, 'm> Session<'s, 'm> {
             let (type_args, hidden) = symbolic_args(&[], function, type_args);
             let substitutions =
                 paco_syntax::ast::generic_names(&function.generics).into_iter().zip(type_args).collect();
-            return Some((function, context, substitutions, hidden));
+            return Some((function, context, with_projections(context, function, substitutions), hidden));
+        }
+        if let Some(instance) = self.block_instance(method_name, type_args) {
+            return Some(instance);
         }
         let (type_name, method) = method_name.rsplit_once("::")?;
         let local_type_name = |context: &ModuleContext<'_>| {
@@ -194,7 +202,30 @@ impl<'s, 'm> Session<'s, 'm> {
             _ => generics.into_iter().zip(owner_args.iter().cloned()).collect(),
         };
         substitutions.extend(own.into_iter().zip(own_args.iter().cloned()));
-        Some((function, context, substitutions, hidden))
+        Some((function, context, with_projections(context, function, substitutions), hidden))
+    }
+
+    /// An instance of a qualified block's method: the block's own parameters
+    /// come first in its type arguments, then the method's.
+    fn block_instance(&self, symbol: &str, type_args: &[Type]) -> Option<Instance<'s, 'm>> {
+        self.contexts.iter().find_map(|context| {
+            context.module.items.iter().find_map(|item| {
+                let Item::Methods(block) = item else { return None };
+                let function = block.methods.iter().find(|method| {
+                    paco_mir::impls::is_qualified(method)
+                        && paco_mir::impls::method_symbol(&context.symbol_prefix, block, method).as_deref()
+                            == Some(symbol)
+                })?;
+                let (type_args, hidden) = symbolic_args(&block.generics, function, type_args);
+                let names = [&block.generics, &function.generics];
+                let substitutions = names
+                    .into_iter()
+                    .flat_map(|params| paco_syntax::ast::generic_names(params))
+                    .zip(type_args)
+                    .collect();
+                Some((function, context, with_projections(context, function, substitutions), hidden))
+            })
+        })
     }
 
     /// The non-generic function named `name` in any module (a `comptime fn`
@@ -202,7 +233,10 @@ impl<'s, 'm> Session<'s, 'm> {
     fn lower_named(&self, name: &str) -> Vec<(String, Body)> {
         for context in self.contexts {
             for (qualified_name, function) in qualified_module_functions(context.module, &context.symbol_prefix) {
-                if qualified_name == name && !function_is_generic(&context.typed, function) {
+                if qualified_name == name
+                    && !function_is_generic(&context.typed, function)
+                    && !in_generic_block(context.module, function)
+                {
                     let (body, mut outlined) = self.lower(function, context, &HashMap::new(), &[]);
                     outlined.push((qualified_name, body));
                     return outlined;
@@ -211,6 +245,18 @@ impl<'s, 'm> Session<'s, 'm> {
         }
         Vec::new()
     }
+}
+
+/// `substitutions` with the associated types of the parameters it binds.
+fn with_projections(
+    context: &ModuleContext<'_>,
+    function: &FnDecl,
+    mut substitutions: HashMap<String, Type>,
+) -> HashMap<String, Type> {
+    if let Some(impls) = context.registry.impls() {
+        impls.bind_projections(&context.typed, &context.symbol_prefix, function, &mut substitutions);
+    }
+    substitutions
 }
 
 /// An instance's type arguments with each hidden dimension replaced by a
@@ -450,6 +496,13 @@ impl paco_mir::autodiff::Host for SessionHost<'_, '_, '_> {
             Type::Struct(name, args) | Type::Enum(name, args) => (name.clone(), args.clone()),
             _ => return None,
         };
+        let block = self.session.contexts.first().and_then(|context| {
+            let impls = context.registry.impls()?;
+            ["Differentiable", "Pullback", "Add"].iter().find_map(|name| impls.named_method(owner, name, method))
+        });
+        if let Some((symbol, args)) = block {
+            return Some(self.ensure(&symbol, &args));
+        }
         let declared = self.session.contexts.iter().find_map(|context| {
             let prefix = if context.qualifier.is_empty() { &context.symbol_prefix } else { &context.qualifier };
             let local = if prefix.is_empty() { Some(name.as_str()) } else { name.strip_prefix(&format!("{prefix}::")) };
@@ -678,6 +731,10 @@ pub(crate) fn comptime_slice(module: &Module, roots: &HashSet<String>) -> Module
                 Expr::AssociatedCall { function, .. } => {
                     self.0.insert(function.clone());
                 }
+                Expr::Try { .. } => {
+                    self.0.insert("from".to_string());
+                }
+                Expr::Index { .. } => self.0.extend(["index", "index_mut"].map(String::from)),
                 _ => {}
             }
             paco_syntax::ast::walk_expr(self, expr);
@@ -694,11 +751,23 @@ pub(crate) fn comptime_slice(module: &Module, roots: &HashSet<String>) -> Module
             _ => Vec::new(),
         })
         .collect();
+    // A qualified block defines its whole trait or nothing.
+    let reaches = |block: &MethodsBlock, reached: &HashSet<String>| {
+        block.methods.is_empty() || block.methods.iter().any(|method| reached.contains(base_method_name(&method.name)))
+    };
     let mut reached = roots.clone();
     loop {
         let mut names = Names::default();
-        for function in functions.iter().filter(|function| reached.contains(&function.name)) {
+        for function in functions.iter().filter(|function| reached.contains(base_method_name(&function.name))) {
             names.visit_fn_decl(function);
+        }
+        for item in &module.items {
+            if let Item::Methods(block) = item
+                && block.trait_ref.is_some()
+                && reaches(block, &reached)
+            {
+                names.0.extend(block.methods.iter().map(|method| base_method_name(&method.name).to_string()));
+            }
         }
         let before = reached.len();
         reached.extend(names.0);
@@ -724,6 +793,7 @@ pub(crate) fn comptime_slice(module: &Module, roots: &HashSet<String>) -> Module
                 decl.methods = keep(&decl.methods);
                 Some(Item::Enum(decl))
             }
+            Item::Methods(block) if block.trait_ref.is_some() => reaches(block, &reached).then(|| item.clone()),
             Item::Methods(block) => {
                 let mut block = block.clone();
                 block.methods = keep(&block.methods);

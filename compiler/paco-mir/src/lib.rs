@@ -7,6 +7,7 @@ mod c_abi;
 pub mod comptime;
 pub mod dims;
 pub mod glue;
+pub mod impls;
 pub mod layout;
 pub mod lower;
 pub mod type_layout;
@@ -18,6 +19,7 @@ pub use body::{
 };
 pub use c_abi::lower_c_abi;
 pub use comptime::{ComptimeKey, ComptimeValue, splice_sites};
+pub use impls::ImplTable;
 pub use layout::{FieldLayout, Layout, Repr, scalar_layout, struct_layout};
 pub use lower::{
     ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, collect_symbols, is_comptime_only,

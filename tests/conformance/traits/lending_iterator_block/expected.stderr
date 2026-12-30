@@ -1,0 +1,2 @@
+error[PACO-E0368] input.paco:5:1: `methods Lines: Iter` cannot be written
+  note: its items borrow the iterator itself, so one is gone once `next` runs again: drive it with `for` or by calling `next`

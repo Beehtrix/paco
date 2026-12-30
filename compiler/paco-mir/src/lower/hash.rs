@@ -15,15 +15,13 @@ impl Lowerer<'_> {
         let arg_ty = self.type_of(arg);
         let value_ty = strip_borrow(&arg_ty).clone();
         let borrowed = self.lower_operand(arg);
+        let borrowed = self.innermost_borrow(borrowed, &arg_ty);
         match &value_ty {
             Type::String => self.emit_call(CallTarget("string_hash".to_string()), vec![borrowed], Type::Int(U64)),
             Type::Struct(..) | Type::Enum(..) => {
                 let Some(type_name) = type_name_of(&value_ty) else { unreachable!("nominal types have a name") };
-                let base_target = self.registry.symbol(&format!("{type_name}::hash"));
-                let callee = self.registry.find_method_decl(&type_name, "hash").map(|(decl, _)| decl);
-                let symbolic = nominal_type_args(&self.symbolic(&value_ty)).to_vec();
-                let (key, _) = self.instance_of(Some(&type_name), callee, &symbolic);
-                let target = CallTarget(self.instantiations.record(&base_target, &key));
+                let callee = self.callee(&self.symbolic(&value_ty), &type_name, "hash", None);
+                let (target, _) = self.instance(&callee, &callee.args);
                 self.emit_call(target, vec![borrowed], Type::Int(U64))
             }
             _ => {

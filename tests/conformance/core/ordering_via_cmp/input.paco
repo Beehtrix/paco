@@ -11,7 +11,7 @@ struct Version {
 struct Rank {
     value: i64,
 
-    fn cmp(&self, other: Rank) -> i64 {
+    fn cmp(&self, other: &Rank) -> i64 {
         other.value - self.value
     }
 }

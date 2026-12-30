@@ -1,0 +1,2 @@
+error[PACO-E0340] input.paco:18:11: `Words` does not satisfy `Iter<Item = i64>`, required by `I` in `total`
+  note: its `Item` is `string`, not `i64`

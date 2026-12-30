@@ -1,0 +1,3 @@
+error[PACO-E0368] input.paco:13:1: `methods Sink: Accepts<Vec<i64>>` overlaps `methods Sink: Accepts<Vec<T>>`
+  note at input.paco:9:1: the other block
+  note: both would apply to one type, and neither is preferred

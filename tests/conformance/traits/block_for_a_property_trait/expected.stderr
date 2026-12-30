@@ -1,0 +1,2 @@
+error[PACO-E0368] input.paco:5:1: `methods Money: Copy` cannot be written
+  note: `Copy` is a property the compiler computes from the type, not a set of methods

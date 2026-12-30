@@ -39,7 +39,9 @@ pub fn instance_args(owner: &[GenericParam], own: Option<&FnDecl>, args: &[Type]
 /// `dim` parameter, and each `const` position bound to `Dyn`. A `drop`
 /// method and an `iter fn` take none, since their callers are generated.
 pub fn hidden_slots(owner: &[GenericParam], own: Option<&FnDecl>, args: &[Type]) -> Vec<Slot> {
-    if own.is_some_and(|function| function.is_iter || (function.name == "drop" && function.params.len() == 1)) {
+    if own.is_some_and(|function| {
+        function.is_iter || (paco_syntax::ast::base_method_name(&function.name) == "drop" && function.params.len() == 1)
+    }) {
         return Vec::new();
     }
     let kinds = kinds(owner, own);

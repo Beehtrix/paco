@@ -107,20 +107,6 @@ pub struct Vec<T> {
         self.len
     }
 
-    pub fn index(&self, i: i64) -> &T {
-        if i < 0 || i >= self.len {
-            index_out_of_bounds(i, self.len);
-        }
-        &self.data[i]
-    }
-
-    pub fn index_mut(&mut self, i: i64) -> &mut T {
-        if i < 0 || i >= self.len {
-            index_out_of_bounds(i, self.len);
-        }
-        &mut self.data[i]
-    }
-
     pub fn set(&mut self, i: i64, value: T) {
         if i < 0 || i >= self.len {
             index_out_of_bounds(i, self.len);
@@ -157,6 +143,28 @@ pub struct Vec<T> {
             self.data = new_data;
             self.cap = new_cap
         }
+    }
+}
+
+methods<T> Vec<T>: Index<i64> {
+    type Output = T;
+
+    fn index(&self, i: i64) -> &T {
+        if i < 0 || i >= self.len {
+            index_out_of_bounds(i, self.len);
+        }
+        &self.data[i]
+    }
+}
+
+methods<T> Vec<T>: IndexMut<i64> {
+    type Output = T;
+
+    fn index_mut(&mut self, i: i64) -> &mut T {
+        if i < 0 || i >= self.len {
+            index_out_of_bounds(i, self.len);
+        }
+        &mut self.data[i]
     }
 }
 

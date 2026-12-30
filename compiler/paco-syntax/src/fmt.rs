@@ -3,7 +3,7 @@
 use crate::ast::{
     AssocTypeDecl, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, Expr, ExternBlock, FnDecl, GenericParam,
     GenericParamKind, Item, Literal, MatchArm, MethodsBlock, Module, Param, Pat, QuoteBody, SPLICED_LIST, SPLICED_NAME,
-    SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, VariantFields,
+    SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, VariantFields, base_method_name,
 };
 use crate::lex::{Comment, Token, lex, lex_with_comments};
 use crate::parse::{expr_span, is_block_like};
@@ -244,6 +244,13 @@ pub fn format_item(item: &Item) -> String {
     formatter.output
 }
 
+/// Renders one type as it is written in source.
+pub fn format_ty(ty: &Ty) -> String {
+    let mut formatter = Formatter::new(None);
+    formatter.format_ty(ty);
+    formatter.output
+}
+
 /// Renders one standalone `Expr`, for the same `Code`-value use case as
 /// [`format_item`].
 pub fn format_expr(expr: &Expr) -> String {
@@ -456,7 +463,7 @@ impl<'a> Formatter<'a> {
                 self.format_expr(splice);
                 self.write(")");
             }
-            None => self.write(&fn_decl.name),
+            None => self.write(base_method_name(&fn_decl.name)),
         }
         self.format_generics(&fn_decl.generics);
         self.write("(");
@@ -629,6 +636,7 @@ impl<'a> Formatter<'a> {
             self.format_const_decl(constant);
             self.newline();
         }
+        self.format_assoc_types(&enum_decl.assoc_types);
 
         self.dedent();
         self.write_indent();
@@ -692,10 +700,26 @@ impl<'a> Formatter<'a> {
             self.write(" ");
         }
         self.format_ty(&methods_block.target);
+        if let Some(trait_ref) = &methods_block.trait_ref {
+            self.write(": ");
+            self.format_ty(trait_ref);
+        }
+        if methods_block.methods.is_empty()
+            && methods_block.consts.is_empty()
+            && methods_block.assoc_types.is_empty()
+            && methods_block.trait_ref.is_some()
+        {
+            self.write(" {}");
+            return;
+        }
         self.write(" {");
         self.newline();
         self.indent();
 
+        self.format_assoc_types(&methods_block.assoc_types);
+        if !methods_block.assoc_types.is_empty() && !methods_block.methods.is_empty() {
+            self.newline();
+        }
         for (i, method) in methods_block.methods.iter().enumerate() {
             if i > 0 {
                 self.newline();
@@ -991,6 +1015,11 @@ impl<'a> Formatter<'a> {
             Ty::Expand(name, _) => {
                 self.write(name);
                 self.write("...");
+            }
+            Ty::AssocBinding(name, ty, _) => {
+                self.write(name);
+                self.write(" = ");
+                self.format_ty(ty);
             }
             Ty::Splice(expr, _) => {
                 self.write("#(");

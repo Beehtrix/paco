@@ -1,0 +1,59 @@
+enum ParseError {
+    Bad,
+}
+
+enum IoError {
+    Closed,
+}
+
+enum AppError {
+    Parse(ParseError),
+    Io(IoError),
+}
+
+methods AppError: From<ParseError> {
+    fn from(value: ParseError) -> AppError {
+        AppError::Parse(value)
+    }
+}
+
+methods AppError: From<IoError> {
+    fn from(value: IoError) -> AppError {
+        AppError::Io(value)
+    }
+}
+
+fn parse(ok: bool) -> Result<i64, ParseError> {
+    if ok {
+        Result::Ok(1)
+    } else {
+        Result::Err(ParseError::Bad)
+    }
+}
+
+fn read(ok: bool) -> Result<i64, IoError> {
+    if ok {
+        Result::Ok(2)
+    } else {
+        Result::Err(IoError::Closed)
+    }
+}
+
+fn run(first: bool) -> Result<i64, AppError> {
+    let a = parse(first)?;
+    let b = read(false)?;
+    Result::Ok(a + b)
+}
+
+fn show(result: Result<i64, AppError>) {
+    match result {
+        Result::Ok(_) => print("ok"),
+        Result::Err(AppError::Parse(_)) => print("parse"),
+        Result::Err(AppError::Io(_)) => print("io"),
+    }
+}
+
+fn main() {
+    show(run(false));
+    show(run(true));
+}

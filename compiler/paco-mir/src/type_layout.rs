@@ -7,7 +7,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use paco_syntax::ast::{EnumDecl, GenericParam, GenericParamKind, Item, Module, StructDecl, Ty, generic_names};
+use paco_syntax::ast::{
+    EnumDecl, GenericParam, GenericParamKind, Item, MethodsBlock, Module, StructDecl, Ty, generic_names,
+};
 use paco_types::{
     ConstExpr, Dim, EnumRepr, IntWidth, Type, enum_repr, module_consts, struct_repr, substitute_generics,
 };
@@ -95,6 +97,17 @@ struct EnumInfo {
 /// so zero-filled storage that never held a value is never dropped.
 const LIVE_FIELD: &str = "#live";
 
+/// What a block's `Type<A, B>` calls each of the type's parameters.
+fn target_params(target: &Ty) -> Vec<String> {
+    let Ty::Generic { args, .. } = target else { return Vec::new() };
+    args.iter()
+        .map(|arg| match arg {
+            Ty::Path(path, _) => path.join("::"),
+            _ => String::new(),
+        })
+        .collect()
+}
+
 fn declares_drop(methods: &[paco_syntax::ast::FnDecl]) -> bool {
     methods.iter().any(|method| method.name == "drop")
 }
@@ -105,6 +118,8 @@ pub struct TypeLayouts<'a> {
     /// Enums with a `#[repr]`, by declaration.
     enum_reprs: HashMap<*const EnumDecl, EnumRepr>,
     extra_drops: HashSet<String>,
+    /// The blocks `methods T: Differentiable`, by `T`'s bare name.
+    differentiable: HashMap<String, &'a MethodsBlock>,
     struct_cache: RefCell<HashMap<InstantiationKey, StructInfo>>,
     enum_cache: RefCell<HashMap<InstantiationKey, EnumInfo>>,
     struct_in_progress: RefCell<HashSet<InstantiationKey>>,
@@ -135,6 +150,21 @@ impl<'a> TypeLayouts<'a> {
                 _ => None,
             })
             .collect();
+        let differentiable = std::iter::once(module)
+            .chain(imports.iter().map(|(_, imported)| *imported))
+            .flat_map(|module| &module.items)
+            .filter_map(|item| match item {
+                Item::Methods(block) => match (&block.trait_ref, &block.target) {
+                    (Some(Ty::Path(name, _)), Ty::Path(path, _) | Ty::Generic { path, .. })
+                        if name.last().is_some_and(|name| name == "Differentiable") =>
+                    {
+                        Some((path.last()?.clone(), block))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         let mut enum_reprs = HashMap::new();
         for module in std::iter::once(module).chain(imports.iter().map(|(_, imported)| *imported)) {
             let consts = module_consts(module);
@@ -151,6 +181,7 @@ impl<'a> TypeLayouts<'a> {
             enum_decls,
             enum_reprs,
             extra_drops,
+            differentiable,
             struct_cache: RefCell::new(HashMap::new()),
             enum_cache: RefCell::new(HashMap::new()),
             struct_in_progress: RefCell::new(HashSet::new()),
@@ -288,11 +319,16 @@ impl<'a> TypeLayouts<'a> {
         }
     }
 
-    /// The struct's `type <assoc> = ...;`, with its type arguments applied.
-    pub fn struct_assoc(&self, name: &str, type_args: &[Type], assoc: &str) -> Option<Type> {
+    /// The `type Tangent = ...;` of the struct, or of its `Differentiable`
+    /// block, with the struct's type arguments applied.
+    pub fn struct_tangent(&self, name: &str, type_args: &[Type]) -> Option<Type> {
         let decl = self.struct_decls.get(name)?;
-        let declared = decl.assoc_types.iter().find(|item| item.name == assoc)?.default.as_ref()?;
-        let generics = generic_names(&decl.generics);
+        let block = self.differentiable.get(name.rsplit("::").next().unwrap_or(name));
+        let (members, generics) = match block {
+            Some(block) => (&block.assoc_types, target_params(&block.target)),
+            None => (&decl.assoc_types, generic_names(&decl.generics)),
+        };
+        let declared = members.iter().find(|item| item.name == "Tangent")?.default.as_ref()?;
         let substitutions: HashMap<String, Type> = generics.iter().cloned().zip(type_args.iter().cloned()).collect();
         Some(substitute_generics(&self.resolve_ty_template(declared, &generics), &substitutions))
     }

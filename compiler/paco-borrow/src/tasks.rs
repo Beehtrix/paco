@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use paco_syntax::ast::{base_method_name, split_method_symbol};
 use paco_types::{Callee, GenericCall, TaskTypes, Type, TypedModule, UnsafeKind, UnsafePath};
 
 use super::*;
@@ -353,8 +354,20 @@ impl Solver<'_> {
     }
 
     fn call(&mut self, module: usize, call: &GenericCall, callee: &str, substitutions: &[(String, Type)]) {
-        let Some((home, item)) = self.resolve(module, callee) else { return };
-        let Some(needs) = self.needs[home].get(&item).cloned() else { return };
+        if let Some((home, item)) = self.resolve(module, callee) {
+            self.call_item(module, call, home, &item, substitutions);
+        }
+    }
+
+    fn call_item(
+        &mut self,
+        module: usize,
+        call: &GenericCall,
+        home: usize,
+        item: &str,
+        substitutions: &[(String, Type)],
+    ) {
+        let Some(needs) = self.needs[home].get(item).cloned() else { return };
         for (need, origin) in needs {
             let (Need::TaskSafe(param) | Need::Owned(param) | Need::Method(param, _)) = &need;
             let Some((_, ty)) = substitutions.iter().find(|(name, _)| name == param) else { continue };
@@ -403,9 +416,31 @@ impl Solver<'_> {
             return;
         }
         let Some(owner) = paco_types::target_type_name(on) else { return };
-        let callee = format!("{owner}::{name}");
-        let Some((home, item)) = self.resolve(module, &callee) else { return };
-        let Some(Some(template)) = self.modules[home].tasks.items.get(&item) else { return };
+        let plain = self.resolve(module, &format!("{owner}::{name}"));
+        for (home, item) in plain.into_iter().chain(self.block_methods(&owner, name)) {
+            self.method_item(module, call, on, home, &item);
+        }
+    }
+
+    /// The methods `name` that `methods Owner: Trait` blocks define, in any
+    /// module: a block may be in the trait's.
+    fn block_methods(&self, owner: &str, name: &str) -> Vec<(usize, String)> {
+        let last = |path: &str| path.rsplit("::").next().map(str::to_string);
+        let defines = |item: &str| {
+            split_method_symbol(item).is_some_and(|(ty, method)| {
+                method.starts_with('<') && base_method_name(method) == name && last(ty) == last(owner)
+            })
+        };
+        let modules = self.modules.iter().enumerate();
+        modules
+            .flat_map(|(home, module)| module.tasks.items.keys().map(move |item| (home, item)))
+            .filter(|(_, item)| defines(item))
+            .map(|(home, item)| (home, item.clone()))
+            .collect()
+    }
+
+    fn method_item(&mut self, module: usize, call: &GenericCall, on: &Type, home: usize, item: &str) {
+        let Some(Some(template)) = self.modules[home].tasks.items.get(item) else { return };
         let (Type::Struct(_, params) | Type::Enum(_, params)) = template else { return };
         let (Type::Struct(_, args) | Type::Enum(_, args)) = on else { return };
         let bound = params.iter().zip(args).filter_map(|(param, arg)| match param {
@@ -413,6 +448,6 @@ impl Solver<'_> {
             _ => None,
         });
         let bound: Vec<_> = bound.collect();
-        self.call(module, call, &callee, &bound);
+        self.call_item(module, call, home, item, &bound);
     }
 }

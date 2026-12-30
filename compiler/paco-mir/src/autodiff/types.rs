@@ -56,7 +56,7 @@ impl Types<'_, '_> {
     /// `Some(tangent)` when `ty` declares a `Tangent` other than itself.
     pub fn opaque_tangent(&self, ty: &Type) -> Option<Type> {
         let Type::Struct(name, args) = ty else { return None };
-        let tangent = self.layouts.struct_assoc(name, args, "Tangent")?;
+        let tangent = self.layouts.struct_tangent(name, args)?;
         (!self.same_type(&tangent, ty)).then_some(tangent)
     }
 

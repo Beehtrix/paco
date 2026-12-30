@@ -178,6 +178,8 @@ fn visit_walks_methods_block_functions() {
         items: vec![Item::Methods(MethodsBlock {
             generics: Vec::new(),
             target: Ty::Path(vec!["Point".to_string()], span),
+            trait_ref: None,
+            assoc_types: Vec::new(),
             consts: Vec::new(),
             methods: vec![FnDecl {
                 name: "distance".to_string(),

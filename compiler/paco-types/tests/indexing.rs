@@ -42,7 +42,10 @@ fn two_dimensional_indexing_dispatches_to_a_structurally_matching_index_method()
         struct Matrix {
             rows: i64,
             data: []float,
+        }
 
+        trait Index<Idx> { type Output; fn index(&self, i: Idx) -> &Self::Output; }
+        methods Matrix: Index<(i64, i64)> {
             fn index(&self, i: (i64, i64)) -> &float {
                 let (row, col) = i;
                 &self.data[row * self.rows + col]
@@ -100,7 +103,10 @@ fn index_assignment_resolves_against_index_mut_not_index() {
         r#"
         struct Slot {
             value: i64,
+        }
 
+        trait IndexMut<Idx> { type Output; fn index_mut(&mut self, i: Idx) -> &mut Self::Output; }
+        methods Slot: IndexMut<i64> {
             fn index_mut(&mut self, i: i64) -> &mut i64 { &mut self.value }
         }
 
@@ -119,7 +125,10 @@ fn index_assignment_on_a_type_with_only_index_is_a_dedicated_diagnostic() {
         r#"
         struct ReadOnly {
             value: i64,
+        }
 
+        trait Index<Idx> { type Output; fn index(&self, i: Idx) -> &Self::Output; }
+        methods ReadOnly: Index<i64> {
             fn index(&self, i: i64) -> &i64 { &self.value }
         }
 
@@ -139,7 +148,10 @@ fn index_assignment_through_an_immutable_binding_is_rejected() {
         r#"
         struct Slot {
             value: i64,
+        }
 
+        trait IndexMut<Idx> { type Output; fn index_mut(&mut self, i: Idx) -> &mut Self::Output; }
+        methods Slot: IndexMut<i64> {
             fn index_mut(&mut self, i: i64) -> &mut i64 { &mut self.value }
         }
 

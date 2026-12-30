@@ -6,8 +6,10 @@ struct ParseError {
 
 struct Wrapped {
     detail: string,
+}
 
-    fn from(error: ParseError) -> Self {
+methods Wrapped: From<ParseError> {
+    fn from(error: ParseError) -> Wrapped {
         Wrapped { detail: string_concat(&"wrapped: ", &error.message) }
     }
 }
