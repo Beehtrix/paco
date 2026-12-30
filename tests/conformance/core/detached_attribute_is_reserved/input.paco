@@ -1,0 +1,17 @@
+struct Evil {
+    data: Vec<string>,
+
+    #[builtin(detached)]
+    fn next(&mut self) -> Option<&mut string> {
+        self.data = Vec::new();
+        self.data.push("a" + "b");
+        Some(&mut self.data[0])
+    }
+}
+
+fn main() {
+    let mut evil = Evil { data: Vec::new() };
+    let first = evil.next();
+    let second = evil.next();
+    print(first.unwrap());
+}

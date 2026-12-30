@@ -29,19 +29,19 @@ fn main() {
     v.push(1);
     v.push(2);
     let mut sum = 0;
-    for x in v {
-        sum = sum + x;
+    for x in &v {
+        sum = sum + *x;
     }
     print(sum);
 
-    // A bound element is a copy: assigning it in a branch does not move it.
+    // Reading an element through its borrow copies it: it does not move.
     let mut last = 0;
     let mut big = 0;
-    for x in v {
-        if x > 1 {
-            big = x;
+    for x in &v {
+        if *x > 1 {
+            big = *x;
         }
-        last = x;
+        last = *x;
     }
     print(last + big);
 
@@ -49,7 +49,7 @@ fn main() {
     names.push("ada");
     names.push("grace");
     names.push("barbara");
-    for name in names {
+    for name in &names {
         print(name);
     }
     print(names.len());
@@ -65,9 +65,9 @@ fn main() {
     print(first_above(fibs(), 100));
 
     let mut pairs = 0;
-    for a in v {
-        for b in v {
-            if a < b {
+    for a in &v {
+        for b in &v {
+            if *a < *b {
                 pairs = pairs + 1;
             }
         }
@@ -76,8 +76,8 @@ fn main() {
 
     let xs = fibs();
     let mut seen = 0;
-    for x in xs {
-        if x > 8 {
+    for x in &xs {
+        if *x > 8 {
             break;
         }
         seen = seen + 1;

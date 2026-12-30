@@ -26,7 +26,7 @@ pub methods char {
 
 pub methods string {
     pub fn display(&self) -> string {
-        self
+        self.clone()
     }
 
     /// A new string with the same bytes; `self` stays usable.

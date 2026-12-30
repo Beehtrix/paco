@@ -1,0 +1,34 @@
+struct Noisy { name: string, fn drop(&mut self) { print("drop " + self.name); } }
+enum E { A(Noisy, i64), B(i64, Noisy), C(Noisy), D }
+fn mk(s: string) -> Noisy { Noisy { name: s + "!" } }
+fn go(e: E) -> string {
+    match e {
+        E::A(x, n) if n > 5 => "big " + x.name,
+        E::A(x, n) | E::B(n, x) if n > 3 => "mid " + x.name,
+        E::A(x, n) | E::B(n, x) => { let y = x; "small " + y.name + n.to_string() }
+        whole if false => "never",
+        E::C(c) => "c " + c.name,
+        E::D => "d",
+    }
+}
+fn nest(o: Option<(E, i64)>) -> string {
+    match o {
+        Some((E::A(x, _) | E::C(x), 1)) => "one " + x.name,
+        Some((E::A(x, _) | E::C(x), 2)) if x.name == "q!" => "two " + x.name,
+        Some((e, _)) => "rest " + go(e),
+        None => "none",
+    }
+}
+fn main() {
+    print(go(E::A(mk("a"), 9)));
+    print(go(E::A(mk("b"), 4)));
+    print(go(E::B(4, mk("c"))));
+    print(go(E::B(1, mk("d"))));
+    print(go(E::C(mk("e"))));
+    print(go(E::D));
+    print("-- nest");
+    print(nest(Some((E::C(mk("n")), 1))));
+    print(nest(Some((E::C(mk("q")), 2))));
+    print(nest(Some((E::A(mk("r"), 9), 2))));
+    print(nest(None));
+}

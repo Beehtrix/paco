@@ -27,11 +27,11 @@ pub trait Drop {
 
 #[derivable(derive_eq)]
 pub trait Eq {
-    fn eq(&self, other: Self) -> bool;
+    fn eq(&self, other: &Self) -> bool;
 }
 
 pub trait Ord {
-    fn cmp(&self, other: Self) -> i64;
+    fn cmp(&self, other: &Self) -> i64;
 }
 
 /// Satisfied natively by every integer type, `bool`, `char` and `string`.

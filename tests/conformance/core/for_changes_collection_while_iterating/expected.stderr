@@ -1,0 +1,4 @@
+error[PACO-E0604] input.paco:5:9: cannot borrow `v` as mutable because it is already borrowed by the `for` loop
+  note at input.paco:4:14: first borrow is here
+  note at input.paco:6:5: borrow is still used here
+

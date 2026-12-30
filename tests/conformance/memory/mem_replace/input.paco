@@ -1,0 +1,46 @@
+use stdlib::mem;
+
+struct Loud {
+    n: i64,
+
+    fn drop(&mut self) {
+        print("drop " + self.n.to_string());
+    }
+}
+
+struct Slot {
+    name: string,
+    loud: Loud,
+    next: Option<Loud>,
+
+    fn rename(&mut self, name: string) -> string {
+        mem::replace(&mut self.name, name)
+    }
+
+    fn take_next(&mut self) -> Option<Loud> {
+        self.next.take()
+    }
+}
+
+fn main() {
+    let mut slot = Slot { name: "a" + "1", loud: Loud { n: 1 }, next: Option::Some(Loud { n: 2 }) };
+    print(slot.rename("b" + "2"));
+    print(slot.name);
+
+    let old = mem::replace(&mut slot.loud, Loud { n: 3 });
+    print(old.n);
+    print(slot.loud.n);
+
+    let first = slot.take_next();
+    print(first.is_some());
+    print(slot.take_next().is_none());
+
+    let mut n = 1;
+    print(mem::replace(&mut n, 2) + n);
+
+    let mut names: Vec<string> = Vec::new();
+    names.push("x" + "y");
+    print(mem::replace(&mut names[0], "z" + "w"));
+    print(names[0]);
+    print("end");
+}

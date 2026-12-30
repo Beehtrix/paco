@@ -1,0 +1,65 @@
+module main;
+
+// The items borrow the slice the iterator borrows, not the iterator: two are
+// alive at once, and both outlive it. A lending iterator is driven by `for`.
+
+struct Walk {
+    data: &[]string,
+    pos: i64,
+
+    fn next(&mut self) -> Option<&string> {
+        if self.pos >= self.data.len() {
+            return Option::None;
+        }
+        self.pos = self.pos + 1;
+        Option::Some(&self.data[self.pos - 1])
+    }
+}
+
+// Wraps a detached iterator, so it is detached as well.
+struct Skip {
+    inner: Walk,
+
+    fn next(&mut self) -> Option<&string> {
+        let _ = self.inner.next();
+        self.inner.next()
+    }
+}
+
+struct Count {
+    buffer: []i64,
+
+    fn next(&mut self) -> Option<&i64> {
+        if self.buffer[0] == 3 {
+            return Option::None;
+        }
+        self.buffer[0] = self.buffer[0] + 1;
+        Option::Some(&self.buffer[0])
+    }
+}
+
+fn first_two(data: &[]string) -> (Option<&string>, Option<&string>) {
+    let mut walk = Walk { data: data, pos: 0 };
+    let a = walk.next();
+    let b = walk.next();
+    (a, b)
+}
+
+fn main() {
+    let mut names: []string = slice_of_zeros<string>(4);
+    for i in 0..4 {
+        names[i] = "n" + i.to_string();
+    }
+    let (a, b) = first_two(&names);
+    print(b.unwrap());
+    print(a.unwrap());
+    let mut skip = Skip { inner: Walk { data: &names, pos: 0 } };
+    let c = skip.next();
+    let d = skip.next();
+    print(c.unwrap());
+    print(d.unwrap());
+    let count = Count { buffer: slice_of_zeros<i64>(1) };
+    for n in count {
+        print(*n);
+    }
+}

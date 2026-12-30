@@ -1,0 +1,16 @@
+struct Key {
+    text: string,
+
+    fn eq(&self, other: Key) -> bool {
+        self.text == other.text
+    }
+}
+
+fn same<T: Eq>(a: &T, b: &T) -> bool {
+    *a == *b
+}
+
+fn main() {
+    let key = Key { text: "k" };
+    print(same(&key, &key));
+}

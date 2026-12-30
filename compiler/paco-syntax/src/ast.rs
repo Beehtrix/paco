@@ -4,7 +4,9 @@ use paco_span::Span;
 
 /// The method a desugared `for x in e` calls on `e` for its iterator: later
 /// passes read `e.$iter()` as `e` itself when `e`'s type has `next`, else as
-/// `e.iter()`. The `$` keeps it out of reach of source code.
+/// `e.iter()` for a `&C`, `e.iter_mut()` for a `&mut C` and `e.into_iter()`
+/// for a `C` (`paco_types::for_iter_method`). The `$` keeps it out of reach
+/// of source code.
 pub const FOR_ITER_METHOD: &str = "$iter";
 
 /// The prelude types `a..b` and `a..=b` build, through their `new`.
@@ -184,6 +186,27 @@ pub fn bounded_by(params: &[GenericParam], bound: &str) -> Vec<String> {
             param.bounds.iter().any(|ty| matches!(ty, Ty::Path(path, _) | Ty::Generic { path, .. } if path.last().is_some_and(|last| last == bound)))
         })
         .map(|param| param.name.clone())
+        .collect()
+}
+
+/// The bounds that make a type parameter `Copy`: `Copy` itself, and the traits
+/// only numeric primitives satisfy.
+pub const COPY_BOUNDS: [&str; 3] = ["Copy", "Numeric", "Float"];
+
+/// The type parameters whose values copy.
+pub fn copy_bounded(params: &[GenericParam]) -> Vec<String> {
+    COPY_BOUNDS.iter().flat_map(|bound| bounded_by(params, bound)).collect()
+}
+
+/// The traits `param` is bounded by, by plain name.
+pub fn bound_names(param: &GenericParam) -> Vec<String> {
+    param
+        .bounds
+        .iter()
+        .filter_map(|bound| match bound {
+            Ty::Path(path, _) | Ty::Generic { path, .. } => path.last().cloned(),
+            _ => None,
+        })
         .collect()
 }
 

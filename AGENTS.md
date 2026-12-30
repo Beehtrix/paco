@@ -80,7 +80,9 @@ doesn't compile or that contradicts the design.
   on `Option`; `map_err`, `ok` on `Result`.
 - **Memory**: ownership + move by default. Borrows `&` (shared/immutable) and
   `&mut` (mutable); aliasing rule: N `&` XOR one `&mut`. Lifetimes are inferred —
-  only annotate `'a` when the compiler asks. Escape hatch: `Rc<T>` / `Arc<T>`
+  only annotate `'a` when the compiler asks. No hidden clones: moving a
+  non-`Copy` value out of `*r`, `r.field`, `v[i]` or a capture is `PACO-E0504`;
+  borrow it or write `.clone()`. Escape hatch: `Rc<T>` / `Arc<T>`
   using `Cell`, `RefCell`, `Mutex`, or `RwLock` for interior mutability.
   Deterministic cleanup (RAII) at scope exit.
 - **Blocking calls**: a foreign call occupies its OS thread. Wrap it in
@@ -125,6 +127,9 @@ doesn't compile or that contradicts the design.
   `contains`/`starts_with`/`ends_with`, `find(&needle)` (a byte offset),
   `to_lower`/`to_upper` (ASCII only), `parse_int()` and `parse_float()` (both
   return `Option`).
+- **Iterating**: `for x in &c` binds `&T`, `for x in &mut c` binds `&mut T`, and
+  `for x in c` binds `T` and consumes `c`. `get`, `first` and `last` return a
+  borrow (`Option<&T>`); read a `Copy` element with `*x`.
 - **Doc comments**: `///` above the declaration; examples in fenced ```paco blocks.
 ## 3. Project commands
  
@@ -196,8 +201,9 @@ happens to be useful for one type.
 - Prefer defining methods inside the `struct`. Use a separate `methods T {}`
   block **only** to extend a type from another module.
 - `match` is exhaustive — covering every case is not style, it's a compiler
-  requirement. A `match` on `&E` or `&mut E` uses `E`'s patterns and binds
-  payloads by value, like `match *e`; no `*` needed.
+  requirement. A `match` on `&E` or `&mut E` uses `E`'s patterns and binds each
+  payload as a borrow (`&P` or `&mut P`): read a number with `*n`. So does a
+  `match` on `self.field` behind a borrow, on `v[i]` and on a captured value.
 - When slicing strings, be conscious of byte vs character; don't assume 1 byte = 1 char.
 - Don't write `String` — the primitive is `string` (owned, immutable, UTF-8) and
   the builder is `StringBuf`. There is no type called `String`.

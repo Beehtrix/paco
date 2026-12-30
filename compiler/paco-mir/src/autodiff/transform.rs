@@ -340,13 +340,13 @@ impl<'l, 'a, 'h> Program<'l, 'a, 'h> {
                     }
                 }
                 let value = pointee_operand(arg, &builder.body);
-                builder.assign(Place::Local(output), Rvalue::Use(value));
+                builder.assign(Place::Local(output), deep_copy(value));
             }
             if matches!(param_ty, Type::Borrow { mutable: true, .. })
                 && self.types.has_heap(&pointee)
                 && let Some(value) = operand_as_place(&pointee_operand(arg, &builder.body))
             {
-                let saved = builder.temp(pointee.clone(), Rvalue::Use(Operand::Copy(value.clone())));
+                let saved = builder.temp(pointee.clone(), Rvalue::Clone(value.clone()));
                 saved_heap.push((value, saved));
             }
             adjoints.push(slots);
@@ -440,7 +440,7 @@ impl<'l, 'a, 'h> Program<'l, 'a, 'h> {
                 copy(set),
                 |builder| builder.assign(Place::Local(result), Rvalue::Use(Operand::Move(Place::Local(value)))),
                 |builder| {
-                    let value = builder.temp(primal_ty.clone(), Rvalue::Use(primal.clone()));
+                    let value = builder.temp(primal_ty.clone(), deep_copy(primal.clone()));
                     let pointer = reference(builder, Place::Local(value), primal_ty.clone());
                     match zero {
                         Some(zero) => builder.call(&zero, vec![pointer], Some(Place::Local(result))),
@@ -450,7 +450,7 @@ impl<'l, 'a, 'h> Program<'l, 'a, 'h> {
             );
             return result;
         }
-        let result = builder.temp(ty.clone(), Rvalue::Use(primal.clone()));
+        let result = builder.temp(ty.clone(), deep_copy(primal.clone()));
         for (leaf, slot, _) in slots {
             if let LeafKind::Float(_) = leaf.kind {
                 builder.assign(project(Place::Local(result), &leaf.path), Rvalue::Use(copy(*slot)));
@@ -464,10 +464,7 @@ impl<'l, 'a, 'h> Program<'l, 'a, 'h> {
             builder.for_each(copy(len), |builder, index| {
                 builder.assign(
                     Place::Index { base: Box::new(target.clone()), index: Box::new(copy(index)) },
-                    Rvalue::Use(Operand::Copy(Place::Index {
-                        base: Box::new(Place::Local(shadow)),
-                        index: Box::new(copy(index)),
-                    })),
+                    Rvalue::Clone(Place::Index { base: Box::new(Place::Local(shadow)), index: Box::new(copy(index)) }),
                 );
             });
         }
@@ -488,6 +485,14 @@ fn pointee_operand(arg: &Operand, body: &Body) -> Operand {
             }
         }
         constant => constant.clone(),
+    }
+}
+
+/// `operand`'s value, leaving the place it is read from whole.
+fn deep_copy(operand: Operand) -> Rvalue {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => Rvalue::Clone(place),
+        constant => Rvalue::Use(constant),
     }
 }
 
@@ -2401,7 +2406,7 @@ impl Pullback {
             }
             return result;
         }
-        let result = self.builder.temp(ty.clone(), Rvalue::Use(Operand::Copy(place.clone())));
+        let result = self.builder.temp(ty.clone(), Rvalue::Clone(place.clone()));
         for leaf in job.types.leaves(ty) {
             let LeafKind::Float(width) = leaf.kind else { continue };
             let value = taken
@@ -2422,7 +2427,7 @@ impl Pullback {
                 let element = Place::Index { base: Box::new(Place::Local(shadow)), index: Box::new(copy(index)) };
                 builder.assign(
                     Place::Index { base: Box::new(target.clone()), index: Box::new(copy(index)) },
-                    Rvalue::Use(Operand::Copy(element.clone())),
+                    Rvalue::Clone(element.clone()),
                 );
                 for leaf in &leaves {
                     if let LeafKind::Float(width) = leaf.kind {
@@ -2442,9 +2447,7 @@ impl Pullback {
             match kind {
                 LeafKind::Float(width) => self.add(&adj, width, Operand::Copy(project(gradient.clone(), &path))),
                 LeafKind::Opaque { tangent, .. } => {
-                    let value = self
-                        .builder
-                        .temp(tangent.clone(), Rvalue::Use(Operand::Copy(project(gradient.clone(), &path))));
+                    let value = self.builder.temp(tangent.clone(), Rvalue::Clone(project(gradient.clone(), &path)));
                     let flag = self.builder.temp(Type::Bool, Rvalue::Use(Operand::Constant(Constant::Bool(true))));
                     if let AdjPlace::Slot(slot) = adj {
                         self.add_opaque(job, slot, value, flag, &tangent);

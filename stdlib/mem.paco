@@ -1,0 +1,8 @@
+module mem;
+
+/// Puts `value` in `*dest` and returns what was there. It is how to take a
+/// value out of a place that cannot be moved from, such as a field reached
+/// through `&mut`: neither value is cloned or dropped.
+pub fn replace<T>(dest: &mut T, value: T) -> T {
+    value_replace(dest, value)
+}

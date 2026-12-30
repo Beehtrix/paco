@@ -32,8 +32,46 @@ prints it.
   shorthand wherever it applies
   ([#256](https://github.com/pacolang/paco/issues/256)).
 
+- `mem::replace` (`stdlib::mem`) and `Option::take` move a value out of a place
+  that cannot be moved from, such as a field reached through `&mut`, without
+  cloning it ([#271](https://github.com/pacolang/paco/issues/271)).
+
 ### Changed
 
+- `for` has three forms: `for x in &c` calls `iter` and binds `&T`,
+  `for x in &mut c` calls `iter_mut` and binds `&mut T`, and `for x in c` calls
+  `into_iter`, binds `T` and consumes `c`. It used to copy every element twice.
+  `Vec::get`, `Vec::last` and `Map::get` return a borrow; `first`, `get_mut`,
+  `iter_mut`, `into_iter`, `keys`, `values` and `values_mut` are new
+  ([#271](https://github.com/pacolang/paco/issues/271)).
+- A `match` that looks inside a borrow binds each payload to a borrow, `&P`
+  through `&E` and `&mut P` through `&mut E`, instead of copying it, and keeps
+  the matched value borrowed while the names are used. A `match` on a place that
+  can't be moved from (`self.field` behind a borrow, `v[i]`, a captured value)
+  borrows it too. Code that used a payload as a value now reads it with `*n` or
+  copies it with `.clone()`. `==` on two borrows of a primitive compares the
+  values ([#271](https://github.com/pacolang/paco/issues/271)).
+- The compiler no longer clones behind the program's back. Taking a non-`Copy`
+  value out of `*r`, `r.field`, `v[i]`, a borrowed `self`, a closure's capture or
+  an `&x` pattern is `PACO-E0504`, including in a function's or closure's last
+  expression, where it used to copy; write `.clone()` or borrow. Taking a field
+  out of a temporary whose type has a `drop` is `PACO-E0503`. A `match` arm with a
+  guard or an or-pattern moves what it binds and gives it back when the guard is
+  false ([#271](https://github.com/pacolang/paco/issues/271)).
+- An iterator whose items borrow the iterator itself no longer satisfies the
+  bound `Iter` (`PACO-E0340`); drive it with `for` or by calling `next`.
+  `#[builtin(detached)]`, which turns that analysis off, is reserved for the
+  standard library (`PACO-E0382`)
+  ([#271](https://github.com/pacolang/paco/issues/271)).
+- `Eq::eq` and `Ord::cmp` take `other: &Self`. A non-`Copy` type whose method
+  takes `other` by value no longer satisfies the bound (`PACO-E0340`). A
+  parameter bounded by `Numeric` or `Float` is `Copy`
+  ([#271](https://github.com/pacolang/paco/issues/271)).
+- `let b = a;` moves a `&mut` binding; passing it to a call or calling a method
+  on it reborrows it. A call that takes a `&mut` to something that can hold a
+  borrow keeps the borrows in its other arguments alive with it, so storing a
+  borrow of a shorter-lived local is `PACO-E0602`
+  ([#271](https://github.com/pacolang/paco/issues/271)).
 - `paco explain` links the governing RFC in `pacolang/rfcs` instead of a file
   that no longer exists
   ([#304](https://github.com/pacolang/paco/issues/304)).
@@ -59,6 +97,21 @@ prints it.
 
 ### Fixed
 
+- A borrow used inside a loop stays live for the whole loop: changing a `Vec`
+  after reading it through a borrow the next iteration reads again compiled
+  ([#271](https://github.com/pacolang/paco/issues/271)).
+- A method that returns a borrow inside another value (`Option<&T>`, a struct
+  with a borrowed field) keeps its receiver borrowed, like one that returns
+  `&T`. Changing or dropping the receiver while the result was in use compiled
+  and read freed memory. The items of an iterator borrow the iterator too,
+  unless they come from a borrow it holds
+  ([#271](https://github.com/pacolang/paco/issues/271)).
+- A field or an index reached through a borrow stored in a field (`view.data[i]`
+  with `data: &[]T`) follows that borrow instead of reading the borrow's own
+  bytes ([#271](https://github.com/pacolang/paco/issues/271)).
+- A generic function can pass `Option<T>` to another generic function whose own
+  parameter is also named `T`
+  ([#271](https://github.com/pacolang/paco/issues/271)).
 - A struct, tuple, string or other aggregate passed to C by value is
   `PACO-E0371`. It used to compile in exported functions and callbacks with an
   ABI C does not share, or to crash the compiler in an `extern` block

@@ -3,5 +3,6 @@
 pub mod ast;
 pub mod doc_comments;
 pub mod fmt;
+pub mod iteration;
 pub mod lex;
 pub mod parse;

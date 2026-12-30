@@ -32,7 +32,7 @@ pub comptime fn derive_clone(t: type) -> Code {
         for v in variants_of(t) {
             let mut binds: Vec<Code> = Vec::new();
             let mut copies: Vec<Code> = Vec::new();
-            for f in v.fields {
+            for f in &v.fields {
                 let name = string_concat(&"a", &f.name);
                 binds.push(Code::ident(name.clone()));
                 copies.push(quote { #(Code::ident(name)).clone() });
@@ -67,7 +67,7 @@ pub comptime fn derive_eq(t: type) -> Code {
         let mut arms: Vec<Code> = Vec::new();
         for v in variants_of(t) {
             let mut binds: Vec<Code> = Vec::new();
-            for f in v.fields {
+            for f in &v.fields {
                 binds.push(Code::ident(string_concat(&"a", &f.name)));
             }
             let pattern = if binds.len() == 0 {
@@ -78,7 +78,7 @@ pub comptime fn derive_eq(t: type) -> Code {
             let mut inner: Vec<Code> = Vec::new();
             for w in variants_of(t) {
                 let mut other_binds: Vec<Code> = Vec::new();
-                for f in w.fields {
+                for f in &w.fields {
                     other_binds.push(Code::ident(string_concat(&"b", &f.name)));
                 }
                 let other_pattern = if other_binds.len() == 0 {
@@ -92,10 +92,10 @@ pub comptime fn derive_eq(t: type) -> Code {
                     quote { true }
                 } else {
                     let mut comparisons: Vec<Code> = Vec::new();
-                    for f in v.fields {
+                    for f in &v.fields {
                         comparisons.push(quote {
-                            #(Code::ident(string_concat(&"a", &f.name)))
-                                == #(Code::ident(string_concat(&"b", &f.name)))
+                            *#(Code::ident(string_concat(&"a", &f.name)))
+                                == *#(Code::ident(string_concat(&"b", &f.name)))
                         });
                     }
                     Code::join(comparisons, " && ")
@@ -104,7 +104,7 @@ pub comptime fn derive_eq(t: type) -> Code {
             }
             arms.push(quote { #(pattern) => match other { #(&inner) } });
         }
-        quote { methods #(t) { pub fn eq(&self, other: #(t)) -> bool { match self { #(&arms) } } } }
+        quote { methods #(t) { pub fn eq(&self, other: &#(t)) -> bool { match self { #(&arms) } } } }
     } else {
         let mut comparisons: Vec<Code> = Vec::new();
         for f in fields_of(t) {
@@ -115,6 +115,6 @@ pub comptime fn derive_eq(t: type) -> Code {
         } else {
             Code::join(comparisons, " && ")
         };
-        quote { methods #(t) { pub fn eq(&self, other: #(t)) -> bool { #(body) } } }
+        quote { methods #(t) { pub fn eq(&self, other: &#(t)) -> bool { #(body) } } }
     }
 }

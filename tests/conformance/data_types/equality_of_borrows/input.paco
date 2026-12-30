@@ -1,0 +1,34 @@
+#[derive(Clone, Eq)]
+enum Inner {
+    Name(string),
+    Pair(i64, f64),
+}
+
+// The derived `eq` compares payloads it holds by borrow, however they nest.
+#[derive(Clone, Eq)]
+enum Outer {
+    One(Inner),
+    Many(Vec<string>),
+}
+
+fn same(a: &Inner, b: &Inner) -> bool {
+    match a {
+        Inner::Name(x) => match b {
+            Inner::Name(y) => x == y,
+            _ => false,
+        },
+        Inner::Pair(n, f) => match b {
+            Inner::Pair(m, g) => n == m && f == g,
+            _ => false,
+        },
+    }
+}
+
+fn main() {
+    print(same(&Inner::Name("a" + "b"), &Inner::Name("ab")));
+    print(same(&Inner::Pair(1, 2.5), &Inner::Pair(1, 2.5)));
+    print(same(&Inner::Pair(1, 2.5), &Inner::Pair(2, 2.5)));
+    let outer = Outer::One(Inner::Name("q" + "r"));
+    print(outer == outer.clone());
+    print(outer != Outer::One(Inner::Pair(1, 1.0)));
+}
