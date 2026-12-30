@@ -113,6 +113,10 @@ Decisions:
   keyword-only parameters and no defaults.
 - **A bare field name in a struct literal is shorthand**: `Linear { w, b }` means
   `Linear { w: w, b: b }`, and the two forms mix (`Linear { w, b: 3 }`).
+- **A struct literal in the header of `if`, `while`, `for` or `match` goes inside
+  brackets**: in `if a == S { n: 1 } {`, the first `{` opens the body. Inside `(`,
+  `[` or `{` there is no doubt, so `if a == (S { n: 1 }) {` and
+  `if f(S { n: 1 }) {` hold a literal.
 - **One canonical formatter** (`paco fmt`).
 
 ### Evaluation order

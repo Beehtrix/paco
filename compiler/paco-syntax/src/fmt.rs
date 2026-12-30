@@ -313,11 +313,14 @@ struct Formatter<'a> {
     output: String,
     indent_level: usize,
     source: Option<&'a str>,
+    /// In the header of an `if`, `while` or `match`, outside any brackets, where
+    /// a struct literal needs parentheses of its own.
+    in_header: bool,
 }
 
 impl<'a> Formatter<'a> {
     fn new(source: Option<&'a str>) -> Self {
-        Self { output: String::new(), indent_level: 0, source }
+        Self { output: String::new(), indent_level: 0, source, in_header: false }
     }
 
     fn write(&mut self, s: &str) {
@@ -878,9 +881,11 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_block(&mut self, block: &Block) {
-        self.write("{");
+        self.bracketed("{", "}", |f| f.format_statements(block));
+    }
+
+    fn format_statements(&mut self, block: &Block) {
         if block.stmts.is_empty() && block.tail.is_none() {
-            self.write("}");
             return;
         }
         self.newline();
@@ -898,7 +903,6 @@ impl<'a> Formatter<'a> {
 
         self.dedent();
         self.write_indent();
-        self.write("}");
     }
 
     fn format_stmt(&mut self, stmt: &Stmt, is_last: bool) {
@@ -1174,9 +1178,7 @@ impl<'a> Formatter<'a> {
                 self.format_ty(ty);
             }
             Ty::Splice(expr, _) => {
-                self.write("#(");
-                self.format_expr(expr);
-                self.write(")");
+                self.bracketed("#(", ")", |f| f.format_expr(expr));
             }
         }
     }
@@ -1184,11 +1186,35 @@ impl<'a> Formatter<'a> {
     fn format_expr_with_precedence(&mut self, expr: &Expr, parent_prec: u8) {
         let prec = expr_precedence(expr);
         if prec < parent_prec {
-            self.write("(");
-            self.format_expr(expr);
-            self.write(")");
+            self.bracketed("(", ")", |f| f.format_expr(expr));
         } else {
             self.format_expr(expr);
+        }
+    }
+
+    /// The expression before the body of an `if`, `while` or `match`.
+    fn format_header(&mut self, expr: &Expr) {
+        let outer = std::mem::replace(&mut self.in_header, true);
+        self.format_expr(expr);
+        self.in_header = outer;
+    }
+
+    /// What is printed between a pair of brackets, where a struct literal needs
+    /// no parentheses.
+    fn bracketed(&mut self, open: &str, close: &str, print: impl FnOnce(&mut Self)) {
+        let outer = std::mem::replace(&mut self.in_header, false);
+        self.write(open);
+        print(self);
+        self.write(close);
+        self.in_header = outer;
+    }
+
+    fn format_list(&mut self, items: &[Expr]) {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                self.write(", ");
+            }
+            self.format_expr(item);
         }
     }
 
@@ -1210,7 +1236,7 @@ impl<'a> Formatter<'a> {
             }
             Expr::While { condition, body, .. } => {
                 self.write("while ");
-                self.format_expr(condition);
+                self.format_header(condition);
                 self.write(" ");
                 self.format_block(body);
             }
@@ -1277,13 +1303,14 @@ impl<'a> Formatter<'a> {
             }
             Expr::Quote(body, _) => self.format_quote(body),
             Expr::Splice(expr, _) => {
-                self.write("#(");
-                self.format_expr(expr);
-                self.write(")");
+                self.bracketed("#(", ")", |f| f.format_expr(expr));
             }
             Expr::Yield(expr, _) => {
                 self.write("yield ");
                 self.format_expr(expr);
+            }
+            Expr::StructLiteral { ty, fields, .. } if self.in_header => {
+                self.bracketed("(", ")", |f| f.format_struct_literal(ty, fields));
             }
             Expr::StructLiteral { ty, fields, .. } => self.format_struct_literal(ty, fields),
             Expr::Borrow { mutable, expr, .. } => self.format_borrow(*mutable, expr),
@@ -1292,7 +1319,7 @@ impl<'a> Formatter<'a> {
 
     fn format_if(&mut self, condition: &Expr, then_branch: &Block, else_branch: Option<&Expr>) {
         self.write("if ");
-        self.format_expr(condition);
+        self.format_header(condition);
         self.write(" ");
         self.format_block(then_branch);
         if let Some(else_br) = else_branch {
@@ -1303,21 +1330,21 @@ impl<'a> Formatter<'a> {
 
     fn format_match(&mut self, scrutinee: &Expr, arms: &[MatchArm]) {
         self.write("match ");
-        self.format_expr(scrutinee);
-        self.write(" {");
-        self.newline();
-        self.indent();
-        for arm in arms {
-            self.write_indent();
-            self.format_arm(arm);
-            if !matches!(arm.body, Expr::Block(_)) {
-                self.write(",");
+        self.format_header(scrutinee);
+        self.bracketed(" {", "}", |f| {
+            f.newline();
+            f.indent();
+            for arm in arms {
+                f.write_indent();
+                f.format_arm(arm);
+                if !matches!(arm.body, Expr::Block(_)) {
+                    f.write(",");
+                }
+                f.newline();
             }
-            self.newline();
-        }
-        self.dedent();
-        self.write_indent();
-        self.write("}");
+            f.dedent();
+            f.write_indent();
+        });
     }
 
     /// One arm without its separator; a spliced list of arms is its `#(..)`.
@@ -1335,14 +1362,7 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_tuple(&mut self, items: &[Expr]) {
-        self.write("(");
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 {
-                self.write(", ");
-            }
-            self.format_expr(item);
-        }
-        self.write(")");
+        self.bracketed("(", ")", |f| f.format_list(items));
     }
 
     fn format_call(&mut self, callee: &Expr, type_args: &[Ty], args: &[Expr]) {
@@ -1362,14 +1382,7 @@ impl<'a> Formatter<'a> {
             }
             self.write(">");
         }
-        self.write("(");
-        for (i, arg) in args.iter().enumerate() {
-            if i > 0 {
-                self.write(", ");
-            }
-            self.format_expr(arg);
-        }
-        self.write(")");
+        self.bracketed("(", ")", |f| f.format_list(args));
     }
 
     fn format_associated_call(&mut self, ty: &Ty, function: &str, args: &[Expr], span: Span) {
@@ -1381,27 +1394,13 @@ impl<'a> Formatter<'a> {
             // `T::#(name)` and `T::#(name)()` differ only in whether the call's span outruns the splice.
             self.format_expr(name);
             if !rest.is_empty() || span.end() > expr_span(name).end() {
-                self.write("(");
-                for (i, arg) in rest.iter().enumerate() {
-                    if i > 0 {
-                        self.write(", ");
-                    }
-                    self.format_expr(arg);
-                }
-                self.write(")");
+                self.bracketed("(", ")", |f| f.format_list(rest));
             }
             return;
         }
         self.write(function);
         if !args.is_empty() {
-            self.write("(");
-            for (i, arg) in args.iter().enumerate() {
-                if i > 0 {
-                    self.write(", ");
-                }
-                self.format_expr(arg);
-            }
-            self.write(")");
+            self.bracketed("(", ")", |f| f.format_list(args));
         } else {
             let has_parens = if let Some(src) = self.source {
                 let end = span.end();
@@ -1433,14 +1432,7 @@ impl<'a> Formatter<'a> {
 
     fn format_index(&mut self, base: &Expr, index: &[Expr]) {
         self.format_expr_with_precedence(base, 12);
-        self.write("[");
-        for (i, index_expr) in index.iter().enumerate() {
-            if i > 0 {
-                self.write(", ");
-            }
-            self.format_expr(index_expr);
-        }
-        self.write("]");
+        self.bracketed("[", "]", |f| f.format_list(index));
     }
 
     fn format_return(&mut self, val: Option<&Expr>) {
@@ -1479,26 +1471,26 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_select(&mut self, arms: &[SelectArm], default: Option<&Block>) {
-        self.write("select {");
-        self.newline();
-        self.indent();
-        for arm in arms {
-            self.write_indent();
-            if let Some(binding) = &arm.binding {
-                self.format_pat(binding);
-                self.write(" = ");
+        self.bracketed("select {", "}", |f| {
+            f.newline();
+            f.indent();
+            for arm in arms {
+                f.write_indent();
+                if let Some(binding) = &arm.binding {
+                    f.format_pat(binding);
+                    f.write(" = ");
+                }
+                f.format_expr(&arm.operation);
+                f.format_select_body(&arm.body);
             }
-            self.format_expr(&arm.operation);
-            self.format_select_body(&arm.body);
-        }
-        if let Some(def) = default {
-            self.write_indent();
-            self.write("default");
-            self.format_select_body(def);
-        }
-        self.dedent();
-        self.write_indent();
-        self.write("}");
+            if let Some(def) = default {
+                f.write_indent();
+                f.write("default");
+                f.format_select_body(def);
+            }
+            f.dedent();
+            f.write_indent();
+        });
     }
 
     /// The parser keeps an arm's body as the tail of a block of its own.
@@ -1517,9 +1509,7 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_quote(&mut self, body: &QuoteBody) {
-        self.write("quote {");
-        self.format_quote_body(body);
-        self.write("}");
+        self.bracketed("quote {", "}", |f| f.format_quote_body(body));
     }
 
     fn format_quote_body(&mut self, body: &QuoteBody) {
