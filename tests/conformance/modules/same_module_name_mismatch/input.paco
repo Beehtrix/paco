@@ -1,0 +1,8 @@
+use one::util as first;
+
+use two::util as second;
+
+fn main() {
+    let item: first::Item = second::make();
+    print(item.n);
+}

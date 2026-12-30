@@ -100,7 +100,7 @@ fn rename(module: &mut Module, own: Renames, by_module: &[(String, Renames)]) {
         if let Some((_, renames)) = by_module.iter().find(|(qualifier, _)| qualifier == target)
             && !renames.is_empty()
         {
-            imported.insert(decl.alias.clone().unwrap_or_else(|| target.clone()), renames.clone());
+            imported.insert(target.clone(), renames.clone());
         }
     }
     if own.is_empty() && imported.is_empty() {

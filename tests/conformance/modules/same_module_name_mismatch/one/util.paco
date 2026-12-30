@@ -1,0 +1,7 @@
+pub struct Item {
+    pub n: i64,
+}
+
+pub fn make() -> Item {
+    Item { n: 1 }
+}
