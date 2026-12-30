@@ -862,6 +862,9 @@ struct Lowerer<'a> {
     /// by the copy of the target that reads it, so `v[next()] += 1` calls
     /// `next` once.
     evaluated_places: HashMap<*const Expr, Place>,
+    /// The place being lowered as an assignment's target or as what a `&mut`
+    /// borrows: `index_mut`, not `index`, finds it when it is a `[]T`.
+    written_place: *const Expr,
     /// The coerced expression being lowered as its own `&T`, before the
     /// vtable is attached.
     uncoerced: Option<*const Expr>,
@@ -911,6 +914,7 @@ impl<'a> Lowerer<'a> {
             evaluated: HashMap::new(),
             source_text,
             evaluated_places: HashMap::new(),
+            written_place: std::ptr::null(),
             uncoerced: None,
             or_choices: HashMap::new(),
             give_backs: None,
@@ -3553,6 +3557,7 @@ impl<'a> Lowerer<'a> {
         } else {
             self.evaluate_place_operands(target, has_effects(value));
             let rvalue = self.lower_rvalue(value);
+            self.written_place = std::ptr::from_ref(target);
             (self.lower_place(target), rvalue)
         };
         let span = if matches!(place, Place::Index { .. }) { expr_span(target) } else { expr_span(value) };
@@ -3657,7 +3662,7 @@ impl<'a> Lowerer<'a> {
                 Place::Field { base: Box::new(self.lower_projection_base(base)), field: field.clone() }
             }
             Expr::Index { base, index, .. } if index.len() > 1 => {
-                let address = self.lower_index_dispatch_address(base, index);
+                let address = self.lower_index_dispatch_address(expr, base, index);
                 let ty = self.type_of(expr);
                 Place::Deref { address: Box::new(address), ty }
             }
@@ -3668,7 +3673,7 @@ impl<'a> Lowerer<'a> {
                     let index_operand = self.lower_operand(&index[0]);
                     Place::Index { base: Box::new(base_place), index: Box::new(index_operand) }
                 } else {
-                    let address = self.lower_index_dispatch_address(base, index);
+                    let address = self.lower_index_dispatch_address(expr, base, index);
                     let ty = self.type_of(expr);
                     Place::Deref { address: Box::new(address), ty }
                 }
@@ -4011,6 +4016,9 @@ impl<'a> Lowerer<'a> {
                 if let Some(view) = self.lower_subslice(inner) {
                     return view;
                 }
+                if *mutable {
+                    self.written_place = std::ptr::from_ref(inner.as_ref());
+                }
                 let place = self.lower_place(inner);
                 match &place {
                     Place::Local(local)
@@ -4240,19 +4248,14 @@ impl<'a> Lowerer<'a> {
     /// `lower_method_call` already uses for ordinary calls) and returns its
     /// pointer result as an `Operand`, for `lower_place` to wrap in
     /// `Place::Deref`.
-    /// Calls `index` to get a non-slice receiver's element address, for
-    /// both a read place and a write place (an index expression is lowered
-    /// to a `Place` once, before its caller decides whether to read or
-    /// assign through it). This is why a write-only type -- one exposing
-    /// `index_mut` but no `index` -- passes type-checking (`index_mut` is
-    /// what that checks) yet has no working assignment target: lowering
-    /// only ever looks up `index` here, unconditionally. Every type this
-    /// is exercised against today (`Vec`) implements both with the same
-    /// address, so the gap is latent rather than observed; giving this
-    /// method a place-direction to choose `index`/`index_mut` from needs
-    /// `lower_place`'s read and write call sites to carry that direction
-    /// too, which is its own, separate change.
-    fn lower_index_dispatch_address(&mut self, base: &Expr, index: &[Expr]) -> Operand {
+    ///
+    /// Both a read and a write use `index`, so a type that exposes
+    /// `index_mut` but no `index` passes type-checking yet has no working
+    /// assignment target. Only a `[]T` element tells them apart: `index`
+    /// returns a `&[]T`, a copy of the element's pointer and length, and a
+    /// write has to reach the element itself.
+    fn lower_index_dispatch_address(&mut self, expr: &Expr, base: &Expr, index: &[Expr]) -> Operand {
+        let written = std::ptr::eq(self.written_place, expr);
         let receiver_operand = self.lower_operand(base);
         let index_operand = match index {
             [single] => self.lower_operand(single),
@@ -4264,20 +4267,31 @@ impl<'a> Lowerer<'a> {
                 Operand::Move(Place::Local(tuple))
             }
         };
-        self.emit_index_dispatch(base, receiver_operand, index_operand)
+        self.emit_index_dispatch(base, receiver_operand, index_operand, self.type_of(expr), written)
     }
 
     /// Emits the `index(&self, i)` call once the receiver and index operands
     /// have been evaluated, and returns the element's address.
-    fn emit_index_dispatch(&mut self, base: &Expr, receiver_operand: Operand, index_operand: Operand) -> Operand {
+    fn emit_index_dispatch(
+        &mut self,
+        base: &Expr,
+        receiver_operand: Operand,
+        index_operand: Operand,
+        element: Type,
+        written: bool,
+    ) -> Operand {
         let receiver_ty = self.type_of(base);
         let type_name = type_name_of(&receiver_ty).unwrap_or_else(|| {
             panic!("indexing receiver has no resolvable named type and no built-in `[]T` layout: {receiver_ty:?}")
         });
-        let ptr_local = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        let base_target = self.registry.symbol(&format!("{type_name}::index"));
+        let is_slice = matches!(element, Type::Slice(_));
+        let mutable = is_slice && written;
+        let method = if mutable { "index_mut" } else { "index" };
+        let ptr_ty = if is_slice { Type::Borrow { mutable, ty: Box::new(element) } } else { Type::Int(IntWidth::I64) };
+        let ptr_local = self.declare_local(None, ptr_ty, false);
+        let base_target = self.registry.symbol(&format!("{type_name}::{method}"));
         let symbolic = nominal_type_args(&self.symbolic_type_of(base)).to_vec();
-        let callee = self.registry.find_method_decl(&type_name, "index").map(|(decl, _)| decl);
+        let callee = self.registry.find_method_decl(&type_name, method).map(|(decl, _)| decl);
         let (key, slots) = self.instance_of(Some(&type_name), callee, &symbolic);
         let target = CallTarget(self.instantiations.record(&base_target, &key));
         let mut args = self.hidden_values(Some(&type_name), callee, &slots, &symbolic, &[]);
