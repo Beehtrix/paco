@@ -17,6 +17,7 @@ mod layout_queries;
 mod lints;
 mod named;
 mod repr;
+mod scopes;
 mod task_safe;
 mod traits;
 mod unions;
@@ -24,6 +25,7 @@ mod unsettled;
 
 pub use boxes::{BOX, Coercion, CoercionKind, SeeThrough, dyn_owner};
 pub use captures::{CaptureMode, Captures};
+pub use scopes::ScopeRole;
 pub use cells::{cell_holds_borrow, is_mutable_cell, see_through};
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use layout_queries::is_layout_query;
@@ -286,6 +288,7 @@ pub struct TypedModule<'a> {
     seen_through: HashMap<*const Expr, usize>,
     union_bases: HashSet<*const Expr>,
     captures: HashMap<*const Expr, Captures>,
+    scope_roles: HashMap<*const Expr, ScopeRole>,
     locals: paco_resolve::Locals,
     atoms: HashMap<String, AtomInfo>,
     atoms_by_local: HashMap<LocalId, Vec<String>>,
@@ -428,6 +431,11 @@ impl<'a> TypedModule<'a> {
     /// How each closure captures the outer locals its body names.
     pub fn captures(&self) -> &HashMap<*const Expr, Captures> {
         &self.captures
+    }
+
+    /// Each closure written in a call of `scope` or `Scope::spawn`.
+    pub fn scope_roles(&self) -> &HashMap<*const Expr, ScopeRole> {
+        &self.scope_roles
     }
 
     /// Each method receiver and field base that is used through the `Rc`s and
@@ -634,6 +642,7 @@ pub fn infer_module_with_imports<'a>(
             seen_through: program.seen_through.into_inner(),
             union_bases: program.union_bases.into_inner(),
             captures: program.captures.into_inner(),
+            scope_roles: program.scope_roles.into_inner(),
             locals: program.locals,
             task_types: program.task_types,
             generic_calls,
@@ -1098,6 +1107,9 @@ struct Program {
     /// The bases of the fields that an assignment writes.
     union_writes: RefCell<HashSet<*const Expr>>,
     captures: RefCell<HashMap<*const Expr, Captures>>,
+    scope_roles: RefCell<HashMap<*const Expr, ScopeRole>>,
+    /// The functions the module being checked declares.
+    own_functions: HashSet<String>,
     /// Receivers whose method borrows the place itself, and whether by `&mut`.
     receivers: RefCell<HashMap<*const Expr, bool>>,
     /// The parameter names of the function each argument list goes to, by its
@@ -3218,6 +3230,7 @@ impl Program {
                     let bounds = self.record_bounds(function.name.clone(), &[], function, None, &[]);
                     let signature = self.function_sig(function, None, &[], &bounds, &[], reporter);
                     self.functions.insert(function.name.clone(), signature);
+                    self.own_functions.insert(function.name.clone());
                     self.register_function_attrs(function.name.clone(), function);
                     if let Some(limit) = instantiation_limit(function) {
                         self.instantiation_limits.insert(function.name.clone(), limit);
@@ -7119,7 +7132,7 @@ fn infer_closure(
     context.closure_params = inner.closure_params;
     context.unresolved_closure_params = inner.unresolved_closure_params;
     context.open_lets = inner.open_lets;
-    Type::Fn(param_types, Box::new(ret), None, false, is_move)
+    Type::Fn(param_types, Box::new(ret), None, false, is_move || program.is_scoped_task(expr))
 }
 
 /// Calls `visit` with each `return` and each `?` that leaves the closure with
@@ -7562,6 +7575,7 @@ fn infer_function_signature_call(
     if program.builtin_test_asserts.contains(name) {
         return infer_test_assert_call(call, name, args, span, program, context, reporter);
     }
+    program.note_scope_body(name, args);
     if signature.requires_unsafe {
         require_unsafe(program, reporter, span, context.in_unsafe, &format!("calling `{name}`"));
     }
@@ -7597,6 +7611,7 @@ fn infer_function_signature_call(
     boxes::check_sized(&substitutions, name, span, reporter);
     check_bounds(bounds, &substitutions, name, span, program, Some(context), reporter);
     let item_ty = substitute_generics(&signature.return_ty, &substitutions);
+    program.check_scope_result(name, args, &item_ty, span, reporter);
     named::open_existentials(item_ty, name, span, program, context)
 }
 
@@ -7812,6 +7827,9 @@ fn infer_method_call(
             infer_expr(arg, program, context, reporter);
         }
         return Type::Error;
+    }
+    if let Some(ty) = scopes::check_spawn(&receiver_ty, method, args, span, program, context, reporter) {
+        return ty;
     }
     let Some(type_name) = target_type_name(&receiver_ty) else {
         if let Type::Generic(name) = &receiver_ty {

@@ -1,10 +1,10 @@
 //! Function values (spec §3, "Closures"). Each is a pointer to an environment
 //! `[thunk, drop_fn, captures...]`, preceded by its reference count: a stack
-//! slot for a closure that borrows, one heap block for a `move` closure and a
-//! static for a `fn` item. The count of the first and the last is `-1`, which
+//! slot for a closure that borrows, one heap block for a `move` closure or a
+//! scope's task and a static for a `fn` item. The count of the first and the last is `-1`, which
 //! drop and clone glue leave alone.
 
-use paco_types::CaptureMode;
+use paco_types::{CaptureMode, ScopeRole};
 
 use super::*;
 use crate::layout::ALLOCATOR_ALIGN;
@@ -57,6 +57,8 @@ impl Lowerer<'_> {
         let Type::Fn(param_tys, ret, ..) = &closure_ty else {
             panic!("closure should type-check to a function type, found {closure_ty:?}")
         };
+        // A scope's task outlives the block that writes it.
+        let is_move = is_move || self.typed.scope_roles().get(&std::ptr::from_ref(expr)) == Some(&ScopeRole::Task);
         let (slots, dims_offset) = self.environment_slots(expr);
         let dims = self.dimension_captures();
         let thunk_name = fresh_thunk_name("closure");
