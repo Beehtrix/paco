@@ -364,6 +364,10 @@ prints it.
 - A `Copy` field of an element (`self.entries[0].id`) can be returned, passed or
   stored. It was rejected as a move when its type was a struct
   ([#550](https://github.com/pacolang/paco/issues/550)).
+- `break value` gives a `loop` its value, as the grammar says: `let n = loop { break 5; };`
+  ([#519](https://github.com/pacolang/paco/issues/519)).
+- A `break` or `continue` inside `spawn` or `comptime` that has no loop of its own is
+  `PACO-E0308`, also when there is a loop outside.
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).

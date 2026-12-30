@@ -2788,7 +2788,7 @@ impl Program {
             borrows_self: false,
             scopes: vec![HashMap::new()],
             expected_return: &Type::Unit,
-            loop_depth: 0,
+            loops: Vec::new(),
             in_unsafe: false,
             in_iter: false,
             in_comptime: true,
@@ -4257,10 +4257,20 @@ impl Program {
     }
 }
 
+/// A loop around the code being checked.
+#[derive(Default)]
+struct LoopFrame {
+    /// It is a `loop`, the only one whose `break` gives a value.
+    takes_value: bool,
+    expected: Option<Type>,
+    /// What the `break`s so far give, once there is one.
+    value: Option<Type>,
+}
+
 struct FunctionContext<'a> {
     scopes: Vec<HashMap<LocalId, Binding>>,
     expected_return: &'a Type,
-    loop_depth: usize,
+    loops: Vec<LoopFrame>,
     in_unsafe: bool,
     in_iter: bool,
     /// Whether type-checking is currently inside a `comptime { .. }`
@@ -4955,7 +4965,7 @@ fn check_function_body(
     let mut context = FunctionContext {
         scopes: vec![HashMap::new()],
         expected_return: &placeholder,
-        loop_depth: 0,
+        loops: Vec::new(),
         in_unsafe: false,
         captured_scopes: 0,
         frozen_scopes: 0,
@@ -5375,23 +5385,6 @@ fn check_let(statement: &LetStmt, program: &Program, context: &mut FunctionConte
     }
 }
 
-/// Whether a `break` in `body` exits this loop (not a nested one).
-fn loop_breaks(body: &Block) -> bool {
-    struct Breaks(bool);
-    impl ast::Visit for Breaks {
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Break(..) => self.0 = true,
-                Expr::Loop { .. } | Expr::While { .. } | Expr::Closure { .. } => {}
-                _ => ast::walk_expr(self, expr),
-            }
-        }
-    }
-    let mut breaks = Breaks(false);
-    ast::walk_block(&mut breaks, body);
-    breaks.0
-}
-
 /// `name`'s bare-name value, when it names a foreign function or a Paco
 /// `extern "<abi>" fn` item — the only two things a C function pointer type
 /// coerces from. An ordinary Paco `fn` item has no such value form (its
@@ -5472,11 +5465,46 @@ fn check_takes_type_args(
     }
 }
 
-fn infer_loop(body: &Block, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
-    context.loop_depth += 1;
+fn infer_loop(
+    expr: &Expr,
+    body: &Block,
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    // The loop that `for` and `while let` become starts where its body does.
+    let takes_value = body.span.start() != span.start();
+    let expected = named::take_hint(expr, context);
+    context.loops.push(LoopFrame { takes_value, expected, value: None });
     infer_block(body, program, context, reporter);
-    context.loop_depth -= 1;
-    if loop_breaks(body) { Type::Unit } else { Type::Never }
+    let ty = context.loops.pop().and_then(|frame| frame.value).unwrap_or(Type::Never);
+    refine_breaks(program, body, &ty);
+    ty
+}
+
+fn infer_spawn(expr: &Expr, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
+    warn_blocking_calls_on_worker(expr, program, reporter);
+    // It runs in a task: no loop out here is its own.
+    let loops = std::mem::take(&mut context.loops);
+    let inner = infer_expr(expr, program, context, reporter);
+    context.loops = loops;
+    Type::Struct("JoinHandle".to_string(), vec![inner])
+}
+
+/// Gives the values that leave a `loop` through `break` the type of the loop.
+fn refine_breaks(program: &Program, body: &Block, target: &Type) {
+    struct Breaks<'a>(&'a Program, &'a Type);
+    impl ast::Visit for Breaks<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Break(Some(value), _) => refine_branch(self.0, value, self.1),
+                Expr::Loop { .. } | Expr::While { .. } | Expr::Closure { .. } => {}
+                _ => ast::walk_expr(self, expr),
+            }
+        }
+    }
+    ast::walk_block(&mut Breaks(program, target), body);
 }
 
 fn infer_expr_uncached(
@@ -5507,7 +5535,7 @@ fn infer_expr_uncached(
             forward_if_hints(expr, then_branch, else_branch.as_deref(), context);
             infer_if(condition, then_branch, else_branch.as_deref(), *span, program, context, reporter)
         }
-        Expr::Loop { body, .. } => infer_loop(body, program, context, reporter),
+        Expr::Loop { body, span } => infer_loop(expr, body, *span, program, context, reporter),
         Expr::While { condition, body, span, .. } => infer_while(condition, body, *span, program, context, reporter),
         Expr::Call { callee, type_args, args, span, .. } => {
             infer_call(expr, callee, type_args, args, *span, program, context, reporter)
@@ -5534,7 +5562,7 @@ fn infer_expr_uncached(
         Expr::Return(value, span) => infer_return(value.as_deref(), *span, program, context, reporter),
         Expr::Break(value, span) => infer_break(value.as_deref(), *span, program, context, reporter),
         Expr::Continue(span) => {
-            if context.loop_depth == 0 {
+            if context.loops.is_empty() {
                 reporter.push(Diagnostic::error("PACO-E0308", *span, "continue cannot be used outside of a loop"));
             }
             Type::Never
@@ -5562,17 +5590,15 @@ fn infer_expr_uncached(
         Expr::Closure { is_move, params, body, .. } => {
             infer_closure(expr, *is_move, params, body, program, context, reporter)
         }
-        Expr::Spawn { expr, .. } => {
-            warn_blocking_calls_on_worker(expr, program, reporter);
-            let inner = infer_expr(expr, program, context, reporter);
-            Type::Struct("JoinHandle".to_string(), vec![inner])
-        }
+        Expr::Spawn { expr, .. } => infer_spawn(expr, program, context, reporter),
         Expr::Select { arms, default, span } => infer_select(arms, default.as_ref(), *span, program, context, reporter),
         Expr::Comptime { expr, .. } => {
             let was_comptime = context.in_comptime;
             context.in_comptime = true;
+            let loops = std::mem::take(&mut context.loops);
             let ty = infer_expr(expr, program, context, reporter);
             context.in_comptime = was_comptime;
+            context.loops = loops;
             ty
         }
         Expr::Splice(expr, _) => infer_expr(expr, program, context, reporter),
@@ -5645,9 +5671,9 @@ fn infer_while(
             format!("while condition must be bool, found {}", condition_ty.name()),
         ));
     }
-    context.loop_depth += 1;
+    context.loops.push(LoopFrame::default());
     infer_block(body, program, context, reporter);
-    context.loop_depth -= 1;
+    context.loops.pop();
     Type::Unit
 }
 
@@ -5684,12 +5710,34 @@ fn infer_break(
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
 ) -> Type {
-    if context.loop_depth == 0 {
+    let expected = context.loops.last().and_then(|frame| frame.expected.clone());
+    let given = value.map_or(Type::Unit, |value| {
+        if let Some(expected) = expected {
+            named::set_hint(value, expected, context);
+        }
+        infer_expr(value, program, context, reporter)
+    });
+    let Some(frame) = context.loops.last_mut() else {
         reporter.push(Diagnostic::error("PACO-E0308", span, "break cannot be used outside of a loop"));
+        return Type::Never;
+    };
+    if !frame.takes_value && value.is_some() {
+        let message = "break with a value cannot be used outside of a `loop`";
+        reporter.push(
+            Diagnostic::error("PACO-E0308", span, message)
+                .with_note("a `while` or a `for` can end without a `break`, so it has no value to give"),
+        );
+        return Type::Never;
     }
-    if let Some(value) = value {
-        infer_expr(value, program, context, reporter);
-    }
+    let joined = match frame.value.take() {
+        None => given,
+        Some(first) => join_branch_types(&first, &given, &context.generics).unwrap_or_else(|| {
+            let message = format!("`break` values have incompatible types: {} and {}", first.name(), given.name());
+            reporter.push(Diagnostic::error("PACO-E0304", span, message));
+            Type::Error
+        }),
+    };
+    frame.value = Some(joined);
     Type::Never
 }
 
@@ -7019,7 +7067,7 @@ fn infer_closure(
         borrows_self: context.borrows_self,
         scopes: context.scopes.clone(),
         expected_return: &expected_return,
-        loop_depth: 0,
+        loops: Vec::new(),
         in_unsafe: context.in_unsafe,
         in_iter: false,
         in_comptime: context.in_comptime,
@@ -11727,6 +11775,7 @@ fn refine_children(program: &Program, expr: &Expr, target: &Type) {
                 refine_branch(program, &arm.body, target);
             }
         }
+        Expr::Loop { body, .. } => refine_breaks(program, body, target),
         Expr::Borrow { expr, .. } => {
             if let Type::Borrow { ty, .. } = target {
                 refine_branch(program, expr, ty);
