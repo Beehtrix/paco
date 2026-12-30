@@ -295,6 +295,28 @@ fn calloc_aborts_instead_of_returning_null_when_count_times_size_overflows() {
 }
 
 #[test]
+fn join_puts_the_separator_between_the_strings() {
+    let join = |parts: &[&[u8]], sep: &[u8]| {
+        let parts: Vec<PacoStr> = parts.iter().map(|part| str_of(part)).collect();
+        let slice = PacoStr { ptr: parts.as_ptr().cast(), len: parts.len() as i64 };
+        let mut joined = empty();
+        // SAFETY: `slice` describes the live `parts`, `sep` is a live byte
+        // string and `joined` a writable local, read and then freed once.
+        unsafe {
+            paco_string_join(&slice, &str_of(sep), &mut joined);
+            let bytes = std::slice::from_raw_parts(joined.ptr, joined.len as usize).to_vec();
+            paco_free(joined.ptr.cast_mut().cast());
+            bytes
+        }
+    };
+    assert_eq!(join(&[], b", "), b"");
+    assert_eq!(join(&[b"a"], b", "), b"a");
+    assert_eq!(join(&[b"a", b"", b"bc"], b", "), b"a, , bc");
+    assert_eq!(join(&[b"a", b"b"], b""), b"ab");
+    assert_eq!(join(&[b"", b""], b"-"), b"-");
+}
+
+#[test]
 fn concat_copies_every_length_exactly() {
     let source: Vec<u8> = (0..80u8).map(|byte| b'a' + byte % 26).collect();
     for len in 0..source.len() {

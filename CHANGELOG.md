@@ -53,6 +53,9 @@ prints it.
   that cannot be moved from, such as a field reached through `&mut`, without
   cloning it ([#271](https://github.com/pacolang/paco/issues/271)).
 
+- `Map` and `Set` have `clone`, so `#[derive(Clone)]` works on a struct that
+  holds one. `Vec` has `extend`, `reverse` and `swap`, and a `Vec<string>` has
+  `join` ([#382](https://github.com/pacolang/paco/issues/382)).
 - `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
   resource behind it may be used from any task (`PACO-E0380` elsewhere)
   ([#312](https://github.com/pacolang/paco/issues/312)).

@@ -1,0 +1,44 @@
+struct Item {
+    name: string,
+
+    pub fn drop(&mut self) {
+        print("drop " + self.name);
+    }
+}
+
+fn items(prefix: string, n: i64) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    for i in 0..n {
+        out.push(Item { name: prefix + i.to_string() });
+    }
+    out
+}
+
+fn show(items: &Vec<Item>) {
+    let mut names: Vec<string> = Vec::new();
+    for item in items {
+        names.push(item.name.clone());
+    }
+    print(names.join(&" "));
+}
+
+fn main() {
+    let mut v = items("a", 3);
+    v.extend(items("b", 6));
+    show(&v);
+    v.extend(items("c", 0));
+    v.reverse();
+    show(&v);
+    v.swap(0, 8);
+    v.swap(4, 4);
+    show(&v);
+    v.truncate(2);
+
+    let mut one = items("d", 1);
+    one.reverse();
+    show(&one);
+    let mut none = items("e", 0);
+    none.reverse();
+    none.extend(one);
+    print(none.len());
+}
