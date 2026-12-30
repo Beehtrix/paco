@@ -4862,7 +4862,7 @@ impl<'a> Lowerer<'a> {
         {
             return len;
         }
-        if matches!(method, "as_ptr" | "as_mut_ptr") && slice_elem_ty(&receiver_ty).is_some() {
+        if matches!((method, strip_borrow(&receiver_ty)), ("as_ptr" | "as_mut_ptr", Type::Slice(_))) {
             return self.lower_slice_ptr_method(receiver, method, call_expr, result_ty);
         }
         if let Type::RawPointer { ty: pointee, .. } = strip_borrow(&receiver_ty) {

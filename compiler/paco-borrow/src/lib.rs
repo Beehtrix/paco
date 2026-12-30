@@ -4142,6 +4142,7 @@ fn borrow_owners_or_temporary(
         owners
     } else if place_root(expr).is_some_and(|root| state.get(root).is_some())
         || !mutable && is_static_string(expr, program, state)
+        || matches!(program.expr_types.get(&std::ptr::from_ref(expr)), Some(paco_types::Type::Never))
     {
         Vec::new()
     } else {
