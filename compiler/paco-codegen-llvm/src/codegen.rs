@@ -14,8 +14,8 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, Functi
 use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate, OptimizationLevel};
 
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET,
-    STATIC_ENV_COUNT, element_size,
+    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET,
+    SLICE_LEN_OFFSET, STATIC_ENV_COUNT, element_size,
 };
 use paco_mir::{
     BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile, Rvalue, Statement, Target,
@@ -829,6 +829,9 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     /// unwinds: it drops what the frame still owns, as cleanup, and returns.
     fn unwind_through(&self, frame: &Frame<'ctx, '_>, unwind: BasicBlock<'ctx>) {
         self.builder.position_at_end(unwind);
+        if frame.flags.iter().flatten().count() > MAX_REGISTER_OWNERS {
+            self.keep_in_memory(frame);
+        }
         self.cleaning.set(true);
         self.call_cleanup("paco_rt_cleanup_begin");
         self.drop_all_owned(frame);
@@ -841,6 +844,28 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             (None, Some(ty)) => self.builder.build_return(Some(&ty.const_zero())),
         }
         .expect("ret");
+    }
+
+    /// Stops LLVM from promoting to registers the locals `frame` may have to
+    /// drop, and their ownership flags, by letting their addresses escape.
+    ///
+    /// Every call that can unwind jumps to the unwind block, where each
+    /// promoted value takes a phi input per call. A function where each call
+    /// yields another value to drop then costs the square of its length. The
+    /// stores run only while the task unwinds.
+    fn keep_in_memory(&self, frame: &Frame<'ctx, '_>) {
+        let escaped = self.entry_alloca(frame.entry, 8, 8);
+        for (storage, flag) in frame.locals.iter().zip(&frame.flags) {
+            let (Some(flag), Storage::Register(slot, _) | Storage::Stack(slot, _) | Storage::Aggregate(slot, _)) =
+                (flag, storage)
+            else {
+                continue;
+            };
+            for address in [slot, flag] {
+                let store = self.builder.build_store(escaped, *address).expect("store");
+                store.set_volatile(true).expect("volatile store");
+            }
+        }
     }
 
     fn set_flag(&self, frame: &Frame<'ctx, '_>, local: Local, owned: bool) {

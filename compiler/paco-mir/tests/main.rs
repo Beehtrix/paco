@@ -15,6 +15,7 @@ mod lower_spawn;
 mod lower_straight_line;
 mod named_dims;
 mod question_mark;
+mod share_exits;
 mod spans;
 mod struct_literal;
 mod type_layout;

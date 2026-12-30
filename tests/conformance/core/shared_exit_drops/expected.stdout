@@ -1,0 +1,175 @@
+nested 1
+failed at 1
+nested 2
+drop 1
+failed at 2
+nested 3
+drop 2
+drop 1
+failed at 3
+nested 4
+drop 3
+drop 2
+drop 1
+failed at 4
+nested 5
+inner 7
+drop 4
+drop 3
+drop 2
+drop 1
+failed at 5
+nested 6
+inner 7
+drop 4
+drop 3
+drop 15
+drop 5
+drop 2
+drop 1
+failed at 6
+nested 8
+inner 7
+drop 4
+drop 3
+drop 15
+drop 5
+drop 16
+drop 6
+drop 17
+drop 7
+drop 2
+drop 1
+failed at 8
+nested 15
+inner 7
+drop 4
+drop 3
+drop 5
+drop 2
+drop 1
+failed at 15
+nested 99
+inner 7
+drop 4
+drop 3
+drop 15
+drop 5
+drop 16
+drop 6
+drop 17
+drop 7
+drop 8
+drop 1
+ok 2
+drop 2
+nested 100
+inner 7
+drop 4
+drop 3
+drop 15
+drop 5
+drop 2
+drop 1
+ok 6
+drop 6
+moved 1
+0
+0
+moved 2
+drop 1
+0
+drop 1
+0
+moved 3
+drop 1
+drop 2
+0
+drop 2
+drop 1
+0
+moved 4
+drop 1
+drop 2
+drop 3
+0
+drop 2
+drop 3
+drop 1
+0
+moved 5
+drop 1
+drop 2
+drop 4
+drop 3
+10
+drop 2
+drop 4
+drop 3
+drop 1
+9
+drop 1
+drop 2
+drop 1
+end
+drop 2
+drop 1
+wide 1
+failed at 1
+wide 2
+drop 1
+failed at 2
+wide 16
+drop 15
+drop 14
+drop 13
+drop 12
+drop 11
+drop 10
+drop 9
+drop 8
+drop 7
+drop 6
+drop 5
+drop 4
+drop 3
+drop 2
+drop 1
+failed at 16
+wide 17
+drop 3
+drop 16
+drop 15
+drop 14
+drop 13
+drop 12
+drop 11
+drop 10
+drop 9
+drop 8
+drop 7
+drop 6
+drop 5
+drop 4
+drop 2
+drop 1
+failed at 17
+wide 18
+drop 3
+drop 17
+drop 16
+drop 15
+drop 14
+drop 13
+drop 12
+drop 11
+drop 10
+drop 8
+drop 7
+drop 6
+drop 5
+drop 4
+drop 2
+drop 1
+ok 9
+drop 9
