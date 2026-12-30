@@ -69,7 +69,7 @@ The codebase has three layers; the architecture only governs the first two.
 | Layer    | Language  | Repository path | Responsibility                              |
 |----------|-----------|-----------------|---------------------------------------------|
 | Compiler | Rust      | `compiler/`     | Translate `.paco` to a native binary.       |
-| Runtime  | Rust + asm| `runtime/`      | M:N scheduler, channels, growable stacks.   |
+| Runtime  | Rust + asm| `runtime/`      | M:N scheduler, channels, fixed-size stacks. |
 | Stdlib   | Paco      | `stdlib/`       | `core`, `collections`, `io`, `math`.        |
 
 The compiler links the runtime into every emitted binary (§17). The stdlib is

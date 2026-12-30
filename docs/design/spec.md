@@ -1535,7 +1535,29 @@ spawn compute(data)        // fires a lightweight task, scheduled M:N
 
 Any function can be a task. No need to mark it `async`. When `compute` makes a
 blocking call, the scheduler simply runs another task in the meantime. Tasks are
-cheap (stacks that grow on demand), so spawning thousands is normal.
+cheap, so spawning thousands is normal: an idle task takes about 6 KB of resident
+memory with 10 000 of them and 4.7 KB with 100 000 (`tests/bench/task_memory.paco`,
+x86-64 Linux 6.18, 2026-12-30).
+
+**Decision: a task's stack has a fixed size.** It never grows or moves, because
+borrows point into it.
+
+- Every task runs on its own stack: 1 MiB of address space by default, followed by
+  a guard page. The system commits pages as the task touches them. An `iter fn`
+  generator has such a stack too.
+- The environment variable `PACO_TASK_STACK=<bytes>` sets the size for the whole
+  process, rounded up to the page size. With a value that is below 65536 or isn't a
+  number, the program exits with status 2 before `main` runs.
+- A stack overflow in a task or a generator ends the process; it isn't a panic, so
+  no drop runs, `join` doesn't return and output still in stdout's buffer is lost.
+  The program prints `fatal: stack overflow in a task (stack size 1048576 bytes);
+  raise it with PACO_TASK_STACK` on stderr and ends with `SIGABRT`, or with status
+  `0xC00000FD` on Windows. Running out of memory for a new stack is fatal too.
+- `main` runs on the process's main thread, with the stack the system gives it, and
+  its overflow is whatever the system does.
+- On Linux before 6.13 each stack takes two of the memory mappings a process may
+  have (`vm.max_map_count`, 65530 by default), which limits it to about 32 000 tasks
+  at a time. Later kernels keep the stacks in one mapping.
 
 `spawn f(args)` evaluates `args` in the spawning task, as an ordinary call
 would, and the new task runs `f` with their values. `spawn hold(a.clone())`

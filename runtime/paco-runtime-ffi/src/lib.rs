@@ -49,9 +49,18 @@ fn runtime() -> &'static paco_runtime::Runtime {
 
 /// Initializes the process-global runtime. Must be called exactly once,
 /// before any other `paco_rt_*` entry point; [`paco_rt_main`] calls it
-/// before the program's `main` runs.
+/// before the program's `main` runs. Ends the process with status 2 when
+/// `PACO_TASK_STACK` isn't a valid stack size.
 #[unsafe(no_mangle)]
 pub extern "C" fn paco_rt_init() {
+    if let Some(size) = std::env::var_os("PACO_TASK_STACK")
+        && let Err(error) = paco_runtime::set_stack_size(&size)
+    {
+        eprintln!("PACO_TASK_STACK: {error}");
+        std::process::exit(2);
+    }
+    // `main` runs on this thread to the end of the process, and may drive generators.
+    std::mem::forget(paco_runtime::ThreadGuard::install());
     let worker_count = std::thread::available_parallelism().map_or(1, |count| count.get());
     RUNTIME
         .set(paco_runtime::Runtime::new(worker_count))
@@ -310,12 +319,13 @@ pub unsafe extern "C" fn paco_rt_receiver_is_ready(receiver: *mut ReceiverOpaque
 // ---------------------------------------------------------------------
 
 /// The resume input is `true` when the generator is being dropped.
-type GenCoroutine = Coroutine<bool, (), (), corosensei::stack::DefaultStack>;
+type GenCoroutine = Coroutine<bool, (), (), paco_runtime::Stack>;
 type GenThunk = unsafe extern "C-unwind" fn(*const u8, i64);
 
 pub struct GeneratorOpaque {
     coroutine: Mutex<Option<GenCoroutine>>,
     yielder: Box<AtomicUsize>,
+    stack: paco_runtime::StackFrame,
     _captures: Bytes,
 }
 
@@ -324,9 +334,10 @@ impl GeneratorOpaque {
     /// caller, still unwinding.
     fn resume(&self, coroutine: &mut GenCoroutine, cancel: bool) -> std::thread::Result<CoroutineResult<(), ()>> {
         let slot: *const () = std::ptr::from_ref(self.yielder.as_ref()).cast();
-        let outer = paco_runtime::replace_current_generator(slot);
+        let mut stack = self.stack;
+        let outer = paco_runtime::enter_generator(slot, &mut stack);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| coroutine.resume(cancel)));
-        paco_runtime::replace_current_generator(outer);
+        paco_runtime::leave_generator(outer, &stack);
         outcome
     }
 }
@@ -355,7 +366,9 @@ impl Drop for GeneratorOpaque {
     }
 }
 
-// SAFETY: the coroutine is the only field that isn't `Send`. Its stack holds
+// SAFETY: the coroutine and the `StackFrame` are the only fields that aren't
+// `Send`. The frame's one pointer is null: `resume` links a copy. The
+// coroutine's stack holds
 // the generator body's Paco locals, which may cross threads as a task's may
 // (see `TaskEntry` in paco-runtime, and #142 for the borrows that get
 // through). Every resume makes it the current generator of the resuming task
@@ -394,7 +407,9 @@ pub unsafe extern "C" fn paco_rt_generator_new(
     let captures_addr = if captures_len == 0 { 0 } else { captures_buf.as_ptr() as usize };
     let yielder = Box::new(AtomicUsize::new(0));
     let slot = std::ptr::from_ref(yielder.as_ref()) as usize;
-    let coroutine = GenCoroutine::new(move |yielder: &Yielder<bool, ()>, cancel: bool| {
+    let stack = paco_runtime::new_stack();
+    let frame = paco_runtime::StackFrame::new(&stack);
+    let coroutine = GenCoroutine::with_stack(stack, move |yielder: &Yielder<bool, ()>, cancel: bool| {
         // SAFETY: `slot` is the address of the boxed `AtomicUsize` the
         // `GeneratorOpaque` below owns next to this coroutine, so it is alive
         // whenever the coroutine runs.
@@ -409,6 +424,7 @@ pub unsafe extern "C" fn paco_rt_generator_new(
     Arc::into_raw(Arc::new(GeneratorOpaque {
         coroutine: Mutex::new(Some(coroutine)),
         yielder,
+        stack: frame,
         _captures: captures_buf,
     }))
     .cast_mut()

@@ -103,7 +103,9 @@ doesn't compile or that contradicts the design.
 - **Concurrency**: lightweight M:N tasks via `spawn f(args)`. No `async`/`await` —
   the runtime suspends on I/O automatically. `spawn` returns a handle;
   `h.join() -> Result` recovers the value or the task's isolated panic (a panic
-  in a task does NOT bring down the process). Channels: `channel<T>(capacity: n)`,
+  in a task does NOT bring down the process). A task's stack is fixed at 1 MiB
+  (`PACO_TASK_STACK=<bytes>` changes it) and overflowing it does end the process, so
+  don't recurse without a bound. Channels: `channel<T>(capacity: n)`,
   `tx.send(x)?`, `rx.recv()`, `tx.close()`, and `select { ... }` (with optional `default =>`).
   A read-modify-write on shared state is `m.update(|v| *v += 1)`, which holds
   the lock across the closure; `read` then `set` is two critical sections and
