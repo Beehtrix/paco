@@ -350,6 +350,11 @@ prints it.
   variable used after that borrow ends: with `let part = &mut buf`,
   `set(&mut part[0]); print(part[0]);` was rejected with `PACO-E0604`
   ([#369](https://github.com/pacolang/paco/issues/369)).
+- A `&mut` variable that a call keeps, in its result or in another argument, can't
+  be used until that is no longer used: with `r: &mut Vec<string>`, both
+  `let held = hold(r)` and `all.push(r)` let `r.push(x)` change the `Vec` that
+  `held` and `all` still pointed to. It is `PACO-E0604`
+  ([#459](https://github.com/pacolang/paco/issues/459)).
 - `paco test` compiles a test with its whole module instead of one file. A
   `main_test.paco` next to a `main.paco` works, a test sees what the other files
   of its directory declare, and a test in a subdirectory can use the project's

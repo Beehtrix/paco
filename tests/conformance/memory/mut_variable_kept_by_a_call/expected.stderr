@@ -1,0 +1,16 @@
+error[PACO-E0604] input.paco:15:5: cannot borrow `r` as mutable because it is already borrowed by `held`
+  note at input.paco:14:21: first borrow is here
+  note at input.paco:16:11: borrow is still used here
+error[PACO-E0604] input.paco:22:5: cannot borrow `r` as mutable because it is already borrowed by `all`
+  note at input.paco:21:14: first borrow is here
+  note at input.paco:23:11: borrow is still used here
+error[PACO-E0604] input.paco:29:14: cannot borrow `r` as shared because it is already borrowed by `all`
+  note at input.paco:28:14: first borrow is here
+  note at input.paco:30:11: borrow is still used here
+error[PACO-E0607] input.paco:36:5: cannot assign to `r` while it is borrowed
+  note at input.paco:35:21: first borrow is here
+  note at input.paco:37:11: borrow is still used here
+error[PACO-E0604] input.paco:42:5: cannot borrow `r` as mutable because it is already borrowed by `head`
+  note at input.paco:41:16: first borrow is here
+  note at input.paco:43:11: borrow is still used here
+
