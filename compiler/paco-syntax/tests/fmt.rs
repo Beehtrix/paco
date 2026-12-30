@@ -59,7 +59,7 @@ fn parse_source(source: &str) -> Module {
     let mut reporter = Reporter::new();
     let tokens = lex(sources.source(file).expect("source map should hold the file just added"), file, &mut reporter);
     let module = parse_module(&tokens, &mut reporter).expect("source should parse");
-    assert!(!reporter.has_errors());
+    assert!(!reporter.has_errors(), "{}", reporter.emit_to_string(&sources));
     module
 }
 
@@ -237,6 +237,7 @@ fn a_quoted_field_keeps_its_long_form() {
 fn qualified_methods_blocks_round_trip_through_parse_and_fmt() {
     let source = "methods AppError: From<IoError> {\n    fn from(e: IoError) -> AppError {\n        AppError::Io(e)\n    }\n}\n\n\
                   methods Grid: Index<(i64, i64)> {\n    type Output = f64;\n\n    fn index(&self, i: (i64, i64)) -> &f64 {\n        &self.cells[0]\n    }\n}\n\n\
+                  methods Guard: Drop {\n    fn drop(&mut self) {}\n}\n\n\
                   methods Token: Secret {}\n";
     assert_eq!(format_module(&parse_source(source), Some(source)), source);
 }
@@ -244,5 +245,58 @@ fn qualified_methods_blocks_round_trip_through_parse_and_fmt() {
 #[test]
 fn associated_type_bindings_round_trip_through_parse_and_fmt() {
     let source = "fn total<I: Iter<Item = i64>>(items: I) -> i64 {\n    0\n}\n";
+    assert_eq!(format_module(&parse_source(source), Some(source)), source);
+}
+
+#[test]
+fn declarations_keep_their_attributes_visibility_and_qualifiers() {
+    let source = r#"#[link(name = "m")]
+extern "C" {
+    #[nonblocking]
+    fn cbrt(x: f64) -> f64;
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct P {
+    #[serde(rename = "first")]
+    pub a: u8,
+    b: u64,
+}
+
+#[repr(u8)]
+pub enum Color {
+    #[default]
+    Red = 4,
+    Green,
+}
+
+pub trait Grad {
+    type Tangent;
+
+    fn zero(&self) -> i64;
+}
+
+pub const LIMIT: i64 = 3;
+
+#[test]
+fn checks() {}
+
+pub comptime fn five() -> i64 {
+    5
+}
+
+iter fn numbers() -> i64 {
+    yield 1
+}
+
+#[derivative(of = five)]
+pub unsafe extern "C" fn exported() {}
+
+fn main() {
+    let sizes = size_of<P>();
+}
+"#;
+
     assert_eq!(format_module(&parse_source(source), Some(source)), source);
 }

@@ -886,6 +886,11 @@ if let Some(u) = first_admin(&users) {
 }
 ```
 
+The pattern of a `let`, a `for` or a closure's parameter has nowhere to go when it
+doesn't match, so it must be **irrefutable**: a name, `_`, or a tuple, a struct or
+the only variant of an enum whose parts are irrefutable too. `let Some(x) = e;` is
+an error that names a value it misses, `Option::None`; write `if let` or `match`.
+
 When matching on something borrowed, the `&` goes **before** the expression
 (`match &value { ... }`, `for x in &list`).
 
@@ -1754,9 +1759,11 @@ let n = 5;                             // no context: i64
 ```
 
 An integer literal that does not fit the type it gets is a compile-time error
-(`PACO-E0329`: `300` as a `u8`), and an integer literal never becomes a float,
-nor a float literal an integer. This is not an implicit conversion — the
-literal never had another type — so a *typed* value still needs `as`, below.
+(`PACO-E0329`: `300` as a `u8`, or `9223372036854775808` with no context). The
+sign counts, so `-9223372036854775808` is an `i64`. An integer literal never
+becomes a float, nor a float literal an integer. This is not an implicit
+conversion — the literal never had another type — so a *typed* value still needs
+`as`, below.
 
 ### Reduced-precision floating point
 
