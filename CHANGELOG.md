@@ -411,6 +411,10 @@ prints it.
 - A value of a type that an imported module declares, such as `string::CharsIter`,
   could outlive what it borrows
   ([#555](https://github.com/pacolang/paco/issues/555)).
+- `panic` takes at most one argument and shows it as `print` does, so
+  `panic(err)` works with a struct, an enum, a tuple or a collection. It crashed
+  the compiler, and a second argument was lost
+  ([#575](https://github.com/pacolang/paco/issues/575)).
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).
