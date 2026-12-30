@@ -2779,7 +2779,7 @@ impl<'a> Lowerer<'a> {
         self.switch_to(exit_id);
     }
 
-    fn lower_loop(&mut self, body: &Block) -> Operand {
+    fn lower_loop(&mut self, body: &Block, ty: &Type) -> Operand {
         let header_id = self.reserve_block();
         let exit_id = self.reserve_block();
 
@@ -2796,6 +2796,10 @@ impl<'a> Lowerer<'a> {
         self.finish_current(Terminator::Goto(header_id));
 
         self.switch_to(exit_id);
+        // Without a `break` nothing reaches the exit, so no value is copied there.
+        if matches!(ty, Type::Never) {
+            self.dead = Some(exit_id);
+        }
         Operand::Constant(Constant::Unit)
     }
 
@@ -3726,7 +3730,10 @@ impl<'a> Lowerer<'a> {
                 self.lower_while(condition, body);
                 Operand::Constant(Constant::Unit)
             }
-            Expr::Loop { body, .. } => self.lower_loop(body),
+            Expr::Loop { body, .. } => {
+                let ty = self.type_of(expr);
+                self.lower_loop(body, &ty)
+            }
             Expr::Match { scrutinee, arms, .. } => {
                 let ty = self.type_of(expr);
                 self.lower_match(scrutinee, arms, ty)

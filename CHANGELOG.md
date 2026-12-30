@@ -141,6 +141,9 @@ prints it.
 
 ### Fixed
 
+- A `loop` that only leaves through `return` can be the value of a `match` arm
+  or a branch; it crashed the compiler
+  ([#427](https://github.com/pacolang/paco/issues/427)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran
