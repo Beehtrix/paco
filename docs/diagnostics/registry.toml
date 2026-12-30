@@ -1489,6 +1489,18 @@ introduced_in = "phase-3"
 status = "active"
 lint = false
 
+[E0403]
+message_template = "the pattern of {place} must match every value, and this one misses `{witness}`"
+severity = "error"
+explanation = """
+A `let` and a closure's parameter bind names and go on; they have no other arm to run when the value has another shape. Their pattern must match every value of its type: a name, `_`, or a tuple, a struct or the only variant of an enum, whose parts do too."""
+cause = "The pattern names one variant of several, a literal or a range, directly or inside a tuple or a struct."
+fix = "Use `if let` to run code only when the pattern matches, or `match` to handle the other cases."
+spec_ref = "docs/design/spec.md#5-pattern-matching-and-strong-enums"
+introduced_in = "phase-3"
+status = "active"
+lint = false
+
 [E0501]
 message_template = "use of moved value `{name}`"
 severity = "error"

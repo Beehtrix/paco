@@ -145,6 +145,11 @@ prints it.
 - A borrow used inside a loop stays live for the whole loop: changing a `Vec`
   after reading it through a borrow the next iteration reads again compiled
   ([#271](https://github.com/pacolang/paco/issues/271)).
+- A pattern that can fail in a `let` or a closure's parameter, such as
+  `let Some(x) = e;`, is `PACO-E0403`. It used to compile and end the program with
+  an illegal instruction when the value didn't match. A `match` on a tuple or a
+  struct is checked for missing and unreachable arms like any other
+  ([#357](https://github.com/pacolang/paco/issues/357)).
 - A method that returns a borrow inside another value (`Option<&T>`, a struct
   with a borrowed field) keeps its receiver borrowed, like one that returns
   `&T`. Changing or dropping the receiver while the result was in use compiled
