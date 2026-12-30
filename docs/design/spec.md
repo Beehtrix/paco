@@ -1797,6 +1797,11 @@ let slice = &raw[0..3];   // &[]u8, whether or not it cuts a character
   `to_lower` and `to_upper` change ASCII letters only; `parse_int()` and
   `parse_float()` return `Option<i64>` and `Option<f64>` for a string that is
   exactly one number, with `parse_float` correctly rounded.
+- `parse_uint() -> Option<u64>` reads decimal digits with an optional `+`, and
+  `parse_int_radix(radix)` and `parse_uint_radix(radix)` read the digits of a
+  base from 2 to 36, letters in either case; another base panics. None of the
+  integer methods accepts a prefix such as `0x`, an underscore or a space, and
+  an empty string, a sign alone or a value that does not fit is `None`.
 - Separate types keep the cost visible: you always know whether you're dealing
   with bytes, code points, or graphemes (the latter via a library).
 

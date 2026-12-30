@@ -1,0 +1,31 @@
+use stdlib::string;
+
+fn show(text: string, value: Option<i64>) {
+    match value {
+        Some(v) => print(text + ": " + v.to_string()),
+        None => print(text + ": none"),
+    }
+}
+
+fn show_uint(text: string, value: Option<u64>) {
+    match value {
+        Some(v) => print(text + ": " + v.to_string()),
+        None => print(text + ": none"),
+    }
+}
+
+fn main() {
+    for text in "0,+7,18446744073709551615,18446744073709551616,-0,-1,,+, 1,1_000,0x10".split(&",") {
+        show_uint(text.clone(), text.parse_uint());
+    }
+    for text in "ff,FF,+a,ffffffffffffffff,10000000000000000,g,0xff,-1".split(&",") {
+        show_uint(text.clone(), text.parse_uint_radix(16));
+    }
+    for text in "-80,7fffffffffffffff,8000000000000000,-8000000000000000,-8000000000000001,-,,--1".split(&",") {
+        show(text.clone(), text.parse_int_radix(16));
+    }
+    show("12", "12".parse_int_radix(2));
+    show("-101", "-101".parse_int_radix(2));
+    show("zZ", "zZ".parse_int_radix(36));
+    show_uint("é", "é".parse_uint_radix(36));
+}

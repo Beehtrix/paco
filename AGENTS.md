@@ -125,7 +125,8 @@ doesn't compile or that contradicts the design.
   `Map::get`/`contains_key` and `Set::contains` borrow the key: `m.get(&k)`.
   With `use stdlib::string;`: `split(&sep)`, `lines()`, `trim()`,
   `contains`/`starts_with`/`ends_with`, `find(&needle)` (a byte offset),
-  `to_lower`/`to_upper` (ASCII only), `parse_int()` and `parse_float()` (both
+  `to_lower`/`to_upper` (ASCII only), `parse_int()`, `parse_uint()`,
+  `parse_int_radix(16)`, `parse_uint_radix(16)` and `parse_float()` (all
   return `Option`).
 - **Iterating**: `for x in &c` binds `&T`, `for x in &mut c` binds `&mut T`, and
   `for x in c` binds `T` and consumes `c`. `get`, `first` and `last` return a

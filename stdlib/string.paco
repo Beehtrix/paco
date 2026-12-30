@@ -173,31 +173,42 @@ pub methods string {
     /// `-` sign: `"-42"` is `Some(-42)`. `None` for anything else, including
     /// surrounding whitespace (trim first) and a value outside `i64`.
     pub fn parse_int(&self) -> Option<i64> {
+        self.parse_int_radix(10)
+    }
+
+    /// The decimal integer the whole string spells, with an optional `+`
+    /// sign, as a `u64`. `None` for anything else, as in `parse_int`.
+    pub fn parse_uint(&self) -> Option<u64> {
+        self.parse_uint_radix(10)
+    }
+
+    /// Like `parse_int` in base `radix`, whose digits past 9 are the letters
+    /// from `a` in either case: `"-ff".parse_int_radix(16)` is `Some(-255)`.
+    /// A prefix such as `0x` is not a digit. Panics unless `2 <= radix <= 36`.
+    pub fn parse_int_radix(&self, radix: i64) -> Option<i64> {
         let text: []u8 = string_to_bytes(&self);
-        let signed = text.len() > 0 && (text[0] == 43 || text[0] == 45);
-        let negative = signed && text[0] == 45;
-        let mut i: i64 = if signed { 1 } else { 0 };
-        if i == text.len() {
+        let negative = text.len() > 0 && text[0] == 45;
+        let signed = negative || text.len() > 0 && text[0] == 43;
+        let magnitude = match parse_digits(&text, if signed { 1 } else { 0 }, radix) {
+            Some(magnitude) => magnitude,
+            None => return Option::None,
+        };
+        // The magnitude of `i64`'s minimum is one more than its maximum.
+        let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 };
+        if magnitude > limit {
             return Option::None;
         }
-        let mut value: i64 = 0;
-        while i < text.len() {
-            if text[i] < 48 || text[i] > 57 {
-                return Option::None;
-            }
-            let digit = (text[i] - 48) as i64;
-            // Accumulating toward the sign reaches `i64`'s minimum too.
-            let next = match value.checked_mul(10) {
-                Some(tens) => if negative { tens.checked_sub(digit) } else { tens.checked_add(digit) },
-                None => Option::None,
-            };
-            match next {
-                Some(v) => value = v,
-                None => return Option::None,
-            }
-            i = i + 1;
-        }
-        Option::Some(value)
+        let zero: u64 = 0;
+        Option::Some(if negative { zero.wrapping_sub(magnitude) as i64 } else { magnitude as i64 })
+    }
+
+    /// Like `parse_uint` in base `radix`, with the digits of
+    /// `parse_int_radix`: `"FF".parse_uint_radix(16)` is `Some(255)`. Panics
+    /// unless `2 <= radix <= 36`.
+    pub fn parse_uint_radix(&self, radix: i64) -> Option<u64> {
+        let text: []u8 = string_to_bytes(&self);
+        let signed = text.len() > 0 && text[0] == 43;
+        parse_digits(&text, if signed { 1 } else { 0 }, radix)
     }
 
     /// The `f64` nearest the decimal number the whole string spells, such as
@@ -205,6 +216,47 @@ pub methods string {
     /// for anything else, including surrounding whitespace (trim first).
     pub fn parse_float(&self) -> Option<f64> {
         string_parse_float(&self)
+    }
+}
+
+/// The number that the digits of `text` from `start` on spell in base `radix`;
+/// `None` when there are none, one is not a digit or the value does not fit.
+fn parse_digits(text: &[]u8, start: i64, radix: i64) -> Option<u64> {
+    if radix < 2 || radix > 36 {
+        panic("the base " + radix.to_string() + " is not between 2 and 36");
+    }
+    if start == text.len() {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in start..text.len() {
+        let digit = digit_value(text[i]);
+        if digit >= radix {
+            return Option::None;
+        }
+        let next = match value.checked_mul(radix as u64) {
+            Some(shifted) => shifted.checked_add(digit as u64),
+            None => Option::None,
+        };
+        match next {
+            Some(v) => value = v,
+            None => return Option::None,
+        }
+    }
+    Option::Some(value)
+}
+
+/// 0 to 35 for `0`-`9` and then `a`-`z` in either case; 36, a digit of no
+/// base, for any other byte.
+fn digit_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        (b - 48) as i64
+    } else if b >= 97 && b <= 122 {
+        (b - 87) as i64
+    } else if b >= 65 && b <= 90 {
+        (b - 55) as i64
+    } else {
+        36
     }
 }
 

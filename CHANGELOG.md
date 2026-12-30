@@ -49,6 +49,9 @@ prints it.
   `print` accepts any struct or enum that has a `display`. A type without one is
   `PACO-E0314` instead of a compiler crash
   ([#299](https://github.com/pacolang/paco/issues/299)).
+- `parse_uint`, `parse_int_radix` and `parse_uint_radix` (`stdlib::string`)
+  read a `u64` and integers in any base from 2 to 36
+  ([#380](https://github.com/pacolang/paco/issues/380)).
 - `mem::replace` (`stdlib::mem`) and `Option::take` move a value out of a place
   that cannot be moved from, such as a field reached through `&mut`, without
   cloning it ([#271](https://github.com/pacolang/paco/issues/271)).
