@@ -1,0 +1,19 @@
+module main;
+
+#[repr(C)]
+struct P { a: u8, b: u64 }
+
+enum Shape { Dot, Line(i64) }
+
+extern "C" {
+    fn tint(c: P) -> P;
+    fn draw(s: Shape, name: string, pair: (i32, i32));
+    fn half(x: f16);
+    fn each(f: extern "C" fn(P) -> i32);
+}
+
+pub extern "C" fn exported(p: P) -> i32 {
+    0
+}
+
+fn main() {}

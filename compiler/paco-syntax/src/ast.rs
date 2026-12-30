@@ -237,6 +237,8 @@ pub struct EnumDecl {
 pub struct EnumVariant {
     pub name: String,
     pub fields: VariantFields,
+    /// `Red = 4`: the value C sees, on an enum with a `#[repr]`.
+    pub discriminant: Option<Expr>,
     pub attrs: Vec<Attribute>,
     pub span: Span,
 }

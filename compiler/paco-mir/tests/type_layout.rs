@@ -102,3 +102,26 @@ fn excessive_monomorphization_is_a_reported_compile_time_error() {
         layouts.struct_layout("Box", &[paco_types::Type::Int(width)]);
     }
 }
+
+#[test]
+fn repr_c_struct_keeps_declaration_order_and_c_padding() {
+    let module = parsed_module("#[repr(C)] struct P { a: u8, b: u64, c: u16 } struct Q { a: u8, b: u64, c: u16 }");
+    let layouts = TypeLayouts::from_module(&module);
+
+    assert_eq!(layouts.struct_layout("P", &[]).size, 24);
+    assert_eq!(layouts.struct_layout("P", &[]).align, 8);
+    assert_eq!(layouts.struct_field("P", &[], "a").1, 0);
+    assert_eq!(layouts.struct_field("P", &[], "b").1, 8);
+    assert_eq!(layouts.struct_field("P", &[], "c").1, 16);
+    assert_eq!(layouts.struct_layout("Q", &[]).size, 16);
+}
+
+#[test]
+fn repr_enum_is_as_large_as_its_integer() {
+    let module = parsed_module("#[repr(C)] enum C { A = 4, B } #[repr(u8)] enum Small { A } enum Plain { A }");
+    let layouts = TypeLayouts::from_module(&module);
+
+    assert_eq!((layouts.enum_layout("C", &[]).size, layouts.enum_layout("C", &[]).align), (4, 4));
+    assert_eq!((layouts.enum_layout("Small", &[]).size, layouts.enum_layout("Small", &[]).align), (1, 1));
+    assert_eq!(layouts.enum_layout("Plain", &[]).size, 8);
+}

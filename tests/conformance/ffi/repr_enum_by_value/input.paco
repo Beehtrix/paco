@@ -1,0 +1,94 @@
+module main;
+
+const BASE: i64 = 1 << 40;
+
+#[repr(C)]
+#[derive(Copy, Eq)]
+enum Color { Red, Green = 4, Blue }
+
+#[repr(i8)]
+#[derive(Copy)]
+enum Level { Low = -5, Mid = 0, High = 5 }
+
+#[repr(u8)]
+#[derive(Copy)]
+enum Flag { Off, On = 200 }
+
+#[repr(u16)]
+#[derive(Copy)]
+enum Port { Http = 80, Sum = 60283, Max = 60003 }
+
+#[repr(i64)]
+#[derive(Copy)]
+enum Big { Neg = -BASE, Pos = BASE }
+
+extern "C" {
+    fn next(c: Color) -> Color;
+    fn flip(l: Level) -> Level;
+    fn high() -> Flag;
+    fn port(p: Port, pad: i32, f: Flag) -> Port;
+    fn big(b: Big) -> Big;
+    fn through_name(c: Color) -> i32;
+    fn through_pointer(f: extern "C" fn(Color) -> Color, c: Color) -> i32;
+    fn flipper() -> extern "C" fn(Level) -> Level;
+}
+
+pub extern "C" fn paco_next(c: Color, steps: i32) -> Color {
+    if steps == 0 {
+        return c;
+    }
+    match c {
+        Color::Red => Color::Green,
+        Color::Green => Color::Blue,
+        Color::Blue => Color::Red,
+    }
+}
+
+extern "C" fn step(c: Color) -> Color {
+    paco_next(c, 1)
+}
+
+fn level_name(l: Level) -> string {
+    match l {
+        Level::Low => "low",
+        Level::Mid => "mid",
+        Level::High => "high",
+    }
+}
+
+struct Holder { small: Flag, level: Level, maybe: Option<Color> }
+
+fn main() {
+    unsafe {
+        print(next(Color::Red) as i32);
+        print(next(next(Color::Red)) as i32);
+        print(next(Color::Blue) == Color::Red);
+        print(level_name(flip(Level::High)));
+        print(level_name(flip(Level::Low)));
+        print(high() as u8);
+        print(match port(Port::Max, 80, Flag::On) { Port::Sum => "sum", _ => "other" });
+        print(big(Big::Pos) as i64);
+        print(through_name(Color::Green));
+        print(through_pointer(step, Color::Red));
+        let f = flipper();
+        print(f(Level::High) as i8);
+    }
+    print(paco_next(Color::Blue, 1) as i32);
+
+    let holder = Holder { small: Flag::On, level: Level::Low, maybe: Some(Color::Blue) };
+    print(holder.small as u8);
+    print(holder.level as i8);
+    match holder.maybe {
+        Some(Color::Blue) => print("blue"),
+        Some(_) => print("another"),
+        None => print("none"),
+    }
+    let mut colors: Vec<Color> = Vec::new();
+    colors.push(Color::Red);
+    colors.push(Color::Blue);
+    colors.push(Color::Green);
+    for color in colors {
+        print(color as i32);
+    }
+    print(unsafe { next(holder.maybe.unwrap()) } as i32);
+}

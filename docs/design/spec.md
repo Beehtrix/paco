@@ -607,6 +607,15 @@ fn area(s: Shape) -> f64 {
 }
 ```
 
+A variant without a payload may have an integer value when the enum has a
+`#[repr]` (§18). The value is a constant integer expression; a variant without
+one takes the previous value plus one, and the first takes 0:
+
+```paco
+#[repr(C)]
+enum Color { Red = 4, Green, Blue = 9 }    // Green is 5
+```
+
 `match` features:
 
 - **Mandatory exhaustiveness** — forgetting a case is a compile error.
@@ -2038,8 +2047,44 @@ foreign function directly.
 
 ### Layout
 
-`#[repr(C)]` gives a struct the target's C ABI layout. Without it Paco makes no
-guarantee about field order or padding and is free to reorder for packing.
+The layout of a struct or enum without a `#[repr]` is unspecified: Paco makes no
+guarantee about field order, padding or size, and may reorder fields to pack
+them. A `#[repr]` fixes the layout so C can share the memory:
+
+```paco
+#[repr(C)]
+struct Event { kind: Kind, at: i64, data: *mut u8 }
+
+#[repr(u8)]
+enum Kind { Key = 1, Mouse }
+```
+
+1. A `#[repr(C)]` struct has its fields in declaration order, with the size,
+   alignment and padding the target's C compiler gives the same struct. Each
+   field is an integer, a float, `bool`, a raw pointer, an `extern "C" fn`
+   pointer, another `#[repr(C)]` struct, or an enum with a `#[repr]`; any other
+   type is `PACO-E0375`. The struct cannot have a `drop` method (`PACO-E0375`):
+   put it in a field of an ordinary struct and give that one the `drop`.
+2. `#[repr(C)]` on an enum makes it a C `int`: an `i32`. `#[repr(u8)]`, or any
+   other integer type, makes it that integer. Values start at 0 and follow the
+   rule in §5. A value outside the integer's range is `PACO-E0329`; two
+   variants with the same value are `PACO-E0375`.
+3. A `#[repr]` on an enum with a payload, on an enum without variants, or an
+   integer one on a struct is `PACO-E0375`, and so is a variant's value in an
+   enum without a `#[repr]`.
+4. `as` converts an enum with a `#[repr]` to exactly its integer type. No cast
+   makes an enum from an integer; write a `match` on the integer.
+
+What crosses to C by value, in an `extern` block, an `extern "C" fn` item or an
+`extern "C" fn` pointer type, is an integer, `f32`, `f64`, `bool`, a raw
+pointer, an `extern "C" fn` pointer, or an enum with a `#[repr]`. Any other type
+is `PACO-E0371`; pass a pointer to it. C must return only values the enum
+declares, as it must return only 0 or 1 for a `bool`: any other value breaks the
+exhaustiveness `match` relies on. When C may add values, declare the integer
+and `match` on that.
+
+An `extern` signature with a raw pointer to a struct that is not `#[repr(C)]` is
+the warning `PACO-L0006`.
 
 ### Memory across the boundary
 
