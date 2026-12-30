@@ -274,6 +274,22 @@ fn allocation_functions_allocate_grow_and_free() {
     }
 }
 
+#[test]
+fn calloc_aligned_aligns_the_byte_at_the_offset() {
+    for align in [32, 64, 4096] {
+        for offset in [0, 8, 16] {
+            let block = paco_calloc_aligned(3, 40, align, offset).cast::<u8>();
+            assert_eq!((block as usize + offset) % align, 0, "align {align}, offset {offset}");
+            // SAFETY: `block` is 120 zeroed bytes, freed once.
+            unsafe {
+                assert_eq!(std::slice::from_raw_parts(block, 120), [0; 120]);
+                block.write_bytes(1, 120);
+                paco_free(block.cast());
+            }
+        }
+    }
+}
+
 /// The abort ends the process, so the test re-runs itself as a child (the
 /// pattern `exit.rs` uses) and checks how the child ended.
 #[test]

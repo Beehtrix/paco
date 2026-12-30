@@ -7,6 +7,7 @@ use corosensei::{Coroutine, CoroutineResult, Yielder};
 
 use crate::locals::Locals;
 use crate::scheduler::SchedulerShared;
+use crate::stack::{Stack, StackFrame, new_stack};
 
 // Thread-local accessors stay out of line: a task can resume on another
 // worker, and an inlined access could reuse the previous thread's slot.
@@ -40,23 +41,24 @@ thread_local! {
     static CURRENT_WAKER: std::cell::RefCell<Option<Waker>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) type TaskCoroutine = Coroutine<(), (), (), corosensei::stack::DefaultStack>;
+pub(crate) type TaskCoroutine = Coroutine<(), (), (), Stack>;
 
 pub(crate) struct TaskEntry {
     /// The coroutine and, while it is parked, the task's locals.
     coroutine: std::sync::Mutex<Option<(TaskCoroutine, Locals)>>,
     yielder: Arc<AtomicUsize>,
+    stack: StackFrame,
 }
 
-// SAFETY: the coroutine is the only field that isn't `Send`. Its stack holds
-// what the task owns. `Rc`, `Cell` and `RefCell` share `Arc`'s and `Mutex`'s
-// representation (an atomic count, a lock around every access), so they may
-// cross threads; a borrow may not, and paco-borrow rejects only a captured
-// local of reference type, not every borrow a spawn passes (#142). The
-// scheduler's thread-locals are reset around every resumption, and the
-// task's `Locals` swapped in and out with it, all read through
-// `#[inline(never)]` accessors, so no thread-local address is cached on the
-// stack when the task resumes on another worker. The `Locals` hold only
+// SAFETY: the coroutine and the `StackFrame` are the only fields that aren't
+// `Send`. The frame's one pointer stays null: a task's stack has no outer one.
+// The coroutine's stack holds what the task owns. An `Rc`, a `Cell` or a
+// `RefCell` on it is used by no other task (`PACO-E0505`), and the `coroutine`
+// mutex orders the workers that run this one, so its plain count and state are
+// never raced on. The scheduler's thread-locals are reset around every
+// resumption, and the task's `Locals` swapped in and out with it, all read
+// through `#[inline(never)]` accessors, so no thread-local address is cached on
+// the stack when the task resumes on another worker. The `Locals` hold only
 // addresses of heap slots and autodiff tapes, which any thread may use, the
 // functions that release the tapes, and the message of a panic unwinding.
 unsafe impl Send for TaskEntry {}
@@ -78,6 +80,15 @@ impl Waker {
         if !self.fired.swap(true, Ordering::AcqRel) {
             self.scheduler.enqueue(self.task.clone());
         }
+    }
+
+    /// Whether `wake` has put the task back in the scheduler's queue.
+    pub(crate) fn fired(&self) -> bool {
+        self.fired.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.fired, &other.fired)
     }
 }
 
@@ -102,13 +113,15 @@ where
 {
     let yielder = Arc::new(AtomicUsize::new(0));
     let slot = yielder.clone();
-    let coroutine = TaskCoroutine::new(move |yielder: &Yielder<(), ()>, ()| {
+    let stack = new_stack();
+    let frame = StackFrame::new(&stack);
+    let coroutine = TaskCoroutine::with_stack(stack, move |yielder: &Yielder<(), ()>, ()| {
         let ptr = yielder as *const Yielder<(), ()> as *const ();
         slot.store(ptr as usize, Ordering::Release);
         CURRENT_YIELDER.with(|cell| cell.set(ptr));
         body();
     });
-    Arc::new(TaskEntry { coroutine: std::sync::Mutex::new(Some((coroutine, Locals::new()))), yielder })
+    Arc::new(TaskEntry { coroutine: std::sync::Mutex::new(Some((coroutine, Locals::new()))), yielder, stack: frame })
 }
 
 pub(crate) fn resume(task: &TaskRef, scheduler: &Arc<SchedulerShared>) -> TaskPoll {
@@ -118,6 +131,10 @@ pub(crate) fn resume(task: &TaskRef, scheduler: &Arc<SchedulerShared>) -> TaskPo
 
     let mut guard = task.coroutine.lock().expect("task lock is never held across a panic: the task's own is caught");
     let (coroutine, locals) = guard.as_mut().expect("resumed a finished task");
+    // Only on the first run: a task that suspended inside a generator resumes on that one's stack.
+    if locals.stack.is_null() {
+        locals.stack = &task.stack;
+    }
     CURRENT_YIELDER.with(|cell| cell.set(task.yielder.load(Ordering::Acquire) as *const ()));
     let outcome = crate::locals::run_with(locals, || catch_unwind(AssertUnwindSafe(|| coroutine.resume(()))));
 

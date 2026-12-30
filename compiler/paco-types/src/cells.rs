@@ -123,13 +123,16 @@ impl Program {
         }
         self.register_cell_method("Cell", "get", &[], Vec::new(), generic("T"));
         let copy = || vec![("T".to_string(), vec![Bound::plain("Copy")])];
-        self.struct_bounds.insert("Cell".to_string(), copy());
+        self.type_bounds.insert("Cell".to_string(), copy());
         self.bounds.insert("Cell::new".to_string(), copy());
         for name in ["RefCell", "Mutex", "RwLock"] {
             for (method, mutable) in [("read", false), ("update", true)] {
                 let f = Type::Fn(vec![borrow(mutable, generic("T"))], Box::new(generic("R")), None, false, false);
                 self.register_cell_method(name, method, &["R"], vec![f], generic("R"));
             }
+        }
+        for name in ["Mutex", "RwLock"] {
+            self.register_cell_method(name, "is_poisoned", &[], Vec::new(), Type::Bool);
         }
         for name in ["Cell", "RefCell", "Mutex", "RwLock"] {
             self.register_cell_method(name, "set", &[], vec![generic("T")], Type::Unit);

@@ -1,5 +1,4 @@
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,28 +9,9 @@ use polling::{Event, Events, Poller};
 use crate::scheduler::SchedulerShared;
 use crate::sync::Notify;
 
-/// A sleeping task's wakeup time, ordered by `deadline` alone.
-struct Timer {
-    deadline: Instant,
-    notify: Notify,
-}
-
-impl PartialEq for Timer {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline
-    }
-}
-impl Eq for Timer {}
-impl PartialOrd for Timer {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Timer {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.deadline.cmp(&other.deadline)
-    }
-}
+/// A timer's place in the driver's queue: the deadline, then the order of
+/// creation, which tells apart timers with the same deadline.
+pub(crate) type TimerKey = (Instant, usize);
 
 /// A socket or file the OS poller can watch.
 #[cfg(unix)]
@@ -56,7 +36,7 @@ pub enum Interest {
 pub(crate) struct IoDriver {
     poller: Poller,
     waiters: Mutex<HashMap<usize, Notify>>,
-    timers: Mutex<BinaryHeap<Reverse<Timer>>>,
+    timers: Mutex<BTreeMap<TimerKey, Notify>>,
     next_key: AtomicUsize,
     shutdown: AtomicBool,
 }
@@ -66,7 +46,7 @@ impl IoDriver {
         let driver = Arc::new(Self {
             poller: Poller::new().expect("failed to create OS I/O poller"),
             waiters: Mutex::new(HashMap::new()),
-            timers: Mutex::new(BinaryHeap::new()),
+            timers: Mutex::new(BTreeMap::new()),
             next_key: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         });
@@ -110,29 +90,39 @@ impl IoDriver {
     /// Suspends the caller until `deadline`, without blocking its worker.
     pub(crate) fn sleep_until(&self, deadline: Instant, scheduler: &Arc<SchedulerShared>) {
         let notify = Notify::current(scheduler);
-        self.timers
-            .lock()
-            .expect("timer lock is never held across a panic")
-            .push(Reverse(Timer { deadline, notify: notify.clone() }));
+        self.add_timer(deadline, notify.clone());
+        notify.park();
+    }
+
+    /// Notifies `notify` once `deadline` has passed, unless the timer is
+    /// cancelled first.
+    pub(crate) fn add_timer(&self, deadline: Instant, notify: Notify) -> TimerKey {
+        let key = (deadline, self.next_key.fetch_add(1, Ordering::AcqRel));
+        self.timers.lock().expect("timer lock is never held across a panic").insert(key, notify);
         // The poll loop may already be waiting on a later deadline (or
         // none); wake it so it recomputes its timeout against this one.
         let _ = self.poller.notify();
-        notify.park();
+        key
+    }
+
+    /// Removes a timer. Once this returns, the timer has either notified
+    /// already or never will.
+    pub(crate) fn cancel_timer(&self, key: &TimerKey) {
+        self.timers.lock().expect("timer lock is never held across a panic").remove(key);
     }
 
     /// Wakes and removes every timer whose deadline has passed.
     fn fire_expired_timers(&self) {
         let now = Instant::now();
         let mut timers = self.timers.lock().expect("timer lock is never held across a panic");
-        while timers.peek().is_some_and(|Reverse(timer)| timer.deadline <= now) {
-            let Reverse(timer) = timers.pop().expect("the loop condition just peeked this timer");
-            timer.notify.notify();
+        while let Some(timer) = timers.first_entry().filter(|timer| timer.key().0 <= now) {
+            timer.remove().notify();
         }
     }
 
     /// The next timer's deadline, if any, for the poll loop's timeout.
     fn next_deadline(&self) -> Option<Instant> {
-        self.timers.lock().expect("timer lock is never held across a panic").peek().map(|Reverse(timer)| timer.deadline)
+        self.timers.lock().expect("timer lock is never held across a panic").first_key_value().map(|(key, _)| key.0)
     }
 }
 

@@ -80,7 +80,8 @@ fn a_file_without_comments_never_loses_what_it_says() {
     // The printer cannot write these yet: an argument's label, and the
     // parentheses around a called field.
     for source in ["fn main() { let c = channel<i64>(capacity: 4); }\n", "fn main() { print((counter.step)(32)); }\n"] {
-        assert_eq!(format(source), source);
+        let (module, comments) = parsed(source).expect("parses");
+        assert_eq!(format_module_with_comments(&module, source, &comments), source);
     }
 }
 
@@ -155,4 +156,12 @@ fn a_negative_integer_pattern_keeps_its_base_and_separators() {
     let (module, comments) = parsed(source).expect("parses");
     let formatted = format_module_with_comments(&module, source, &comments);
     assert!(formatted.contains("        -0xFF => 1,\n        -1_000..=-5 => 2,\n"), "{formatted}");
+}
+
+#[test]
+fn an_attribute_with_a_call_and_an_offset_of_keep_their_form() {
+    let source =
+        "#[repr(C, align(64))]\nstruct Line {\n    a: u8,\n}\n\nfn main() {\n    print(offset_of<Line>(a));\n}\n";
+    let (module, comments) = parsed(source).expect("parses");
+    assert_eq!(format_module_with_comments(&module, source, &comments), source);
 }

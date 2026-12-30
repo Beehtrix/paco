@@ -294,14 +294,16 @@ pub enum Rvalue {
         address: Operand,
         ty: Type,
     },
-    /// Allocates `size` bytes of scratch stack storage and produces its
-    /// address — a raw, type-less buffer for compiler-internal marshaling
+    /// Allocates `size` bytes of scratch stack storage, whose byte `offset` is
+    /// at a multiple of `align`, and produces its address — a raw, type-less buffer for compiler-internal marshaling
     /// (a spawn thunk's packed captures buffer, one 8-byte slot per
     /// captured scalar — see `Lowerer::lower_spawn_via`'s own scoping
     /// note), not a real Paco value or a place any Paco-level pattern
     /// ever names.
     RawAlloc {
         size: u64,
+        align: u64,
+        offset: u64,
     },
     /// The address of the named top-level function — resolved the same
     /// way `Terminator::Call`'s `CallTarget` already is (by-name, against

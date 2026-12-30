@@ -14,12 +14,13 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, Functi
 use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate, OptimizationLevel};
 
 use paco_mir::glue::{
-    CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_HEADER, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET,
-    SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, element_size,
+    CELL_COUNT_OFFSET, CELL_LOCK, CELL_LOCK_OFFSET, CELL_POISONED_BIT, CELL_UNLOCK, CELL_VALUE_OFFSET, CELL_WRITER,
+    CLOSURE_HEADER, CellUnlock, MAX_REGISTER_OWNERS, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, STATIC_ENV_COUNT,
+    VTABLE_HEADER, boxed, crosses_tasks, element_size,
 };
 use paco_mir::{
-    BOX_NEW, BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile, Rvalue,
-    Statement, Target, Terminator, TypeLayouts, UnOp,
+    ALLOCATOR_ALIGN, BOX_NEW, BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile,
+    Rvalue, Statement, Target, Terminator, TypeLayouts, UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
 
@@ -36,7 +37,8 @@ const FFI_FUNCTIONS: &[(&str, usize, FfiReturn)] = &[
     ("paco_rt_spawn", 4, FfiReturn::Pointer),
     ("paco_rt_spawn_blocking", 4, FfiReturn::Pointer),
     ("paco_calloc", 2, FfiReturn::Pointer),
-    ("paco_rt_receiver_is_ready", 1, FfiReturn::Status),
+    ("paco_rt_select", 3, FfiReturn::Pointer),
+    ("paco_calloc_aligned", 4, FfiReturn::Pointer),
     ("paco_rt_generator_new", 3, FfiReturn::Pointer),
     ("paco_rt_generator_yield", 2, FfiReturn::Status),
     ("paco_rt_generator_next", 3, FfiReturn::Status),
@@ -89,6 +91,7 @@ impl<'a> LlvmBackend<'a> {
         for (name, body) in &self.bodies {
             generator.define(name, body);
         }
+        generator.add_function_attributes();
         generator.finish_debug_info();
         if let Some((_, entry)) = self.bodies.iter().find(|(name, _)| name == paco_mir::ENTRY_SYMBOL) {
             let flag = module.add_global(context.i8_type(), None, paco_mir::ENTRY_RETURNS_VALUE_SYMBOL);
@@ -379,13 +382,24 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    fn finish_debug_info(&mut self) {
-        for function in self.module.get_functions() {
-            if function.count_basic_blocks() > 0 && self.frame_pointers {
-                let attribute = self.context.create_string_attribute("frame-pointer", "all");
-                function.add_attribute(inkwell::attributes::AttributeLoc::Function, attribute);
+    fn add_function_attributes(&self) {
+        let mut attributes = Vec::new();
+        if self.frame_pointers {
+            attributes.push(self.context.create_string_attribute("frame-pointer", "all"));
+        }
+        // A frame larger than the guard page below the stack must not step
+        // over it. On Windows LLVM probes such frames without being asked.
+        if !self.module.get_triple().as_str().to_string_lossy().contains("windows") {
+            attributes.push(self.context.create_string_attribute("probe-stack", "inline-asm"));
+        }
+        for function in self.module.get_functions().filter(|function| function.count_basic_blocks() > 0) {
+            for attribute in &attributes {
+                function.add_attribute(inkwell::attributes::AttributeLoc::Function, *attribute);
             }
         }
+    }
+
+    fn finish_debug_info(&mut self) {
         let Some(debug) = &self.debug_info else { return };
         debug.builder.finalize();
         let i32_ = self.context.i32_type();
@@ -985,7 +999,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let address = match frame.locals[local.0 as usize] {
                     Storage::Register(slot, ty) => self.as_ptr(self.load(ty, slot, 0)),
                     Storage::Stack(slot, _) | Storage::Aggregate(slot, _) => slot,
-                    Storage::Unit => panic!("place has no value (unit-typed local {local:?})"),
+                    // No bytes are read or written through it; it is only not null.
+                    Storage::Unit => self.as_ptr(self.context.i64_type().const_int(1, false).into()),
                 };
                 (address, ty)
             }
@@ -1418,7 +1433,13 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let address = self.as_ptr(self.operand(frame, address));
                 self.load(self.llvm_ty(ty).expect("cannot load a unit-typed value"), address, 0)
             }
-            Rvalue::RawAlloc { size } => self.entry_alloca(frame.entry, *size, 8).into(),
+            Rvalue::RawAlloc { size, align, offset } => {
+                // The start of the slot is aligned; the block starts where its
+                // byte `offset` is aligned too.
+                let start = offset.next_multiple_of(*align) - offset;
+                let slot = self.entry_alloca(frame.entry, size + start, *align);
+                self.offset(slot, start as i64).into()
+            }
             Rvalue::Ref { place, .. } => self.place_address(frame, place).0.into(),
             Rvalue::Quote { .. } => panic!("`quote` is evaluated at compile time"),
             Rvalue::DropGlue(ty) => match self.glue.get(ty) {
@@ -2117,9 +2138,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         if name == BOX_NEW {
             let ty = self.operand_ty(frame, &args[0]);
             let size = self.value_size(&ty).max(1) as i64;
-            let address = self
-                .call_runtime("paco_calloc", &[self.int(1).into(), self.int(size).into()], Some(self.i64().into()))
-                .expect("paco_calloc");
+            let align = self.layouts.align_of(&ty);
+            let address = self.zeroed(self.int(1).into(), size, align, 0);
             if ty != Type::Unit {
                 let value = self.owned_operand(frame, &args[0]);
                 self.store_field(value, &ty, self.as_ptr(address), 0);
@@ -2245,35 +2265,99 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    fn lock_cell(&self, frame: &Frame<'ctx, '_>, cell: PointerValue<'ctx>) {
+    /// One compare-and-swap on the lock word at `lock`: whether it was `from`.
+    fn exchange(&self, lock: PointerValue<'ctx>, from: IntValue<'ctx>, to: IntValue<'ctx>) -> IntValue<'ctx> {
+        let ordering = AtomicOrdering::SequentiallyConsistent;
+        let exchange = self.builder.build_cmpxchg(lock, from, to, ordering, ordering).expect("cmpxchg");
+        self.builder.build_extract_value(exchange, 1, "").expect("success").into_int_value()
+    }
+
+    fn atomic_load(&self, address: PointerValue<'ctx>) -> IntValue<'ctx> {
+        let load = self.builder.build_load(self.i64(), address, "").expect("load");
+        let instruction = load.as_instruction_value().expect("load instruction");
+        instruction.set_alignment(8).expect("alignment");
+        instruction.set_atomic_ordering(AtomicOrdering::SequentiallyConsistent).expect("atomic");
+        load.into_int_value()
+    }
+
+    /// Adds `delta` to the readers of the lock word at `lock`: whether it could.
+    /// It goes to `contended` when the word has anything but readers.
+    fn change_readers(
+        &self,
+        frame: &Frame<'ctx, '_>,
+        lock: PointerValue<'ctx>,
+        delta: i64,
+        contended: BasicBlock<'ctx>,
+    ) -> IntValue<'ctx> {
+        let state = self.atomic_load(lock);
+        let only_readers =
+            self.builder.build_int_compare(IntPredicate::ULT, state, self.int(CELL_WRITER), "").expect("icmp");
+        let exchange = self.block(frame.function);
+        self.branch_if(only_readers, exchange, contended);
+        self.builder.position_at_end(exchange);
+        let next = self.builder.build_int_add(state, self.int(delta), "").expect("add");
+        self.exchange(lock, state, next)
+    }
+
+    /// Takes the lock of a `Mutex` or an `RwLock`, in the runtime unless it is
+    /// free. Returns whether the cell is poisoned.
+    fn lock_cell(&self, frame: &Frame<'ctx, '_>, cell: PointerValue<'ctx>, exclusive: bool) -> BasicValueEnum<'ctx> {
         let lock = self.offset(cell, i64::from(CELL_LOCK_OFFSET));
-        let spin = self.block(frame.function);
+        let contended = self.block(frame.function);
         let acquired = self.block(frame.function);
-        self.builder.build_unconditional_branch(spin).expect("br");
-        self.builder.position_at_end(spin);
-        let exchange = self
-            .builder
-            .build_cmpxchg(
-                lock,
-                self.int(0),
-                self.int(1),
-                AtomicOrdering::SequentiallyConsistent,
-                AtomicOrdering::SequentiallyConsistent,
-            )
-            .expect("cmpxchg");
-        let success = self.builder.build_extract_value(exchange, 1, "").expect("success").into_int_value();
-        self.builder.build_conditional_branch(success, acquired, spin).expect("br");
+        let taken = if exclusive {
+            self.exchange(lock, self.int(0), self.int(CELL_WRITER))
+        } else {
+            self.change_readers(frame, lock, 1, contended)
+        };
+        let uncontended = self.builder.get_insert_block().expect("a block");
+        self.branch_if(taken, acquired, contended);
+        self.builder.position_at_end(contended);
+        let access = self.int(i64::from(exclusive));
+        let answer =
+            self.call_runtime(CELL_LOCK, &[lock.into(), access.into()], Some(self.i64().into())).expect("a result");
+        self.builder.build_unconditional_branch(acquired).expect("br");
         self.builder.position_at_end(acquired);
+        let poisoned = self.builder.build_phi(self.i64(), "").expect("phi");
+        poisoned.add_incoming(&[(&self.int(0), uncontended), (&answer, contended)]);
+        poisoned.as_basic_value()
     }
 
-    pub(crate) fn unlock_cell(&self, cell: PointerValue<'ctx>) {
+    /// Gives back the lock of a `Mutex` or an `RwLock`, in the runtime when
+    /// tasks wait for it or it is poisoned.
+    fn unlock_cell(&self, frame: &Frame<'ctx, '_>, cell: PointerValue<'ctx>, unlock: CellUnlock) {
         let lock = self.offset(cell, i64::from(CELL_LOCK_OFFSET));
-        let store = self.builder.build_store(lock, self.int(0)).expect("store");
-        store.set_alignment(8).expect("alignment");
-        store.set_atomic_ordering(AtomicOrdering::SequentiallyConsistent).expect("atomic");
+        let contended = self.block(frame.function);
+        let released = self.block(frame.function);
+        let given_back = if unlock == CellUnlock::Shared {
+            self.change_readers(frame, lock, -1, contended)
+        } else {
+            self.exchange(lock, self.int(CELL_WRITER), self.int(0))
+        };
+        self.branch_if(given_back, released, contended);
+        self.builder.position_at_end(contended);
+        self.call_unlock(cell, unlock);
+        self.builder.build_unconditional_branch(released).expect("br");
+        self.builder.position_at_end(released);
     }
 
-    pub(crate) fn atomic_add(&self, address: PointerValue<'ctx>, delta: i64) -> IntValue<'ctx> {
+    pub(crate) fn call_unlock(&self, cell: PointerValue<'ctx>, unlock: CellUnlock) {
+        let lock = self.offset(cell, i64::from(CELL_LOCK_OFFSET));
+        self.call_runtime(CELL_UNLOCK, &[lock.into(), self.int(unlock as i64).into()], None);
+    }
+
+    /// Adds `delta` to the count at `address` and returns what it was.
+    pub(crate) fn add_to_count(&self, address: PointerValue<'ctx>, delta: i64, atomic: bool) -> IntValue<'ctx> {
+        if atomic {
+            return self.atomic_add(address, delta);
+        }
+        let count = self.load(self.i64().into(), address, 0).into_int_value();
+        let next = self.builder.build_int_add(count, self.int(delta), "").expect("add");
+        self.store(address, 0, next.into());
+        count
+    }
+
+    fn atomic_add(&self, address: PointerValue<'ctx>, delta: i64) -> IntValue<'ctx> {
         self.builder
             .build_atomicrmw(AtomicRMWBinOp::Add, address, self.int(delta), AtomicOrdering::SequentiallyConsistent)
             .expect("atomicrmw")
@@ -2283,9 +2367,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         if op == "new" {
             let ty = self.operand_ty(frame, &args[0]);
             let size = i64::from(CELL_VALUE_OFFSET) + self.value_size(&ty) as i64;
-            let cell = self
-                .call_runtime("paco_calloc", &[self.int(1).into(), self.int(size).into()], Some(self.i64().into()))
-                .expect("paco_calloc");
+            let align = self.layouts.align_of(&ty);
+            let cell = self.zeroed(self.int(1).into(), size, align, i64::from(CELL_VALUE_OFFSET));
             let cell = self.as_ptr(cell);
             self.store(cell, i64::from(CELL_COUNT_OFFSET), self.int(1).into());
             if ty != Type::Unit {
@@ -2316,15 +2399,21 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 self.write_place(frame, place, value);
             }
             "clone" => {
-                self.atomic_add(cell, 1);
+                let ty = self.operand_ty(frame, &args[0]);
+                self.add_to_count(cell, 1, crosses_tasks(&ty));
                 self.write_place(frame, destination.expect("`clone` returns a value"), cell.into());
             }
             "strong_count" => {
-                let load = self.builder.build_load(self.i64(), cell, "").expect("load");
-                let instruction = load.as_instruction_value().expect("load instruction");
-                instruction.set_alignment(8).expect("alignment");
-                instruction.set_atomic_ordering(AtomicOrdering::SequentiallyConsistent).expect("atomic");
-                self.write_place(frame, destination.expect("`strong_count` returns a value"), load);
+                let count = self.atomic_load(cell);
+                self.write_place(frame, destination.expect("`strong_count` returns a value"), count.into());
+            }
+            "is_poisoned" => {
+                let state = self.atomic_load(self.offset(cell, i64::from(CELL_LOCK_OFFSET)));
+                let bit = self.int(1 << CELL_POISONED_BIT);
+                let bit = self.builder.build_and(state, bit, "").expect("and");
+                let poisoned = self.builder.build_int_compare(IntPredicate::NE, bit, self.int(0), "").expect("icmp");
+                let poisoned = self.builder.build_int_z_extend(poisoned, self.i8(), "").expect("zext");
+                self.write_place(frame, destination.expect("`is_poisoned` returns a value"), poisoned.into());
             }
             other => panic!("unknown shared-cell operation `{other}`"),
         }
@@ -2345,8 +2434,12 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     fn access_cell(&self, frame: &Frame<'ctx, '_>, op: &str, args: &[Operand], destination: Option<&Place>) {
         let cell = self.as_ptr(self.operand(frame, &args[0]));
         match op {
-            "lock" => self.lock_cell(frame, cell),
-            "unlock" => self.unlock_cell(cell),
+            "lock_shared" | "lock_exclusive" => {
+                let poisoned = self.lock_cell(frame, cell, op == "lock_exclusive");
+                if let Some(place) = destination {
+                    self.write_place(frame, place, poisoned);
+                }
+            }
             "guard" => self.write_place(frame, destination.expect("`guard` returns a value"), cell.into()),
             "value" => {
                 let value = self.offset(cell, i64::from(CELL_VALUE_OFFSET));
@@ -2360,7 +2453,10 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 self.store_field(value, &ty, cell, i64::from(CELL_VALUE_OFFSET));
                 self.write_place(frame, place, old);
             }
-            other => panic!("unknown shared-cell operation `{other}`"),
+            other => match CellUnlock::named(other) {
+                Some(unlock) => self.unlock_cell(frame, cell, unlock),
+                None => panic!("unknown shared-cell operation `{other}`"),
+            },
         }
     }
 
@@ -2372,6 +2468,24 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
+    /// A zeroed heap block of `count * size` bytes whose byte `offset` is
+    /// aligned for a value of alignment `align`.
+    pub(crate) fn zeroed(
+        &self,
+        count: BasicValueEnum<'ctx>,
+        size: i64,
+        align: u64,
+        offset: i64,
+    ) -> BasicValueEnum<'ctx> {
+        let size = self.int(size).into();
+        let i64_ty = Some(self.i64().into());
+        if align <= ALLOCATOR_ALIGN {
+            return self.call_runtime("paco_calloc", &[count, size], i64_ty).expect("paco_calloc");
+        }
+        let args = [count, size, self.int(align as i64).into(), self.int(offset).into()];
+        self.call_runtime("paco_calloc_aligned", &args, i64_ty).expect("paco_calloc_aligned")
+    }
+
     fn slice_of_zeros(&self, frame: &Frame<'ctx, '_>, args: &[Operand], destination: &Place) {
         let elem_ty = slice_elem_of(&self.place_ty(frame, destination));
         let size = element_size(&elem_ty, self.layouts);
@@ -2380,9 +2494,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         let negative =
             self.builder.build_int_compare(IntPredicate::SLT, len.into_int_value(), self.int(0), "").expect("icmp");
         self.panic_if(frame.function, negative, "negative slice length");
-        let data = self
-            .call_runtime("paco_calloc", &[len, self.int(size as i64).into()], Some(self.i64().into()))
-            .expect("paco_calloc");
+        let align = self.layouts.align_of(&elem_ty);
+        let data = self.zeroed(len, size as i64, align, 0);
         let descriptor = self.entry_alloca(frame.entry, 16, 8);
         self.store(descriptor, i64::from(SLICE_DATA_OFFSET), self.as_ptr(data).into());
         self.store(descriptor, i64::from(SLICE_LEN_OFFSET), len);
