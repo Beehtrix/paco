@@ -4,7 +4,7 @@
 
 use super::{
     BindingState, BorrowOrigin, Diagnostic, FnDecl, LocalId, Owner, OwnershipState, Pat, Program, Reporter, Span, Ty,
-    ast, expr_span, ty_may_hold_borrow_or_generic, ty_may_hold_mutable_borrow, type_name,
+    ast, expr_span, ty_may_hold_borrow_or_generic, ty_may_hold_mutable_borrow, ty_reaches, type_name,
 };
 
 /// For each parameter, whether the result may hold a borrow it was given.
@@ -23,6 +23,13 @@ pub(super) fn lenders(params: &[Ty], return_ty: &Ty, is_method: bool, program: &
         .iter()
         .enumerate()
         .map(|(index, param)| match param {
+            // `find(|x| x.done)` returns nothing that its callback holds.
+            Ty::Fn { return_ty: given, .. }
+                if !given.as_ref().is_some_and(|given| ty_may_hold_borrow_or_generic(given, program))
+                    && !ty_reaches(return_ty, program, &|ty| matches!(ty, Ty::Fn { .. })) =>
+            {
+                false
+            }
             _ if !follows_self || index == 0 => true,
             // `fn or(&self, other: &T) -> T` returns what a `T` holds.
             Ty::Borrow { ty, .. } => !is_borrow && owned_parameter(return_ty, ty, program),
