@@ -6756,9 +6756,9 @@ fn checked_for_iter_method(
     }))
 }
 
-/// `to_string`, `clone` (a copy), `hash`, the explicit integer-overflow
-/// family, and the float math methods on a primitive receiver, and `hash` on a
-/// tuple; `None` when `method` is none of them.
+/// `to_string`, `clone` (a copy), `hash`, `eq`, `cmp`, the explicit
+/// integer-overflow family, and the float math methods on a primitive receiver,
+/// and the ones a tuple has; `None` when `method` is none of them.
 fn infer_primitive_method(
     receiver_ty: Type,
     method: &str,
@@ -6776,12 +6776,18 @@ fn infer_primitive_method(
         check_args(args, &[], span, program, context, reporter, &mut HashMap::new(), None);
         return Some(receiver_ty);
     }
-    if method == "hash" && traits::has_native_hash(&receiver_ty) {
-        let bounds = [("Self".to_string(), vec![Bound::plain("Hash")])];
-        let substitutions = HashMap::from([("Self".to_string(), receiver_ty)]);
-        check_bounds(&bounds, &substitutions, "Hash::hash", span, program, Some(context), reporter);
-        check_args(args, &[], span, program, context, reporter, &mut HashMap::new(), None);
-        return Some(Type::Int(IntWidth::U64));
+    if let Some(id) = traits::native_trait(&receiver_ty, method) {
+        let bounds = [("Self".to_string(), vec![Bound::plain(id)])];
+        let substitutions = HashMap::from([("Self".to_string(), receiver_ty.clone())]);
+        check_bounds(&bounds, &substitutions, &format!("{id}::{method}"), span, program, Some(context), reporter);
+        let other = Type::Borrow { mutable: false, ty: Box::new(receiver_ty) };
+        let params = if method == "hash" { &[][..] } else { std::slice::from_ref(&other) };
+        check_args(args, params, span, program, context, reporter, &mut HashMap::new(), None);
+        return Some(match method {
+            "hash" => Type::Int(IntWidth::U64),
+            "eq" => Type::Bool,
+            _ => Type::Int(IntWidth::I64),
+        });
     }
     if let Type::Int(_) = receiver_ty
         && let Some((family, _)) = int_overflow_method(method)

@@ -2309,7 +2309,7 @@ fn check_method_call(
         ) || matches!(program.expr_types.get(&std::ptr::from_ref(receiver)), Some(paco_types::Type::Slice(_))));
     let clones_fn = method == "clone" && callee_type(receiver, program).is_some();
     let receiver_is_borrowed = slice_len
-        || signature.is_none() && is_native_hash(receiver, method, program)
+        || signature.is_none() && is_native_method(receiver, method, program)
         || clones_fn
         || signature.and_then(|signature| signature.params.first()).is_some_and(|ty| matches!(ty, Ty::Borrow { .. }));
     let receiver_borrows = signature
@@ -2393,10 +2393,10 @@ fn check_method_call(
     }
 }
 
-/// Whether the call is the `hash` the compiler supplies on a `string` or a
+/// Whether the call is a method the compiler supplies on a `string` or a
 /// tuple, which only reads its receiver.
-fn is_native_hash(receiver: &Expr, method: &str, program: &Program) -> bool {
-    method == "hash"
+fn is_native_method(receiver: &Expr, method: &str, program: &Program) -> bool {
+    matches!(method, "hash" | "eq" | "cmp")
         && matches!(
             program.expr_types.get(&std::ptr::from_ref(receiver)),
             Some(paco_types::Type::String | paco_types::Type::Tuple(_))

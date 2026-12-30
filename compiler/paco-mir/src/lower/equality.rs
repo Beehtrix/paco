@@ -1,5 +1,5 @@
-//! Lowering of the `Eq` and `Hash` the compiler supplies itself: on tuples,
-//! element by element, and on primitives when a bound reaches their methods.
+//! Lowering of the `Eq`, `Ord` and `Hash` the compiler supplies itself: on
+//! primitives, and `Eq` and `Hash` on tuples, element by element.
 
 use super::*;
 
@@ -30,7 +30,7 @@ impl Lowerer<'_> {
         Operand::Copy(Place::Local(result))
     }
 
-    /// `hash` and `eq` on a type whose `Hash` and `Eq` the compiler supplies,
+    /// `hash`, `eq` and `cmp` on a type whose traits the compiler supplies,
     /// unless a `methods` block declares the method; `None` for any other call.
     pub(super) fn lower_native_trait_method(
         &mut self,
@@ -48,8 +48,47 @@ impl Lowerer<'_> {
         match (method, args) {
             ("hash", []) => Some(self.lower_hash_of(receiver)),
             ("eq", [other]) => Some(self.lower_native_eq(false, receiver, other)),
+            ("cmp", [other]) => Some(self.lower_native_cmp(receiver, other)),
             _ => None,
         }
+    }
+
+    /// `left.cmp(right)` on a primitive: -1, 0 or 1. Floats follow the IEEE
+    /// total order, as `sort` does.
+    fn lower_native_cmp(&mut self, left: &Expr, right: &Expr) -> Operand {
+        let (left, ty) = self.lower_read_place(left, has_effects(right));
+        let (right, _) = self.lower_read_place(right, false);
+        let (left, right) = match ty {
+            Type::Float(width) => (self.total_order_key(left, width), self.total_order_key(right, width)),
+            _ => (Operand::Copy(left), Operand::Copy(right)),
+        };
+        let i64_ty = Type::Int(IntWidth::I64);
+        let [greater, less] = [BinOp::Gt, BinOp::Lt].map(|op| {
+            let holds = self.binary(op, left.clone(), right.clone(), Type::Bool);
+            let number = self.declare_local(None, i64_ty.clone(), false);
+            let cast = Rvalue::Cast { operand: holds, target: i64_ty.clone() };
+            self.push(Statement::Assign(Place::Local(number), cast));
+            Operand::Copy(Place::Local(number))
+        });
+        self.binary(BinOp::WrappingSub, greater, less, i64_ty)
+    }
+
+    /// The float's bits as a signed integer that orders as the float does: a
+    /// negative one has every bit but its sign inverted.
+    fn total_order_key(&mut self, place: Place, width: FloatWidth) -> Operand {
+        let (bits, sign_shift, magnitude) = match width {
+            FloatWidth::F64 => (IntWidth::I64, 63, i64::MAX),
+            FloatWidth::F32 => (IntWidth::I32, 31, i64::from(i32::MAX)),
+            FloatWidth::F16 | FloatWidth::BF16 => (IntWidth::I16, 15, i64::from(i16::MAX)),
+            FloatWidth::F8E4M3 | FloatWidth::F8E5M2 => unreachable!("FP8 does not satisfy `Ord`"),
+        };
+        let ty = Type::Int(bits);
+        let (address, _) = self.borrow_of(place, &Type::Float(width));
+        let value = Operand::Copy(Place::Deref { address: Box::new(address), ty: ty.clone() });
+        let constant = |value| Operand::Constant(Constant::Int(value, bits));
+        let sign = self.binary(BinOp::Shr, value.clone(), constant(sign_shift), ty.clone());
+        let inverted = self.binary(BinOp::BitAnd, sign, constant(magnitude), ty.clone());
+        self.binary(BinOp::BitXor, value, inverted, ty)
     }
 
     /// Where to read the value of `expr`, and its type: the referent of a
