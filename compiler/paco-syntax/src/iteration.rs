@@ -141,6 +141,7 @@ fn may_borrow<'t>(
         Ty::Generic { path, args, .. } => (path, args),
         Ty::Tuple(items, _) => return items.iter().any(|item| may_borrow(item, params, own, stored, seen)),
         Ty::Slice(item, _) => return may_borrow(item, params, own, stored, seen),
+        Ty::Array(args, _) => return may_borrow(&args[0], params, own, stored, seen),
         Ty::Const(..) | Ty::DynDim(_) | Ty::Expand(..) | Ty::AssocBinding(..) | Ty::Existential(..) | Ty::Never(_) => {
             return false;
         }

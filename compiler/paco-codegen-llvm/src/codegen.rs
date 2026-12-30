@@ -608,6 +608,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             Type::Struct(..)
             | Type::Enum(..)
             | Type::Tuple(_)
+            | Type::Array(_)
             | Type::Slice(_)
             | Type::String
             | Type::Borrow { .. }
@@ -628,7 +629,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
 
     pub(crate) fn is_real_aggregate(&self, ty: &Type) -> bool {
         matches!(ty, Type::Struct(name, _) if self.layouts.has_struct(name))
-            || matches!(ty, Type::Enum(..) | Type::Tuple(_) | Type::Slice(_) | Type::String)
+            || matches!(ty, Type::Enum(..) | Type::Tuple(_) | Type::Array(_) | Type::Slice(_) | Type::String)
             || paco_mir::is_slice_view(ty)
     }
 
@@ -646,6 +647,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let layout = self.layouts.tuple_layout(items);
                 (layout.size, layout.align)
             }
+            Type::Array(_) => self.layouts.size_align(ty),
             Type::Slice(_) | Type::String | Type::Borrow { .. } => (16, 8),
             other => panic!("not a real aggregate: {other:?}"),
         }
@@ -1018,23 +1020,34 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             Place::Index { base, index } => {
                 let (base_address, base_ty) = self.place_address(frame, base);
                 let elem_ty = slice_elem_of(&base_ty);
-                (self.slice_element_address(frame, base_address, index, &elem_ty), elem_ty)
+                let view = self.elements_at(base_address, &base_ty);
+                (self.element_address(frame, view, index, &elem_ty), elem_ty)
             }
             Place::Deref { address, ty } => (self.as_ptr(self.operand(frame, address)), ty.clone()),
         }
     }
 
-    /// Bounds-checked in every profile.
-    fn slice_element_address(
+    /// Where the elements of the array or slice at `address` start, and how
+    /// many there are.
+    fn elements_at(&self, address: PointerValue<'ctx>, ty: &Type) -> (PointerValue<'ctx>, IntValue<'ctx>) {
+        let ty = strip_borrow(ty);
+        if matches!(ty, Type::Array(_)) {
+            return (address, self.int(paco_mir::arrays::elements(ty) as i64));
+        }
+        let data = self.as_ptr(self.load(self.ptr().into(), address, i64::from(SLICE_DATA_OFFSET)));
+        (data, self.load(self.i64().into(), address, i64::from(SLICE_LEN_OFFSET)).into_int_value())
+    }
+
+    /// The address of element `index` of the `len` elements at `data`,
+    /// bounds-checked in every profile.
+    fn element_address(
         &self,
         frame: &Frame<'ctx, '_>,
-        base: PointerValue<'ctx>,
+        (data, len): (PointerValue<'ctx>, IntValue<'ctx>),
         index: &Operand,
         elem_ty: &Type,
     ) -> PointerValue<'ctx> {
         let size = element_size(elem_ty, self.layouts);
-        let data = self.as_ptr(self.load(self.ptr().into(), base, i64::from(SLICE_DATA_OFFSET)));
-        let len = self.load(self.i64().into(), base, i64::from(SLICE_LEN_OFFSET)).into_int_value();
         let index = self.coerce(self.operand(frame, index), self.i64().into()).into_int_value();
         let out_of_bounds = self.builder.build_int_compare(IntPredicate::UGE, index, len, "").expect("icmp");
         self.fail_if(frame.function, out_of_bounds, |generator| {
@@ -1047,9 +1060,9 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     /// `&place[start..end]`, bounds-checked in every profile.
     fn subslice(&self, frame: &Frame<'ctx, '_>, place: &Place, start: &Operand, end: &Operand) -> BasicValueEnum<'ctx> {
         let descriptor = self.as_ptr(self.read_place(frame, place));
-        let elem_size = element_size(&slice_elem_of(&self.place_ty(frame, place)), self.layouts);
-        let data = self.as_ptr(self.load(self.ptr().into(), descriptor, i64::from(SLICE_DATA_OFFSET)));
-        let len = self.load(self.i64().into(), descriptor, i64::from(SLICE_LEN_OFFSET)).into_int_value();
+        let ty = self.place_ty(frame, place);
+        let elem_size = element_size(&slice_elem_of(&ty), self.layouts);
+        let (data, len) = self.elements_at(descriptor, &ty);
         let start = self.coerce(self.operand(frame, start), self.i64().into()).into_int_value();
         let end = self.coerce(self.operand(frame, end), self.i64().into()).into_int_value();
         // Unsigned, so that a negative bound is out of range too.
@@ -1508,6 +1521,10 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             (Type::Struct(name, args), None) => {
                 let layout = self.layouts.struct_layout(name, args);
                 let address = self.entry_alloca(frame.entry, layout.size, layout.align);
+                if fields.is_empty() && layout.size > 0 {
+                    let size = self.int(layout.size as i64);
+                    self.builder.build_memset(address, 1, self.i8().const_zero(), size).expect("memset");
+                }
                 for ((declared, offset), field) in self.layouts.struct_fields(name, args).into_iter().zip(fields) {
                     let mut field_ty = self.operand_ty(frame, field);
                     if matches!(field_ty, Type::Unit) {
@@ -1554,8 +1571,29 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 }
                 address.into()
             }
+            (Type::Array(args), None) => self.array(frame, ty, &args[0], fields).into(),
             _ => panic!("aggregate codegen is not implemented yet: {ty:?} / {variant:?}"),
         }
+    }
+
+    /// An array of `ty` whose first elements are `fields` and whose others are
+    /// zero bytes.
+    fn array(&self, frame: &Frame<'ctx, '_>, ty: &Type, elem: &Type, fields: &[Operand]) -> PointerValue<'ctx> {
+        let (size, align) = self.layouts.size_align(ty);
+        let address = self.entry_alloca(frame.entry, size, align);
+        if (fields.len() as u64) < paco_mir::arrays::elements(ty) {
+            self.builder.build_memset(address, 1, self.i8().const_zero(), self.int(size as i64)).expect("memset");
+        }
+        let stride = element_size(elem, self.layouts) as i64;
+        for (index, field) in fields.iter().enumerate() {
+            let field_ty = self.operand_ty(frame, field);
+            if matches!(field_ty, Type::Unit) {
+                continue;
+            }
+            let value = self.owned_operand(frame, field);
+            self.store_field(value, &field_ty, address, index as i64 * stride);
+        }
+        address
     }
 
     fn mark_live(&self, ty: &Type, address: PointerValue<'ctx>) {
@@ -2519,7 +2557,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     fn slice_take(&self, frame: &Frame<'ctx, '_>, args: &[Operand], destination: &Place) {
         let elem_ty = slice_elem_of(&self.operand_ty(frame, &args[0]));
         let base = self.as_ptr(self.operand(frame, &args[0]));
-        let address = self.slice_element_address(frame, base, &args[1], &elem_ty);
+        let view = self.elements_at(base, &self.operand_ty(frame, &args[0]));
+        let address = self.element_address(frame, view, &args[1], &elem_ty);
         if let Some(value) = self.take_at(frame, address, &elem_ty) {
             self.write_place(frame, destination, value);
         }
@@ -2565,6 +2604,7 @@ fn strip_borrow(ty: &Type) -> &Type {
 fn slice_elem_of(ty: &Type) -> Type {
     match ty {
         Type::Slice(elem) => elem.as_ref().clone(),
+        Type::Array(args) => args[0].clone(),
         Type::Borrow { ty, .. } => slice_elem_of(ty),
         other => panic!("expected a slice type, found {other:?}"),
     }
