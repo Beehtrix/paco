@@ -1,0 +1,37 @@
+struct Name {
+    text: string,
+    length: i64,
+
+    fn hash(&self) -> u64 {
+        (self.text.hash(), self.length.hash()).hash()
+    }
+}
+
+fn hash_twice<T: Hash>(value: T) -> bool {
+    value.hash() == value.hash()
+}
+
+fn hash_ref<T: Hash>(value: &T) -> u64 {
+    value.hash()
+}
+
+fn main() {
+    let number: i64 = 5;
+    print(number.hash() == hash_ref(&number));
+    let borrow = &number;
+    print(number.hash() == hash_ref(&borrow));
+    print(true.hash() == false.hash());
+    print('a'.hash() == 'b'.hash());
+    let text = "abc";
+    print(text.hash() == hash_ref(&text));
+    let pair = (text, 1);
+    print(pair.hash() == hash_ref(&pair));
+    print(pair.hash() == ("abc", 1).hash());
+    print((1, 2).hash() == (2, 1).hash());
+    print(hash_twice(pair));
+    print(hash_twice(Name { text: "n", length: 1 }));
+    let none: Option<string> = Option::None;
+    print(none.hash() == Option::Some("a").hash());
+    print(Option::Some("a") == Option::Some("a"));
+    print(none == Option::Some("a"));
+}

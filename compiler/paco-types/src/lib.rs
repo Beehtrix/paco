@@ -6566,6 +6566,9 @@ fn infer_method_call(
                 reporter,
             );
         }
+        if let Some(ty) = infer_primitive_method(receiver_ty, method, args, span, program, context, reporter) {
+            return ty;
+        }
         reporter.push(Diagnostic::error("PACO-E0314", span, format!("method `{method}` not found")));
         return Type::Error;
     };
@@ -6753,9 +6756,9 @@ fn checked_for_iter_method(
     }))
 }
 
-/// `to_string`, `clone` (a copy), the explicit integer-overflow family, and
-/// the float math methods on a primitive receiver; `None` when `method` is
-/// none of them.
+/// `to_string`, `clone` (a copy), `hash`, the explicit integer-overflow
+/// family, and the float math methods on a primitive receiver, and `hash` on a
+/// tuple; `None` when `method` is none of them.
 fn infer_primitive_method(
     receiver_ty: Type,
     method: &str,
@@ -6772,6 +6775,13 @@ fn infer_primitive_method(
     if matches!(receiver_ty, Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char) && method == "clone" {
         check_args(args, &[], span, program, context, reporter, &mut HashMap::new(), None);
         return Some(receiver_ty);
+    }
+    if method == "hash" && traits::has_native_hash(&receiver_ty) {
+        let bounds = [("Self".to_string(), vec![Bound::plain("Hash")])];
+        let substitutions = HashMap::from([("Self".to_string(), receiver_ty)]);
+        check_bounds(&bounds, &substitutions, "Hash::hash", span, program, Some(context), reporter);
+        check_args(args, &[], span, program, context, reporter, &mut HashMap::new(), None);
+        return Some(Type::Int(IntWidth::U64));
     }
     if let Type::Int(_) = receiver_ty
         && let Some((family, _)) = int_overflow_method(method)
@@ -8134,6 +8144,16 @@ fn infer_equality(
                 Type::Error
             }
         };
+    }
+    if matches!(&left_ty, Type::Tuple(_)) && compatible(&left_ty, &right_ty) {
+        let Err(note) = program.unmet(&left_ty, &Bound::plain("Eq"), Some(context)) else { return Type::Bool };
+        let message = format!("`{}` cannot be compared: it does not satisfy `Eq`", left_ty.name());
+        let diagnostic = Diagnostic::error("PACO-E0334", span, message);
+        reporter.push(match note {
+            Some(note) => diagnostic.with_note(note),
+            None => diagnostic,
+        });
+        return Type::Error;
     }
     let is_borrow = |ty: &Type| matches!(ty, Type::Borrow { .. });
     let borrowed = is_borrow(&left_ty) || is_borrow(&right_ty);

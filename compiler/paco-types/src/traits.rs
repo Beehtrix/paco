@@ -1190,6 +1190,16 @@ impl Program {
         {
             return items.iter().try_for_each(|item| self.satisfied(item, bound, scope, with_impls));
         }
+        if let Type::Tuple(items) = ty
+            && matches!(id, "Eq" | "Hash")
+        {
+            return items.iter().try_for_each(|item| {
+                self.holds(item, bound, scope, with_impls).map_err(|note| {
+                    let reason = note.map_or_else(String::new, |note| format!(": {note}"));
+                    Some(format!("its element `{}` does not{reason}", item.name()))
+                })
+            });
+        }
         if id == "Iter" && self.is_lending(ty) {
             return unmet(LENDING_NOTE);
         }
@@ -1481,6 +1491,12 @@ fn native_satisfies(id: &str, ty: &Type) -> bool {
         id if is_differentiable(id) => arithmetic && matches!(ty, Type::Float(_)),
         _ => false,
     }
+}
+
+/// Whether the compiler supplies `hash` for `ty`, so it is called without a
+/// declaration: on a primitive, or on a tuple of types that satisfy `Hash`.
+pub(crate) fn has_native_hash(ty: &Type) -> bool {
+    native_satisfies("Hash", ty) || matches!(ty, Type::Tuple(_))
 }
 
 /// The reference table of spec §6: whether `&T` (or `&mut T`) satisfies the
