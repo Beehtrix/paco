@@ -42,15 +42,17 @@ struct Scanner {
     }
 }
 
-// What `src` points to belongs to someone else, so the struct may hold it twice.
+// What `src` points to belongs to someone else, so the struct may hold parts of it.
 struct Cursor {
     src: &[]i64,
     current: &i64,
+    rest: &[]i64,
     at: i64,
 
     fn advance(&mut self) {
         self.current = &self.src[self.at];
         self.at = self.at + 1;
+        self.rest = &self.src[self.at..self.src.len()];
     }
 }
 
@@ -114,8 +116,10 @@ fn main() {
     buf[0] = 8;
     buf[1] = 9;
     let none = 0;
-    let mut cursor = Cursor { src: &buf, current: &none, at: 0 };
+    let mut cursor = Cursor { src: &buf, current: &none, rest: &buf, at: 0 };
     cursor.advance();
+    print(cursor.rest.len());
     cursor.advance();
     print(*cursor.current);
+    print(cursor.rest.len());
 }
