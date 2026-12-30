@@ -18,9 +18,9 @@ use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::UnaryOp as AstUnOp;
 use paco_syntax::ast::{
-    BinaryOp, Block, CALL_METHOD, ClosureParam, ConstDecl, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam,
-    GenericParamKind, Item, Literal, MatchArm, Module, Pat, SelectArm, SelectOperation, Stmt, StructDecl, Ty, Visit,
-    generic_names, walk_expr,
+    BinaryOp, Block, CALL_METHOD, ClosureParam, ConstDecl, EnumDecl, Expr, FOR_CURSOR_PREFIX, FOR_ITER_METHOD, FnDecl,
+    GenericParam, GenericParamKind, Item, LetStmt, Literal, MatchArm, Module, Pat, SelectArm, SelectOperation, Stmt,
+    StructDecl, Ty, Visit, generic_names, walk_expr,
 };
 use paco_syntax::parse::expr_span;
 use paco_types::{ConstPath, FloatWidth, IntWidth, Type, TypedModule};
@@ -987,6 +987,11 @@ struct Lowerer<'a> {
     give_backs: Option<Vec<GiveBack>>,
 }
 
+/// Whether `statement` binds the hidden cursor of a `for`.
+fn is_for_cursor(statement: &Stmt) -> bool {
+    matches!(statement, Stmt::Let(LetStmt { pattern: Pat::Ident(name, _), .. }) if name.starts_with(FOR_CURSOR_PREFIX))
+}
+
 impl<'a> Lowerer<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1350,6 +1355,9 @@ impl<'a> Lowerer<'a> {
         for statement in &block.stmts {
             let first_temp = self.locals.len();
             self.lower_statement(statement);
+            if is_for_cursor(statement) {
+                self.keep_loop_temporaries(first_temp);
+            }
             let bound: std::collections::HashSet<Local> =
                 self.scope_locals.last().expect("lower_block just pushed this scope").iter().copied().collect();
             for index in (first_temp..self.locals.len()).rev() {
@@ -1372,6 +1380,16 @@ impl<'a> Lowerer<'a> {
         self.drop_scopes_from(depth);
         self.pop_scope();
         result
+    }
+
+    /// Keeps the temporaries that `e` made in `for x in e`, the locals from
+    /// `first_temp` on, until the loop ends: `x` may borrow from them. They
+    /// are dropped after the cursor.
+    fn keep_loop_temporaries(&mut self, first_temp: usize) {
+        let locals = self.scope_locals.last_mut().expect("the loop's scope is open");
+        let temporaries = (first_temp..self.locals.len()).map(|index| Local(index as u32));
+        let temporaries: Vec<Local> = temporaries.filter(|local| !locals.contains(local)).collect();
+        locals.splice(0..0, temporaries);
     }
 
     fn lower_statement(&mut self, statement: &Stmt) {
@@ -3742,7 +3760,7 @@ impl<'a> Lowerer<'a> {
                 }
             };
             debug_assert!(held != Type::Unknown);
-            if crate::is_slice_view(&opened) {
+            if crate::is_view(&opened) {
                 // Compiled code holds a `&[]T` as the pair itself, so the
                 // pointer in the box cannot be read as one.
                 let Type::Borrow { ty: owner, .. } = &ty else { unreachable!("a view opens a borrow") };
@@ -4435,8 +4453,7 @@ impl<'a> Lowerer<'a> {
         let (left, left_ty) = self.lower_compared(left);
         // A left operand that does not copy is a string, which the operator
         // borrows: the borrow checker keeps the right one from changing it.
-        let left =
-            if has_effects(right) && matches!(left, Operand::Copy(_)) { self.freeze(left, &left_ty) } else { left };
+        let left = if has_effects(right) && self.is_copy(&left_ty) { self.freeze(left, &left_ty) } else { left };
         let (right, _) = self.lower_compared(right);
         Rvalue::BinaryOp(lower_binary_op(*op), left, right)
     }
@@ -4610,12 +4627,10 @@ impl<'a> Lowerer<'a> {
         let call = self.typed.trait_call(expr);
         let method = call.map_or("index", |call| &call.method);
         let callee = self.callee(&receiver_ty, &type_name, method, call);
-        // `&[]T` is the element's pointer and length by value, and `&mut []T`
-        // the address of the element itself.
-        let ptr_ty = match self.type_of(expr) {
-            ty @ Type::Slice(_) => Type::Borrow { mutable: method == "index_mut", ty: Box::new(ty) },
-            _ => Type::Int(IntWidth::I64),
-        };
+        // A view is the element's pointer and length by value; any other
+        // borrow is the address of the element itself.
+        let borrow = Type::Borrow { mutable: method == "index_mut", ty: Box::new(self.type_of(expr)) };
+        let ptr_ty = if crate::is_view(&borrow) { borrow } else { Type::Int(IntWidth::I64) };
         let ptr_local = self.declare_local(None, ptr_ty, false);
         let (target, slots) = self.instance(&callee, &callee.args);
         let mut args = self.hidden_values(callee.owner, callee.function, &slots, &callee.args, &[]);

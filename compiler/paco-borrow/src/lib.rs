@@ -15,6 +15,7 @@ use paco_syntax::ast::{
 };
 
 mod closures;
+mod imported;
 mod lenders;
 mod places;
 mod tasks;
@@ -23,6 +24,7 @@ use closures::{
     ClosureFrame, callee_type, check_closure, check_closure_result, check_closure_stores, check_value_call,
     closure_origins, declare_envs, escaped_env, type_to_ty, value_call_origins,
 };
+use imported::ImportedNames;
 pub use tasks::{TaskModule, TaskSummary, check_task_needs};
 use tasks::{
     check_captures_crossing, check_cell_content, check_channel_crossing, check_result_crossing, check_sent_value,
@@ -429,11 +431,12 @@ impl Program {
         }
     }
 
-    fn note_variant(&mut self, owner: &str, variant: &ast::EnumVariant) {
+    fn note_variant(&mut self, owner: &str, variant: &ast::EnumVariant, imported: &ImportedNames) {
         let key = (owner.to_string(), variant.name.clone());
         let names = variant.fields.names().into_iter().map(str::to_string).collect();
         self.variant_names.insert(key.clone(), names);
-        self.variants.insert(key, variant.fields.types().into_iter().cloned().collect());
+        let types = variant.fields.types().into_iter().map(|ty| imported.qualified(ty)).collect();
+        self.variants.insert(key, types);
     }
 
     fn note_trait(&mut self, decl: &ast::TraitDecl) {
@@ -543,7 +546,7 @@ impl Program {
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
-                        self.note_variant(&name, variant);
+                        self.note_variant(&name, variant, &ImportedNames::default());
                     }
                     for method in &decl.methods {
                         self.methods.insert((name.clone(), method.name.clone()), FunctionSignature::from(method));
@@ -570,6 +573,7 @@ impl Program {
 
     fn collect_pub_items(&mut self, module: &Module, qualifier: &str) {
         let key = |name: &str| if qualifier.is_empty() { name.to_string() } else { format!("{qualifier}::{name}") };
+        let names = ImportedNames::of(module, qualifier);
         for item in &module.items {
             match item {
                 Item::Fn(function) if function.is_pub => {
@@ -582,7 +586,7 @@ impl Program {
                     }
                     self.note_grad(&name, function);
                     self.note_test_assert(&name, function);
-                    self.functions.insert(name, FunctionSignature::from(function));
+                    self.functions.insert(name, names.signature(function));
                 }
                 Item::Struct(decl) if decl.is_pub => {
                     let name = key(&decl.name);
@@ -595,16 +599,16 @@ impl Program {
                     self.note_tangent(&decl.name, decl);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for field in &decl.fields {
-                        self.fields.insert((name.clone(), field.name.clone()), field.ty.clone());
+                        self.fields.insert((name.clone(), field.name.clone()), names.qualified(&field.ty));
                     }
                     for method in &decl.methods {
                         self.methods
                             .entry((name.clone(), method.name.clone()))
-                            .or_insert_with(|| FunctionSignature::from(method));
+                            .or_insert_with(|| names.signature(method));
                         if name != decl.name {
                             self.methods
                                 .entry((decl.name.clone(), method.name.clone()))
-                                .or_insert_with(|| FunctionSignature::from(method));
+                                .or_insert_with(|| names.signature(method));
                         }
                     }
                 }
@@ -617,16 +621,16 @@ impl Program {
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
-                        self.note_variant(&name, variant);
+                        self.note_variant(&name, variant, &names);
                     }
                     for method in &decl.methods {
                         self.methods
                             .entry((name.clone(), method.name.clone()))
-                            .or_insert_with(|| FunctionSignature::from(method));
+                            .or_insert_with(|| names.signature(method));
                         if name != decl.name {
                             self.methods
                                 .entry((decl.name.clone(), method.name.clone()))
-                                .or_insert_with(|| FunctionSignature::from(method));
+                                .or_insert_with(|| names.signature(method));
                         }
                     }
                 }
@@ -642,14 +646,30 @@ impl Program {
                         for method in &block.methods {
                             self.methods
                                 .entry((name.clone(), method.name.clone()))
-                                .or_insert_with(|| FunctionSignature::from(method));
+                                .or_insert_with(|| names.signature(method));
                             self.methods
                                 .entry((qualified.clone(), method.name.clone()))
-                                .or_insert_with(|| FunctionSignature::from(method));
+                                .or_insert_with(|| names.signature(method));
                         }
                     }
                 }
                 Item::Trait(decl) if decl.is_pub => self.note_trait(decl),
+                // Nothing outside names a private type, but a public one may
+                // hold it, and a borrow in it.
+                Item::Struct(decl) => {
+                    let name = key(&decl.name);
+                    self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
+                    for field in &decl.fields {
+                        self.fields.insert((name.clone(), field.name.clone()), names.qualified(&field.ty));
+                    }
+                }
+                Item::Enum(decl) => {
+                    let name = key(&decl.name);
+                    self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
+                    for variant in &decl.variants {
+                        self.note_variant(&name, variant, &names);
+                    }
+                }
                 _ => {}
             }
         }
@@ -999,8 +1019,14 @@ impl Owner {
         std::iter::once(&self.name).chain(&self.path).map(String::as_str).collect::<Vec<_>>().join(".")
     }
 
+    /// A value that no variable owns and that its statement drops.
     fn is_temporary(&self) -> bool {
-        self.id.is_none() && self.name == TEMPORARY_BORROW_OWNER
+        self.id.is_none() && self.is_unnamed()
+    }
+
+    /// A temporary, or one that a `for` keeps until it ends.
+    fn is_unnamed(&self) -> bool {
+        self.name == TEMPORARY_BORROW_OWNER
     }
 }
 
@@ -1142,10 +1168,21 @@ impl OwnershipState {
         let (Some(id), Pat::Ident(name, _) | Pat::Binding { name, .. }) = (self.locals.pat(pattern), pattern) else {
             return;
         };
+        self.define_binding(id, name.clone(), copy, ty, borrows);
+    }
+
+    /// Adds the owner of what no variable of the program owns.
+    fn define_owner(&mut self, owner: Owner) {
+        if let Some(id) = owner.id {
+            self.define_binding(id, owner.name, false, None, Vec::new());
+        }
+    }
+
+    fn define_binding(&mut self, id: LocalId, name: String, copy: bool, ty: Option<Ty>, borrows: Vec<BorrowBinding>) {
         if let Some(scope) = self.scopes.last_mut() {
             let binding = BindingState {
                 id,
-                name: name.clone(),
+                name,
                 copy,
                 ty,
                 moved_at: None,
@@ -1375,23 +1412,25 @@ fn check_scope_end_escapes(scope_span: Span, state: &OwnershipState, reporter: &
                     reporter.push(escaped_env(borrow.created_at, borrow.created_at));
                     continue;
                 }
-                let diagnostic = Diagnostic::error(
-                    "PACO-E0602",
-                    scope_span,
-                    format!(
-                        "borrow of local `{}` is stored in `{holder}`, which outlives it; `{}` is dropped at the end of this scope",
-                        borrow.owner.name, borrow.owner.name
-                    ),
-                );
-                reporter.push(if borrow.owner.is_temporary() {
-                    diagnostic
-                } else {
-                    diagnostic
-                        .with_secondary(end_of_span(scope_span), format!("`{}` is dropped here", borrow.owner.name))
-                });
+                reporter.push(stored_past_scope(&borrow.owner, holder, scope_span));
             }
         }
     }
+}
+
+/// A borrow of `owner`, which the scope at `scope_span` drops, that a variable
+/// outside it keeps.
+fn stored_past_scope(owner: &Owner, holder: &str, scope_span: Span) -> Diagnostic {
+    if owner.is_unnamed() {
+        let message = format!("borrow of temporary value is stored in `{holder}`, which outlives it");
+        return Diagnostic::error("PACO-E0602", scope_span, message);
+    }
+    let name = &owner.name;
+    let message = format!(
+        "borrow of local `{name}` is stored in `{holder}`, which outlives it; `{name}` is dropped at the end of this scope"
+    );
+    Diagnostic::error("PACO-E0602", scope_span, message)
+        .with_secondary(end_of_span(scope_span), format!("`{name}` is dropped here"))
 }
 
 fn place_root(expr: &Expr) -> Option<&Expr> {
@@ -1590,13 +1629,13 @@ fn store_borrows(
                 let diagnostic = Diagnostic::error(
                     "PACO-E0602",
                     span,
-                    if origin.owner.is_temporary() {
+                    if origin.owner.is_unnamed() {
                         format!("borrow of temporary value is stored in `{holder}`, which outlives it")
                     } else {
                         format!("borrow of local `{}` is stored in `{holder}`, which outlives it", origin.owner.name)
                     },
                 );
-                reporter.push(if origin.owner.is_temporary() {
+                reporter.push(if origin.owner.is_unnamed() {
                     diagnostic
                 } else {
                     match state.binding_scope_span(origin.owner.id) {
@@ -3308,6 +3347,7 @@ fn check_let(
         }
     }
     let mut borrows = borrow_bindings(value, &statement.pattern, last_uses, program, state);
+    keep_loop_temporaries(&statement.pattern, &mut borrows, state);
     if let Some(Expr::Block(block)) = value
         && let Some(escaped) = borrows.iter().find(|borrow| borrow.local_escape)
     {
@@ -3324,6 +3364,25 @@ fn check_let(
         state,
         reporter,
     );
+}
+
+/// The temporaries that `e` makes in `for x in e` live until the loop ends, so
+/// they have an owner in the loop's own scope.
+fn keep_loop_temporaries(pattern: &Pat, borrows: &mut [BorrowBinding], state: &mut OwnershipState) {
+    if !matches!(pattern, Pat::Ident(name, _) if name.starts_with(ast::FOR_CURSOR_PREFIX)) {
+        return;
+    }
+    let Some(LocalId(cursor)) = state.locals.pat(pattern) else { return };
+    // No local that the program names has an id this high.
+    let owner = Owner::local(Some(LocalId(u32::MAX - cursor)), TEMPORARY_BORROW_OWNER.to_string());
+    let mut kept = false;
+    for borrow in borrows.iter_mut().filter(|borrow| borrow.owner.is_temporary()) {
+        borrow.owner = owner.clone();
+        kept = true;
+    }
+    if kept {
+        state.define_owner(owner);
+    }
 }
 
 /// A desugared `for`'s `e.$iter()` (`ast::FOR_ITER_METHOD`) is `e` itself
@@ -3994,6 +4053,7 @@ fn lent_by_receiver(
         // `for x in &xs` is `(&xs).iter()`: a borrow even where the type of
         // `xs` is not known here.
         (None, _) if matches!(receiver, Expr::Borrow { expr, .. } if place_root(expr).is_some()) => Vec::new(),
+        (None, _) if !mutable && is_static_string(receiver, program, state) => Vec::new(),
         (None, _) => vec![(Owner::temporary(), mutable)],
         (Some(root), _) if matches!(expr_ty(root, program, state), Some(Ty::Borrow { .. })) => {
             borrow_owners(receiver, mutable, state)

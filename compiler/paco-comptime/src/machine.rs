@@ -1158,9 +1158,23 @@ impl<'p, 'b> Machine<'p, 'b> {
         if end > len || start > end {
             return self.fail(format!("range {}..{} out of bounds for length {len}", start as i64, end as i64));
         }
+        let data = data + start * element_size(&elem, self.layouts);
+        self.view(&[data.to_le_bytes(), (end - start).to_le_bytes()].concat())
+    }
+
+    /// Puts the second argument where the first points and gives what was there.
+    fn value_replace(&mut self, args: &[Operand]) -> Result<Vec<u8>, Error> {
+        let address = u64::from_le_bytes(self.operand(&args[0])?[..8].try_into().expect("a pointer"));
+        let value = self.owned_operand(&args[1])?;
+        let old = self.memory.read(address, value.len())?;
+        self.memory.write(address, &value)?;
+        Ok(old)
+    }
+
+    /// The borrow of a `[data, len]` pair that no place holds.
+    fn view(&mut self, descriptor: &[u8]) -> Result<Vec<u8>, Error> {
         let view = self.memory.alloc(16, false);
-        self.memory.write_u64(view, data + start * element_size(&elem, self.layouts))?;
-        self.memory.write_u64(view + 8, end - start)?;
+        self.memory.write(view, descriptor)?;
         Ok(view.to_le_bytes().to_vec())
     }
 
@@ -1545,6 +1559,10 @@ impl<'p, 'b> Machine<'p, 'b> {
             "string_char_at" | "string_byte_at" | "string_slice_utf8" => {
                 self.string_lookup(name, args, dest_ty.as_ref())?
             }
+            "string_as_bytes" => {
+                let descriptor = self.operand_descriptor(&args[0])?;
+                Some(self.view(&descriptor)?)
+            }
             "string_to_bytes" => {
                 let text = self.string(&args[0])?;
                 Some(self.new_string(&text)?)
@@ -1554,13 +1572,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             "bytes_write_string" => self.bytes_write_string(args)?,
             "slice_sort" => self.slice_sort(args)?,
             "slice_take" => self.slice_take(args)?,
-            "value_replace" => {
-                let address = u64::from_le_bytes(self.operand(&args[0])?[..8].try_into().expect("a pointer"));
-                let value = self.owned_operand(&args[1])?;
-                let old = self.memory.read(address, value.len())?;
-                self.memory.write(address, &value)?;
-                Some(old)
-            }
+            "value_replace" => Some(self.value_replace(args)?),
             "string_hash" => self.string_hash(args)?,
             "uint_to_string" => {
                 let value = self.int_operand(&args[0], &Type::Int(IntWidth::U64))? as u64;
@@ -1684,7 +1696,10 @@ impl<'p, 'b> Machine<'p, 'b> {
             _ => {
                 let end = self.int_operand(&args[2], &Type::Int(IntWidth::I64))? as i64;
                 match paco_runtime::text::slice_utf8(&text, pos, end).map(<[u8]>::to_vec) {
-                    Some(slice) => Some(self.new_string(&slice)?),
+                    Some(slice) => {
+                        let bytes = self.new_string(&slice)?;
+                        Some(self.view(&bytes)?)
+                    }
                     None => None,
                 }
             }
