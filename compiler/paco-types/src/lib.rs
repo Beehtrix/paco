@@ -7,6 +7,7 @@ use std::marker::PhantomData;
 mod arrays;
 pub use arrays::written_len;
 mod boxes;
+mod c_values;
 mod captures;
 mod cells;
 mod dims;
@@ -3198,7 +3199,7 @@ impl Program {
     }
 
     fn check_by_value_in_c(&self, ty: &Type, span: Span, reporter: &mut Reporter) {
-        if matches!(ty, Type::Unit | Type::Never | Type::Error | Type::Unknown) || self.reprs.passes_to_c(ty) {
+        if matches!(ty, Type::Unit | Type::Never | Type::Error | Type::Unknown) || self.passes_to_c(ty) {
             return;
         }
         let name = ty.name();
@@ -3223,7 +3224,9 @@ impl Program {
             span,
             format!("`{name}` cannot be passed to C by value; pass `*const {pointee}` or `*mut {pointee}`"),
         );
-        if matches!(ty, Type::Enum(..)) && self.reprs.of(ty).align.is_some() {
+        if let Some(problem) = self.by_value_problem(ty) {
+            diagnostic = diagnostic.with_note(problem);
+        } else if matches!(ty, Type::Enum(..)) && self.reprs.of(ty).align.is_some() {
             diagnostic = diagnostic.with_note("an enum with an `align(N)` has no C type to pass it as");
         } else if matches!(ty, Type::Enum(..)) {
             diagnostic = diagnostic

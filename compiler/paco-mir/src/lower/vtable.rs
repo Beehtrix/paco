@@ -188,6 +188,7 @@ impl Lowerer<'_> {
             args: call_args,
             destination: destination.clone(),
             resume,
+            c_signature: None,
         });
         self.switch_to(resume);
         match destination {

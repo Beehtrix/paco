@@ -384,9 +384,26 @@ pub struct CallTarget(pub String);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Terminator {
     Goto(BasicBlockId),
-    SwitchInt { discriminant: Operand, targets: Vec<(i128, BasicBlockId)>, otherwise: BasicBlockId },
-    Call { target: CallTarget, args: Vec<Operand>, destination: Option<Place>, resume: BasicBlockId },
-    CallIndirect { callee: Operand, args: Vec<Operand>, destination: Option<Place>, resume: BasicBlockId },
+    SwitchInt {
+        discriminant: Operand,
+        targets: Vec<(i128, BasicBlockId)>,
+        otherwise: BasicBlockId,
+    },
+    Call {
+        target: CallTarget,
+        args: Vec<Operand>,
+        destination: Option<Place>,
+        resume: BasicBlockId,
+    },
+    CallIndirect {
+        callee: Operand,
+        args: Vec<Operand>,
+        destination: Option<Place>,
+        resume: BasicBlockId,
+        /// The parameters and result of a C function pointer; `None` for a
+        /// Paco function value.
+        c_signature: Option<Box<(Vec<Type>, Type)>>,
+    },
     Return(Operand),
     Unreachable,
 }

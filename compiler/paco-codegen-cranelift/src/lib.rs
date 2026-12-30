@@ -1,5 +1,6 @@
 //! Cranelift dev codegen backend: lowers `paco-mir::Body` to Cranelift IR.
 
+mod c_struct;
 mod debug;
 mod drop;
 mod memory;
@@ -25,7 +26,7 @@ use paco_mir::glue::{
 };
 
 use paco_mir::{
-    ALLOCATOR_ALIGN, BOX_NEW, BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, Statement,
+    ALLOCATOR_ALIGN, BOX_NEW, BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, SigAbi, Statement,
     Terminator, TypeLayouts, UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
@@ -176,17 +177,16 @@ fn declare_ffi_functions<M: Module>(module: &mut M) -> HashMap<String, FuncId> {
 fn declare_extern_functions<M: Module>(
     module: &mut M,
     externs: &[(String, Vec<Type>, Type)],
+    c_abis: &HashMap<String, SigAbi>,
 ) -> HashMap<String, FuncId> {
     let mut func_ids = HashMap::new();
     for (name, params, return_ty) in externs {
         let mut sig = module.make_signature();
-        for param in params {
-            if let Some(ty) = clif_type(param) {
-                sig.params.push(AbiParam::new(ty));
-            }
-        }
-        if let Some(ty) = clif_type(return_ty) {
-            sig.returns.push(AbiParam::new(ty));
+        if let Some(abi) = c_abis.get(name) {
+            c_struct::declare(&mut sig, abi, params, return_ty);
+        } else {
+            sig.params.extend(params.iter().filter_map(clif_type).map(AbiParam::new));
+            sig.returns.extend(clif_type(return_ty).map(AbiParam::new));
         }
         let func_id = module
             .declare_function(name, Linkage::Import, &sig)
@@ -225,7 +225,8 @@ fn define_all<M: Module>(
     panic_data: &mut PanicData<'_>,
 ) -> Result<HashMap<String, FuncId>, String> {
     let mut func_ids = declare_ffi_functions(module);
-    func_ids.extend(declare_extern_functions(module, externs));
+    let c_abis = c_struct::signatures(module, bodies.iter().chain(imports), externs, layouts);
+    func_ids.extend(declare_extern_functions(module, externs, &c_abis));
     if let Some((_, entry)) = bodies.iter().find(|(name, _)| name == paco_mir::ENTRY_SYMBOL) {
         let data_id = module
             .declare_data(paco_mir::ENTRY_RETURNS_VALUE_SYMBOL, Linkage::Export, false, false)
@@ -235,14 +236,14 @@ fn define_all<M: Module>(
         module.define_data(data_id, &description).map_err(|error| error.to_string())?;
     }
     for (name, body) in imports {
-        let sig = make_signature(module, body, layouts);
+        let sig = make_signature(module, body, layouts, c_abis.get(name));
         let func_id = module
             .declare_function(name, Linkage::Import, &sig)
             .map_err(|error| format!("failed to declare `{name}`: {error}"))?;
         func_ids.insert(name.clone(), func_id);
     }
     for (name, body) in bodies {
-        let sig = make_signature(module, body, layouts);
+        let sig = make_signature(module, body, layouts, c_abis.get(name));
         let func_id = module
             .declare_function(name, Linkage::Export, &sig)
             .map_err(|error| format!("failed to declare `{name}`: {error}"))?;
@@ -267,7 +268,7 @@ fn define_all<M: Module>(
     let mut fb_ctx = FunctionBuilderContext::new();
     for (name, body) in bodies {
         let func_id = func_ids[name];
-        ctx.func.signature = make_signature(module, body, layouts);
+        ctx.func.signature = make_signature(module, body, layouts, c_abis.get(name));
         ctx.func.name = UserFuncName::user(0, func_id.as_u32());
         compile_function_with(
             module,
@@ -277,9 +278,9 @@ fn define_all<M: Module>(
             &func_ids,
             layouts,
             &glue,
-            &params,
+            Callees { params: &params, c_abis: &c_abis },
             panic_data,
-            Some(func_id),
+            Some((name, func_id)),
         );
         module.define_function(func_id, &mut ctx).map_err(|error| format!("failed to define `{name}`: {error}"))?;
         if panic_data.debug
@@ -440,8 +441,13 @@ fn compile_float_rem<M: Module>(
     f64_to_float(module, builder, result, width)
 }
 
-fn make_signature<M: Module>(module: &M, body: &Body, layouts: &TypeLayouts<'_>) -> Signature {
+fn make_signature<M: Module>(module: &M, body: &Body, layouts: &TypeLayouts<'_>, c_abi: Option<&SigAbi>) -> Signature {
     let mut sig = module.make_signature();
+    if let Some(abi) = c_abi {
+        let params: Vec<Type> = body.locals[..body.param_count].iter().map(|local| local.ty.clone()).collect();
+        c_struct::declare(&mut sig, abi, &params, &body.return_ty);
+        return sig;
+    }
     if is_real_aggregate(&body.return_ty, layouts) {
         sig.params.push(AbiParam::new(types::I64));
     }
@@ -478,6 +484,13 @@ enum LocalStorage {
     Aggregate(cranelift_codegen::ir::StackSlot, u64, u64),
 }
 
+/// What a call needs to know about the function it names.
+#[derive(Clone, Copy)]
+struct Callees<'a> {
+    params: &'a HashMap<String, Vec<Type>>,
+    c_abis: &'a HashMap<String, SigAbi>,
+}
+
 /// Bundles the read-only, per-function context every codegen helper needs,
 /// so functions taking it don't each spell out `locals`/`body`/`layouts`.
 struct Ctx<'a> {
@@ -494,7 +507,9 @@ struct Ctx<'a> {
     glue_refs: HashMap<Type, (FuncRef, FuncRef)>,
     /// Set while a local owns a value that still has to be dropped.
     flags: Vec<Option<Flag>>,
-    params: &'a HashMap<String, Vec<Type>>,
+    callees: Callees<'a>,
+    /// How this function crosses the C boundary, if structs do so by value.
+    c_abi: Option<&'a SigAbi>,
     panics: PanicSites,
     config: TargetFrontendConfig,
 }
@@ -589,7 +604,7 @@ pub fn compile_function<M: Module>(
         func_ids,
         layouts,
         &Glue::default(),
-        &HashMap::new(),
+        Callees { params: &HashMap::new(), c_abis: &HashMap::new() },
         &mut PanicData::default(),
         None,
     );
@@ -969,32 +984,18 @@ fn compile_function_with<M: Module>(
     func_ids: &HashMap<String, FuncId>,
     layouts: &TypeLayouts<'_>,
     glue: &Glue,
-    params: &HashMap<String, Vec<Type>>,
+    callees: Callees<'_>,
     panic_data: &mut PanicData<'_>,
-    own: Option<FuncId>,
+    own: Option<(&str, FuncId)>,
 ) {
     let mut builder = FunctionBuilder::new(&mut ctx.func, fb_ctx);
-    let panics = panic_data.sites(module, &mut builder, body, own);
+    let panics = panic_data.sites(module, &mut builder, body, own.map(|(_, id)| id));
     builder.set_srcloc(panics.here.get().3);
 
     let clif_blocks: Vec<_> = body.blocks.iter().map(|_| builder.create_block()).collect();
 
     let locals = local_storage(&mut builder, body, layouts);
-    let mut strings = HashMap::new();
-    for text in body_strings(body) {
-        if strings.contains_key(text) {
-            continue;
-        }
-        let data_id = module
-            .declare_anonymous_data(false, false)
-            .unwrap_or_else(|error| panic!("failed to declare a string constant: {error}"));
-        let mut description = DataDescription::new();
-        description.define(text.as_bytes().to_vec().into_boxed_slice());
-        module
-            .define_data(data_id, &description)
-            .unwrap_or_else(|error| panic!("failed to define a string constant: {error}"));
-        strings.insert(text.to_string(), module.declare_data_in_func(data_id, builder.func));
-    }
+    let strings = declare_strings(module, &mut builder, body);
     let flags = ownership_flags(&mut builder, body, glue);
     let glue_refs = glue
         .all()
@@ -1013,7 +1014,8 @@ fn compile_function_with<M: Module>(
         glue,
         glue_refs,
         flags,
-        params,
+        callees,
+        c_abi: own.and_then(|(name, _)| callees.c_abis.get(name)),
         panics,
         config: module.target_config(),
     };
@@ -1023,7 +1025,9 @@ fn compile_function_with<M: Module>(
         if index == 0 {
             builder.append_block_params_for_function_params(*clif_block);
             let mut params: Vec<Value> = builder.block_params(*clif_block).to_vec();
-            if is_real_aggregate(&body.return_ty, layouts) {
+            if let Some(abi) = cx.c_abi {
+                (cx.sret_addr, params) = c_struct::receive(&mut builder, abi, &params, body);
+            } else if is_real_aggregate(&body.return_ty, layouts) {
                 cx.sret_addr = Some(params.remove(0));
             }
             for flag in cx.flags.iter().flatten() {
@@ -1091,17 +1095,52 @@ fn compile_unwind_block(builder: &mut FunctionBuilder, cx: &Ctx) {
     builder.ins().call(unwinding.end, &[]);
     // The caller is unwinding too, and never reads what this returns.
     match (cx.sret_addr, clif_type(&cx.body.return_ty)) {
-        (Some(sret_addr), _) => builder.ins().return_(&[sret_addr]),
-        (None, None) => builder.ins().return_(&[]),
+        (Some(sret_addr), _) => return_aggregate(builder, sret_addr, cx),
+        (None, None) => {
+            builder.ins().return_(&[]);
+        }
         (None, Some(ty)) => {
             let placeholder = match ty {
                 types::F32 => builder.ins().f32const(0.0),
                 types::F64 => builder.ins().f64const(0.0),
                 _ => builder.ins().iconst(ty, 0),
             };
-            builder.ins().return_(&[placeholder])
+            builder.ins().return_(&[placeholder]);
         }
+    }
+}
+
+/// Returns the aggregate stored at `address`, where the caller expects it.
+fn return_aggregate(builder: &mut FunctionBuilder, address: Value, cx: &Ctx) {
+    let values = match cx.c_abi {
+        Some(abi) => c_struct::returned(builder, &abi.ret, address),
+        None => vec![address],
     };
+    builder.ins().return_(&values);
+}
+
+/// The data of each string constant in `body`.
+fn declare_strings<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    body: &Body,
+) -> HashMap<String, GlobalValue> {
+    let mut strings = HashMap::new();
+    for text in body_strings(body) {
+        if strings.contains_key(text) {
+            continue;
+        }
+        let data_id = module
+            .declare_anonymous_data(false, false)
+            .unwrap_or_else(|error| panic!("failed to declare a string constant: {error}"));
+        let mut description = DataDescription::new();
+        description.define(text.as_bytes().to_vec().into_boxed_slice());
+        module
+            .define_data(data_id, &description)
+            .unwrap_or_else(|error| panic!("failed to define a string constant: {error}"));
+        strings.insert(text.to_string(), module.declare_data_in_func(data_id, builder.func));
+    }
+    strings
 }
 
 /// A flag for each of `body`'s locals whose type needs a drop.
@@ -2333,15 +2372,16 @@ fn compile_direct_call<M: Module>(
 ) {
     let func_id = *func_ids.get(name).unwrap_or_else(|| panic!("undeclared function `{name}`"));
     let func_ref = module.declare_func_in_func(func_id, builder.func);
+    let c_abi = cx.callees.c_abis.get(name);
     let mut arg_values: Vec<Value> = Vec::with_capacity(args.len() + 1);
-    if let Some(place) = destination {
+    if let (Some(place), None) = (destination, c_abi) {
         let result_ty = place_ty(place, cx);
         if is_real_aggregate(&result_ty, cx.layouts) {
             let (size, align) = aggregate_layout_size_align(&result_ty, cx);
             arg_values.push(allocate_stack_slot(builder, size, align));
         }
     }
-    let callee_params = cx.params.get(name);
+    let callee_params = cx.callees.params.get(name);
     for (index, arg) in args.iter().enumerate() {
         let param_ty = callee_params.and_then(|params| params.get(index));
         let auto_ref =
@@ -2352,6 +2392,11 @@ fn compile_direct_call<M: Module>(
             compile_operand(builder, arg, cx)
         };
         arg_values.push(value);
+    }
+    if let Some(abi) = c_abi {
+        let types = args.iter().map(|arg| operand_ty(arg, cx)).collect::<Vec<_>>();
+        c_struct::call(builder, c_struct::Callee::Function(func_ref), abi, (&types, &arg_values), destination, cx);
+        return;
     }
     let call = builder.ins().call(func_ref, &arg_values);
     cx.panics.check_unwinding(builder);
@@ -2411,8 +2456,21 @@ fn compile_terminator<M: Module>(
             }
             builder.ins().jump(clif_blocks[block_index(*resume)], &[]);
         }
-        Terminator::CallIndirect { callee, args, destination, resume } => {
-            compile_call_indirect(module, builder, callee, args, destination, cx);
+        Terminator::CallIndirect { callee, args, destination, resume, c_signature } => {
+            let c_abi = c_signature.as_deref().and_then(|(params, ret)| {
+                let abi = paco_mir::struct_signature(params, ret, cx.layouts, c_struct::convention(module))?;
+                Some((params, ret, abi))
+            });
+            if let Some((params, ret, abi)) = c_abi {
+                let mut sig = module.make_signature();
+                c_struct::declare(&mut sig, &abi, params, ret);
+                let callee = compile_operand(builder, callee, cx);
+                let values: Vec<Value> = args.iter().map(|arg| compile_operand(builder, arg, cx)).collect();
+                let callee = c_struct::Callee::Pointer(builder.import_signature(sig), callee);
+                c_struct::call(builder, callee, &abi, (params, &values), destination.as_ref(), cx);
+            } else {
+                compile_call_indirect(module, builder, callee, args, destination, cx);
+            }
             builder.ins().jump(clif_blocks[block_index(*resume)], &[]);
         }
         Terminator::Return(operand) => match (clif_type(return_ty), operand) {
@@ -2436,7 +2494,7 @@ fn compile_terminator<M: Module>(
                     MEMORY,
                 );
                 drop_all_owned(builder, cx);
-                builder.ins().return_(&[sret_addr]);
+                return_aggregate(builder, sret_addr, cx);
             }
             (Some(_), operand) => {
                 let value = compile_owned_operand(builder, operand, cx);
@@ -3139,7 +3197,7 @@ mod tests {
         let (body, module_ast) =
             lower_main("struct Point { x: i64, y: i64 } fn main() -> Point { Point { x: 1, y: 2 } }");
         let layouts = TypeLayouts::from_module(&module_ast);
-        let sig = make_signature(&host_module(), &body, &layouts);
+        let sig = make_signature(&host_module(), &body, &layouts, None);
         assert_eq!(sig.params.len(), 1, "expected exactly one leading sret param: {sig:?}");
         assert_eq!(sig.params[0].value_type, types::I64);
         assert_eq!(sig.returns.len(), 1);
@@ -3149,7 +3207,7 @@ mod tests {
     fn a_scalar_returning_function_gets_no_sret_param() {
         let (body, module_ast) = lower_main("fn main() -> i64 { 1 }");
         let layouts = TypeLayouts::from_module(&module_ast);
-        let sig = make_signature(&host_module(), &body, &layouts);
+        let sig = make_signature(&host_module(), &body, &layouts, None);
         assert_eq!(sig.params.len(), 0, "expected no leading sret param: {sig:?}");
     }
 }

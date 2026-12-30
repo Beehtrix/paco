@@ -2276,7 +2276,9 @@ impl<'a> Lowerer<'a> {
             .map(|(operand, arg)| self.enum_as_int(operand, &self.type_of(arg)))
             .collect();
         let ty = self.type_of(expr);
-        let returned = self.layouts.enum_repr_width(&ty).map_or(ty.clone(), Type::Int);
+        let in_c = |ty: Type| self.layouts.enum_repr_width(strip_borrow(&ty)).map_or(ty, Type::Int);
+        let returned = in_c(ty.clone());
+        let params = args.iter().map(|arg| in_c(self.type_of(arg))).collect();
         let destination = if matches!(ty, Type::Unit) {
             None
         } else {
@@ -2288,6 +2290,7 @@ impl<'a> Lowerer<'a> {
             args: lowered,
             destination: destination.clone(),
             resume,
+            c_signature: Some(Box::new((params, returned.clone()))),
         });
         self.switch_to(resume);
         if let (true, Some(Place::Local(int))) = (returned != ty, &destination) {

@@ -4,7 +4,7 @@ use paco_span::SourceMap;
 use paco_syntax::ast::Module;
 use paco_syntax::{lex::lex, parse::parse_module};
 
-fn parsed_module(source: &str) -> Module {
+pub(crate) fn parsed_module(source: &str) -> Module {
     let mut sources = SourceMap::new();
     let file = sources.add_file("main.paco", source);
     let mut reporter = Reporter::new();

@@ -10,6 +10,9 @@ prints it.
 
 ### Added
 
+- A `#[repr(C)]` struct or union passes to and returns from C by value, in `extern`
+  blocks, exported functions and C function pointers, on x86-64 and ARM Linux and macOS
+  and on Windows ([#308](https://github.com/pacolang/paco/issues/308)).
 - `#[repr(C)] union Name { a: u32, b: f32 }` declares a C union. Writing a field is
   safe, reading one needs `unsafe`, and anything a union can't hold is `PACO-E0376`
   ([#296](https://github.com/pacolang/paco/issues/296)).
