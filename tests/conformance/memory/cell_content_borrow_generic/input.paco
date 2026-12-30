@@ -1,0 +1,9 @@
+module main;
+
+fn guard<T>(value: T) -> Mutex<T> { Mutex::new(value) }
+
+fn main() {
+    let n = 3;
+    let kept = guard(n);
+    let hidden = guard(&n);
+}

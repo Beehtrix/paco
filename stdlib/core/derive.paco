@@ -110,34 +110,45 @@ pub comptime fn derive_clone(t: type) -> Code {
     }
 }
 
-/// `#[derive(Eq)]`: every struct field compared with `==`, and every pair of
-/// enum variants compared by name before their fields. Two different variants
-/// are never equal.
+/// The arm for `pattern` of a `match self`: `body` when `other` matches
+/// `other_pattern`, the same variant, and `otherwise` for the rest of the
+/// enum's `count` variants.
+comptime fn same_variant(
+    count: i64,
+    pattern: Code,
+    other: Code,
+    other_pattern: Code,
+    body: Code,
+    otherwise: Code,
+) -> Code {
+    if count == 1 {
+        return quote { #(pattern) => match #(other) { #(other_pattern) => #(body) } };
+    }
+    quote { #(pattern) => match #(other) { #(other_pattern) => #(body), _ => #(otherwise) } }
+}
+
+/// `#[derive(Eq)]`: every struct field compared with `==`, and every enum
+/// variant's fields. Two different variants are never equal.
 pub comptime fn derive_eq(t: type) -> Code {
     if is_enum(t) {
+        let count = variants_of(t).items.len();
         let mut arms: Vec<Code> = Vec::new();
         for v in variants_of(t) {
             let pattern = variant_code(t, &v, &variant_binds(&v, &"a_"));
-            let mut inner: Vec<Code> = Vec::new();
-            for w in variants_of(t) {
-                let other_pattern = variant_code(t, &w, &variant_binds(&w, &"b_"));
-                let body = if v.name != w.name {
-                    quote { false }
-                } else if v.fields.len() == 0 {
-                    quote { true }
-                } else {
-                    let mut comparisons: Vec<Code> = Vec::new();
-                    for f in &v.fields {
-                        comparisons.push(quote {
-                            *#(Code::ident(string_concat(&"a_", &f.name)))
-                                == *#(Code::ident(string_concat(&"b_", &f.name)))
-                        });
-                    }
-                    Code::join(comparisons, " && ")
-                };
-                inner.push(quote { #(other_pattern) => #(body) });
-            }
-            arms.push(quote { #(pattern) => match other { #(&inner) } });
+            let other_pattern = variant_code(t, &v, &variant_binds(&v, &"b_"));
+            let body = if v.fields.len() == 0 {
+                quote { true }
+            } else {
+                let mut comparisons: Vec<Code> = Vec::new();
+                for f in &v.fields {
+                    comparisons.push(quote {
+                        *#(Code::ident(string_concat(&"a_", &f.name)))
+                            == *#(Code::ident(string_concat(&"b_", &f.name)))
+                    });
+                }
+                Code::join(comparisons, " && ")
+            };
+            arms.push(same_variant(count, pattern, quote { other }, other_pattern, body, quote { false }));
         }
         quote { methods #(t) { pub fn eq(&self, other: &#(t)) -> bool { match self { #(&arms) } } } }
     } else {
@@ -179,4 +190,78 @@ pub comptime fn derive_hash(t: type) -> Code {
         }
         quote { methods #(t) { pub fn hash(&self) -> u64 { #(acc) } } }
     }
+}
+
+/// The position of the variant `value` holds among the variants of `t`.
+comptime fn variant_index(t: type, value: Code) -> Code {
+    let mut arms: Vec<Code> = Vec::new();
+    let mut index = 0;
+    for v in variants_of(t) {
+        let pattern = variant_code(t, &v, &variant_binds(&v, &"_"));
+        arms.push(quote { #(pattern) => #(index) });
+        index = index + 1;
+    }
+    quote { match #(value) { #(&arms) } }
+}
+
+/// `first`, or `next` when `first` is 0.
+comptime fn then_compare(first: Option<Code>, next: Code) -> Option<Code> {
+    match first {
+        Option::Some(first) => Option::Some(quote { match #(first) { 0 => #(next), order => order } }),
+        Option::None => Option::Some(next),
+    }
+}
+
+/// `#[derive(Ord)]`: the fields in declaration order, up to the first that
+/// differs. An enum's earlier variant is smaller, and two values of the same
+/// variant compare their fields.
+pub comptime fn derive_ord(t: type) -> Code {
+    if is_enum(t) {
+        let mut arms: Vec<Code> = Vec::new();
+        let count = variants_of(t).items.len();
+        for v in variants_of(t) {
+            let mut acc: Option<Code> = Option::None;
+            for f in &v.fields {
+                let a = Code::ident(string_concat(&"a_", &f.name));
+                let b = Code::ident(string_concat(&"b_", &f.name));
+                acc = then_compare(acc, quote { #(a).cmp(#(b)) });
+            }
+            let pattern = variant_code(t, &v, &variant_binds(&v, &"a_"));
+            let other_pattern = variant_code(t, &v, &variant_binds(&v, &"b_"));
+            let body = acc.unwrap_or(quote { 0 });
+            arms.push(same_variant(count, pattern, quote { other }, other_pattern, body, quote { 0 }));
+        }
+        let own = variant_index(t, quote { self });
+        let others = variant_index(t, quote { other });
+        quote {
+            methods #(t) {
+                pub fn cmp(&self, other: &#(t)) -> i64 {
+                    match #(own).cmp(&#(others)) {
+                        0 => match self { #(&arms) },
+                        order => order,
+                    }
+                }
+            }
+        }
+    } else {
+        let mut acc: Option<Code> = Option::None;
+        for f in fields_of(t) {
+            acc = then_compare(acc, quote { self.#(&f.name).cmp(&other.#(&f.name)) });
+        }
+        let body = acc.unwrap_or(quote { 0 });
+        quote { methods #(t) { pub fn cmp(&self, other: &#(t)) -> i64 { #(body) } } }
+    }
+}
+
+/// `#[derive(Default)]`: every field its type's default. Which variant of an
+/// enum would be the default is not something its declaration says.
+pub comptime fn derive_default(t: type) -> Code {
+    if is_enum(t) {
+        panic("`Default` cannot be derived for an enum: write `fn default() -> Self` with the variant it gives");
+    }
+    let mut fields: Vec<Code> = Vec::new();
+    for f in fields_of(t) {
+        fields.push(quote { #(&f.name): #(f.ty)::default() });
+    }
+    quote { methods #(t) { pub fn default() -> #(t) { #(t) { #(&fields) } } } }
 }

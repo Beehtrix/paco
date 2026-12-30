@@ -1,0 +1,14 @@
+module main;
+
+struct User { name: string, visits: i64 }
+
+methods User {
+    fn into_name(self) -> string { self.name }
+    fn visit(&mut self) { self.visits += 1 }
+}
+
+fn main() {
+    let mut user = Rc::new(User { name: "a" + "b", visits: 0 });
+    let name = user.name;
+    let taken = user.into_name();
+}

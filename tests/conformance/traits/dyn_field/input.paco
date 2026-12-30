@@ -1,0 +1,77 @@
+// A `&dyn Trait` in a struct, an enum, a tuple, a generic type and a `Vec`,
+// declared here or in another module that has a trait of the same name.
+use shapes;
+
+trait Show {
+    fn other(&self) -> i64;
+}
+
+struct P {
+    n: i64,
+
+    fn show(&self) -> i64 {
+        self.n
+    }
+
+    fn bump(&mut self) {
+        self.n = self.n + 1;
+    }
+
+    fn other(&self) -> i64 {
+        0 - 1
+    }
+}
+
+struct L {
+    a: &dyn Show,
+    b: &dyn shapes::Show,
+    c: (&dyn Show, i64),
+}
+
+enum LE {
+    X(&dyn Show, i64),
+    Y,
+}
+
+fn e(x: &shapes::E) -> i64 {
+    match x {
+        shapes::E::A(d) => d.show(),
+        shapes::E::P { d, k } => d.show() + *k,
+        shapes::E::No => 0,
+    }
+}
+
+fn main() {
+    let mut p = P { n: 3 };
+    {
+        let w = shapes::W { d: &p, n: 5 };
+        print(w.d.show());
+        print(shapes::go(&w));
+        print(shapes::go(&shapes::wrap(&p)));
+        print(e(&shapes::E::A(&p)));
+        print(e(&shapes::E::P { d: &p, k: 10 }));
+        print(e(&shapes::E::No));
+        let dd: &dyn Show = &p;
+        let l = L { a: &p, b: &p, c: (dd, 1) };
+        print(l.a.other());
+        print(l.b.show());
+        let (q, _) = l.c;
+        print(q.other());
+        let g: shapes::G<&dyn shapes::Show> = shapes::G { t: &p };
+        print(g.t.show());
+        match LE::X(&p, 2) {
+            LE::X(d, k) => print(d.other() + k),
+            LE::Y => print(0),
+        }
+        let mut v: Vec<&dyn shapes::Show> = Vec::new();
+        v.push(&p);
+        print(v[0].show());
+        let n = shapes::N { w: shapes::W { d: &p, n: 2 }, list: Option::Some(&p) };
+        print(n.w.d.show());
+    }
+    {
+        let m = shapes::M { d: &mut p };
+        m.d.bump();
+    }
+    print(p.n);
+}

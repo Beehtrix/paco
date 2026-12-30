@@ -605,7 +605,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 61] = [
+const RUNTIME_INTRINSICS: [&str; 65] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -616,6 +616,10 @@ const RUNTIME_INTRINSICS: [&str; 61] = [
     "stdin_read_to_string",
     "stdin_read_line",
     "stderr_write",
+    "stdout_write_string",
+    "stdout_write_bytes",
+    "stdout_flush",
+    "stderr_write_string",
     "string_concat",
     "string_join",
     "int_to_string",
@@ -711,12 +715,12 @@ impl PanicData<'_> {
             sig.params.extend(params.iter().map(|ty| AbiParam::new(*ty)));
             sig
         };
-        let (i32_, i64_) = (types::I32, types::I64);
+        let i64_ = types::I64;
         let signatures = [
-            ("paco_rt_panic", sig(&[i64_, i64_, i32_, i32_, i64_, i64_])),
-            ("paco_rt_panic_str", sig(&[i64_, i64_, i32_, i32_, i64_, i64_])),
-            ("paco_rt_panic_bounds", sig(&[i64_, i64_, i64_, i32_, i32_, i64_, i64_])),
-            ("paco_rt_panic_range", sig(&[i64_, i64_, i64_, i64_, i32_, i32_, i64_, i64_])),
+            ("paco_rt_panic", sig(&[i64_; 4])),
+            ("paco_rt_panic_str", sig(&[i64_; 4])),
+            ("paco_rt_panic_bounds", sig(&[i64_; 5])),
+            ("paco_rt_panic_range", sig(&[i64_; 6])),
         ];
         let [panic, panic_str, panic_bounds, panic_range] = signatures.map(|(name, sig)| {
             let func_id = module
@@ -729,16 +733,12 @@ impl PanicData<'_> {
             let data_id = *self.messages.entry(message).or_insert_with(|| Self::c_string(module, message));
             messages.insert(message, module.declare_data_in_func(data_id, builder.func));
         }
-        let mut files: HashMap<&str, GlobalValue> = HashMap::new();
         let debug = self.debug && body.profile == Profile::Debug;
         let mut locate = |span: paco_span::Span| -> Location {
             let Some((file, line, column)) = self.locator.and_then(|locator| locator.locate(span)) else {
                 return (None, 0, 0, SourceLoc::default());
             };
-            let global = *files.entry(file).or_insert_with(|| {
-                let data_id = *self.files.entry(file.to_string()).or_insert_with(|| Self::c_string(module, file));
-                module.declare_data_in_func(data_id, builder.func)
-            });
+            let name = *self.files.entry(file.to_string()).or_insert_with(|| Self::c_string(module, file));
             let srcloc = if debug {
                 let key = (file.to_string(), line, column);
                 let next = self.locations.len() as u32;
@@ -750,7 +750,7 @@ impl PanicData<'_> {
             } else {
                 SourceLoc::default()
             };
-            (Some(global), line, column, srcloc)
+            (Some(name), line, column, srcloc)
         };
         let start = locate(body.span);
         let blocks = body
@@ -773,6 +773,8 @@ impl PanicData<'_> {
             function: own.filter(|_| debug).map(|id| module.declare_func_in_func(id, builder.func)),
             frame_pointers: debug,
             here: std::cell::Cell::new(start),
+            table: Default::default(),
+            table_address: std::cell::Cell::new(None),
             unwinding: Unwinding::declare(module, builder.func),
             unwind: builder.create_block(),
             unwind_used: std::cell::Cell::new(false),
@@ -835,7 +837,7 @@ impl Unwinding {
     }
 }
 
-type Location = (Option<GlobalValue>, u32, u32, SourceLoc);
+type Location = (Option<cranelift_module::DataId>, u32, u32, SourceLoc);
 
 struct PanicSites {
     panic: FuncRef,
@@ -847,6 +849,9 @@ struct PanicSites {
     function: Option<FuncRef>,
     frame_pointers: bool,
     here: std::cell::Cell<Location>,
+    table: std::cell::RefCell<paco_mir::LocationTable<cranelift_module::DataId>>,
+    /// Stands for `table` in the code until `define_table` writes it.
+    table_address: std::cell::Cell<Option<GlobalValue>>,
     unwinding: Unwinding,
     /// Runs the drops the function owes and returns, for a task unwinding.
     unwind: cranelift_codegen::ir::Block,
@@ -869,13 +874,19 @@ impl PanicSites {
 
     /// Calls `entry` with `leading` and the current location, then unwinds.
     fn call(&self, builder: &mut FunctionBuilder, entry: FuncRef, leading: &[Value]) {
-        let (file, line, column, _) = self.here.get();
-        let file = match file {
-            Some(global) => builder.ins().symbol_value(types::I64, global),
-            None => builder.ins().iconst(types::I64, 0),
+        let location = match self.here.get() {
+            (Some(file), line, column, _) => {
+                let index = self.table.borrow_mut().index(file, line, column);
+                let table = self
+                    .table_address
+                    .get()
+                    .unwrap_or_else(|| builder.create_global_value(cranelift_codegen::ir::GlobalValueData::VMContext));
+                self.table_address.set(Some(table));
+                let table = builder.ins().symbol_value(types::I64, table);
+                builder.ins().iadd_imm_s(table, (index * paco_mir::LOCATION_SIZE) as i64)
+            }
+            (None, ..) => builder.ins().iconst(types::I64, 0),
         };
-        let line = builder.ins().iconst(types::I32, i64::from(line));
-        let column = builder.ins().iconst(types::I32, i64::from(column));
         let frame = if self.frame_pointers {
             builder.ins().get_frame_pointer(types::I64)
         } else {
@@ -885,11 +896,36 @@ impl PanicSites {
             Some(own) => builder.ins().func_addr(types::I64, own),
             None => builder.ins().iconst(types::I64, 0),
         };
-        let args: Vec<Value> = leading.iter().copied().chain([file, line, column, frame, function]).collect();
+        let args: Vec<Value> = leading.iter().copied().chain([location, frame, function]).collect();
         builder.ins().call(entry, &args);
         debug_assert!(!self.cleaning.get(), "the unwind block never panics");
         self.unwind_used.set(true);
         builder.ins().jump(self.unwind, &[]);
+    }
+
+    /// Writes the locations the function used as a data object of its own.
+    fn define_table<M: Module>(&self, module: &mut M, builder: &mut FunctionBuilder) {
+        let Some(address) = self.table_address.get() else { return };
+        let table = self.table.borrow();
+        let data_id = module
+            .declare_anonymous_data(false, false)
+            .unwrap_or_else(|error| panic!("failed to declare a location table: {error}"));
+        let mut description = DataDescription::new();
+        let mut bytes = Vec::with_capacity(table.entries().len() * paco_mir::LOCATION_SIZE);
+        for (file, line, column) in table.entries() {
+            let name = module.declare_data_in_data(*file, &mut description);
+            description.write_data_addr(bytes.len() as u32, name, 0);
+            bytes.extend([0; 8]);
+            bytes.extend(line.to_le_bytes());
+            bytes.extend(column.to_le_bytes());
+        }
+        description.define(bytes.into_boxed_slice());
+        description.set_align(8);
+        module
+            .define_data(data_id, &description)
+            .unwrap_or_else(|error| panic!("failed to define a location table: {error}"));
+        let defined = module.declare_data_in_func(data_id, builder.func);
+        builder.func.global_values[address] = builder.func.global_values[defined].clone();
     }
 
     /// Panics with `message` when `condition` is non-zero.
@@ -1018,6 +1054,7 @@ fn compile_function_with<M: Module>(
     if cx.panics.unwind_used.get() {
         compile_unwind_block(&mut builder, &cx);
     }
+    cx.panics.define_table(module, &mut builder);
 
     builder.seal_all_blocks();
     builder.finalize(module.target_config());
@@ -2560,7 +2597,15 @@ fn compile_builtin_call<M: Module>(
             let written = call_returning(module, builder, &runtime_name, types::I8, &values);
             write_place(builder, destination.expect("returns a value"), written, cx);
         }
-        "rt_wait_fd" | "fs_read_to_string" | "fs_write_string" | "stdin_read_to_string" | "stdin_read_line" => {
+        "rt_wait_fd"
+        | "fs_read_to_string"
+        | "fs_write_string"
+        | "stdin_read_to_string"
+        | "stdin_read_line"
+        | "stdout_write_string"
+        | "stdout_write_bytes"
+        | "stdout_flush"
+        | "stderr_write_string" => {
             let status = call_returning(module, builder, &runtime_name, types::I32, &values);
             write_place(builder, destination.expect("returns a value"), status, cx);
         }
@@ -2670,58 +2715,22 @@ fn compile_cell_call<M: Module>(
         write_place(builder, destination.expect("`new` returns a value"), cell, cx);
         return;
     }
+    if matches!(operand_ty(&args[0], cx), Type::Int(_)) {
+        compile_cell_access(builder, op, args, destination, cx);
+        return;
+    }
     let cell = cell_pointer(builder, &args[0], cx);
     match op {
-        "lock" => {
-            lock_cell(builder, cell);
+        "address" => write_place(builder, destination.expect("`address` returns a value"), cell, cx),
+        "value" => {
             let value = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
-            write_place(builder, destination.expect("`lock` returns the value's address"), value, cx);
+            write_place(builder, destination.expect("`value` returns the value's address"), value, cx);
         }
-        "unlock" => unlock_cell(builder, cell),
         "get" => {
-            lock_cell(builder, cell);
-            if let Some(place) = destination {
-                let ty = place_ty(place, cx);
-                let value = if is_real_aggregate(&ty, cx.layouts) {
-                    let (size, align) = aggregate_layout_size_align(&ty, cx);
-                    let copy = allocate_stack_slot(builder, size, align);
-                    let source = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
-                    copy_bytes(builder, source, copy, 0, size);
-                    copy
-                } else {
-                    let clif_ty = clif_type(&ty).expect("non-unit destinations have a clif type");
-                    builder.ins().load(clif_ty, MemFlagsData::trusted(), cell, CELL_VALUE_OFFSET)
-                };
-                let value = clone_value(builder, &ty, value, cx);
-                unlock_cell(builder, cell);
-                write_place(builder, place, value, cx);
-            } else {
-                unlock_cell(builder, cell);
-            }
-        }
-        "set" => {
-            let ty = operand_ty(&args[1], cx);
-            if ty != Type::Unit {
-                let value = compile_owned_operand(builder, &args[1], cx);
-                lock_cell(builder, cell);
-                let old = if cx.needs_drop(&ty) {
-                    let size = value_size(&ty, cx);
-                    let old = allocate_stack_slot(builder, size.max(8), 8);
-                    let source = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
-                    copy_words(builder, source, old, size);
-                    Some(old)
-                } else {
-                    None
-                };
-                store_field(builder, value, &ty, cell, CELL_VALUE_OFFSET, cx.layouts);
-                unlock_cell(builder, cell);
-                if let Some(old) = old
-                    && let Some(&(drop_ref, _)) = cx.glue_refs.get(&ty)
-                {
-                    builder.ins().call(drop_ref, &[old]);
-                    cx.panics.check_unwinding(builder);
-                }
-            }
+            let Some(place) = destination else { return };
+            let ty = place_ty(place, cx);
+            let value = copy_cell_value(builder, cell, &ty, cx);
+            write_place(builder, place, value, cx);
         }
         "clone" => {
             let one = builder.ins().iconst(types::I64, 1);
@@ -2731,6 +2740,48 @@ fn compile_cell_call<M: Module>(
         "strong_count" => {
             let count = builder.ins().atomic_load(types::I64, MemFlagsData::trusted(), cell);
             write_place(builder, destination.expect("`strong_count` returns a value"), count, cx);
+        }
+        other => panic!("unknown shared-cell operation `{other}`"),
+    }
+}
+
+/// The bytes of the value in `cell`, read out of it.
+fn copy_cell_value(builder: &mut FunctionBuilder, cell: Value, ty: &Type, cx: &Ctx) -> Value {
+    if !is_real_aggregate(ty, cx.layouts) {
+        let clif_ty = clif_type(ty).expect("non-unit values have a clif type");
+        return builder.ins().load(clif_ty, MemFlagsData::trusted(), cell, CELL_VALUE_OFFSET);
+    }
+    let (size, align) = aggregate_layout_size_align(ty, cx);
+    let copy = allocate_stack_slot(builder, size, align);
+    let source = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
+    copy_bytes(builder, source, copy, 0, size);
+    copy
+}
+
+/// The operations inside one method, on the address `address` gave.
+fn compile_cell_access(
+    builder: &mut FunctionBuilder,
+    op: &str,
+    args: &[Operand],
+    destination: Option<&Place>,
+    cx: &Ctx,
+) {
+    let cell = compile_operand(builder, &args[0], cx);
+    match op {
+        "lock" => lock_cell(builder, cell),
+        "unlock" => unlock_cell(builder, cell),
+        "guard" => write_place(builder, destination.expect("`guard` returns a value"), cell, cx),
+        "value" => {
+            let value = builder.ins().iadd_imm_s(cell, i64::from(CELL_VALUE_OFFSET));
+            write_place(builder, destination.expect("`value` returns the value's address"), value, cx);
+        }
+        "replace" => {
+            let Some(place) = destination else { return };
+            let ty = place_ty(place, cx);
+            let value = compile_owned_operand(builder, &args[1], cx);
+            let old = copy_cell_value(builder, cell, &ty, cx);
+            store_field(builder, value, &ty, cell, CELL_VALUE_OFFSET, cx.layouts);
+            write_place(builder, place, old, cx);
         }
         other => panic!("unknown shared-cell operation `{other}`"),
     }

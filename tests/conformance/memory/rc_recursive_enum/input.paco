@@ -6,7 +6,7 @@ enum List {
 fn sum(list: Rc<List>) -> i64 {
     match list.get() {
         List::Nil => 0,
-        List::Cons(value, rest) => value + sum(rest),
+        List::Cons(value, rest) => *value + sum(rest.clone()),
     }
 }
 
@@ -18,7 +18,7 @@ struct Node {
 fn length(node: Rc<Node>) -> i64 {
     let current = node.get();
     match current.next {
-        Some(next) => 1 + length(next),
+        Some(next) => 1 + length(next.clone()),
         None => 1,
     }
 }

@@ -175,6 +175,10 @@ pub(crate) struct Generator<'ctx, 'm, 'a> {
     c_strings: HashMap<String, PointerValue<'ctx>>,
     locations: Vec<(Vec<Location<'ctx>>, Location<'ctx>)>,
     here: std::cell::Cell<Location<'ctx>>,
+    /// Where the function being defined can panic.
+    table: std::cell::RefCell<paco_mir::LocationTable<PointerValue<'ctx>>>,
+    /// Stands for `table` in the code until `define_table` writes it.
+    table_address: std::cell::Cell<Option<inkwell::values::GlobalValue<'ctx>>>,
     debug_info: Option<DebugInfo<'ctx>>,
     /// The current function's unwind block, made when first needed: it runs
     /// the drops the function owes and returns, for a task unwinding (#144).
@@ -206,7 +210,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 61] = [
+const RUNTIME_INTRINSICS: [&str; 65] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -217,6 +221,10 @@ const RUNTIME_INTRINSICS: [&str; 61] = [
     "stdin_read_to_string",
     "stdin_read_line",
     "stderr_write",
+    "stdout_write_string",
+    "stdout_write_bytes",
+    "stdout_flush",
+    "stderr_write_string",
     "string_concat",
     "string_join",
     "int_to_string",
@@ -301,6 +309,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             c_strings: HashMap::new(),
             locations: Vec::new(),
             here: std::cell::Cell::new((None, 0, 0)),
+            table: Default::default(),
+            table_address: std::cell::Cell::new(None),
             debug_info: None,
             unwind: std::cell::Cell::new(None),
             cleaning: std::cell::Cell::new(false),
@@ -328,12 +338,12 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         for message in PANIC_MESSAGES {
             generator.c_string(message);
         }
-        let (ptr, i32_, i64_) = (generator.ptr().into(), context.i32_type().into(), generator.i64().into());
+        let (ptr, i64_) = (generator.ptr().into(), generator.i64().into());
         for (name, params) in [
-            ("paco_rt_panic", vec![ptr, ptr, i32_, i32_, ptr, ptr]),
-            ("paco_rt_panic_str", vec![ptr, ptr, i32_, i32_, ptr, ptr]),
-            ("paco_rt_panic_bounds", vec![i64_, i64_, ptr, i32_, i32_, ptr, ptr]),
-            ("paco_rt_panic_range", vec![i64_, i64_, i64_, ptr, i32_, i32_, ptr, ptr]),
+            ("paco_rt_panic", vec![ptr; 4]),
+            ("paco_rt_panic_str", vec![ptr; 4]),
+            ("paco_rt_panic_bounds", vec![i64_, i64_, ptr, ptr, ptr]),
+            ("paco_rt_panic_range", vec![i64_, i64_, i64_, ptr, ptr, ptr]),
         ] {
             let function = module.add_function(name, generator.fn_type(&params, None), Some(Linkage::External));
             let cold = inkwell::attributes::Attribute::get_named_enum_kind_id("cold");
@@ -430,10 +440,46 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
+    /// The address of the current location's entry in the function's table,
+    /// null when the location is unknown.
+    fn location_address(&self) -> PointerValue<'ctx> {
+        let (Some(file), line, column) = self.here.get() else { return self.ptr().const_null() };
+        let index = self.table.borrow_mut().index(file, line, column);
+        let table = self.table_address.get().unwrap_or_else(|| self.module.add_global(self.i8(), None, ""));
+        self.table_address.set(Some(table));
+        let offset = self.i64().const_int((index * paco_mir::LOCATION_SIZE) as u64, false);
+        // SAFETY: `define_table` replaces `table` with an array that has the entry `index`.
+        unsafe { table.as_pointer_value().const_gep(self.i8(), &[offset]) }
+    }
+
+    /// Writes the locations the function used as a global of its own.
+    fn define_table(&self) {
+        let Some(placeholder) = self.table_address.take() else { return };
+        let i32_ = self.context.i32_type();
+        let entry_ty = self.context.struct_type(&[self.ptr().into(), i32_.into(), i32_.into()], false);
+        let table = self.table.take();
+        let entries: Vec<_> = table
+            .entries()
+            .iter()
+            .map(|(file, line, column)| {
+                let position = [line, column].map(|value| i32_.const_int(u64::from(*value), false).into());
+                entry_ty.const_named_struct(&[(*file).into(), position[0], position[1]])
+            })
+            .collect();
+        let entries = entry_ty.const_array(&entries);
+        let global = self.module.add_global(entries.get_type(), None, "");
+        global.set_initializer(&entries);
+        global.set_constant(true);
+        global.set_linkage(Linkage::Private);
+        placeholder.as_pointer_value().replace_all_uses_with(global.as_pointer_value());
+        // SAFETY: nothing uses the placeholder any more.
+        unsafe { placeholder.delete() };
+    }
+
     /// Calls the runtime panic entry `name` with `leading` and the current
     /// location, then unwinds.
     fn panic_call(&self, name: &str, leading: &[BasicValueEnum<'ctx>]) {
-        let (file, line, column) = self.here.get();
+        let location = self.location_address();
         let null = self.ptr().const_null();
         let frame = if self.frame_pointers {
             let intrinsic = Intrinsic::find("llvm.frameaddress")
@@ -448,15 +494,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             Some(function) if self.frame_pointers => function.as_global_value().as_pointer_value(),
             _ => null,
         };
-        let i32_ = self.context.i32_type();
         let mut args = leading.to_vec();
-        args.extend([
-            file.unwrap_or(null).into(),
-            i32_.const_int(u64::from(line), false).into(),
-            i32_.const_int(u64::from(column), false).into(),
-            frame,
-            function.into(),
-        ]);
+        args.extend([location.into(), frame, function.into()]);
         self.call(self.module.get_function(name).expect("panic entry declared"), &args);
         self.builder.build_unconditional_branch(self.unwind_block()).expect("br");
     }
@@ -844,6 +883,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         if let Some(unwind) = self.unwind.take() {
             self.unwind_through(&frame, unwind);
         }
+        self.define_table();
         frame.flags.clear();
         self.builder.unset_current_debug_location();
     }
@@ -2122,7 +2162,15 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let written = self.call_runtime(&runtime_name, &values, Some(self.i8().into())).expect("i8");
                 self.write_place(frame, destination(), written);
             }
-            "rt_wait_fd" | "fs_read_to_string" | "fs_write_string" | "stdin_read_to_string" | "stdin_read_line" => {
+            "rt_wait_fd"
+            | "fs_read_to_string"
+            | "fs_write_string"
+            | "stdin_read_to_string"
+            | "stdin_read_line"
+            | "stdout_write_string"
+            | "stdout_write_bytes"
+            | "stdout_flush"
+            | "stderr_write_string" => {
                 let status =
                     self.call_runtime(&runtime_name, &values, Some(self.context.i32_type().into())).expect("i32");
                 self.write_place(frame, destination(), status);
@@ -2218,7 +2266,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         self.builder.position_at_end(acquired);
     }
 
-    fn unlock_cell(&self, cell: PointerValue<'ctx>) {
+    pub(crate) fn unlock_cell(&self, cell: PointerValue<'ctx>) {
         let lock = self.offset(cell, i64::from(CELL_LOCK_OFFSET));
         let store = self.builder.build_store(lock, self.int(0)).expect("store");
         store.set_alignment(8).expect("alignment");
@@ -2247,51 +2295,25 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             self.write_place(frame, destination.expect("`new` returns a value"), cell.into());
             return;
         }
+        if matches!(self.operand_ty(frame, &args[0]), Type::Int(_)) {
+            self.access_cell(frame, op, args, destination);
+            return;
+        }
         let cell = self.cell_pointer(frame, &args[0]);
         match op {
-            "lock" => {
-                self.lock_cell(frame, cell);
+            "address" => {
+                let address = self.builder.build_ptr_to_int(cell, self.i64(), "").expect("ptrtoint");
+                self.write_place(frame, destination.expect("`address` returns a value"), address.into());
+            }
+            "value" => {
                 let value = self.offset(cell, i64::from(CELL_VALUE_OFFSET));
-                self.write_place(frame, destination.expect("`lock` returns the value's address"), value.into());
+                self.write_place(frame, destination.expect("`value` returns the value's address"), value.into());
             }
-            "unlock" => self.unlock_cell(cell),
             "get" => {
-                self.lock_cell(frame, cell);
-                if let Some(place) = destination {
-                    let ty = self.place_ty(frame, place);
-                    let value = if self.is_real_aggregate(&ty) {
-                        let (size, align) = self.size_align(&ty);
-                        let copy = self.entry_alloca(frame.entry, size, align);
-                        self.memcpy(copy, self.offset(cell, i64::from(CELL_VALUE_OFFSET)), size);
-                        copy.into()
-                    } else {
-                        self.load(self.llvm_ty(&ty).expect("non-unit"), cell, i64::from(CELL_VALUE_OFFSET))
-                    };
-                    let value = self.clone_value(frame, &ty, value);
-                    self.unlock_cell(cell);
-                    self.write_place(frame, place, value);
-                } else {
-                    self.unlock_cell(cell);
-                }
-            }
-            "set" => {
-                let ty = self.operand_ty(frame, &args[1]);
-                if ty != Type::Unit {
-                    let value = self.owned_operand(frame, &args[1]);
-                    self.lock_cell(frame, cell);
-                    let old = self.glue.contains_key(&ty).then(|| {
-                        let size = self.value_size(&ty);
-                        let old = self.entry_alloca(frame.entry, size.max(8), 8);
-                        self.memcpy(old, self.offset(cell, i64::from(CELL_VALUE_OFFSET)), size);
-                        old
-                    });
-                    self.store_field(value, &ty, cell, i64::from(CELL_VALUE_OFFSET));
-                    self.unlock_cell(cell);
-                    if let (Some(old), Some(&(drop, _))) = (old, self.glue.get(&ty)) {
-                        self.call(drop, &[old.into()]);
-                        self.check_unwinding();
-                    }
-                }
+                let Some(place) = destination else { return };
+                let ty = self.place_ty(frame, place);
+                let value = self.copy_cell_value(frame, cell, &ty);
+                self.write_place(frame, place, value);
             }
             "clone" => {
                 self.atomic_add(cell, 1);
@@ -2303,6 +2325,40 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 instruction.set_alignment(8).expect("alignment");
                 instruction.set_atomic_ordering(AtomicOrdering::SequentiallyConsistent).expect("atomic");
                 self.write_place(frame, destination.expect("`strong_count` returns a value"), load);
+            }
+            other => panic!("unknown shared-cell operation `{other}`"),
+        }
+    }
+
+    /// The bytes of the value in `cell`, read out of it.
+    fn copy_cell_value(&self, frame: &Frame<'ctx, '_>, cell: PointerValue<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
+        if !self.is_real_aggregate(ty) {
+            return self.load(self.llvm_ty(ty).expect("non-unit"), cell, i64::from(CELL_VALUE_OFFSET));
+        }
+        let (size, align) = self.size_align(ty);
+        let copy = self.entry_alloca(frame.entry, size, align);
+        self.memcpy(copy, self.offset(cell, i64::from(CELL_VALUE_OFFSET)), size);
+        copy.into()
+    }
+
+    /// The operations inside one method, on the address `address` gave.
+    fn access_cell(&self, frame: &Frame<'ctx, '_>, op: &str, args: &[Operand], destination: Option<&Place>) {
+        let cell = self.as_ptr(self.operand(frame, &args[0]));
+        match op {
+            "lock" => self.lock_cell(frame, cell),
+            "unlock" => self.unlock_cell(cell),
+            "guard" => self.write_place(frame, destination.expect("`guard` returns a value"), cell.into()),
+            "value" => {
+                let value = self.offset(cell, i64::from(CELL_VALUE_OFFSET));
+                self.write_place(frame, destination.expect("`value` returns the value's address"), value.into());
+            }
+            "replace" => {
+                let Some(place) = destination else { return };
+                let ty = self.place_ty(frame, place);
+                let value = self.owned_operand(frame, &args[1]);
+                let old = self.copy_cell_value(frame, cell, &ty);
+                self.store_field(value, &ty, cell, i64::from(CELL_VALUE_OFFSET));
+                self.write_place(frame, place, old);
             }
             other => panic!("unknown shared-cell operation `{other}`"),
         }

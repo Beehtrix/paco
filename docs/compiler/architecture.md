@@ -882,8 +882,10 @@ same function the `comptime` evaluator uses, so a float computed at compile
 time prints the same text as one computed at run time.
 
 **Panics.** `panic(..)` and every runtime check (bounds, division by zero,
-debug overflow, `unwrap`) call `paco_rt_panic` with the message and the Paco
-`file:line:column` from the MIR span. It prints `panic at file:line:col:
+debug overflow, `unwrap`) call `paco_rt_panic` with the message and the address
+of an entry in the function's location table, which has the file, line and
+column of the MIR span. The table is a data object of its own, so the machine
+code of a function doesn't change when it moves to other lines. The runtime prints `panic at file:line:col:
 message`; inside a spawned task the panic ends the task and `join` returns
 `Err`; in `main` the process exits with status 101. Debug builds carry line
 tables and frame pointers, and the runtime prints a trace of Paco functions

@@ -13,29 +13,40 @@ use crate::helpers::{PacoStr, flush_stdout};
 /// Compiled code reads it after every call; see `paco_rt_unwinding`.
 pub use paco_runtime::paco_rt_unwinding_count;
 
-/// Where a panic happened: the source position, and in debug builds the
-/// panicking function's frame pointer and address (0 otherwise).
+/// An entry of the table the compiler writes for each function that can
+/// panic. The code has only the entry's address, so it doesn't change when
+/// the function moves to other lines.
+#[repr(C)]
+pub struct PacoLocation {
+    /// A NUL-terminated string.
+    pub file: *const c_char,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// Where a panic happened: the source position, or null when unknown, and in
+/// debug builds the panicking function's frame pointer and address (0
+/// otherwise).
 struct PanicSite {
-    file: *const c_char,
-    line: u32,
-    column: u32,
+    location: *const PacoLocation,
     frame: usize,
     function: usize,
 }
 
 fn report(message: &str, site: &PanicSite) {
     flush_stdout();
-    let file = if site.file.is_null() {
-        "<unknown>".into()
-    } else {
-        // SAFETY: a non-null `file` comes from `paco_rt_panic*`, whose callers
-        // guarantee it is a NUL-terminated string.
-        unsafe { CStr::from_ptr(site.file) }.to_string_lossy()
+    // SAFETY: `location` comes from `paco_rt_panic*`, whose callers guarantee
+    // that it is null or points to an entry whose `file` is a NUL-terminated
+    // string.
+    let (file, line, column) = match unsafe { site.location.as_ref() } {
+        // SAFETY: as above.
+        Some(at) => (unsafe { CStr::from_ptr(at.file) }.to_string_lossy(), at.line, at.column),
+        None => ("<unknown>".into(), 0, 0),
     };
     let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "panic at {file}:{}:{}: {message}", site.line, site.column);
+    let _ = writeln!(stderr, "panic at {file}:{line}:{column}: {message}");
     if site.frame != 0 {
-        crate::trace::write(&mut stderr, site.frame, site.function, (&file, site.line, site.column));
+        crate::trace::write(&mut stderr, site.frame, site.function, (&file, line, column));
     }
 }
 
@@ -54,21 +65,19 @@ fn panic_with(message: String, site: PanicSite) {
 }
 
 /// # Safety
-/// `message` must point to a valid string; `file` must be null or a
-/// NUL-terminated string; `frame` and `function` are 0 or the panicking
+/// `message` must point to a valid string; `location` must be null or point
+/// to an entry whose `file` is a NUL-terminated string; `frame` and `function` are 0 or the panicking
 /// function's frame pointer and address.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn paco_rt_panic(
     message: *const PacoStr,
-    file: *const c_char,
-    line: u32,
-    column: u32,
+    location: *const PacoLocation,
     frame: usize,
     function: usize,
 ) {
     // SAFETY: the caller guarantees `message` points to a valid `PacoStr`.
     let message = String::from_utf8_lossy(unsafe { (*message).bytes() }).into_owned();
-    panic_with(message, PanicSite { file, line, column, frame, function })
+    panic_with(message, PanicSite { location, frame, function })
 }
 
 /// # Safety
@@ -76,15 +85,13 @@ pub unsafe extern "C" fn paco_rt_panic(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn paco_rt_panic_str(
     message: *const c_char,
-    file: *const c_char,
-    line: u32,
-    column: u32,
+    location: *const PacoLocation,
     frame: usize,
     function: usize,
 ) {
     // SAFETY: the caller guarantees `message` is a NUL-terminated string.
     let message = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
-    panic_with(message, PanicSite { file, line, column, frame, function })
+    panic_with(message, PanicSite { location, frame, function })
 }
 
 /// # Safety
@@ -93,14 +100,12 @@ pub unsafe extern "C" fn paco_rt_panic_str(
 pub unsafe extern "C" fn paco_rt_panic_bounds(
     index: i64,
     len: i64,
-    file: *const c_char,
-    line: u32,
-    column: u32,
+    location: *const PacoLocation,
     frame: usize,
     function: usize,
 ) {
     let message = format!("index {index} out of bounds for length {len}");
-    panic_with(message, PanicSite { file, line, column, frame, function })
+    panic_with(message, PanicSite { location, frame, function })
 }
 
 /// # Safety
@@ -110,14 +115,12 @@ pub unsafe extern "C" fn paco_rt_panic_range(
     start: i64,
     end: i64,
     len: i64,
-    file: *const c_char,
-    line: u32,
-    column: u32,
+    location: *const PacoLocation,
     frame: usize,
     function: usize,
 ) {
     let message = format!("range {start}..{end} out of bounds for length {len}");
-    panic_with(message, PanicSite { file, line, column, frame, function })
+    panic_with(message, PanicSite { location, frame, function })
 }
 
 /// Whether the running task is unwinding a panic, so the compiled frame that

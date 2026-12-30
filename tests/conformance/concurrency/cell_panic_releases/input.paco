@@ -1,0 +1,17 @@
+module main;
+
+fn grow(shared: Arc<Mutex<Vec<string>>>) {
+    shared.update(|list| {
+        list.push("a" + "b");
+        panic("in update");
+    });
+}
+
+fn main() {
+    let shared: Arc<Mutex<Vec<string>>> = Arc::new(Mutex::new(Vec::new()));
+    match (spawn grow(shared.clone())).join() {
+        Ok(_) => print("no panic"),
+        Err(error) => print(error.message()),
+    }
+    print(shared.read(|list| list.len()));
+}

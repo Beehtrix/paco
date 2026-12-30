@@ -1,0 +1,21 @@
+module main;
+
+struct P {
+    n: i64,
+
+    fn plain(&self) -> i64 {
+        self.n
+    }
+
+    fn pick<T>(&self, a: T) -> T {
+        a
+    }
+}
+
+fn main() {
+    let p = P { n: 1 };
+    print(p.pick<i64>(2));
+    print(p.plain<i64>());
+    print(p.pick<string>(3));
+    print(p.pick<i64, i64>(3));
+}

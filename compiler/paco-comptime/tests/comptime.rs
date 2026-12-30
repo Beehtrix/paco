@@ -29,7 +29,7 @@ fn comptime_block_evaluates_its_inner_expression() {
 
 #[test]
 fn mutex_update_runs_its_closure_on_the_value_inside_comptime() {
-    let source = "fn main() {\n    print(comptime {\n        let m = Mutex::new(1);\n        m.update(|v| *v += 41);\n        m.lock()\n    })\n}\n";
+    let source = "fn main() {\n    print(comptime {\n        let m = Mutex::new(1);\n        m.update(|v| *v += 41);\n        m.read(|v| *v)\n    })\n}\n";
     assert_eq!(run(source).expect("should evaluate"), "42\n");
 }
 

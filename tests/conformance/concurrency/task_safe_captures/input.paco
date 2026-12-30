@@ -5,5 +5,5 @@ fn main() {
         count.set(3);
         print(count.get())
     };
-    spawn_blocking(move || print(total.get()));
+    spawn_blocking(move || print(total.read(|v| *v)));
 }

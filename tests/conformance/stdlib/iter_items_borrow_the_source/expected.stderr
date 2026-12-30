@@ -1,0 +1,7 @@
+error[PACO-E0604] input.paco:6:5: cannot borrow `v` as mutable because it is already borrowed by `refs`
+  note at input.paco:5:16: first borrow is here
+  note at input.paco:7:11: borrow is still used here
+error[PACO-E0604] input.paco:11:11: cannot borrow `range` as mutable because it is already borrowed by `head`
+  note at input.paco:10:17: first borrow is here
+  note at input.paco:12:11: borrow is still used here
+

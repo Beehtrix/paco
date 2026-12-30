@@ -1,0 +1,117 @@
+module core;
+
+// The values `Default` gives the types of the prelude.
+
+methods i8: Default {
+    fn default() -> i8 {
+        0
+    }
+}
+
+methods i16: Default {
+    fn default() -> i16 {
+        0
+    }
+}
+
+methods i32: Default {
+    fn default() -> i32 {
+        0
+    }
+}
+
+methods i64: Default {
+    fn default() -> i64 {
+        0
+    }
+}
+
+methods u8: Default {
+    fn default() -> u8 {
+        0
+    }
+}
+
+methods u16: Default {
+    fn default() -> u16 {
+        0
+    }
+}
+
+methods u32: Default {
+    fn default() -> u32 {
+        0
+    }
+}
+
+methods u64: Default {
+    fn default() -> u64 {
+        0
+    }
+}
+
+methods f16: Default {
+    fn default() -> f16 {
+        0.0
+    }
+}
+
+methods bf16: Default {
+    fn default() -> bf16 {
+        0.0
+    }
+}
+
+methods f32: Default {
+    fn default() -> f32 {
+        0.0
+    }
+}
+
+methods f64: Default {
+    fn default() -> f64 {
+        0.0
+    }
+}
+
+methods bool: Default {
+    fn default() -> bool {
+        false
+    }
+}
+
+methods string: Default {
+    fn default() -> string {
+        ""
+    }
+}
+
+methods<T> Option<T>: Default {
+    fn default() -> Option<T> {
+        Option::None
+    }
+}
+
+methods<T> Vec<T>: Default {
+    fn default() -> Vec<T> {
+        Vec::new()
+    }
+}
+
+methods<K, V> Map<K, V>: Default {
+    fn default() -> Map<K, V> {
+        Map::new()
+    }
+}
+
+methods<T> Set<T>: Default {
+    fn default() -> Set<T> {
+        Set::new()
+    }
+}
+
+methods<T: Default> Box<T>: Default {
+    fn default() -> Box<T> {
+        Box::new(T::default())
+    }
+}

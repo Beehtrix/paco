@@ -1,0 +1,81 @@
+module main;
+
+struct Pair {
+    left: []i64,
+    right: []i64,
+}
+
+fn set_both(a: &mut []i64, b: &mut []i64) {
+    a[0] = 1;
+    b[0] = 2;
+}
+
+fn slot(xs: &mut []i64) -> &mut i64 {
+    &mut xs[0]
+}
+
+fn first(xs: &mut []i64) -> &i64 {
+    &xs[0]
+}
+
+fn fill(xs: &mut []i64, value: i64) {
+    for x in xs {
+        *x = value;
+    }
+}
+
+fn number(xs: &mut []i64) -> i64 {
+    let mut rest = xs;
+    let mut n = 0;
+    while rest.len() > 0 {
+        rest[0] = n;
+        n += 1;
+        let end = rest.len();
+        rest = &mut rest[1..end];
+    }
+    n
+}
+
+fn second(xs: &mut []i64) -> &mut i64 {
+    let tail = &mut xs[1..3];
+    let head = &mut tail[0..1];
+    &mut head[0]
+}
+
+fn main() {
+    let mut pair = Pair { left: slice_of_zeros<i64>(3), right: slice_of_zeros<i64>(3) };
+    let part = &mut pair;
+    let left = &mut part.left;
+    let right = &mut part.right;
+    left[1] = 5;
+    right[1] = 6;
+    set_both(&mut part.left, &mut part.right);
+    print(part.left[0]);
+    print(part.left[1]);
+    print(part.right[0]);
+    print(part.right[1]);
+    let left = slot(&mut part.left);
+    let right = slot(&mut part.right);
+    *left = 7;
+    *right = 8;
+    print(part.left[0]);
+    print(part.right[0]);
+
+    let mut numbers = slice_of_zeros<i64>(4);
+    print(number(&mut numbers));
+    let view = &mut numbers;
+    fill(&mut view[1..2], view[3] + 1);
+    let head = first(view);
+    print(*head);
+    print(view[1]);
+    *second(view) = 11;
+    for x in &mut view[0..2] {
+        *x += 1;
+    }
+    print(view[0]);
+    print(view[1]);
+    print(view[2]);
+    print(view[3]);
+    view[0] = 9;
+    print(numbers[0]);
+}

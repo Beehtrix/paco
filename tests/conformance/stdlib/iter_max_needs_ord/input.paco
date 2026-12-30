@@ -1,0 +1,8 @@
+module main;
+
+struct Plain { n: i64 }
+
+fn main() {
+    let v: Vec<Plain> = Vec::new();
+    print(v.into_iter().max().is_none());
+}

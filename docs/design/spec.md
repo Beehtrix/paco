@@ -334,6 +334,10 @@ struct Lexer {
 - A method call borrows its receiver. `self.tokens.push(x)` borrows
   `self.tokens`; `self.add(x)` borrows all of `self`, whatever `add` does.
 - What a call returns borrows the whole place the call was given.
+- A borrow made through a `&mut` variable or parameter borrows that variable,
+  also when a call makes it: after `let part = &mut buf[0..2]` and
+  `let r = first(part)`, neither `part` nor `buf` can be changed while `r` is
+  used. Once `r` is no longer used, `part` can be used again.
 - A closure captures whole variables, and moving a field out of a variable moves
   the variable (`PACO-E0606`).
 - A borrow that one iteration of a loop leaves in a variable from outside the
@@ -585,6 +589,42 @@ program makes for ownership's sake is written in its source.
 Dropping the last `Rc`/`Arc` (or `Cell`, `RefCell`, `Mutex`, `RwLock`) handle
 drops the shared value.
 
+An `Rc` or `Arc` lends the value it shares, and a cell lends the value it holds
+to a closure. None of them copies it.
+
+| Type | Methods besides `new` |
+|---|---|
+| `Rc<T>`, `Arc<T>` | `get(&self) -> &T`, `clone(&self)`, `strong_count(&self) -> i64` |
+| `Cell<T>`, where `T: Copy` | `get(&self) -> T`, `set(&self, value: T)`, `replace(&self, value: T) -> T` |
+| `RefCell<T>`, `Mutex<T>`, `RwLock<T>` | `read<R>(&self, f: fn(&T) -> R) -> R`, `update<R>(&self, f: fn(&mut T) -> R) -> R`, `set(&self, value: T)`, `replace(&self, value: T) -> T` |
+
+1. `Cell<T>` needs `T: Copy` for the type itself, not only for `get`
+   (`PACO-E0340`).
+2. A method call and a field access see through an `Rc` or `Arc` as they do
+   through `&T`: `names.len()` for `names: Arc<Vec<string>>`, `user.name` for
+   `user: Rc<User>`. The handle's own methods win over the value's: on an
+   `Arc<Map<K, V>>`, `m.get()` is `Arc::get`, so a lookup is `m.get().get(&k)`.
+   A `Box` inside the handle is looked through too. An `Rc<dyn Trait>` has no
+   `get`: call the trait's methods on it.
+   The value is read-only: assigning to a field, calling a `&mut self` method or
+   taking `&mut` through the handle is `PACO-E0307`, and moving a value out of it
+   is `PACO-E0504`.
+3. Nothing borrowed from the value leaves `read` or `update`: not in the result,
+   not in a variable outside the closure, not inside another closure
+   (`PACO-E0602`). Return a copy: `m.read(|v| v.name.clone())`.
+4. A `RefCell` counts its readers. `read` inside `read` is allowed. `update`,
+   `set` or `replace` while the value is being read, and any use while it is
+   being updated, panics with `` `RefCell` is already borrowed ``. The count is
+   restored when the closure returns and when it panics.
+5. `set` and `replace` hold the access only while they swap the value. `set`
+   drops the old value after giving the access back, so a `drop` may use the
+   same cell; `replace` returns it.
+6. The `T` of a `Cell`, `RefCell`, `Mutex` or `RwLock` holds no borrow and no
+   `fn(..)` (`PACO-E0602`), because a later `set` could put a shorter-lived one
+   there. A `move fn(..)` owns what it captured and is allowed. A generic
+   function that puts a `T` in a cell is checked at each call, by the type the
+   call gives it.
+
 ### What may cross into a task
 
 A value that is only safe inside one task cannot be handed to another
@@ -775,27 +815,25 @@ makes the cost visible rather than hiding it in a field declaration. Since `Rc`
 and `Arc` enforce immutability of shared contents, developers wrap the target
 data inside standard library interior mutability containers:
 - `Cell<T>`: For simple, copyable types (no runtime check).
-- `RefCell<T>`: For general types under single-threaded `Rc` (monitored via compile-time/runtime borrow checking).
+- `RefCell<T>`: For general types under single-threaded `Rc` (the borrow rule is checked at runtime).
 - `Mutex<T>` / `RwLock<T>`: For multi-threaded `Arc` access, ensuring synchronization.
 
-`Mutex::lock` (`RwLock::read`) returns a copy of the value, and `Mutex::set`
-(`RwLock::write`) replaces it. Each takes the lock on its own, so a `lock`
-followed by a `set` is two critical sections, and concurrent tasks lose each
-other's changes. A read-modify-write goes through `update`, which runs a
-closure on `&mut T` with the lock held:
+`read` runs a closure on `&T`, and `set` replaces the value. Each takes the
+lock on its own, so a `read` followed by a `set` is two critical sections, and
+concurrent tasks lose each other's changes. A read-modify-write goes through
+`update`, which runs a closure on `&mut T` with the lock held:
 
 ```paco
-counter.get().update(|v| *v += 1);          // counter: Arc<Mutex<i64>>
-list.get().update(|items| items.push(x));   // list: Arc<Mutex<Vec<i64>>>
+counter.update(|v| *v += 1);          // counter: Arc<Mutex<i64>>
+list.update(|items| items.push(x));   // list: Arc<Mutex<Vec<i64>>>
 ```
 
-`update` takes a closure rather than returning a guard. The closure's body
-is the critical section, so no `&mut T` can outlive the lock, and that needs
-no guard type or borrow rule. A guard's drop would not release the lock on a
-panic either, because a panic unwinds nothing (§8). So a task that panics
-inside `update` leaves the lock held. The lock spins rather than suspending
-the task. Every task that then locks the value waits forever, and the
-closure should not block on a channel, a timer or I/O.
+`read` and `update` take a closure rather than returning a guard. The closure's
+body is the critical section, so no `&T` or `&mut T` can outlive the lock. A
+panic inside the closure releases the lock while it unwinds, and leaves the
+value as the closure had it. The lock spins rather than suspending the task, so
+the closure should not block on a channel, a timer or I/O, and using the same
+`Mutex` or `RwLock` inside its own closure waits forever.
 
 > See [RFC 0002, mutability](https://github.com/pacolang/rfcs/blob/main/text/0002-mutability.md), for the full rationale.
 
@@ -962,7 +1000,10 @@ none:
 
 `#[derive(Display)]` shows a value by its variant: `Rectangle { width: 1, height: 2 }`,
 `Circle(1)` or `Point`. `print(e)` of a struct or an enum prints what its
-`display` returns, and is an error when the type has none.
+`display` returns, and is an error when the type has none. `Option` and `Result`
+show their variant, `Some(1)`; `Vec` shows `[1, 2]`, `Map` `{a: 1}`, `Set` `{1, 2}`, a
+tuple `(1, a)` and a `Box` what it holds, each when its parts satisfy `Display`. There
+is no separate `Debug`: `display` already names the type and its fields.
 
 A variant without a payload may have an integer value when the enum has a
 `#[repr]` (§18). The value is a constant integer expression; a variant without
@@ -1149,15 +1190,17 @@ other overloading: two inherent methods with one name are `PACO-E0314`.
 **Bounds.** A bound keeps its trait arguments, so `T: From<X>` and `T: From<Y>` are
 different bounds. A bound may fix an associated type: `I: Iter<Item = i64>` accepts an
 iterator whose `Item` is `i64`, and `Item = Self::Item` or `Item = B::Item` names the
-associated type of another parameter.
+associated type of another parameter. A `where` clause may bound an associated type
+as well: `where I::Item: Ord`.
 
 **Primitives and references.** The compiler supplies the traits of the primitive types:
 `Add`, `Sub`, `Mul`, `Div`, `Rem` and `Neg` on the numeric types that have the
 operator, `Add` on `string`, `Eq` and `Ord` on the integers, `bool`, `char`, `string`
 and the floats, `Hash` on the same types except the floats, and `Display` and `Clone`
-on all of them. A tuple satisfies `Eq` when each of its elements does, and the same goes
-for `Hash` and `Clone`, whose `clone` clones the elements in order. The methods of `Eq`, `Ord` and `Hash` can be called on them directly
-(`a.cmp(&b)`) or through a bound; `cmp` on a primitive is -1, 0 or 1, and on floats it
+on all of them. A tuple satisfies `Eq`, `Ord`, `Hash`, `Clone` or `Display` when each of
+its elements does: `cmp` is that of the first elements that differ, and `clone` clones
+the elements in order. The methods of `Eq`, `Ord`, `Hash` and `Display` can be called on
+them directly (`a.cmp(&b)`) or through a bound; `cmp` on a primitive is -1, 0 or 1, and on floats it
 follows the IEEE total order, as `sort()` does. Calling a method through a reference looks through to the referent
 (`r.clone()` on a `&User` gives a `User`). A bound is stricter, and a reference type
 satisfies only these:
@@ -1171,6 +1214,72 @@ satisfies only these:
 | every other trait | no | no |
 
 A function that should accept a `&User` for another trait takes `&T` with `T: Trait`.
+
+### Default methods
+
+A trait method with a body is a method of every type that satisfies the trait and has
+no method of that name in its own block or in its block for the trait.
+
+1. In the body, `Self` is the type that inherits it, and only the trait's methods can be
+   called on it. It is compiled for each type that uses it, like any generic function.
+2. It is called like an inherent method, on a concrete type or through a bound, and may
+   have type parameters. `it.collect<Vec<i64>>()` writes them at the call; on a method
+   without any it is `PACO-E0316`.
+3. A type's own method replaces the default everywhere, also through a bound. It must have
+   the trait's signature: with another one the type does not satisfy the trait
+   (`PACO-E0340`). A method that another module adds replaces nothing.
+4. A `where` clause on a default method is checked at each call: `max` of `Iter`, with
+   `where Self::Item: Ord`, does not keep an iterator of other items from being an `Iter`.
+5. `&mut it` is an iterator when `it` is, so a default method that takes `self` can take
+   the borrow instead: `(&mut it).take(2)` leaves `it` where the adaptor stopped.
+
+### Iterators
+
+Every type that satisfies `Iter`, by having `next`, has the methods below. An adaptor
+takes the iterator and gives another; a consumer walks it.
+
+| Adaptor | Returns | `Item` |
+|---|---|---|
+| `map<U>(self, f: fn(Self::Item) -> U)` | `MappedIter<Self, Self::Item, U>` | `U` |
+| `filter(self, f: fn(&Self::Item) -> bool)` | `FilterIter<Self, Self::Item>` | `Self::Item` |
+| `take(self, n: i64)`, `skip(self, n: i64)` | `TakeIter<Self>`, `SkipIter<Self>` | `Self::Item` |
+| `enumerate(self)` | `EnumerateIter<Self>` | `(i64, Self::Item)`, from 0 |
+| `zip<B: Iter>(self, other: B)` | `ZipIter<Self, B>` | `(Self::Item, B::Item)`; ends with the shorter |
+| `chain<B: Iter<Item = Self::Item>>(self, other: B)` | `ChainIter<Self, B>` | `Self::Item` |
+
+| Consumer | Returns |
+|---|---|
+| `collect<C: FromIter<Self::Item>>(self)` | `C` |
+| `fold<B>(self, init: B, f: fn(B, Self::Item) -> B)` | `B` |
+| `count(self)` | `i64` |
+| `last(self)`, `nth(&mut self, n: i64)` | `Option<Self::Item>`; `nth` consumes `n + 1` items |
+| `find(&mut self, f: fn(&Self::Item) -> bool)` | `Option<Self::Item>`, the first match |
+| `position(&mut self, f: fn(&Self::Item) -> bool)` | `Option<i64>` |
+| `any(&mut self, f: fn(&Self::Item) -> bool)`, `all(..)` | `bool`; stop once the answer is known |
+| `min(self)`, `max(self)`, where `Self::Item: Ord` | `Option<Self::Item>`; of equal items, `min` gives the first and `max` the last |
+
+1. An adaptor is lazy. Building one runs no closure and calls no `next`; each `next` of the
+   outermost one pulls what it needs, and a closure runs once per item, in order.
+2. An adaptor allocates nothing: it is a struct that holds the iterator it wraps, a closure
+   or a counter. `collect` is the only one of these methods that allocates.
+3. The closures are `fn`, so they borrow what they capture (§3), and the adaptor cannot
+   outlive it (`PACO-E0602`). Write `move` on the closure to return the adaptor.
+4. An adaptor consumes the iterator: using it again is `PACO-E0501`. What the items borrow
+   stays borrowed while the adaptor, or a collection of the items, is used.
+5. `take`, `skip` and `nth` panic when `n` is negative.
+6. `collect` builds any type that satisfies the prelude trait `FromIter<T>`: `Vec<T>`, `[]T`
+   and `Set<T>` from `T`, `Map<K, V>` from `(K, V)`, where the last of equal keys stays,
+   and `string` from `char` or `&string`.
+7. `rev(self)` is a method of ranges and of what `iter()` and `iter_mut()` give for a `Vec`
+   or a slice, not of `Iter`: only those can be walked from the back.
+8. An iterator whose items borrow it does not satisfy `Iter` (§3), so it has none of these
+   methods; it is used with `for`.
+
+```paco
+let long = words.iter().filter(|w| w.len() > 2).enumerate().take(10);
+for (i, word) in long { print(word) }
+let sizes = words.iter().map(|w| w.len()).collect<Vec<i64>>();
+```
 
 ### Passing a concrete type where a `dyn Trait` is expected
 
@@ -1276,8 +1385,8 @@ evaluate `a.cmp(b)` against `0`, as `Ord` requires; a type without `cmp` cannot 
 ordered. On a struct or enum, `a == b` is `a.eq(b)` and `a != b` is `!a.eq(b)`, as
 `Eq` requires; a struct or enum without `eq` cannot be compared. Two tuples of the
 same type compare element by element, left to right, stopping at the first difference;
-an element that does not satisfy `Eq` makes the comparison `PACO-E0334`. Neither
-tuple is moved. `==` and `!=` on
+an element that does not satisfy `Eq` makes `==` `PACO-E0334`, and one that does not
+satisfy `Ord` makes `<` `PACO-E0301`. Neither tuple is moved. `==` and `!=` on
 two borrows of a primitive compare the values. Of the primitives,
 the integers, the floats except FP8, `char`, `bool` (`false < true`) and `string`
 (byte by byte) satisfy `Ord`.
@@ -1318,6 +1427,22 @@ parameter bounded by the derived trait as well as by the type's own bounds:
 `Pair<T>` has `clone` when `T` does. A `const` or `dim` parameter takes no bound, and
 a template that writes its own parameters, `methods<..> #(t)`, keeps them. `type_name(t)`
 is the name without the parameters.
+
+The prelude's derives work on the fields in declaration order:
+
+| Derive | On a struct | On an enum |
+|---|---|---|
+| `Display` | the type's name and each field with its name | the variant's name and its fields |
+| `Clone` | each field's clone | the same variant with its fields' clones |
+| `Eq` | every field is equal | the same variant, with equal fields |
+| `Ord` | the order of the first fields that differ | an earlier variant is smaller; the same variant compares its fields |
+| `Hash` | the fields' hashes, combined | the variant's position and its fields' hashes |
+| `Default` | each field's default | not derivable: write `default` with the variant it gives |
+
+A field that does not satisfy the trait is `PACO-E0354`, at the field. `Default`
+declares `fn default() -> Self`. The numbers give 0, `bool` gives `false`, `string` is
+empty, and so are `Vec`, `Map` and `Set`; `Option` is `None`, and a `Box` holds the
+default of its type.
 
 Typical uses are generated parsers and serializers: the generation runs at
 compile time, so it costs nothing at run time.
@@ -2171,6 +2296,10 @@ files are not part of the module a build loads. A file built on its own, with no
 `paco.mod` beside it, is a module by itself, and its `use geo;` loads the
 sibling file `geo.paco`.
 
+A file belongs to the project of the closest `paco.mod`, in its directory or
+above it. Its imports use the dependencies that `paco.mod` declares, and a `path`
+dependency starts from the directory of that `paco.mod`.
+
 ### Visibility: private by default, `pub` exports
 
 - No marker means **private to the module**.
@@ -2215,7 +2344,7 @@ problem the language creates.
 | Group | Names |
 |---|---|
 | Desugaring targets | `Option`, `Some`, `None`, `Result`, `Ok`, `Err`, `Range`, `RangeInclusive` |
-| Traits the compiler resolves | `From`, `Into`, `Display`, `Clone`, `Copy`, `Drop`, `Eq`, `Ord`, `Hash`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `IndexMut`, `Iter`, `Call`, `Numeric` |
+| Traits the compiler resolves | `From`, `Into`, `Display`, `Clone`, `Copy`, `Drop`, `Eq`, `Ord`, `Hash`, `Default`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `IndexMut`, `Iter`, `FromIter`, `Call`, `Numeric` |
 | Collections | `Vec`, `Map`, `Set`, `StringBuf` |
 | Ownership escape hatches | `Box`, `Rc`, `Arc`, `Cell`, `RefCell`, `Mutex`, `RwLock` |
 | Concurrency | `channel`, `Sender`, `Receiver`, `spawn_blocking`, `TaskPanic` |
@@ -2234,6 +2363,20 @@ unprivileged, and a prelude entry is a privilege; see `docs/ecosystem.md` for
 the admission criteria and the target organization. The one marker trait the
 compiler satisfies natively for them, `Numeric`, is in the prelude with the
 other traits it resolves.
+
+`print` ends every value with a line break and does not report an error.
+`stdlib::io` writes without one and returns `Result<(), IoError>`:
+
+- `io::write(text: &string)` writes the bytes of `text` to stdout and adds
+  nothing, and `io::write_bytes(data: &[]u8)` does so for bytes that need not be
+  UTF-8. `io::write_err(text: &string)` writes to stderr, which has no buffer.
+- `write` and `print` share one buffer, so their output appears in the order of
+  the calls. `io::flush()` empties it; it is also emptied when the program waits
+  and when it ends.
+- An error can come from writing out earlier output, so it may appear at a later
+  `write` or at `flush`. What the buffer held is then lost. A closed pipe is
+  `ErrorKind::BrokenPipe`; for `print` it still ends the program on Unix, with
+  `SIGPIPE`.
 
 `stdlib::io` reads and writes text, and `stdlib::fs` works on bytes and on the
 file system itself. A path is a `string`. Every function returns an
@@ -2303,7 +2446,7 @@ every integer type, `bool`, `char` and `string` do natively (floats do not), as 
 a tuple of such types. A user type does with `#[derive(Eq, Hash)]`, which hashes the
 fields `eq` compares, or by declaring `fn hash(&self) -> u64`, which can combine
 its fields as `(self.a.hash(), self.b.hash()).hash()`. Equal keys must hash equally.
-`Option<T>` and `Vec<T>` satisfy `Eq` and `Hash` when `T` does. `insert`, `get`,
+`Option<T>` and `Vec<T>` satisfy `Eq`, `Ord` and `Hash` when `T` does. `insert`, `get`,
 `get_or_insert`, `remove` and `contains_key` take expected constant time.
 `Map::remove(&mut self, key: &K) -> Option<V>` returns the value it took out
 and leaves a tombstone, so keys that collided past the removed slot remain

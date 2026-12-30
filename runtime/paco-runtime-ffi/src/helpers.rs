@@ -227,6 +227,53 @@ pub unsafe extern "C" fn paco_stderr_write(s: *const PacoStr) {
     let _ = err.write_all(b"\n");
 }
 
+/// 0, or the error code of a failed write.
+fn status_of(result: std::io::Result<()>) -> i32 {
+    result.map_or_else(|error| code_of(&error) as i32, |()| 0)
+}
+
+/// Adds the string's bytes to the buffer `print` writes to. Returns 0 or an
+/// error code.
+///
+/// # Safety
+/// `s` must point to a valid `PacoStr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_stdout_write_string(s: *const PacoStr) -> i32 {
+    // SAFETY: the caller guarantees `s` points to a valid `PacoStr`.
+    status_of(paco_runtime::write_stdout(unsafe { (*s).bytes() }))
+}
+
+/// `paco_stdout_write_string` for a `[]u8`, whose bytes need not be UTF-8.
+///
+/// # Safety
+/// `bytes` must point to a valid `[]u8` descriptor.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_stdout_write_bytes(bytes: *const PacoStr) -> i32 {
+    // SAFETY: the caller guarantees `bytes` points to a valid descriptor.
+    status_of(paco_runtime::write_stdout(unsafe { (*bytes).bytes() }))
+}
+
+/// Writes out buffered stdout. Returns 0 or an error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn paco_stdout_flush() -> i32 {
+    status_of(paco_runtime::try_flush_stdout())
+}
+
+/// Writes the string's bytes to stderr, after buffered stdout. Returns 0 or an
+/// error code.
+///
+/// # Safety
+/// `s` must point to a valid `PacoStr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_stderr_write_string(s: *const PacoStr) -> i32 {
+    flush_stdout();
+    // SAFETY: the caller guarantees `s` points to a valid `PacoStr`.
+    let bytes = unsafe { (*s).bytes() };
+    let mut err = std::io::stderr().lock();
+    let stderr_fd = 2;
+    status_of(paco_runtime::without_sigpipe(stderr_fd, || err.write_all(bytes)))
+}
+
 /// # Safety
 /// Both arguments must point to valid `PacoStr`s.
 #[unsafe(no_mangle)]

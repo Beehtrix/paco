@@ -34,3 +34,63 @@ pub methods string {
         string_concat(&self, &"")
     }
 }
+
+/// `Some(1)` or `None`, as `#[derive(Display)]` shows an enum.
+pub methods<T: Display> Option<T> {
+    pub fn display(&self) -> string {
+        match self {
+            Option::Some(value) => "Some(" + value.display() + ")",
+            Option::None => "None",
+        }
+    }
+}
+
+/// `Ok(1)` or `Err(not found)`.
+pub methods<T: Display, E: Display> Result<T, E> {
+    pub fn display(&self) -> string {
+        match self {
+            Result::Ok(value) => "Ok(" + value.display() + ")",
+            Result::Err(err) => "Err(" + err.display() + ")",
+        }
+    }
+}
+
+/// `[1, 2]`.
+pub methods<T: Display> Vec<T> {
+    pub fn display(&self) -> string {
+        let mut items: Vec<string> = Vec::new();
+        for i in 0..self.len {
+            items.push(self.data[i].display());
+        }
+        "[" + items.join(&", ") + "]"
+    }
+}
+
+/// `{a: 1, b: 2}`, in the order `iter` gives the entries.
+pub methods<K: Display, V: Display> Map<K, V> {
+    pub fn display(&self) -> string {
+        let mut items: Vec<string> = Vec::new();
+        for (key, value) in self.iter() {
+            items.push(key.display() + ": " + value.display());
+        }
+        "{" + items.join(&", ") + "}"
+    }
+}
+
+/// `{1, 2}`, in the order `iter` gives the elements.
+pub methods<T: Display> Set<T> {
+    pub fn display(&self) -> string {
+        let mut items: Vec<string> = Vec::new();
+        for item in self.iter() {
+            items.push(item.display());
+        }
+        "{" + items.join(&", ") + "}"
+    }
+}
+
+/// What the box holds.
+pub methods<T: Display> Box<T> {
+    pub fn display(&self) -> string {
+        (*self).display()
+    }
+}
