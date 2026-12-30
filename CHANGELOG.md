@@ -10,6 +10,12 @@ prints it.
 
 ### Added
 
+- Structs, enums and tuples can be `Map` keys and `Set` elements.
+  `#[derive(Hash)]` hashes a type's fields, a tuple satisfies `Eq` and `Hash` when
+  its elements do, `hash` can be called on every type that satisfies `Hash`,
+  `Option` has `eq` and `hash`, and `Vec` has `hash`. A tuple as a key, or `==` on
+  two tuples, used to crash the compiler
+  ([#388](https://github.com/pacolang/paco/issues/388)).
 - `stdlib::net::connect` opens a TCP connection to an IPv4 or IPv6 literal or
   a DNS name and returns the same `Stream` `Listener::accept` does. Names are
   resolved on the blocking pool, addresses are tried in order, and a closed

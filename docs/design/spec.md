@@ -1041,7 +1041,8 @@ associated type of another parameter.
 `Add`, `Sub`, `Mul`, `Div`, `Rem` and `Neg` on the numeric types that have the
 operator, `Add` on `string`, `Eq` and `Ord` on the integers, `bool`, `char`, `string`
 and the floats, `Hash` on the same types except the floats, and `Display` and `Clone`
-on all of them. Calling a method through a reference looks through to the referent
+on all of them. A tuple satisfies `Eq` when each of its elements does, and `Hash` when
+each of them does. Calling a method through a reference looks through to the referent
 (`r.clone()` on a `&User` gives a `User`). A bound is stricter, and a reference type
 satisfies only these:
 
@@ -1125,7 +1126,10 @@ consume, so `eq` and `cmp` take `other: &Self`. The
 ordering operators `<`, `<=`, `>`, `>=` on a type with `fn cmp(&self, other: &Self) -> i64`
 evaluate `a.cmp(b)` against `0`, as `Ord` requires; a type without `cmp` cannot be
 ordered. On a struct or enum, `a == b` is `a.eq(b)` and `a != b` is `!a.eq(b)`, as
-`Eq` requires; a struct or enum without `eq` cannot be compared. `==` and `!=` on
+`Eq` requires; a struct or enum without `eq` cannot be compared. Two tuples of the
+same type compare element by element, left to right, stopping at the first difference;
+an element that does not satisfy `Eq` makes the comparison `PACO-E0334`. Neither
+tuple is moved. `==` and `!=` on
 two borrows of a primitive compare the values. Of the primitives,
 the integers, the floats except FP8, `char`, `bool` (`false < true`) and `string`
 (byte by byte) satisfy `Ord`.
@@ -2057,8 +2061,11 @@ other traits it resolves.
 the way a parameter would.
 
 `Map<K, V>` and `Set<K>` are hash tables: their keys satisfy `Hash + Eq`, which
-every integer type, `bool`, `char` and `string` do natively (floats do not), and a
-user type does by declaring `fn hash(&self) -> u64`. `insert`, `get`,
+every integer type, `bool`, `char` and `string` do natively (floats do not), as does
+a tuple of such types. A user type does with `#[derive(Eq, Hash)]`, which hashes the
+fields `eq` compares, or by declaring `fn hash(&self) -> u64`, which can combine
+its fields as `(self.a.hash(), self.b.hash()).hash()`. Equal keys must hash equally.
+`Option<T>` and `Vec<T>` satisfy `Eq` and `Hash` when `T` does. `insert`, `get`,
 `get_or_insert`, `remove` and `contains_key` take expected constant time.
 `Map::remove(&mut self, key: &K) -> Option<V>` returns the value it took out
 and leaves a tombstone, so keys that collided past the removed slot remain
