@@ -21,8 +21,7 @@ pub(super) struct OpenScope {
 
 impl OpenScope {
     fn is_outlived_by(&self, origin: &BorrowOrigin) -> bool {
-        !origin.local_escape
-            && (origin.owner.is_given() || self.frame.outer.binding_by_id(origin.owner.id).is_some())
+        !origin.local_escape && (origin.owner.is_given() || self.frame.outer.binding_by_id(origin.owner.id).is_some())
     }
 }
 
@@ -116,9 +115,10 @@ pub(super) fn check_task(
             check_move_captures(closure, body, *span, program, state, reporter);
         } else {
             let message = "only a closure written inside the `scope(|s| ..)` that opened the scope may borrow";
-            reporter.push(Diagnostic::error("PACO-E0505", *span, message.to_string()).with_note(
-                "this function's locals may be gone before the task ends; write `move` on the closure",
-            ));
+            reporter.push(
+                Diagnostic::error("PACO-E0505", *span, message.to_string())
+                    .with_note("this function's locals may be gone before the task ends; write `move` on the closure"),
+            );
         }
         return;
     };
@@ -183,7 +183,9 @@ fn borrows_inside_scope(origin: &BorrowOrigin, span: Span, scope: &OpenScope) ->
     };
     let diagnostic = Diagnostic::error("PACO-E0602", span, message)
         .with_secondary(scope.frame.span, "this closure returns before the task has to end")
-        .with_note("declare it before the `scope` call, write `move` on the closure, or open a `scope` around the task");
+        .with_note(
+            "declare it before the `scope` call, write `move` on the closure, or open a `scope` around the task",
+        );
     if origin.created_at == span { diagnostic } else { diagnostic.with_secondary(origin.created_at, "borrowed here") }
 }
 

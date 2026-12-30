@@ -18,7 +18,8 @@ pub(super) struct ClosureFrame {
     /// What each parameter that holds a borrow borrows: something that lives
     /// only for the call.
     pub(super) params: Vec<LocalId>,
-    is_move: bool,
+    /// What a `move` closure owns.
+    owned: Vec<LocalId>,
     pub(super) role: Option<ScopeRole>,
     /// What the closure can change, which its result may not borrow.
     exclusive: Vec<Owner>,
@@ -138,6 +139,10 @@ pub(super) fn closure_origins(
     };
     let mut origins: Vec<_> = role.is_none().then_some(env).into_iter().collect();
     origins.extend(captured_origins(&program.captures_of(closure, body, state), created_at, state));
+    if role == Some(ScopeRole::Task) {
+        // The scope holds all of it; the handle holds what the result can.
+        origins.retain(|origin| !origin.mutable);
+    }
     origins
 }
 
@@ -237,7 +242,12 @@ fn check_call_of(
     let frame = Rc::new(ClosureFrame {
         outer: entry.clone(),
         params: param_owners,
-        is_move: *is_move,
+        owned: captures
+            .iter()
+            .filter(|_| *is_move)
+            .filter(|(_, mode)| *mode == CaptureMode::Move)
+            .map(|(id, _)| *id)
+            .collect(),
         role: program.scope_role(closure),
         exclusive,
         span,
@@ -341,7 +351,7 @@ pub(super) fn check_closure_result(
         let (message, note) = if !outer {
             reporter.push(escaped_origin(&origin, expr_span(value), None));
             return;
-        } else if frame.is_move {
+        } else if owner.id.is_some_and(|id| frame.owned.contains(&id)) {
             (
                 format!("a `move` closure cannot return a borrow of `{}`, which it owns", owner.name),
                 "the borrow would dangle once the closure is dropped; return an owned value",

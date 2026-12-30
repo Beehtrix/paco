@@ -1909,6 +1909,7 @@ impl<'a> Lowerer<'a> {
         };
 
         let capacity = self.lower_operand(&args[0]);
+        let capacity = self.checked_capacity(capacity);
         let Type::Struct(_, sender_args) = &sender_ty else {
             panic!("`channel<T>` should type-check to a tuple of `Sender<T>` and `Receiver<T>`, found {sender_ty:?}")
         };
@@ -1960,6 +1961,29 @@ impl<'a> Lowerer<'a> {
 
         self.bind(self.binding_id(tx), sender_local);
         self.bind(self.binding_id(rx), receiver_local);
+    }
+
+    /// Panics unless a channel of this `capacity` can hold a value.
+    fn checked_capacity(&mut self, capacity: Operand) -> Operand {
+        if matches!(capacity, Operand::Constant(Constant::Int(1.., _))) {
+            return capacity;
+        }
+        let value = self.declare_local(None, Type::Int(IntWidth::I64), false);
+        self.push(Statement::Assign(Place::Local(value), Rvalue::Use(capacity)));
+        let empty = self.declare_local(None, Type::Bool, false);
+        let one = Operand::Constant(Constant::Int(1, IntWidth::I64));
+        let compare = Rvalue::BinaryOp(BinOp::Lt, Operand::Copy(Place::Local(value)), one);
+        self.push(Statement::Assign(Place::Local(empty), compare));
+        let (valid, invalid) = (self.reserve_block(), self.reserve_block());
+        self.finish_current(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::Local(empty)),
+            targets: vec![(0, valid)],
+            otherwise: invalid,
+        });
+        self.switch_to(invalid);
+        self.lower_panic(Operand::Constant(Constant::Str("channel capacity must be at least 1".to_string())));
+        self.switch_to(valid);
+        Operand::Copy(Place::Local(value))
     }
 
     /// The free variables of `expr` — every identifier it references that

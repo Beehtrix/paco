@@ -11,6 +11,7 @@ mod boxes;
 mod c_values;
 mod captures;
 mod cells;
+mod channels;
 mod dims;
 mod floats;
 mod layout_queries;
@@ -25,7 +26,6 @@ mod unsettled;
 
 pub use boxes::{BOX, Coercion, CoercionKind, SeeThrough, dyn_owner};
 pub use captures::{CaptureMode, Captures};
-pub use scopes::ScopeRole;
 pub use cells::{cell_holds_borrow, is_mutable_cell, see_through};
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
 pub use layout_queries::is_layout_query;
@@ -33,6 +33,7 @@ pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::generators::{GENERATOR, LENDING_GENERATOR, Lending, lending_generators};
 use paco_syntax::parse::expr_span;
 pub use repr::{Consts, EnumRepr, Repr, ReprSpec, enum_repr, enum_repr_spec, module_consts, struct_repr};
+pub use scopes::ScopeRole;
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath, is_generator};
 pub use traits::{
     AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_types, names_autodiff_trait, trait_name,
@@ -687,6 +688,7 @@ fn run_checks_with_imports(module: &Module, imports: &[(String, &Module)], repor
         }
     }
     check_derivatives(module, &program, reporter);
+    channels::check_capacities(module, &program, reporter);
     check_instantiation_limits(&program, reporter);
     for ty in program.types.borrow_mut().values_mut() {
         if has_unbound_variant_param(ty) {
@@ -7611,7 +7613,6 @@ fn infer_function_signature_call(
     boxes::check_sized(&substitutions, name, span, reporter);
     check_bounds(bounds, &substitutions, name, span, program, Some(context), reporter);
     let item_ty = substitute_generics(&signature.return_ty, &substitutions);
-    program.check_scope_result(name, args, &item_ty, span, reporter);
     named::open_existentials(item_ty, name, span, program, context)
 }
 
@@ -7627,7 +7628,7 @@ fn check_lending_callbacks(
 ) {
     for (param, arg) in signature.params.iter().zip(args) {
         let Type::Fn(lent, ret, None, ..) = param else { continue };
-        if !lent.iter().any(|ty| matches!(ty, Type::Borrow { .. })) {
+        if program.is_scope_body(arg) || !lent.iter().any(|ty| matches!(ty, Type::Borrow { .. })) {
             continue;
         }
         let may_borrow = signature.generics.iter().any(|name| {

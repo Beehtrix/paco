@@ -1542,6 +1542,18 @@ introduced_in = "1.0.0"
 status = "active"
 lint = false
 
+[E0372]
+message_template = "the capacity of a channel must be at least 1, found {value}"
+severity = "error"
+explanation = """
+`channel<T>(capacity: n)` makes a queue of `n` values: `send` waits while it is full. A queue that holds nothing would never let a value through, so `n` is at least 1. A capacity the compiler can't compute is checked when the channel is made, and one below 1 panics with `channel capacity must be at least 1`."""
+cause = "The `capacity` of a `channel` is a constant below 1."
+fix = "Write a capacity of 1 or more. With a capacity of 1, `send` waits until the value before it has been received."
+spec_ref = "docs/design/spec.md#8-concurrency-and-parallelism"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0373]
 message_template = "unknown representation `{name}`; use `C`, `packed`, `align(N)`, or an integer type on an enum"
 severity = "error"

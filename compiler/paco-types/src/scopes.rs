@@ -1,8 +1,6 @@
 //! Closures written in a call of `scope` or `Scope::spawn` (spec §8, "Scopes,
 //! limits and cancellation"), which may borrow what outlives the scope.
 
-use std::collections::HashSet;
-
 use paco_diag::{Diagnostic, Reporter};
 use paco_span::Span;
 use paco_syntax::ast::Expr;
@@ -28,38 +26,26 @@ impl Program {
         }
     }
 
-    /// Checks the result of `scope(f)`, where `f` is not written in the call and
-    /// could hand back the scope it is given.
-    pub(super) fn check_scope_result(
-        &self,
-        name: &str,
-        args: &[Expr],
-        result: &Type,
-        span: Span,
-        reporter: &mut Reporter,
-    ) {
-        if name != "scope" || self.own_functions.contains(name) || matches!(args, [Expr::Closure { .. }]) {
-            return;
-        }
-        let mut params = HashSet::new();
-        let holds = self.task_types.holds_borrow(result, &mut params) || self.task_types.holds_borrow_or_fn(result);
-        if holds || !params.is_empty() {
-            let message = format!("this `scope` returns `{}`, which may hold a borrow of the scope", result.name());
-            let note = "write the closure in the call, `scope(|s| f(s))`, where the compiler sees what it returns";
-            reporter.push(Diagnostic::error("PACO-E0602", span, message).with_note(note));
-        }
-    }
-
     fn note_role(&self, args: &[Expr], role: ScopeRole) {
         if let [closure @ Expr::Closure { .. }] = args {
             self.scope_roles.borrow_mut().insert(std::ptr::from_ref(closure), role);
         }
     }
 
+    /// Whether `closure` is one that `scope` calls, whose result the borrow
+    /// checker follows to what it borrows.
+    pub(super) fn is_scope_body(&self, closure: &Expr) -> bool {
+        self.role_of(closure) == Some(ScopeRole::Body)
+    }
+
     /// Whether `closure` becomes a task of a `Scope`, which moves its
     /// environment into the task: its type is `move fn` whatever it borrows.
     pub(super) fn is_scoped_task(&self, closure: &Expr) -> bool {
-        self.scope_roles.borrow().get(&std::ptr::from_ref(closure)) == Some(&ScopeRole::Task)
+        self.role_of(closure) == Some(ScopeRole::Task)
+    }
+
+    fn role_of(&self, closure: &Expr) -> Option<ScopeRole> {
+        self.scope_roles.borrow().get(&std::ptr::from_ref(closure)).copied()
     }
 }
 
