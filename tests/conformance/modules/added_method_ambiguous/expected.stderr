@@ -1,0 +1,2 @@
+error[PACO-E0369] input.paco:7:11: `twice` on `shapes::Sq` is ambiguous: `one`, `two` each define it
+  note: these modules each add it to the type: rename it in one
