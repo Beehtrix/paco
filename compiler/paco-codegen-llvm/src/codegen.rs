@@ -98,6 +98,15 @@ impl<'a> LlvmBackend<'a> {
             flag.set_initializer(&context.i8_type().const_int((entry.return_ty != Type::Unit) as u64, false));
             flag.set_constant(true);
         }
+        if target.triple.as_deref().unwrap_or(std::env::consts::OS).contains("linux") {
+            // A section per function lets `--gc-sections` drop the ones nothing
+            // calls, and the parts of the runtime only they use.
+            for (name, _) in &self.bodies {
+                if let Some(function) = module.get_function(name) {
+                    function.as_global_value().set_section(Some(&format!(".text.{name}")));
+                }
+            }
+        }
         module.verify().map_err(|error| format!("invalid LLVM module: {}", error.to_string()))?;
         if target.profile == Profile::Release {
             module
@@ -213,7 +222,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 65] = [
+const RUNTIME_INTRINSICS: [&str; 69] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -250,11 +259,15 @@ const RUNTIME_INTRINSICS: [&str; 65] = [
     "rt_exit",
     "rt_tcp_listen",
     "rt_tcp_port",
+    "rt_tcp_stop_listening",
     "rt_tcp_connect",
     "rt_tcp_accept",
     "rt_tcp_read",
     "rt_tcp_read_string",
     "rt_tcp_write",
+    "rt_tcp_set_deadline",
+    "rt_tcp_close",
+    "rt_tls_start",
     "rt_fs_read",
     "rt_fs_write",
     "rt_fs_list",
@@ -2197,14 +2210,20 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             }
             "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
             | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
-            | "rt_tcp_write" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir" | "rt_env_current_exe"
-            | "rt_path_part" => {
+            | "rt_tcp_write" | "rt_tls_start" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir"
+            | "rt_env_current_exe" | "rt_path_part" => {
                 self.enum_builtin(frame, &runtime_name, values, destination());
             }
             _ if name.starts_with("rt_fs_") => {
                 self.enum_builtin(frame, &runtime_name, values, destination());
             }
-            "stderr_write" | "slice_sort" | "rt_sleep_ns" | "rt_exit" => {
+            "stderr_write"
+            | "slice_sort"
+            | "rt_sleep_ns"
+            | "rt_exit"
+            | "rt_tcp_stop_listening"
+            | "rt_tcp_set_deadline"
+            | "rt_tcp_close" => {
                 self.call_runtime(&runtime_name, &values, None);
             }
             _ => {
