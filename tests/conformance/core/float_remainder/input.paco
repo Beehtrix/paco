@@ -1,0 +1,38 @@
+fn rem(a: f64, b: f64) -> f64 { a % b }
+fn rem_f32(a: f32, b: f32) -> f32 { a % b }
+fn rem_f16(a: f16, b: f16) -> f16 { a % b }
+fn rem_bf16(a: bf16, b: bf16) -> bf16 { a % b }
+fn rem_generic<T: Rem>(a: T, b: T) -> T { a % b }
+fn assign(a: f64, b: f64) -> f64 {
+    let mut x = a;
+    x %= b;
+    x
+}
+fn is_nan(x: f64) -> bool { x != x }
+fn sign(x: f64) -> f64 { 1.0 / x }
+
+const FOLDED: f64 = -5.5 % 2.0;
+
+fn main() {
+    print(rem(5.5, 2.0));
+    print(rem(-5.5, 2.0));
+    print(rem(5.5, -2.0));
+    print(rem(0.3, 0.1));
+    print(rem(10.0.powf(300.0), 3.7));
+    print(rem(1.0, 1.0 / 0.0));
+    print(sign(rem(-4.0, 2.0)));
+    print(is_nan(rem(1.0, 0.0)));
+    print(is_nan(rem(1.0 / 0.0, 2.0)));
+    print(is_nan(rem(0.0 / 0.0, 2.0)));
+    print(rem_f32(5.5, 2.0));
+    print(rem_f32(0.3, 0.1));
+    print(rem_f32(1000000000000000000000000000000.0, 0.7));
+    print(rem_f16(-5.5, 2.0));
+    print(rem_f16(65504.0, 0.1));
+    print(rem_bf16(5.5, 2.0));
+    print(rem_bf16(1000000000000000000000000000000.0, 0.7));
+    print(rem_generic(7.25, 2.0));
+    print(assign(5.5, 2.0));
+    print(FOLDED);
+    print(1.0 / rem(4.0, 2.0));
+}

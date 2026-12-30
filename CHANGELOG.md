@@ -20,9 +20,19 @@ prints it.
   are `Clone`, so a borrowed config field or a value used twice can be copied
   without a sentinel
   ([#257](https://github.com/pacolang/paco/issues/257)).
+- `%` works on floats, at compile time and on both backends: the result is C
+  `fmod`, and gradients flow through it. Integers have the `wrapping_`,
+  `saturating_`, `checked_` and `overflowing_` forms of `div` and `rem`, and
+  `bool as` integer is 0 or 1
+  ([#301](https://github.com/pacolang/paco/issues/301)).
 
 ### Changed
 
+- `MIN / -1` yields `MIN` in release builds, like every other overflow; it still
+  panics in debug. Integer to float rounds once, so `i64 as f32` is the nearest
+  `f32`. Only a `u8` converts to `char` with `as`; another number is
+  `PACO-E0330`. The spec now defines division, remainder and `as`
+  ([#301](https://github.com/pacolang/paco/issues/301)).
 - One `Copy` predicate in `paco-types` now decides for the type checker, MIR
   and the borrow checker. An `extern "C"` function pointer is `Copy`.
   `Option<T>` and `Result<T, E>` derive `Copy` and are copied when their
@@ -45,6 +55,9 @@ prints it.
 
 ### Fixed
 
+- Casting a float to an 8- or 16-bit integer, `%` between floats, and a `const`
+  whose value divides by zero or overflows no longer crash the compiler
+  ([#301](https://github.com/pacolang/paco/issues/301)).
 - Evaluation is strictly left to right, and a `Copy` operand is read before a
   later sibling runs: `x + bump(&mut x)` uses the old `x`, and a dispatched
   index such as `v[0] = grow(&mut v)` locates the element after `grow`. The

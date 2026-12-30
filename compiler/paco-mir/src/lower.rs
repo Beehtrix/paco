@@ -4425,12 +4425,9 @@ fn int_width_of(ty: &Type) -> IntWidth {
 /// Operands must already be widened through `IntWidth::to_i128`, not plain
 /// `i64` arithmetic: a `u64` value past `i64::MAX` looks negative as `i64`,
 /// so native `i64` checked arithmetic would misjudge its overflow.
-fn checked_in_width(value: i128, width: IntWidth) -> i64 {
+fn checked_in_width(value: i128, width: IntWidth) -> Option<i64> {
     let (min, max) = width.range();
-    if value < min || value > max {
-        panic!("integer overflow");
-    }
-    width.from_i128(value)
+    (min..=max).contains(&value).then(|| width.from_i128(value))
 }
 
 fn strip_borrow(ty: &Type) -> &Type {
@@ -4484,7 +4481,9 @@ fn lower_literal(literal: &Literal, ty: &Type) -> Constant {
 }
 
 /// `None` when the initializer needs more than literals, operators and
-/// other constants (e.g. a `comptime` block): it is then lowered in place.
+/// other constants (e.g. a `comptime` block), or when folding it would panic
+/// (a zero divisor, an overflow): it is then lowered in place, and panics or
+/// wraps as the same expression does anywhere else.
 fn fold_const(expr: &Expr, consts: &HashMap<String, &Expr>, typed: &TypedModule<'_>) -> Option<Constant> {
     Some(match expr {
         Expr::Literal(literal, _) => {
@@ -4492,64 +4491,43 @@ fn fold_const(expr: &Expr, consts: &HashMap<String, &Expr>, typed: &TypedModule<
             lower_literal(literal, &ty)
         }
         Expr::Ident(name, _) => fold_const(consts.get(name.as_str())?, consts, typed)?,
-        Expr::Unary { op, expr, .. } => fold_unary(*op, fold_const(expr, consts, typed)?),
+        Expr::Unary { op, expr, .. } => fold_unary(*op, fold_const(expr, consts, typed)?)?,
         Expr::Binary { op, left, right, .. } => {
-            fold_binary(*op, fold_const(left, consts, typed)?, fold_const(right, consts, typed)?)
+            fold_binary(*op, fold_const(left, consts, typed)?, fold_const(right, consts, typed)?)?
         }
         _ => return None,
     })
 }
 
-fn fold_unary(op: AstUnOp, operand: Constant) -> Constant {
-    match (op, operand) {
-        (AstUnOp::Neg, Constant::Int(value, width)) => Constant::Int(
-            checked_in_width(width.to_i128(value).checked_neg().unwrap_or_else(|| panic!("integer overflow")), width),
-            width,
-        ),
+fn fold_unary(op: AstUnOp, operand: Constant) -> Option<Constant> {
+    Some(match (op, operand) {
+        (AstUnOp::Neg, Constant::Int(value, width)) => {
+            Constant::Int(checked_in_width(width.to_i128(value).checked_neg()?, width)?, width)
+        }
         (AstUnOp::Neg, Constant::Float(bits, width)) => Constant::Float((-f64::from_bits(bits)).to_bits(), width),
         (AstUnOp::Not, Constant::Bool(value)) => Constant::Bool(!value),
         (AstUnOp::BitNot, Constant::Int(value, width)) => Constant::Int(width.wrap(!width.to_i128(value)), width),
         (op, operand) => panic!("const initializer operator `{op:?}` not evaluable over {operand:?}"),
-    }
+    })
 }
 
-fn fold_binary(op: BinaryOp, left: Constant, right: Constant) -> Constant {
-    match (op, left, right) {
-        (BinaryOp::Add, Constant::Int(l, width), Constant::Int(r, _)) => Constant::Int(
-            checked_in_width(
-                width.to_i128(l).checked_add(width.to_i128(r)).unwrap_or_else(|| panic!("integer overflow")),
-                width,
-            ),
-            width,
-        ),
-        (BinaryOp::Sub, Constant::Int(l, width), Constant::Int(r, _)) => Constant::Int(
-            checked_in_width(
-                width.to_i128(l).checked_sub(width.to_i128(r)).unwrap_or_else(|| panic!("integer overflow")),
-                width,
-            ),
-            width,
-        ),
-        (BinaryOp::Mul, Constant::Int(l, width), Constant::Int(r, _)) => Constant::Int(
-            checked_in_width(
-                width.to_i128(l).checked_mul(width.to_i128(r)).unwrap_or_else(|| panic!("integer overflow")),
-                width,
-            ),
-            width,
-        ),
-        (BinaryOp::Div, Constant::Int(l, width), Constant::Int(r, _)) => Constant::Int(
-            checked_in_width(
-                width.to_i128(l).checked_div(width.to_i128(r)).unwrap_or_else(|| panic!("division by zero")),
-                width,
-            ),
-            width,
-        ),
-        (BinaryOp::Rem, Constant::Int(l, width), Constant::Int(r, _)) => Constant::Int(
-            checked_in_width(
-                width.to_i128(l).checked_rem(width.to_i128(r)).unwrap_or_else(|| panic!("division by zero")),
-                width,
-            ),
-            width,
-        ),
+fn fold_binary(op: BinaryOp, left: Constant, right: Constant) -> Option<Constant> {
+    Some(match (op, left, right) {
+        (BinaryOp::Add, Constant::Int(l, width), Constant::Int(r, _)) => {
+            Constant::Int(checked_in_width(width.to_i128(l).checked_add(width.to_i128(r))?, width)?, width)
+        }
+        (BinaryOp::Sub, Constant::Int(l, width), Constant::Int(r, _)) => {
+            Constant::Int(checked_in_width(width.to_i128(l).checked_sub(width.to_i128(r))?, width)?, width)
+        }
+        (BinaryOp::Mul, Constant::Int(l, width), Constant::Int(r, _)) => {
+            Constant::Int(checked_in_width(width.to_i128(l).checked_mul(width.to_i128(r))?, width)?, width)
+        }
+        (BinaryOp::Div, Constant::Int(l, width), Constant::Int(r, _)) => {
+            Constant::Int(checked_in_width(width.to_i128(l).checked_div(width.to_i128(r))?, width)?, width)
+        }
+        (BinaryOp::Rem, Constant::Int(l, width), Constant::Int(r, _)) => {
+            Constant::Int(checked_in_width(width.to_i128(l).checked_rem(width.to_i128(r))?, width)?, width)
+        }
         (BinaryOp::Eq, Constant::Int(l, _), Constant::Int(r, _)) => Constant::Bool(l == r),
         (BinaryOp::Ne, Constant::Int(l, _), Constant::Int(r, _)) => Constant::Bool(l != r),
         // Ordering goes through `to_i128` (same `u64`-past-`i64::MAX` reason
@@ -4578,7 +4556,7 @@ fn fold_binary(op: BinaryOp, left: Constant, right: Constant) -> Constant {
         (op @ (BinaryOp::Shl | BinaryOp::Shr), Constant::Int(l, width), Constant::Int(r, amount_width)) => {
             let amount = amount_width.to_i128(r);
             if !(0..(width.bytes() * 8) as i128).contains(&amount) {
-                panic!("shift overflow");
+                return None;
             }
             let value = width.to_i128(l);
             let shifted = if op == BinaryOp::Shl { value << amount } else { value >> amount };
@@ -4607,7 +4585,7 @@ fn fold_binary(op: BinaryOp, left: Constant, right: Constant) -> Constant {
         (op, left, right) => {
             panic!("const initializer operator `{op:?}` not evaluable over {left:?}, {right:?}")
         }
-    }
+    })
 }
 
 fn binary_operator_method_name(op: BinaryOp) -> Option<&'static str> {

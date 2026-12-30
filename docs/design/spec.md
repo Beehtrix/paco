@@ -1081,10 +1081,13 @@ concurrent work the runtime schedules.
   does). Wrapping is the default because counter-based PRNGs — Philox and
   Threefry, what JAX and PyTorch use for reproducible randomness — are built on
   it and collapse under saturating arithmetic. Every integer type also carries
-  `wrapping_*`, `saturating_*`, `checked_*` and `overflowing_*` for `add`, `sub`
-  and `mul` (`x.wrapping_add(y)`, `x.checked_mul(y) -> Option<T>`,
+  `wrapping_*`, `saturating_*`, `checked_*` and `overflowing_*` for `add`, `sub`,
+  `mul`, `div` and `rem` (`x.wrapping_add(y)`, `x.checked_mul(y) -> Option<T>`,
   `x.overflowing_sub(y) -> (T, bool)`), which behave the same in every build mode,
   so intent can be written down. See RFC 0021.
+- **Division and `as` are defined for every operand**, identically on both
+  backends and at compile time: see "Division and remainder" and "Numeric
+  conversions" below.
 - **`comptime`** (§7) generates specialized computation kernels at compile time.
   It is the mechanism behind column-typed data frames and fixed-shape matrices;
   the core provides only the mechanisms (traits, `comptime`, `#[repr]`, const
@@ -1093,6 +1096,42 @@ concurrent work the runtime schedules.
   A type that carries its dimensions in its type (see "Shapes" below) makes
   `a + b` on two different static shapes, or a `matmul` whose inner dimensions
   disagree, a compile-time error.
+
+### Division and remainder
+
+| Expression | Result |
+|------------|--------|
+| `a / b`, integers | rounds toward zero: `-7 / 2` is `-3` |
+| `a % b`, integers | has the sign of `a`: `-7 % 2` is `-1`, `7 % -2` is `1`; `(a / b) * b + a % b == a` |
+| `a / 0`, `a % 0`, integers | panics in every build mode: `division by zero`, `remainder by zero` |
+| `MIN / -1`, signed | an overflow: panics in debug (`attempt to divide with overflow`), is `MIN` in release |
+| `MIN % -1`, signed | `0` in every build mode; not an overflow |
+| `a / b`, floats | IEEE 754: `x / 0.0` is an infinity or NaN; never panics |
+| `a % b`, floats | C `fmod`: exact, with the sign of `a`; `x % 0.0` is NaN; never panics |
+
+Of the explicit methods, `checked_div` and `checked_rem` return `None` for a zero
+divisor and the other three families panic on it. The only overflow is `MIN / -1`:
+`wrapping_div` gives `MIN`, `saturating_div` gives `MAX`, `checked_div` gives `None`
+and `overflowing_div` gives `(MIN, true)`. No `*_rem` ever overflows.
+
+### Numeric conversions
+
+`as` never panics, in any build mode.
+
+| `x as T` | Result |
+|----------|--------|
+| integer to a narrower integer | the low bits: `300 as u8` is `44` |
+| integer to a wider integer | sign-extended from a signed source, zero-extended from an unsigned one |
+| integer to the same width | the same bits: `200` as a `u8`, then `as i8`, is `-56` |
+| float to integer | rounded toward zero; out of range becomes `T`'s minimum or maximum; NaN becomes `0` |
+| integer to float | the nearest value, ties to even, rounded once |
+| float to float | the nearest value, ties to even; out of range becomes an infinity (NaN for `f8e4m3`, which has none) |
+| `bool` to integer | `0` or `1` |
+| `char` to integer | the scalar value, then as an integer: `x as u32` is always exact |
+| `u8` to `char` | the scalar value `0` to `255` |
+
+No other number converts to `char` (`PACO-E0330`), because it may not be a Unicode
+scalar value.
 
 ### Shapes: `const`, `dim` and `Dyn`
 

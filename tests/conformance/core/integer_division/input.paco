@@ -1,0 +1,259 @@
+fn div_i8(a: i8, b: i8) -> i8 { a / b }
+fn rem_i8(a: i8, b: i8) -> i8 { a % b }
+fn wrapping_i8(a: i8, b: i8) -> (i8, i8) { (a.wrapping_div(b), a.wrapping_rem(b)) }
+fn saturating_i8(a: i8, b: i8) -> (i8, i8) { (a.saturating_div(b), a.saturating_rem(b)) }
+fn overflowing_i8(a: i8, b: i8) -> string {
+    let (q, wrapped) = a.overflowing_div(b);
+    let (r, rem_wrapped) = a.overflowing_rem(b);
+    q.to_string() + " " + wrapped.to_string() + " " + r.to_string() + " " + rem_wrapped.to_string()
+}
+fn checked_i8(a: i8, b: i8) -> string {
+    let q = match a.checked_div(b) { Some(v) => v.to_string(), None => "none" };
+    let r = match a.checked_rem(b) { Some(v) => v.to_string(), None => "none" };
+    q + " " + r
+}
+fn all_i8(a: i8, b: i8) -> string {
+    let (wq, wr) = wrapping_i8(a, b);
+    let (sq, sr) = saturating_i8(a, b);
+    let wrapping = wq.to_string() + " " + wr.to_string();
+    let saturating = sq.to_string() + " " + sr.to_string();
+    wrapping + " | " + saturating + " | " + overflowing_i8(a, b) + " | " + checked_i8(a, b)
+}
+fn div_i16(a: i16, b: i16) -> i16 { a / b }
+fn rem_i16(a: i16, b: i16) -> i16 { a % b }
+fn wrapping_i16(a: i16, b: i16) -> (i16, i16) { (a.wrapping_div(b), a.wrapping_rem(b)) }
+fn saturating_i16(a: i16, b: i16) -> (i16, i16) { (a.saturating_div(b), a.saturating_rem(b)) }
+fn overflowing_i16(a: i16, b: i16) -> string {
+    let (q, wrapped) = a.overflowing_div(b);
+    let (r, rem_wrapped) = a.overflowing_rem(b);
+    q.to_string() + " " + wrapped.to_string() + " " + r.to_string() + " " + rem_wrapped.to_string()
+}
+fn checked_i16(a: i16, b: i16) -> string {
+    let q = match a.checked_div(b) { Some(v) => v.to_string(), None => "none" };
+    let r = match a.checked_rem(b) { Some(v) => v.to_string(), None => "none" };
+    q + " " + r
+}
+fn all_i16(a: i16, b: i16) -> string {
+    let (wq, wr) = wrapping_i16(a, b);
+    let (sq, sr) = saturating_i16(a, b);
+    let wrapping = wq.to_string() + " " + wr.to_string();
+    let saturating = sq.to_string() + " " + sr.to_string();
+    wrapping + " | " + saturating + " | " + overflowing_i16(a, b) + " | " + checked_i16(a, b)
+}
+fn div_i32(a: i32, b: i32) -> i32 { a / b }
+fn rem_i32(a: i32, b: i32) -> i32 { a % b }
+fn wrapping_i32(a: i32, b: i32) -> (i32, i32) { (a.wrapping_div(b), a.wrapping_rem(b)) }
+fn saturating_i32(a: i32, b: i32) -> (i32, i32) { (a.saturating_div(b), a.saturating_rem(b)) }
+fn overflowing_i32(a: i32, b: i32) -> string {
+    let (q, wrapped) = a.overflowing_div(b);
+    let (r, rem_wrapped) = a.overflowing_rem(b);
+    q.to_string() + " " + wrapped.to_string() + " " + r.to_string() + " " + rem_wrapped.to_string()
+}
+fn checked_i32(a: i32, b: i32) -> string {
+    let q = match a.checked_div(b) { Some(v) => v.to_string(), None => "none" };
+    let r = match a.checked_rem(b) { Some(v) => v.to_string(), None => "none" };
+    q + " " + r
+}
+fn all_i32(a: i32, b: i32) -> string {
+    let (wq, wr) = wrapping_i32(a, b);
+    let (sq, sr) = saturating_i32(a, b);
+    let wrapping = wq.to_string() + " " + wr.to_string();
+    let saturating = sq.to_string() + " " + sr.to_string();
+    wrapping + " | " + saturating + " | " + overflowing_i32(a, b) + " | " + checked_i32(a, b)
+}
+fn div_i64(a: i64, b: i64) -> i64 { a / b }
+fn rem_i64(a: i64, b: i64) -> i64 { a % b }
+fn wrapping_i64(a: i64, b: i64) -> (i64, i64) { (a.wrapping_div(b), a.wrapping_rem(b)) }
+fn saturating_i64(a: i64, b: i64) -> (i64, i64) { (a.saturating_div(b), a.saturating_rem(b)) }
+fn overflowing_i64(a: i64, b: i64) -> string {
+    let (q, wrapped) = a.overflowing_div(b);
+    let (r, rem_wrapped) = a.overflowing_rem(b);
+    q.to_string() + " " + wrapped.to_string() + " " + r.to_string() + " " + rem_wrapped.to_string()
+}
+fn checked_i64(a: i64, b: i64) -> string {
+    let q = match a.checked_div(b) { Some(v) => v.to_string(), None => "none" };
+    let r = match a.checked_rem(b) { Some(v) => v.to_string(), None => "none" };
+    q + " " + r
+}
+fn all_i64(a: i64, b: i64) -> string {
+    let (wq, wr) = wrapping_i64(a, b);
+    let (sq, sr) = saturating_i64(a, b);
+    let wrapping = wq.to_string() + " " + wr.to_string();
+    let saturating = sq.to_string() + " " + sr.to_string();
+    wrapping + " | " + saturating + " | " + overflowing_i64(a, b) + " | " + checked_i64(a, b)
+}
+fn div_u8(a: u8, b: u8) -> u8 { a / b }
+fn rem_u8(a: u8, b: u8) -> u8 { a % b }
+fn wrapping_u8(a: u8, b: u8) -> (u8, u8) { (a.wrapping_div(b), a.wrapping_rem(b)) }
+fn saturating_u8(a: u8, b: u8) -> (u8, u8) { (a.saturating_div(b), a.saturating_rem(b)) }
+fn overflowing_u8(a: u8, b: u8) -> string {
+    let (q, wrapped) = a.overflowing_div(b);
+    let (r, rem_wrapped) = a.overflowing_rem(b);
+    q.to_string() + " " + wrapped.to_string() + " " + r.to_string() + " " + rem_wrapped.to_string()
+}
+fn checked_u8(a: u8, b: u8) -> string {
+    let q = match a.checked_div(b) { Some(v) => v.to_string(), None => "none" };
+    let r = match a.checked_rem(b) { Some(v) => v.to_string(), None => "none" };
+    q + " " + r
+}
+fn all_u8(a: u8, b: u8) -> string {
+    let (wq, wr) = wrapping_u8(a, b);
+    let (sq, sr) = saturating_u8(a, b);
+    let wrapping = wq.to_string() + " " + wr.to_string();
+    let saturating = sq.to_string() + " " + sr.to_string();
+    wrapping + " | " + saturating + " | " + overflowing_u8(a, b) + " | " + checked_u8(a, b)
+}
+fn div_u16(a: u16, b: u16) -> u16 { a / b }
+fn rem_u16(a: u16, b: u16) -> u16 { a % b }
+fn wrapping_u16(a: u16, b: u16) -> (u16, u16) { (a.wrapping_div(b), a.wrapping_rem(b)) }
+fn saturating_u16(a: u16, b: u16) -> (u16, u16) { (a.saturating_div(b), a.saturating_rem(b)) }
+fn overflowing_u16(a: u16, b: u16) -> string {
+    let (q, wrapped) = a.overflowing_div(b);
+    let (r, rem_wrapped) = a.overflowing_rem(b);
+    q.to_string() + " " + wrapped.to_string() + " " + r.to_string() + " " + rem_wrapped.to_string()
+}
+fn checked_u16(a: u16, b: u16) -> string {
+    let q = match a.checked_div(b) { Some(v) => v.to_string(), None => "none" };
+    let r = match a.checked_rem(b) { Some(v) => v.to_string(), None => "none" };
+    q + " " + r
+}
+fn all_u16(a: u16, b: u16) -> string {
+    let (wq, wr) = wrapping_u16(a, b);
+    let (sq, sr) = saturating_u16(a, b);
+    let wrapping = wq.to_string() + " " + wr.to_string();
+    let saturating = sq.to_string() + " " + sr.to_string();
+    wrapping + " | " + saturating + " | " + overflowing_u16(a, b) + " | " + checked_u16(a, b)
+}
+fn div_u32(a: u32, b: u32) -> u32 { a / b }
+fn rem_u32(a: u32, b: u32) -> u32 { a % b }
+fn wrapping_u32(a: u32, b: u32) -> (u32, u32) { (a.wrapping_div(b), a.wrapping_rem(b)) }
+fn saturating_u32(a: u32, b: u32) -> (u32, u32) { (a.saturating_div(b), a.saturating_rem(b)) }
+fn overflowing_u32(a: u32, b: u32) -> string {
+    let (q, wrapped) = a.overflowing_div(b);
+    let (r, rem_wrapped) = a.overflowing_rem(b);
+    q.to_string() + " " + wrapped.to_string() + " " + r.to_string() + " " + rem_wrapped.to_string()
+}
+fn checked_u32(a: u32, b: u32) -> string {
+    let q = match a.checked_div(b) { Some(v) => v.to_string(), None => "none" };
+    let r = match a.checked_rem(b) { Some(v) => v.to_string(), None => "none" };
+    q + " " + r
+}
+fn all_u32(a: u32, b: u32) -> string {
+    let (wq, wr) = wrapping_u32(a, b);
+    let (sq, sr) = saturating_u32(a, b);
+    let wrapping = wq.to_string() + " " + wr.to_string();
+    let saturating = sq.to_string() + " " + sr.to_string();
+    wrapping + " | " + saturating + " | " + overflowing_u32(a, b) + " | " + checked_u32(a, b)
+}
+fn div_u64(a: u64, b: u64) -> u64 { a / b }
+fn rem_u64(a: u64, b: u64) -> u64 { a % b }
+fn wrapping_u64(a: u64, b: u64) -> (u64, u64) { (a.wrapping_div(b), a.wrapping_rem(b)) }
+fn saturating_u64(a: u64, b: u64) -> (u64, u64) { (a.saturating_div(b), a.saturating_rem(b)) }
+fn overflowing_u64(a: u64, b: u64) -> string {
+    let (q, wrapped) = a.overflowing_div(b);
+    let (r, rem_wrapped) = a.overflowing_rem(b);
+    q.to_string() + " " + wrapped.to_string() + " " + r.to_string() + " " + rem_wrapped.to_string()
+}
+fn checked_u64(a: u64, b: u64) -> string {
+    let q = match a.checked_div(b) { Some(v) => v.to_string(), None => "none" };
+    let r = match a.checked_rem(b) { Some(v) => v.to_string(), None => "none" };
+    q + " " + r
+}
+fn all_u64(a: u64, b: u64) -> string {
+    let (wq, wr) = wrapping_u64(a, b);
+    let (sq, sr) = saturating_u64(a, b);
+    let wrapping = wq.to_string() + " " + wr.to_string();
+    let saturating = sq.to_string() + " " + sr.to_string();
+    wrapping + " | " + saturating + " | " + overflowing_u64(a, b) + " | " + checked_u64(a, b)
+}
+
+fn main() {
+    print(div_i8(127, 2));
+    print(rem_i8(127, 2));
+    print(all_i8(127, 2));
+    print(div_i8(-7, 2));
+    print(rem_i8(-7, 2));
+    print(all_i8(-7, 2));
+    print(div_i8(7, -2));
+    print(rem_i8(7, -2));
+    print(all_i8(7, -2));
+    print(div_i8(-128, 1));
+    print(rem_i8(-128, 1));
+    print(all_i8(-128, 1));
+    print(rem_i8(-128, -1));
+    print(all_i8(-128, -1));
+    print(checked_i8(127, 0));
+    print(div_i16(32767, 2));
+    print(rem_i16(32767, 2));
+    print(all_i16(32767, 2));
+    print(div_i16(-7, 2));
+    print(rem_i16(-7, 2));
+    print(all_i16(-7, 2));
+    print(div_i16(7, -2));
+    print(rem_i16(7, -2));
+    print(all_i16(7, -2));
+    print(div_i16(-32768, 1));
+    print(rem_i16(-32768, 1));
+    print(all_i16(-32768, 1));
+    print(rem_i16(-32768, -1));
+    print(all_i16(-32768, -1));
+    print(checked_i16(32767, 0));
+    print(div_i32(2147483647, 2));
+    print(rem_i32(2147483647, 2));
+    print(all_i32(2147483647, 2));
+    print(div_i32(-7, 2));
+    print(rem_i32(-7, 2));
+    print(all_i32(-7, 2));
+    print(div_i32(7, -2));
+    print(rem_i32(7, -2));
+    print(all_i32(7, -2));
+    print(div_i32(-2147483648, 1));
+    print(rem_i32(-2147483648, 1));
+    print(all_i32(-2147483648, 1));
+    print(rem_i32(-2147483648, -1));
+    print(all_i32(-2147483648, -1));
+    print(checked_i32(2147483647, 0));
+    print(div_i64(9223372036854775807, 2));
+    print(rem_i64(9223372036854775807, 2));
+    print(all_i64(9223372036854775807, 2));
+    print(div_i64(-7, 2));
+    print(rem_i64(-7, 2));
+    print(all_i64(-7, 2));
+    print(div_i64(7, -2));
+    print(rem_i64(7, -2));
+    print(all_i64(7, -2));
+    print(div_i64(-9223372036854775807 - 1, 1));
+    print(rem_i64(-9223372036854775807 - 1, 1));
+    print(all_i64(-9223372036854775807 - 1, 1));
+    print(rem_i64(-9223372036854775807 - 1, -1));
+    print(all_i64(-9223372036854775807 - 1, -1));
+    print(checked_i64(9223372036854775807, 0));
+    print(div_u8(255, 2));
+    print(rem_u8(255, 2));
+    print(all_u8(255, 2));
+    print(div_u8(7, 2));
+    print(rem_u8(7, 2));
+    print(all_u8(7, 2));
+    print(checked_u8(255, 0));
+    print(div_u16(65535, 2));
+    print(rem_u16(65535, 2));
+    print(all_u16(65535, 2));
+    print(div_u16(7, 2));
+    print(rem_u16(7, 2));
+    print(all_u16(7, 2));
+    print(checked_u16(65535, 0));
+    print(div_u32(4294967295, 2));
+    print(rem_u32(4294967295, 2));
+    print(all_u32(4294967295, 2));
+    print(div_u32(7, 2));
+    print(rem_u32(7, 2));
+    print(all_u32(7, 2));
+    print(checked_u32(4294967295, 0));
+    print(div_u64(9223372036854775807, 2));
+    print(rem_u64(9223372036854775807, 2));
+    print(all_u64(9223372036854775807, 2));
+    print(div_u64(7, 2));
+    print(rem_u64(7, 2));
+    print(all_u64(7, 2));
+    print(checked_u64(9223372036854775807, 0));
+}

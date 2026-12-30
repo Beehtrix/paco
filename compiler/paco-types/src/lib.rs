@@ -4543,6 +4543,25 @@ fn infer_cast(
         return target_ty;
     }
 
+    if source_ty == Type::Bool && matches!(&target_ty, Type::Int(_)) {
+        return target_ty;
+    }
+    // Any other number may not be a Unicode scalar value.
+    if target_ty == Type::Char
+        && matches!(&source_ty, Type::Int(_) | Type::Float(_) | Type::Generic(_))
+        && source_ty != Type::Int(IntWidth::U8)
+    {
+        reporter.push(
+            Diagnostic::error(
+                "PACO-E0330",
+                span,
+                format!("cannot cast {} to char: only a `u8` converts to `char`", source_ty.name()),
+            )
+            .with_note("convert to `u8` first if the value fits: `x as u8 as char`"),
+        );
+        return Type::Error;
+    }
+
     let castable = |ty: &Type| {
         is_numeric_primitive(ty) || (matches!(ty, Type::Generic(_)) && satisfies(ty, "Numeric", program, Some(context)))
     };
@@ -7004,7 +7023,7 @@ pub const SLICE_TYPE_NAME: &str = "[]";
 pub fn int_overflow_method(method: &str) -> Option<(&str, &str)> {
     let (family, operation) = method.split_once('_')?;
     (matches!(family, "wrapping" | "saturating" | "checked" | "overflowing")
-        && matches!(operation, "add" | "sub" | "mul"))
+        && matches!(operation, "add" | "sub" | "mul" | "div" | "rem"))
     .then_some((family, operation))
 }
 

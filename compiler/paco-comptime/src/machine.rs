@@ -1117,7 +1117,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                     (BinOp::Sub, _) => arithmetic(left - right),
                     (BinOp::Mul, _) => arithmetic(left * right),
                     (BinOp::Div, _) => arithmetic(left / right),
-                    (BinOp::Rem, _) => self.fail("float remainder is not supported"),
+                    (BinOp::Rem, _) => arithmetic(left % right),
                     (BinOp::Eq, _) => flag(left == right),
                     (BinOp::Ne, _) => flag(left != right),
                     (BinOp::Lt, _) => flag(left < right),
@@ -1179,7 +1179,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                 if right == 0 {
                     return self.fail("division by zero");
                 }
-                if width.is_signed() && left == min && right == -1 {
+                if debug && width.is_signed() && left == min && right == -1 {
                     return self.fail("attempt to divide with overflow");
                 }
                 Ok(int_bytes(left / right, width.bytes()))
@@ -1970,8 +1970,14 @@ fn cast(value: &[u8], source: &Type, target: &Type) -> Vec<u8> {
         (_, Type::Float(to)) => {
             let from = width_of(source, value.len());
             let int = int_value(value, from);
-            let wide = if signed(source) { int as i64 as f64 } else { int as u64 as f64 };
-            float_bytes(wide, *to)
+            match to {
+                FloatWidth::F64 => (int as f64).to_le_bytes().to_vec(),
+                FloatWidth::F32 => (int as f32).to_le_bytes().to_vec(),
+                small => {
+                    let bits = paco_runtime::float_from_int(int, small_code(*small).expect("small float"));
+                    bits.to_le_bytes()[..small.bytes() as usize].to_vec()
+                }
+            }
         }
         _ => {
             let from = width_of(source, value.len());
