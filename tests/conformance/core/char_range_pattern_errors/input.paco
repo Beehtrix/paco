@@ -1,0 +1,29 @@
+fn letter(c: char) -> i64 {
+    match c {
+        'z'..='a' => 1,
+        'x'..'x' => 2,
+        1..=5 => 3,
+        'a'..=9 => 4,
+        _ => 0,
+    }
+}
+
+fn number(n: i64) -> i64 {
+    match n {
+        9..=1 => 1,
+        5..5 => 2,
+        'a'..='z' => 3,
+        _ => 0,
+    }
+}
+
+fn text(s: string) -> i64 {
+    match s {
+        "a"..="z" => 1,
+        _ => 0,
+    }
+}
+
+fn main() {
+    print(letter('a'));
+}

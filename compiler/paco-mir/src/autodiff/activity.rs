@@ -188,10 +188,10 @@ pub fn graph(body: &Body, types: &Types<'_, '_>, callees: &dyn Callees) -> Graph
             match statement {
                 Statement::Assign(place, rvalue) => {
                     let dest = root(place, &targets);
-                    if !carries(dest) && !matches!(rvalue, Rvalue::Ref { .. }) {
+                    if !carries(dest) && !matches!(rvalue, Rvalue::Ref { .. } | Rvalue::Subslice { .. }) {
                         continue;
                     }
-                    if let Rvalue::Ref { place: target, .. } = rvalue {
+                    if let Rvalue::Ref { place: target, .. } | Rvalue::Subslice { place: target, .. } = rvalue {
                         let target = root(target, &targets);
                         link(target, dest, &mut edges);
                         link(dest, target, &mut edges);

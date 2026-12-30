@@ -932,9 +932,16 @@ impl<'a> Formatter<'a> {
         if let Some(src) = self.source
             && span.end() <= src.len()
             && let Some(text) = src.get(span.start()..span.end())
-            && crate::parse::parse_int_literal(text) == Ok(n)
         {
-            return text.to_string();
+            // A negative literal is one node only in a pattern.
+            let (sign, digits) = match text.strip_prefix('-') {
+                Some(digits) => ("-", digits.trim_start()),
+                None => ("", text),
+            };
+            let magnitude = if sign.is_empty() { n } else { -n };
+            if crate::parse::parse_int_literal(digits) == Ok(magnitude) {
+                return format!("{sign}{digits}");
+            }
         }
         n.to_string()
     }

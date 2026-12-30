@@ -103,6 +103,23 @@ pub unsafe extern "C" fn paco_rt_panic_bounds(
     panic_with(message, PanicSite { file, line, column, frame, function })
 }
 
+/// # Safety
+/// As [`paco_rt_panic`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn paco_rt_panic_range(
+    start: i64,
+    end: i64,
+    len: i64,
+    file: *const c_char,
+    line: u32,
+    column: u32,
+    frame: usize,
+    function: usize,
+) {
+    let message = format!("range {start}..{end} out of bounds for length {len}");
+    panic_with(message, PanicSite { file, line, column, frame, function })
+}
+
 /// Whether the running task is unwinding a panic, so the compiled frame that
 /// asks must run its drops and return. Compiled code asks only when
 /// `paco_rt_unwinding_count` isn't zero.

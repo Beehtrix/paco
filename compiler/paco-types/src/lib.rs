@@ -19,7 +19,7 @@ pub use repr::{Consts, EnumRepr, Repr, enum_repr, module_consts, struct_repr};
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
 
 use paco_diag::{Diagnostic, Reporter};
-use paco_match::{Constructor, Shape, Signature, analyze_match, missed_by};
+use paco_match::{Constructor, Shape, Signature, analyze_match, empty_range, missed_by};
 use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::{
@@ -4738,7 +4738,7 @@ fn infer_expr_uncached(
             infer_try(inner, *span, program, context, reporter)
         }
         Expr::Cast { expr, ty, span } => infer_cast(expr, ty, *span, program, context, reporter),
-        Expr::Index { base, index, span } => infer_index(base, index, *span, program, context, reporter),
+        Expr::Index { base, index, span } => infer_index(base, index, *span, None, program, context, reporter),
         Expr::Closure { is_move, params, body, .. } => {
             infer_closure(expr, *is_move, params, body, program, context, reporter)
         }
@@ -4997,7 +4997,23 @@ fn infer_borrow(
         let diagnostic = Diagnostic::error("PACO-E0307", span, message);
         reporter.push(frozen_capture_note(diagnostic, expr, program, context));
     }
-    Type::Borrow { mutable, ty: Box::new(infer_expr(expr, program, context, reporter)) }
+    let ty = match expr {
+        Expr::Index { base, index, span } => {
+            let ty = infer_index(base, index, *span, Some(mutable), program, context, reporter);
+            program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
+            ty
+        }
+        _ => infer_expr(expr, program, context, reporter),
+    };
+    Type::Borrow { mutable, ty: Box::new(ty) }
+}
+
+/// The type of the bounds of a prelude `Range`, what `a..b` makes.
+pub fn range_bound(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Struct(name, args) if name == "Range" => args.first(),
+        _ => None,
+    }
 }
 
 fn infer_try(
@@ -5331,7 +5347,10 @@ fn bind_pattern_types(
         }
         Pat::Wildcard(_) => {}
         Pat::Literal(literal, span) => {
-            let actual = literal_type(literal);
+            let actual = match (literal, subject) {
+                (Literal::Int(_), Type::Int(width)) => Type::Int(*width),
+                _ => literal_type(literal),
+            };
             if !compatible(&actual, subject) {
                 reporter.push(mismatch_diagnostic(*span, "pattern ", subject, &actual));
             } else if let (Literal::Int(value), Type::Int(width)) = (literal, subject) {
@@ -5339,19 +5358,30 @@ fn bind_pattern_types(
             }
         }
         Pat::Range { start, end, span, .. } => {
-            if !matches!(subject, Type::Int(_) | Type::Error) {
+            if !matches!(subject, Type::Int(_) | Type::Char | Type::Error) {
                 reporter.push(Diagnostic::error(
                     "PACO-E0302",
                     *span,
-                    format!("range pattern requires an integer type, found {}", subject.name()),
+                    format!("range pattern requires an integer type or `char`, found {}", subject.name()),
                 ));
             }
-            if !is_int_literal_pattern(start) || !is_int_literal_pattern(end) {
-                reporter.push(Diagnostic::error("PACO-E0306", *span, "range pattern bounds must be integer literals"));
+            if !is_scalar_literal_pattern(start) || !is_scalar_literal_pattern(end) {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0306",
+                    *span,
+                    "range pattern bounds must be integer or character literals",
+                ));
                 return;
             }
             bind_pattern_types(start, subject, program, context, reporter);
             bind_pattern_types(end, subject, program, context, reporter);
+            if let Some(range) = empty_range(pattern) {
+                reporter.push(Diagnostic::error(
+                    "PACO-E0402",
+                    *span,
+                    format!("range pattern `{range}` matches no value"),
+                ));
+            }
         }
         Pat::Enum { path, fields, span } => {
             bind_enum_pattern_types(path, fields, *span, subject, borrowed, program, context, reporter);
@@ -5789,8 +5819,8 @@ impl Signature for TypeShapes<'_> {
     }
 }
 
-fn is_int_literal_pattern(pattern: &Pat) -> bool {
-    matches!(pattern, Pat::Literal(Literal::Int(_), _))
+fn is_scalar_literal_pattern(pattern: &Pat) -> bool {
+    matches!(pattern, Pat::Literal(Literal::Int(_) | Literal::Char(_), _))
 }
 
 fn variant_field_types(variant: &VariantInfo, enum_ty: &Type, program: &Program, reporter: &mut Reporter) -> Vec<Type> {
@@ -7177,10 +7207,15 @@ fn report_private_field(struct_name: &str, field: &str, span: Span, reporter: &m
 /// method, it satisfies `Sink`"), so `Index<Idx>` dispatch is exactly the
 /// same `program.methods` lookup an ordinary `a.method()` call uses,
 /// keyed on the method name `index` instead of a caller-given name.
+///
+/// `borrow` is the mutability of the `&` written right before the index, if
+/// any: only there may a slice be indexed by a range, which gives a `[]T`
+/// place that exists only as the view.
 fn infer_index(
     base: &Expr,
     index: &[Expr],
     span: Span,
+    borrow: Option<bool>,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
@@ -7200,6 +7235,16 @@ fn infer_index(
                 span,
                 format!("`[]T` indexing takes exactly one index, found {}", index_tys.len()),
             ));
+            return Type::Error;
+        }
+        if let Some(bound) = range_bound(&index_tys[0]) {
+            let problem = match borrow {
+                Some(false) if compatible(bound, &Type::Int(IntWidth::I64)) => return receiver_ty,
+                Some(false) => format!("a slice range must be `Range<i64>`, found {}", index_tys[0].name()),
+                Some(true) => "a range of a slice can only be borrowed with `&`, not `&mut`".to_string(),
+                None => "a range of a slice must be borrowed: write `&` before it".to_string(),
+            };
+            reporter.push(Diagnostic::error("PACO-E0331", span, problem));
             return Type::Error;
         }
         if !compatible(&index_tys[0], &Type::Int(IntWidth::I64)) {

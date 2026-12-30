@@ -1,0 +1,11 @@
+use b;
+
+// `b` returns a type of `c`, which holds one of `d`: both are used here
+// without an import of their own.
+fn main() {
+    let mid = b::make(4);
+    print(mid.size);
+    print(mid.label());
+    print(mid.leaf.n);
+    print(mid.leaf().twice());
+}
