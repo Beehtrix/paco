@@ -206,6 +206,21 @@ prints it.
   and `next` drive it, and it is not an `Iter` (`PACO-E0340`). Keeping an item past the
   following `next` read freed memory, and is `PACO-E0604`
   ([#309](https://github.com/pacolang/paco/issues/309)).
+- **Breaking:** a `&string` is a view of the bytes, 16 bytes in size, and the methods
+  of `string` that give a part of it no longer copy. `get` takes a range,
+  `s.get(0..3)`, and returns `Option<&string>`; `trim`, `trim_start` and `trim_end`
+  return `&string`; `split` and `lines` return iterators of `&string` in place of a
+  `Vec<string>`; `as_bytes` returns `&[]u8`, and the new `to_bytes` copies. Add
+  `.clone()` where a `string` is needed and `.collect<Vec<&string>>()` where the parts
+  are indexed ([#311](https://github.com/pacolang/paco/issues/311)).
+- `+`, `==` and the orderings accept a `string` and a `&string` on either side
+  ([#311](https://github.com/pacolang/paco/issues/311)).
+- What the header of a `for` creates lives until the loop ends:
+  `for x in make().iter()` was `PACO-E0601`
+  ([#311](https://github.com/pacolang/paco/issues/311)).
+- A method's result also borrows each parameter that has the lifetime of `self`, as
+  in `fn split<'a>(&'a self, sep: &'a string) -> SplitIter`
+  ([#311](https://github.com/pacolang/paco/issues/311)).
 - A `pub` function, method or field whose type mentions a private type is
   `PACO-E0377`, and an `#[allow]` that doesn't name a lint is `PACO-E0378`
   ([#310](https://github.com/pacolang/paco/issues/310)).
@@ -390,6 +405,12 @@ prints it.
   ([#565](https://github.com/pacolang/paco/issues/565)).
 - `needless_move_self` no longer warns about a method that passes `self` to another that
   takes it by value ([#566](https://github.com/pacolang/paco/issues/566)).
+- A borrow that a method takes out of a string literal, as in
+  `"ThuFriSat".get(3..6).unwrap_or(&"")`, read freed memory
+  ([#574](https://github.com/pacolang/paco/issues/574)).
+- A value of a type that an imported module declares, such as `string::CharsIter`,
+  could outlive what it borrows
+  ([#555](https://github.com/pacolang/paco/issues/555)).
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).

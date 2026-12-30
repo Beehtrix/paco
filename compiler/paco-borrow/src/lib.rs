@@ -1062,8 +1062,14 @@ impl Owner {
         std::iter::once(&self.name).chain(&self.path).map(String::as_str).collect::<Vec<_>>().join(".")
     }
 
+    /// A value that no variable owns and that its statement drops.
     fn is_temporary(&self) -> bool {
-        self.id.is_none() && self.name == TEMPORARY_BORROW_OWNER
+        self.id.is_none() && self.is_unnamed()
+    }
+
+    /// A temporary, or one that a `for` keeps until it ends.
+    fn is_unnamed(&self) -> bool {
+        self.name == TEMPORARY_BORROW_OWNER
     }
 }
 
@@ -1210,10 +1216,21 @@ impl OwnershipState {
         let (Some(id), Pat::Ident(name, _) | Pat::Binding { name, .. }) = (self.locals.pat(pattern), pattern) else {
             return;
         };
+        self.define_binding(id, name.clone(), copy, ty, borrows);
+    }
+
+    /// Adds the owner of what no variable of the program owns.
+    fn define_owner(&mut self, owner: Owner) {
+        if let Some(id) = owner.id {
+            self.define_binding(id, owner.name, false, None, Vec::new());
+        }
+    }
+
+    fn define_binding(&mut self, id: LocalId, name: String, copy: bool, ty: Option<Ty>, borrows: Vec<BorrowBinding>) {
         if let Some(scope) = self.scopes.last_mut() {
             let binding = BindingState {
                 id,
-                name: name.clone(),
+                name,
                 copy,
                 ty,
                 moved_at: None,
@@ -1444,23 +1461,25 @@ fn check_scope_end_escapes(scope_span: Span, state: &OwnershipState, reporter: &
                     reporter.push(escaped_env(borrow.created_at, borrow.created_at));
                     continue;
                 }
-                let diagnostic = Diagnostic::error(
-                    "PACO-E0602",
-                    scope_span,
-                    format!(
-                        "borrow of local `{}` is stored in `{holder}`, which outlives it; `{}` is dropped at the end of this scope",
-                        borrow.owner.name, borrow.owner.name
-                    ),
-                );
-                reporter.push(if borrow.owner.is_temporary() {
-                    diagnostic
-                } else {
-                    diagnostic
-                        .with_secondary(end_of_span(scope_span), format!("`{}` is dropped here", borrow.owner.name))
-                });
+                reporter.push(stored_past_scope(&borrow.owner, holder, scope_span));
             }
         }
     }
+}
+
+/// A borrow of `owner`, which the scope at `scope_span` drops, that a variable
+/// outside it keeps.
+fn stored_past_scope(owner: &Owner, holder: &str, scope_span: Span) -> Diagnostic {
+    if owner.is_unnamed() {
+        let message = format!("borrow of temporary value is stored in `{holder}`, which outlives it");
+        return Diagnostic::error("PACO-E0602", scope_span, message);
+    }
+    let name = &owner.name;
+    let message = format!(
+        "borrow of local `{name}` is stored in `{holder}`, which outlives it; `{name}` is dropped at the end of this scope"
+    );
+    Diagnostic::error("PACO-E0602", scope_span, message)
+        .with_secondary(end_of_span(scope_span), format!("`{name}` is dropped here"))
 }
 
 fn place_root(expr: &Expr) -> Option<&Expr> {
@@ -1659,13 +1678,13 @@ fn store_borrows(
                 let diagnostic = Diagnostic::error(
                     "PACO-E0602",
                     span,
-                    if origin.owner.is_temporary() {
+                    if origin.owner.is_unnamed() {
                         format!("borrow of temporary value is stored in `{holder}`, which outlives it")
                     } else {
                         format!("borrow of local `{}` is stored in `{holder}`, which outlives it", origin.owner.name)
                     },
                 );
-                reporter.push(if origin.owner.is_temporary() {
+                reporter.push(if origin.owner.is_unnamed() {
                     diagnostic
                 } else {
                     match state.binding_scope_span(origin.owner.id) {
@@ -3422,6 +3441,7 @@ fn check_let(
         }
     }
     let mut borrows = borrow_bindings(value, &statement.pattern, last_uses, program, state);
+    keep_loop_temporaries(&statement.pattern, &mut borrows, state);
     if let Some(Expr::Block(block)) = value
         && let Some(escaped) = borrows.iter().find(|borrow| borrow.local_escape)
     {
@@ -3438,6 +3458,25 @@ fn check_let(
         state,
         reporter,
     );
+}
+
+/// The temporaries that `e` makes in `for x in e` live until the loop ends, so
+/// they have an owner in the loop's own scope.
+fn keep_loop_temporaries(pattern: &Pat, borrows: &mut [BorrowBinding], state: &mut OwnershipState) {
+    if !matches!(pattern, Pat::Ident(name, _) if name.starts_with(ast::FOR_CURSOR_PREFIX)) {
+        return;
+    }
+    let Some(LocalId(cursor)) = state.locals.pat(pattern) else { return };
+    // No local that the program names has an id this high.
+    let owner = Owner::local(Some(LocalId(u32::MAX / 2 + cursor)), TEMPORARY_BORROW_OWNER.to_string());
+    let mut kept = false;
+    for borrow in borrows.iter_mut().filter(|borrow| borrow.owner.is_temporary()) {
+        borrow.owner = owner.clone();
+        kept = true;
+    }
+    if kept {
+        state.define_owner(owner);
+    }
 }
 
 /// A desugared `for`'s `e.$iter()` (`ast::FOR_ITER_METHOD`) is `e` itself

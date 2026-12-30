@@ -22,7 +22,7 @@ struct Word {
 fn count_words(text: &string) -> Vec<Word> {
     let mut counts: Map<string, i64> = Map::new();
     for word in text.split(&" ") {
-        let count = counts.get_or_insert(word, 0);
+        let count = counts.get_or_insert(word.clone(), 0);
         *count += 1;
     }
     let mut words = Vec::new();

@@ -79,7 +79,7 @@ fn first_line(path: &string) -> Result<string, LoadError> {
     if text.len() == 0 {
         return Err(LoadError::Empty);
     }
-    Ok(text.lines()[0].clone())
+    Ok(text.lines().next().unwrap_or(&"").clone())
 }
 
 fn main() {

@@ -153,8 +153,8 @@ fn string_helpers_follow_utf8_boundaries() {
     let s = str_of(text);
     // SAFETY: every `PacoStr` argument is `str_of` over a live byte string or
     // one the runtime just wrote, every out-pointer is a writable local, and
-    // `show` frees each string the runtime allocates once (the failed slice
-    // allocates none).
+    // `show` frees each string the runtime allocates once (a slice is a view,
+    // which allocates none).
     unsafe {
         let mut pos = 0;
         let mut boundaries = vec![];
@@ -173,7 +173,10 @@ fn string_helpers_follow_utf8_boundaries() {
         let mut out = String::new();
         let mut slice = empty();
         assert_eq!(paco_string_slice_utf8(&s, 1, 6, &mut slice), 1);
-        show(&mut out, slice);
+        assert_eq!((slice.ptr, slice.len), (text[1..].as_ptr(), 5));
+        out.push_str("é€\n");
+        paco_string_as_bytes(&s, &mut slice);
+        assert_eq!((slice.ptr, slice.len), (text.as_ptr(), 10));
         assert_eq!(paco_string_slice_utf8(&s, 2, 6, &mut slice), 0);
         let mut joined = empty();
         paco_string_concat(&str_of(b"ab"), &str_of(b"cd"), &mut joined);

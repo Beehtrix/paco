@@ -2210,6 +2210,7 @@ impl Program {
         let string_ref = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
         let bytes = Type::Slice(Box::new(Type::Int(IntWidth::U8)));
         let builtins = [
+            ("string_as_bytes", vec![string_ref.clone()], Type::Borrow { mutable: false, ty: Box::new(bytes.clone()) }),
             ("string_to_bytes", vec![string_ref.clone()], bytes.clone()),
             (
                 "string_from_bytes",
@@ -2257,7 +2258,7 @@ impl Program {
             );
         }
         let string_ref = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
-        let params = vec![string_ref, Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)];
+        let params = vec![string_ref.clone(), Type::Int(IntWidth::I64), Type::Int(IntWidth::I64)];
         self.functions.insert(
             "string_slice_utf8".to_string(),
             FunctionSig {
@@ -2265,7 +2266,7 @@ impl Program {
                 generics: Vec::new(),
                 params: params.clone(),
                 body_params: params,
-                return_ty: Type::Enum("Option".to_string(), vec![Type::String]),
+                return_ty: Type::Enum("Option".to_string(), vec![string_ref]),
                 receiver: None,
                 requires_unsafe: false,
                 requires_comptime: false,
@@ -5932,6 +5933,14 @@ fn replaces_view(span: Span, instead: &str) -> Diagnostic {
         span,
         format!("cannot replace a `[]T` through a `&mut` borrow: a `&mut []T` only changes elements; {instead}"),
     )
+}
+
+/// A `string`, or a borrow of one: what `+` joins and the comparisons read.
+fn is_text(ty: &Type) -> bool {
+    match ty {
+        Type::Borrow { ty, .. } => is_text(ty),
+        ty => *ty == Type::String,
+    }
 }
 
 /// The type of the bounds of a prelude `Range`, what `a..b` makes.
@@ -9828,6 +9837,7 @@ fn infer_binary(
         return Type::Error;
     }
     match op {
+        BinaryOp::Add if is_text(&left_ty) && is_text(&right_ty) => Type::String,
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
             if let (Type::Float(width), Type::Float(_)) = (&left_ty, &right_ty)
                 && left_ty == right_ty
@@ -9836,7 +9846,6 @@ fn infer_binary(
                 reporter.push(fp8_arithmetic_diagnostic(span, *width));
                 Type::Error
             } else if (matches!(&left_ty, Type::Int(_) | Type::Float(_)) && compatible(&left_ty, &right_ty))
-                || (op == BinaryOp::Add && left_ty == Type::String && right_ty == Type::String)
                 || (matches!(&left_ty, Type::Generic(_))
                     && left_ty == right_ty
                     && satisfies(&left_ty, operator_trait_name(op), program, Some(context)))
@@ -9855,20 +9864,18 @@ fn infer_binary(
                     ),
                 ));
                 Type::Error
-            } else if op == BinaryOp::Add && left_ty == Type::String {
+            } else if op == BinaryOp::Add && is_text(&left_ty) {
                 reporter.push(
                     Diagnostic::error(
                         "PACO-E0301",
                         span,
-                        format!("type mismatch: `+` joins two strings, found string and {}", right_ty.name()),
+                        format!(
+                            "type mismatch: `+` joins two strings, found {} and {}",
+                            left_ty.name(),
+                            right_ty.name()
+                        ),
                     )
-                    .with_note(
-                        if matches!(&right_ty, Type::Borrow { ty, .. } if **ty == Type::String) {
-                            "read the right operand through its borrow: `*x`"
-                        } else {
-                            "convert the right operand first: `x.to_string()`"
-                        },
-                    ),
+                    .with_note("convert the right operand first: `x.to_string()`"),
                 );
                 Type::Error
             } else if let Some(result) = {
@@ -10143,7 +10150,8 @@ fn infer_equality(
             Type::Int(_) | Type::Float(_) | Type::Bool | Type::Char | Type::String | Type::Unknown | Type::Error
         )
         && compatible(strip_borrows(&left_ty), strip_borrows(&right_ty));
-    if both_borrow_primitives || !borrowed && compatible(&left_ty, &right_ty) {
+    let both_text = is_text(&left_ty) && is_text(&right_ty);
+    if both_borrow_primitives || both_text || !borrowed && compatible(&left_ty, &right_ty) {
         return Type::Bool;
     }
     if left_ty == Type::Error || right_ty == Type::Error {
@@ -10177,8 +10185,9 @@ fn infer_ordering(
     {
         reporter.push(fp8_arithmetic_diagnostic(span, *width));
         Type::Error
-    } else if (matches!(&left_ty, Type::Int(_) | Type::Char | Type::Float(_) | Type::Bool | Type::String)
-        && compatible(&left_ty, &right_ty))
+    } else if is_text(&left_ty) && is_text(&right_ty)
+        || (matches!(&left_ty, Type::Int(_) | Type::Char | Type::Float(_) | Type::Bool)
+            && compatible(&left_ty, &right_ty))
         || (matches!(&left_ty, Type::Generic(_) | Type::Tuple(_))
             && compatible(&left_ty, &right_ty)
             && satisfies(&left_ty, "Ord", program, Some(context)))
@@ -10799,12 +10808,17 @@ fn unify_mismatch_diagnostic(
             };
             with_origins(diagnostic)
         }
-        None => Diagnostic::error(
-            "PACO-E0302",
-            span,
-            format!("{prefix}type mismatch: expected {}, found {}", expected.name(), actual.name()),
-        ),
+        None => plain_mismatch(span, prefix, expected, actual),
     }
+}
+
+fn plain_mismatch(span: Span, prefix: &str, expected: &Type, actual: &Type) -> Diagnostic {
+    let message = format!("{prefix}type mismatch: expected {}, found {}", expected.name(), actual.name());
+    let diagnostic = Diagnostic::error("PACO-E0302", span, message);
+    if *expected == Type::String && is_text(actual) {
+        return diagnostic.with_note("a `&string` is part of another string; `.clone()` copies it into its own");
+    }
+    diagnostic
 }
 
 fn with_explicit_param_fix(
