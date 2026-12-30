@@ -972,6 +972,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                 let descriptor = self.descriptor(place)?;
                 Ok(descriptor[8..16].to_vec())
             }
+            Rvalue::Subslice { place, start, end } => self.subslice(place, start, end),
             Rvalue::Discriminant(place) => {
                 let (address, ty) = self.place_address(place)?;
                 let width = self.layouts.enum_tag_width(strip_borrow(&ty));
@@ -1025,6 +1026,24 @@ impl<'p, 'b> Machine<'p, 'b> {
             return self.memory.read(pointer, 16);
         }
         Ok(value)
+    }
+
+    /// `&place[start..end]`. Here `&[]T` is the address of its pair, as every
+    /// borrow is, so the pair gets memory that lasts as long as the machine.
+    fn subslice(&mut self, place: &Place, start: &Operand, end: &Operand) -> Result<Vec<u8>, Error> {
+        let descriptor = self.descriptor(place)?;
+        let elem = slice_elem(&self.place_ty(place));
+        let data = u64::from_le_bytes(descriptor[..8].try_into().expect("a pointer"));
+        let len = u64::from_le_bytes(descriptor[8..16].try_into().expect("a length"));
+        let start = self.int_operand(start, &Type::Int(IntWidth::I64))? as u64;
+        let end = self.int_operand(end, &Type::Int(IntWidth::I64))? as u64;
+        if end > len || start > end {
+            return self.fail(format!("range {}..{} out of bounds for length {len}", start as i64, end as i64));
+        }
+        let view = self.memory.alloc(16, false);
+        self.memory.write_u64(view, data + start * element_size(&elem, self.layouts))?;
+        self.memory.write_u64(view + 8, end - start)?;
+        Ok(view.to_le_bytes().to_vec())
     }
 
     fn operand_descriptor(&mut self, operand: &Operand) -> Result<Vec<u8>, Error> {

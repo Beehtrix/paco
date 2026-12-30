@@ -18,7 +18,7 @@ pub use body::{
 };
 pub use c_abi::lower_c_abi;
 pub use comptime::{ComptimeKey, ComptimeValue, splice_sites};
-pub use layout::{FieldLayout, Layout, Repr, scalar_layout, struct_layout};
+pub use layout::{FieldLayout, Layout, Repr, is_shared_view, scalar_layout, struct_layout};
 pub use lower::{
     ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, collect_symbols, is_comptime_only,
     is_primitive_type_name, lower_function, lower_function_with_substitutions, lower_instance, lower_iter_fn,

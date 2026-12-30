@@ -310,6 +310,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             ("paco_rt_panic", vec![ptr, ptr, i32_, i32_, ptr, ptr]),
             ("paco_rt_panic_str", vec![ptr, ptr, i32_, i32_, ptr, ptr]),
             ("paco_rt_panic_bounds", vec![i64_, i64_, ptr, i32_, i32_, ptr, ptr]),
+            ("paco_rt_panic_range", vec![i64_, i64_, i64_, ptr, i32_, i32_, ptr, ptr]),
         ] {
             let function = module.add_function(name, generator.fn_type(&params, None), Some(Linkage::External));
             let cold = inkwell::attributes::Attribute::get_named_enum_kind_id("cold");
@@ -552,6 +553,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     pub(crate) fn is_real_aggregate(&self, ty: &Type) -> bool {
         matches!(ty, Type::Struct(name, _) if self.layouts.has_struct(name))
             || matches!(ty, Type::Enum(..) | Type::Tuple(_) | Type::Slice(_) | Type::String)
+            || paco_mir::is_shared_view(ty)
     }
 
     fn size_align(&self, ty: &Type) -> (u64, u64) {
@@ -568,7 +570,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let layout = self.layouts.tuple_layout(items);
                 (layout.size, layout.align)
             }
-            Type::Slice(_) | Type::String => (16, 8),
+            Type::Slice(_) | Type::String | Type::Borrow { .. } => (16, 8),
             other => panic!("not a real aggregate: {other:?}"),
         }
     }
@@ -939,6 +941,29 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         self.offset_by(data, byte_offset)
     }
 
+    /// `&place[start..end]`, bounds-checked in every profile.
+    fn subslice(&self, frame: &Frame<'ctx, '_>, place: &Place, start: &Operand, end: &Operand) -> BasicValueEnum<'ctx> {
+        let descriptor = self.as_ptr(self.read_place(frame, place));
+        let elem_size = element_size(&slice_elem_of(&self.place_ty(frame, place)), self.layouts);
+        let data = self.as_ptr(self.load(self.ptr().into(), descriptor, i64::from(SLICE_DATA_OFFSET)));
+        let len = self.load(self.i64().into(), descriptor, i64::from(SLICE_LEN_OFFSET)).into_int_value();
+        let start = self.coerce(self.operand(frame, start), self.i64().into()).into_int_value();
+        let end = self.coerce(self.operand(frame, end), self.i64().into()).into_int_value();
+        // Unsigned, so that a negative bound is out of range too.
+        let past_end = self.builder.build_int_compare(IntPredicate::UGT, end, len, "").expect("icmp");
+        let reversed = self.builder.build_int_compare(IntPredicate::UGT, start, end, "").expect("icmp");
+        let out_of_bounds = self.builder.build_or(past_end, reversed, "").expect("or");
+        self.fail_if(frame.function, out_of_bounds, |generator| {
+            generator.panic_call("paco_rt_panic_range", &[start.into(), end.into(), len.into()]);
+        });
+        let byte_offset = self.builder.build_int_mul(start, self.int(elem_size as i64), "").expect("mul");
+        let view = self.entry_alloca(frame.entry, 16, 8);
+        self.store(view, i64::from(SLICE_DATA_OFFSET), self.offset_by(data, byte_offset).into());
+        let view_len = self.builder.build_int_sub(end, start, "").expect("sub");
+        self.store(view, i64::from(SLICE_LEN_OFFSET), view_len.into());
+        view.into()
+    }
+
     fn read_place(&self, frame: &Frame<'ctx, '_>, place: &Place) -> BasicValueEnum<'ctx> {
         match place {
             Place::Local(local) => match frame.locals[local.0 as usize] {
@@ -1286,6 +1311,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let descriptor = self.as_ptr(self.read_place(frame, place));
                 self.load(self.i64().into(), descriptor, i64::from(SLICE_LEN_OFFSET))
             }
+            Rvalue::Subslice { place, start, end } => self.subslice(frame, place, start, end),
             Rvalue::Discriminant(place) => {
                 let (address, ty) = self.place_address(frame, place);
                 let width = self.layouts.enum_tag_width(strip_borrow(&ty));
@@ -2403,6 +2429,11 @@ fn rvalue_strings(rvalue: &Rvalue, out: &mut Vec<String>) {
         }
         Rvalue::Clone(place) | Rvalue::Ref { place, .. } | Rvalue::Discriminant(place) | Rvalue::SliceLen(place) => {
             place_strings(place, out)
+        }
+        Rvalue::Subslice { place, start, end } => {
+            place_strings(place, out);
+            operand_strings(start, out);
+            operand_strings(end, out);
         }
         Rvalue::RawAlloc { .. }
         | Rvalue::FuncAddr(_)

@@ -4654,7 +4654,7 @@ fn infer_expr_uncached(
             infer_try(inner, *span, program, context, reporter)
         }
         Expr::Cast { expr, ty, span } => infer_cast(expr, ty, *span, program, context, reporter),
-        Expr::Index { base, index, span } => infer_index(base, index, *span, program, context, reporter),
+        Expr::Index { base, index, span } => infer_index(base, index, *span, None, program, context, reporter),
         Expr::Closure { is_move, params, body, .. } => {
             infer_closure(expr, *is_move, params, body, program, context, reporter)
         }
@@ -4908,7 +4908,14 @@ fn infer_borrow(
     reporter: &mut Reporter,
 ) -> Type {
     // First the type: it says whether the place is inside an `Rc` or `Arc`.
-    let ty = infer_expr(expr, program, context, reporter);
+    let ty = match expr {
+        Expr::Index { base, index, span } => {
+            let ty = infer_index(base, index, *span, Some(mutable), program, context, reporter);
+            program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
+            ty
+        }
+        _ => infer_expr(expr, program, context, reporter),
+    };
     if mutable && !is_mutable_place(expr, program, context) {
         let name = place_name(expr).unwrap_or("place");
         let message = format!("cannot take a mutable borrow of immutable `{name}`");
@@ -4916,6 +4923,14 @@ fn infer_borrow(
         reporter.push(frozen_capture_note(diagnostic, expr, program, context));
     }
     Type::Borrow { mutable, ty: Box::new(ty) }
+}
+
+/// The type of the bounds of a prelude `Range`, what `a..b` makes.
+pub fn range_bound(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Struct(name, args) if name == "Range" => args.first(),
+        _ => None,
+    }
 }
 
 fn infer_try(
@@ -5249,7 +5264,10 @@ fn bind_pattern_types(
         }
         Pat::Wildcard(_) => {}
         Pat::Literal(literal, span) => {
-            let actual = literal_type(literal);
+            let actual = match (literal, subject) {
+                (Literal::Int(_), Type::Int(width)) => Type::Int(*width),
+                _ => literal_type(literal),
+            };
             if !compatible(&actual, subject) {
                 reporter.push(mismatch_diagnostic(*span, "pattern ", subject, &actual));
             } else if let (Literal::Int(value), Type::Int(width)) = (literal, subject) {
@@ -7095,10 +7113,15 @@ fn report_private_field(struct_name: &str, field: &str, span: Span, reporter: &m
 /// method, it satisfies `Sink`"), so `Index<Idx>` dispatch is exactly the
 /// same `program.methods` lookup an ordinary `a.method()` call uses,
 /// keyed on the method name `index` instead of a caller-given name.
+///
+/// `borrow` is the mutability of the `&` written right before the index, if
+/// any: only there may a slice be indexed by a range, which gives a `[]T`
+/// place that exists only as the view.
 fn infer_index(
     base: &Expr,
     index: &[Expr],
     span: Span,
+    borrow: Option<bool>,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
@@ -7118,6 +7141,16 @@ fn infer_index(
                 span,
                 format!("`[]T` indexing takes exactly one index, found {}", index_tys.len()),
             ));
+            return Type::Error;
+        }
+        if let Some(bound) = range_bound(&index_tys[0]) {
+            let problem = match borrow {
+                Some(false) if compatible(bound, &Type::Int(IntWidth::I64)) => return receiver_ty,
+                Some(false) => format!("a slice range must be `Range<i64>`, found {}", index_tys[0].name()),
+                Some(true) => "a range of a slice can only be borrowed with `&`, not `&mut`".to_string(),
+                None => "a range of a slice must be borrowed: write `&` before it".to_string(),
+            };
+            reporter.push(Diagnostic::error("PACO-E0331", span, problem));
             return Type::Error;
         }
         if !compatible(&index_tys[0], &Type::Int(IntWidth::I64)) {
