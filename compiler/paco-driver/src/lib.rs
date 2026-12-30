@@ -1745,6 +1745,19 @@ fn compile(file: &std::path::Path, options: BuildOptions, output: &std::path::Pa
     compile_parsed_module(module, heads, &file, sources, reporter, None, options, output)
 }
 
+/// Where a compilation looks things up: `uses` is the directory a plain
+/// `use geo;` starts from, `manifest` the one that may hold `paco.mod`.
+struct ResolutionDirs {
+    uses: PathBuf,
+    manifest: PathBuf,
+}
+
+impl ResolutionDirs {
+    fn at(dir: &std::path::Path) -> Self {
+        Self { uses: dir.to_path_buf(), manifest: dir.to_path_buf() }
+    }
+}
+
 /// Runs the resolve → prelude → lower → codegen → link pipeline `compile`
 /// runs, against an already-built `module` instead of one read fresh from
 /// a single file on disk — `compile`'s own analogue of how
@@ -1754,9 +1767,8 @@ fn compile(file: &std::path::Path, options: BuildOptions, output: &std::path::Pa
 /// merged into its production module via `merge_test_items` plus a
 /// synthesized `main`, go all the way through codegen and linking, not
 /// just the check pipeline). `file` still anchors error locations and,
-/// absent `use_resolution_dir`, `use` resolution; `use_resolution_dir` is
-/// `paco test`'s `tests/`-directory external-visibility mode, exactly as
-/// for `check_program_at`.
+/// absent `dirs`, `use` resolution; `dirs` is how `paco test` compiles a test
+/// against its project.
 #[allow(clippy::too_many_arguments)]
 fn compile_parsed_module(
     module: Module,
@@ -1764,7 +1776,7 @@ fn compile_parsed_module(
     file: &std::path::Path,
     mut sources: SourceMap,
     mut reporter: Reporter,
-    use_resolution_dir: Option<PathBuf>,
+    dirs: Option<ResolutionDirs>,
     options: BuildOptions,
     output: &std::path::Path,
 ) -> Result<Compilation, String> {
@@ -1772,9 +1784,9 @@ fn compile_parsed_module(
         options;
     let profile = if release { paco_mir::Profile::Release } else { paco_mir::Profile::Debug };
 
-    let entry_dir =
-        use_resolution_dir.unwrap_or_else(|| file.parent().unwrap_or(std::path::Path::new(".")).to_path_buf());
-    let project = load_project_manifest(&entry_dir);
+    let dirs = dirs.unwrap_or_else(|| ResolutionDirs::at(file.parent().unwrap_or(std::path::Path::new("."))));
+    let entry_dir = dirs.uses;
+    let project = load_project_manifest(&dirs.manifest);
     check_compiler_version(project.as_ref())?;
     let discovered = discover_used_files(&entry_dir, &module, project.as_ref(), &mut sources, &mut reporter)?;
     report_unimported_modules(&qualified_heads, &module, &discovered, &mut reporter);
@@ -1801,7 +1813,7 @@ fn compile_parsed_module(
     apply_tensor_missing_library_hint(&mut reporter, project.as_ref());
     let (module, _) = expanded.map_err(|_| emit_with_hints(&mut reporter, &sources))?;
 
-    if !module.items.iter().any(|item| matches!(item, Item::Fn(function) if function.name == "main")) {
+    if lowering::entry_function(&module).is_none() {
         reporter.push(Diagnostic::error("PACO-E0001", module.span, "main function was not found"));
         return Err(emit(&reporter, &sources));
     }
@@ -3207,6 +3219,36 @@ fn sibling_production_file(test_file: &std::path::Path) -> PathBuf {
     test_file.with_file_name(format!("{base}.paco"))
 }
 
+fn or_current(dir: &std::path::Path) -> &std::path::Path {
+    if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir }
+}
+
+fn parent_dir(file: &std::path::Path) -> &std::path::Path {
+    or_current(file.parent().unwrap_or(std::path::Path::new("")))
+}
+
+/// The files a colocated test is compiled with: `<name>.paco` and, in a
+/// project, every other file of its directory that declares the same module
+/// (spec §13: a directory is a module).
+fn tested_files(test_file: &std::path::Path, test_module: &Module, in_project: bool) -> Result<Vec<PathBuf>, String> {
+    let sibling = sibling_production_file(test_file);
+    let mut files: Vec<PathBuf> = sibling.is_file().then(|| sibling.clone()).into_iter().collect();
+    let Some(declared) = test_module.name.as_ref().filter(|_| in_project) else { return Ok(files) };
+    let dir = parent_dir(test_file);
+    let entries = fs::read_dir(dir).map_err(|error| format!("failed to read `{}`: {error}", dir.display()))?;
+    let mut others: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "paco") && !is_test_file(path))
+        .filter(|path| path.file_name() != sibling.file_name())
+        .filter(|path| {
+            parse_file_quietly(path).and_then(|module| module.name).is_none_or(|name| name.name == declared.name)
+        })
+        .collect();
+    others.sort();
+    files.extend(others);
+    Ok(files)
+}
+
 /// Every function tagged `#[<attribute>]` (`test` or `bench`) in `module`'s
 /// own items — task 5.2's collection step. `validate_test_attribute_placement`
 /// (Section 2) already guarantees every such function this can see is
@@ -3232,11 +3274,11 @@ const BENCHER_SOURCE: &str = include_str!("bencher.paco");
 
 /// `synthesize_test_main` for `paco test --bench`: one wrapper per benchmark
 /// hands it a fresh `Bencher` and prints `PACO_TEST <name> PASS
-/// <measurement>` from inside its task, and `main` joins each wrapper's task
+/// <measurement>` from inside its task, and the entry joins each wrapper's task
 /// before spawning the next, so no two benchmarks run at once.
 fn synthesize_bench_main(names: &[String]) -> String {
     if names.is_empty() {
-        return "fn main() -> i64 { 0 }\n".to_string();
+        return format!("fn {}() -> i64 {{ 0 }}\n", lowering::TEST_ENTRY);
     }
     let mut source = String::new();
     for (index, name) in names.iter().enumerate() {
@@ -3249,7 +3291,7 @@ fn synthesize_bench_main(names: &[String]) -> String {
              }}\n\n"
         ));
     }
-    source.push_str("fn main() -> i64 {\n    let mut failures: i64 = 0;\n");
+    source.push_str(&format!("fn {}() -> i64 {{\n    let mut failures: i64 = 0;\n", lowering::TEST_ENTRY));
     for (index, name) in names.iter().enumerate() {
         source.push_str(&format!(
             "    let h{index} = spawn paco_bench_{index}();\n    \
@@ -3266,7 +3308,7 @@ fn synthesize_bench_main(names: &[String]) -> String {
     source
 }
 
-/// The synthesized `fn main` a discovered test file's compiled binary
+/// The synthesized `TEST_ENTRY` a discovered test file's compiled binary
 /// runs: `spawn`s every one of `names` (a zero-argument call each, the
 /// only shape `#[test]` supports), then `.join()`s each in turn, printing
 /// one `PACO_TEST <name> PASS`/`PACO_TEST <name> FAIL <message>` line per
@@ -3277,14 +3319,14 @@ fn synthesize_bench_main(names: &[String]) -> String {
 /// per-task panic boundary (design.md's "no new scheduler" Decision), not
 /// anything this function adds. Returns `i64` so the process's own exit
 /// code (task 5.3's "non-zero exit if any test fails") needs no separate
-/// primitive, per the dispatch's own confirmed `fn main() -> i64` finding.
+/// primitive, since an entry function may return its exit status.
 /// A test named in `should_panic` passes when its task panics and fails
 /// when it returns.
 fn synthesize_test_main(names: &[String], should_panic: &[String]) -> String {
     if names.is_empty() {
-        return "fn main() -> i64 { 0 }\n".to_string();
+        return format!("fn {}() -> i64 {{ 0 }}\n", lowering::TEST_ENTRY);
     }
-    let mut source = String::from("fn main() -> i64 {\n    let mut failures: i64 = 0;\n");
+    let mut source = format!("fn {}() -> i64 {{\n    let mut failures: i64 = 0;\n", lowering::TEST_ENTRY);
     for (index, name) in names.iter().enumerate() {
         source.push_str(&format!("    let h{index} = spawn {name}();\n"));
     }
@@ -3341,17 +3383,21 @@ fn compile_test_binary(
         .collect();
     let should_panic = test_function_names(&test_module, "should_panic");
 
-    let (mut module, use_resolution_dir) = if is_integration_test_file(test_file, project_dir) {
-        (test_module, Some(project_dir.to_path_buf()))
+    let (mut module, dirs) = if is_integration_test_file(test_file, project_dir) {
+        (test_module, ResolutionDirs::at(project_dir))
     } else {
-        let sibling = sibling_production_file(test_file);
-        if sibling.is_file() {
-            let (production_module, production_heads) = parse_file(&sibling, &mut sources, &mut reporter)?;
-            heads.extend(production_heads);
-            (merge_test_items(production_module, test_module), None)
-        } else {
-            (test_module, None)
+        let dir = parent_dir(test_file);
+        let project_root = dir.ancestors().map(or_current).find(|dir| dir.join("paco.mod").is_file());
+        let mut module = Module { name: None, items: Vec::new(), span: test_module.span };
+        for file in tested_files(test_file, &test_module, project_root.is_some())? {
+            let (tested, tested_heads) = parse_file(&file, &mut sources, &mut reporter)?;
+            module.name = module.name.or(tested.name);
+            module.items.extend(tested.items);
+            heads.extend(tested_heads);
         }
+        module.name = module.name.or(test_module.name.clone());
+        let manifest = project_root.unwrap_or(dir).to_path_buf();
+        (merge_test_items(module, test_module), ResolutionDirs { uses: dir.to_path_buf(), manifest })
     };
 
     let (main_module, main_heads) = parse_source(
@@ -3372,7 +3418,7 @@ fn compile_test_binary(
         search_dirs: Vec::new(),
         extra_objects: Vec::new(),
     };
-    compile_parsed_module(module, heads, test_file, sources, reporter, use_resolution_dir, options, output)?;
+    compile_parsed_module(module, heads, test_file, sources, reporter, Some(dirs), options, output)?;
     Ok(selected)
 }
 

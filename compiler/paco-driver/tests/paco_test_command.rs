@@ -380,3 +380,66 @@ fn tests_divide_by_zero() {
 
     assert!(output.stdout.contains("test result: ok. 2 passed; 0 failed"), "{}", output.stdout);
 }
+
+/// Writes `files` into a fresh project and runs `paco test` on `target` in it.
+fn test_project(name: &str, files: &[(&str, &str)], target: &str) -> Result<String, String> {
+    let dir = scratch::dir(name);
+    for (path, source) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().expect("a file has a directory")).expect("create the directory");
+        fs::write(path, source).expect("write the file");
+    }
+    let target = dir.join(target);
+    run(Cli::try_parse_from(["paco", "test", target.to_str().expect("a UTF-8 path")]).expect("valid arguments"))
+        .map(|output| output.stdout)
+}
+
+const MAIN: &str = "module demo;\n\nfn double(x: i64) -> i64 { x * 2 }\n\nfn main() { print(double(1)) }\n";
+
+#[test]
+fn a_test_next_to_the_programs_main_sees_its_functions() {
+    let case = "module demo;\n\nuse stdlib::test;\n\n#[test]\nfn doubles() { test::assert_eq(double(2), 4, \"d\"); }\n\n\
+                #[test]\nfn runs_the_program() { main() }\n";
+    let bench = "module demo;\n\n#[bench]\nfn doubling(b: &mut Bencher) { b.iter(|| double(2)) }\n";
+    for (name, manifest) in [("main_lone", None), ("main_project", Some(("paco.mod", "module = \"demo\"\n")))] {
+        let mut files = vec![("main.paco", MAIN), ("main_test.paco", case)];
+        files.extend(manifest);
+        let output = test_project(name, &files, "").unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(output.contains("2 passed; 0 failed"), "{name}: {output}");
+    }
+    let dir = scratch::dir("main_bench");
+    fs::write(dir.join("main.paco"), MAIN).unwrap();
+    fs::write(dir.join("main_test.paco"), bench).unwrap();
+    let cli = Cli::try_parse_from(["paco", "test", "--bench", dir.to_str().unwrap()]).unwrap();
+    let output = run(cli).unwrap_or_else(|error| panic!("{error}"));
+    assert!(output.stdout.contains("1 passed; 0 failed"), "{}", output.stdout);
+}
+
+#[test]
+fn a_test_in_a_project_is_compiled_with_its_whole_module() {
+    let files = [
+        ("paco.mod", "module = \"demo\"\n"),
+        ("main.paco", MAIN),
+        ("doubles_test.paco", "module demo;\n\n#[test]\nfn doubles() { if double(2) != 4 { panic(\"d\") } }\n"),
+        ("util/twice.paco", "module util;\n\npub fn twice(x: i64) -> i64 { helper(x) }\n"),
+        ("util/helper.paco", "module util;\n\nuse demo/other;\n\nfn helper(x: i64) -> i64 { x * other::two() }\n"),
+        ("util/stranger.paco", "module stranger;\n\nfn helper(x: i64) -> i64 { x }\n"),
+        ("util/twice_test.paco", "module util;\n\n#[test]\nfn t() { if twice(helper(1)) != 4 { panic(\"t\") } }\n"),
+        ("other/two.paco", "module other;\n\npub fn two() -> i64 { 2 }\n"),
+    ];
+    let output = test_project("whole_module", &files, "").unwrap_or_else(|error| panic!("{error}"));
+    assert!(output.contains("2 passed; 0 failed"), "{output}");
+    let output = test_project("whole_module_dir", &files, "util").unwrap_or_else(|error| panic!("{error}"));
+    assert!(output.contains("1 passed; 0 failed"), "{output}");
+}
+
+#[test]
+fn a_test_outside_a_project_is_compiled_with_its_own_file_only() {
+    let files = [
+        ("a.paco", "module demo;\n\nfn value() -> i64 { 1 }\n"),
+        ("b.paco", "module demo;\n\nfn value() -> i64 { 2 }\n"),
+        ("a_test.paco", "module demo;\n\n#[test]\nfn t() { if value() != 1 { panic(\"t\") } }\n"),
+    ];
+    let output = test_project("lone_module", &files, "").unwrap_or_else(|error| panic!("{error}"));
+    assert!(output.contains("1 passed; 0 failed"), "{output}");
+}

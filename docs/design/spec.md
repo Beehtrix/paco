@@ -1863,6 +1863,13 @@ fn bench_parse(b: &mut Bencher) {
 external framework in the basic case. The assertions (`assert`, `assert_eq`, ...)
 live in `stdlib::test`.
 
+A test file is compiled with the module it tests, so it can use private items. In
+a project that is every file of its directory that declares the same `module`,
+the program's `main` included; outside a project it is `<name>.paco`, for a test
+file `<name>_test.paco`. `use` paths and dependencies resolve through the closest
+`paco.mod`, in the test's directory or above it. Files under `tests/` are the
+exception: they are compiled on their own and see what a user of the module sees.
+
 A `#[test]` function also tagged `#[should_panic]` passes when it panics and fails
 when it returns. `#[should_panic]` without `#[test]` is an error (`PACO-E1004`).
 
