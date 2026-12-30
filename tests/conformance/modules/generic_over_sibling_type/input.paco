@@ -1,0 +1,15 @@
+use a;
+use x;
+
+// `a` and `x` don't import each other; `x`'s generic code runs on `a`'s types.
+fn main() {
+    let one = a::Item { n: 1 };
+    let two = a::Item { n: 2 };
+    print(x::same(&one, &two));
+    print(x::same(&one, &one));
+    print(x::twice(&two).len());
+    print(x::shown(&two));
+    print(x::hold(a::Item { n: 5 }).get().n);
+    print(a::count(x::some(a::full(7)).unwrap()));
+    print(x::apply(a::Item { n: 9 }, |item| item.n));
+}
