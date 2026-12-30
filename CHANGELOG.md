@@ -10,6 +10,14 @@ prints it.
 
 ### Added
 
+- `scope(|s| ..)` owns the tasks started in it and returns once they have ended.
+  `s.spawn(|| ..)` starts a task that may borrow what is declared outside the scope,
+  `s.limit(n)` bounds how many run at once, and `s.cancel()` and `s.deadline(d)` cancel
+  them: a cancelled task unwinds where it next waits, running its drops. `join` then
+  returns an error whose `is_cancelled()` is true, and `task::cancelled()` asks from
+  inside ([#277](https://github.com/pacolang/paco/issues/277)).
+- `PACO_BLOCKING_THREADS` caps the threads of `spawn_blocking`, 512 by default
+  ([#277](https://github.com/pacolang/paco/issues/277)).
 - A `#[repr(C)]` struct or union passes to and returns from C by value, in `extern`
   blocks, exported functions and C function pointers, on x86-64 and ARM Linux and macOS
   and on Windows ([#308](https://github.com/pacolang/paco/issues/308)).
@@ -189,6 +197,14 @@ prints it.
 
 ### Changed
 
+- **Breaking:** when `main` returns, the program waits for the tasks still running, where
+  it used to end them without running their drops. `env::exit` still ends at once
+  ([#277](https://github.com/pacolang/paco/issues/277)).
+- **Breaking:** `join` takes the handle by value, so a second `join` is `PACO-E0501`
+  ([#277](https://github.com/pacolang/paco/issues/277)).
+- **Breaking:** a channel with a capacity below 1 is `PACO-E0372` for a constant and a
+  panic otherwise. It used to become a capacity of 1
+  ([#277](https://github.com/pacolang/paco/issues/277)).
 - An `iter fn` compiles to a state machine. A generator is one heap block, with no 1 MiB
   stack and no context switch at each `yield`. One that yields a borrow of its own
   locals, or of what it reaches through a `&mut`, is now a `LendingGenerator<T>`: `for`

@@ -112,7 +112,9 @@ happens to be useful for one type.
 - Don't share data across tasks without `Arc` + explicit synchronization; what
   goes through a channel is **moved**. `Rc`, `Cell`, `RefCell`, generators and
   closures without `move` stay in one task (`PACO-E0505`, spec §3). A struct that wraps a
-  raw pointer crosses only when marked `#[task_safe]`.
+  raw pointer crosses only when marked `#[task_safe]`. Only a closure written in
+  `Scope::spawn` may borrow, and only from outside its `scope` (spec §8).
+- Start tasks whose number comes from outside in a `scope` with a `limit`.
 - Don't build inheritance hierarchies; they don't exist. Share behavior via traits.
 - Prefer defining methods inside the `struct`. Use a separate `methods T {}`
   block **only** to extend a type from another module, and `methods T: Trait {}`
@@ -150,7 +152,8 @@ Ownership and borrowing (`paco-borrow`):
 - `PACO-E0504` — moving out of a borrow, a collection element or a closure
   capture; borrow it or `clone()` it.
 - `PACO-E0505` — a value that cannot cross into another task (a borrow, an
-  `Rc`/`Cell`/`RefCell`, a non-`move` closure); share it through `Arc`.
+  `Rc`/`Cell`/`RefCell`, a non-`move` closure); share it through `Arc`, or borrow it
+  from a task of a `scope`.
 - `PACO-E0601` — a borrow that outlives its owner.
 - `PACO-E0602` — a borrow stored in a holder that outlives its owner, or in the
   value it borrows from through a reference parameter.
@@ -266,6 +269,15 @@ match h.join() {
     Ok(value)  => use_it(value),
     Err(panic) => log("task died: " + panic.message()),
 }
+```
+
+**Tasks that borrow, bounded and waited for** — `scope` returns once they have ended:
+
+```paco
+scope(|s| {
+    s.limit(8);
+    for part in &parts { s.spawn(move || handle(part)); }
+});
 ```
 
 **A channel** — `?` needs a `Result` context, so the producer is a real function
