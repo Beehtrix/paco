@@ -1079,9 +1079,9 @@ struct Program {
     generic_calls: RefCell<task_safe::GenericCalls>,
     /// Each expression coerced to a trait object.
     coercions: RefCell<HashMap<*const Expr, Coercion>>,
-    /// Each expression used as what its `Box`es hold.
     /// How many expressions `infer_expr` is inside of; see `MAX_DEPTH`.
     depth: std::cell::Cell<usize>,
+    /// Each expression used as what its `Box`es hold.
     see_through: RefCell<HashMap<*const Expr, SeeThrough>>,
     self_types: RefCell<HashMap<*const FnDecl, Type>>,
     /// Scrutinees of `match`es on a borrow whose arms look inside it: they

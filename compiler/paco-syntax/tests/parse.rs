@@ -1746,7 +1746,10 @@ fn a_chain_has_a_limit_and_siblings_do_not_add_up() {
         assert_eq!(codes_of_body(&format!("{head}{}", link.repeat(1000))), Vec::<String>::new(), "{link}");
         assert_eq!(codes_of_body(&format!("{head}{}", link.repeat(20_000))), ["PACO-E0117"], "{link}");
     }
-    assert_eq!(codes_of_body(&"x = f(1 + 2 + 3, 4 + 5);".repeat(5000)), Vec::<String>::new());
+    for statement in ["x = f(1 + 2 + 3, 4 + 5);", "let y = x + 1;", "x.f();", "if x > 1 {}", "[x + 1, y.n];"] {
+        assert_eq!(codes_of_body(&statement.repeat(5000)), Vec::<String>::new(), "{statement}");
+    }
+    assert_eq!(codes_of_body(&format!("[{}]", "f(1), ".repeat(5000))), Vec::<String>::new());
 }
 
 /// The diagnostics of `source`, each as its code and the text it points at.

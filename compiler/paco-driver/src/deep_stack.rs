@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use crate::{LINKS, OBJECTS};
+use crate::{DENY_WARNINGS, LINKS, OBJECTS};
 
 /// Enough for `MAX_NESTING` and `MAX_CHAIN` (`paco-syntax`) in an unoptimised
 /// compiler. It is address space: a program only pays for the pages it touches.
@@ -21,8 +21,10 @@ pub fn with_deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     if IS_DEEP.get() {
         return work();
     }
+    let deny_warnings = DENY_WARNINGS.get();
     let on_deep_stack = || {
         IS_DEEP.set(true);
+        DENY_WARNINGS.set(deny_warnings);
         (work(), LINKS.get(), OBJECTS.get())
     };
     let outcome = std::thread::scope(|scope| {

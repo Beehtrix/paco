@@ -1203,7 +1203,11 @@ impl Parser<'_, '_> {
     }
 
     fn expr(&mut self) -> ParseResult<Expr> {
-        self.assignment()
+        // The expressions of a block or a list are side by side: the tallest counts.
+        let outer = std::mem::take(&mut self.chain);
+        let result = self.assignment();
+        self.chain = outer.max(self.chain);
+        result
     }
 
     fn assignment(&mut self) -> ParseResult<Expr> {
