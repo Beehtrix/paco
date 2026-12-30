@@ -212,6 +212,10 @@ prints it.
 
 ### Fixed
 
+- A `&T` passed to another module's `&dyn Trait` parameter becomes one instead
+  of crashing the program, and an argument that can't is an error: the parameter
+  accepted any value. A trait's signature may name a trait declared after it
+  ([#397](https://github.com/pacolang/paco/issues/397)).
 - A borrow passes the expected type on to its operand, and a bare `None` takes
   the type its context expects: `f(&None)`, `f(&(None, true))` and
   `v.contains(&Vec::new())` no longer crash the compiler, and `&2` is a `&u8`
