@@ -1,0 +1,26 @@
+fn last_pushed() -> i64 {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(7);
+    v[0]
+}
+
+fn in_a_block() -> i64 {
+    let n = {
+        let mut v: Vec<i64> = Vec::new();
+        v.push(8);
+        v[0]
+    };
+    n + 1
+}
+
+fn returned() -> i64 {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(9);
+    return v[0];
+}
+
+fn main() {
+    print(last_pushed());
+    print(in_a_block());
+    print(returned());
+}

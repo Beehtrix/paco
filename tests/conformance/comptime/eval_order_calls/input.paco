@@ -1,0 +1,38 @@
+fn bump(x: &mut i64) -> i64 {
+    *x += 10;
+    1
+}
+
+fn pair(a: i64, b: i64) -> i64 {
+    a * 100 + b
+}
+
+fn binary() -> i64 {
+    let mut x = 10;
+    x + bump(&mut x)
+}
+
+fn arguments() -> i64 {
+    let mut x = 1;
+    pair(x, bump(&mut x))
+}
+
+fn compound() -> i64 {
+    let mut x = 1;
+    x += bump(&mut x);
+    x
+}
+
+fn push_len() -> i64 {
+    let mut v: Vec<i64> = Vec::new();
+    v.push(7);
+    v.push(v.len());
+    v[1]
+}
+
+fn main() {
+    print(binary());
+    print(arguments());
+    print(compound());
+    print(push_len());
+}

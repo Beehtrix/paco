@@ -106,18 +106,18 @@ Decisions:
 
 ### Evaluation order
 
-Evaluation is strictly left to right. In a binary operator, an operand's
-value is fixed when it is evaluated.
+Evaluation is strictly left to right, and an operand's value is fixed when it
+is evaluated: `f(x, bump(&mut x))` passes the value `x` had before `bump` ran.
 
 1. A binary operator evaluates its left operand, then its right; the left
    value is the one from before the right ran. `&&` and `||` evaluate the
-   right operand only when needed.
+   right operand only when needed. `+` and the comparisons on strings borrow
+   both operands, so the right one cannot change the left (rule 8).
 2. A call evaluates the callee, then the receiver, then the arguments left to
    right. A `&mut self` receiver's place is evaluated first, but its borrow
    starts at the call, so `v.push(v.len())` is accepted.
-3. `place = value` evaluates the place's sub-expressions and the value before
-   storing. The index of an indexed place runs before the value; a field or
-   local target's value runs first. `place op= value` evaluates the place's
+3. `place = value` evaluates the place's sub-expressions (the index in
+   `v[i]`), then `value`, then stores. `place op= value` evaluates the place's
    sub-expressions once, then `value`, then reads the place, applies the
    operator and stores.
 4. A struct, enum or union literal evaluates its field expressions in the
@@ -125,9 +125,11 @@ value is fixed when it is evaluated.
    left to right; `[value; N]` evaluates `value` once.
 5. `a[i]` evaluates `a`, then `i`, then checks bounds. `a..b` evaluates `a`,
    then `b`.
-6. The address of a place is computed at the read, store or call, after
-   everything rules 1–5 put before it: in `v[i] = grow(&mut v)`, `grow` runs
-   first and `v[i]` is located in the buffer as it is afterwards.
+6. The address of a place is computed, and its bounds checked, at the read,
+   store or call, after everything rules 1–5 put before it: in
+   `v[i] = grow(&mut v)`, `grow` runs first and `v[i]` is located in the
+   buffer as it is afterwards. `v[0].push(grow(&mut v))` and
+   `v[i] += grow(&mut v)` behave the same way.
 7. If evaluation panics, the values already produced are dropped in reverse
    order of creation. A temporary lives until the end of the statement that
    created it; a condition temporary is dropped before the body runs, and a

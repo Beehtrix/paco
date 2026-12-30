@@ -63,11 +63,22 @@ prints it.
   `PACO-E0371`. It used to compile in exported functions and callbacks with an
   ABI C does not share, or to crash the compiler in an `extern` block
   ([#295](https://github.com/pacolang/paco/issues/295)).
-- Evaluation is strictly left to right, and a `Copy` operand is read before a
-  later sibling runs: `x + bump(&mut x)` uses the old `x`, and a dispatched
-  index such as `v[0] = grow(&mut v)` locates the element after `grow`. The
-  spec's §2 now states the order
+- Evaluation is strictly left to right, and an operand's value is fixed before
+  a later sibling runs: `x + bump(&mut x)` and `f(x, bump(&mut x))` use the old
+  `x`, and an argument moved into a call no longer picks up a value assigned to
+  its variable by a later argument. An element or field that is assigned,
+  compound-assigned or mutated by a method is located after the value and the
+  arguments have run, so `v[0] = grow(&mut v)`, `v[0] += grow(&mut v)` and
+  `v[0].push(grow(&mut v))` reach the buffer as it is after `grow`. The
+  `&mut` borrow of a method's receiver starts at the call, so
+  `v.push(v.len())` is accepted. The spec's §2 states the order
   ([#300](https://github.com/pacolang/paco/issues/300)).
+- A temporary in the condition of an `if` or `while` is dropped before the
+  body runs, and a block, function or `return` whose result reads an element
+  of a local (`v[0]`) reads it before the local is dropped instead of from
+  freed memory ([#300](https://github.com/pacolang/paco/issues/300)).
+- Indexing a `Vec` past its length panics even when the index falls inside its
+  spare capacity ([#300](https://github.com/pacolang/paco/issues/300)).
 - `Ok`, `Err`, `Some` and `None` are reserved: an enum variant, item, type
   parameter or local binding cannot redeclare them, so a user `Ok` variant no
   longer takes over every `Ok(..)` in the module (`PACO-E0379`). A wrong

@@ -1516,11 +1516,16 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         }
         Expr::Binary { left, right, .. } => {
             check_expr(left, program, state, reporter);
-            check_expr(right, program, state, reporter);
+            // A left operand that does not copy (a string) is read in place
+            // once the right one has run, so it stays borrowed until then.
+            let held = if typed_copy(left, program, state) == Some(false) { held_place(left, state) } else { None };
+            check_expr_with_temporary_borrows(right, held.as_slice(), program, state, reporter);
         }
         Expr::Unary { expr, .. } => check_expr(expr, program, state, reporter),
         Expr::Cast { expr, .. } => check_expr(expr, program, state, reporter),
-        Expr::Assign { target, value, span, .. } => check_assign(target, value, *span, program, state, reporter),
+        Expr::Assign { target, value, op, span } => {
+            check_assign(target, value, op.is_some(), *span, program, state, reporter)
+        }
         Expr::Field { base, .. } => check_expr(base, program, state, reporter),
         Expr::Index { base, index, .. } => {
             check_expr(base, program, state, reporter);
@@ -1628,6 +1633,7 @@ fn check_associated_call(
 fn check_assign(
     target: &Expr,
     value: &Expr,
+    compound: bool,
     span: Span,
     program: &Program,
     state: &mut OwnershipState,
@@ -1640,7 +1646,18 @@ fn check_assign(
         let attach_to_root = !matches!(target, Expr::Field { .. });
         store_borrows(target, &origins, attach_to_root, span, state, reporter);
     }
-    consume_expr(value, program, state, reporter);
+    match value {
+        // `place op= value` reads the place only after `value` has run.
+        Expr::Binary { op, left, right, .. }
+            if compound
+                && operator_method(*op)
+                    .is_none_or(|method| method_signature(left, method, program, state).is_none()) =>
+        {
+            check_expr(right, program, state, reporter);
+            check_expr(left, program, state, reporter);
+        }
+        _ => consume_expr(value, program, state, reporter),
+    }
     match target {
         Expr::Ident(_, span) => {
             check_assignment_while_borrowed(target, *span, state, reporter);
@@ -1868,7 +1885,8 @@ fn check_loop_body(
 fn check_call(callee: &Expr, args: &[Expr], program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
     let Expr::Ident(name, _) = callee else {
         check_expr(callee, program, state, reporter);
-        let temporaries = check_argument_temporary_borrow_conflicts(args, program, state, reporter);
+        let held = held_place(callee, state).into_iter().collect();
+        let temporaries = check_argument_temporary_borrow_conflicts_with(args, held, program, state, reporter);
         for arg in args {
             consume_expr_with_temporary_borrows(arg, &temporaries, program, state, reporter);
         }
@@ -1891,7 +1909,9 @@ fn check_call(callee: &Expr, args: &[Expr], program: &Program, state: &mut Owner
     } else {
         None
     };
-    let temporaries = check_argument_temporary_borrow_conflicts(args, program, state, reporter);
+    // The call reads the function value after its arguments have run.
+    let held = state.get(callee).and_then(|_| held_place(callee, state)).into_iter().collect();
+    let temporaries = check_argument_temporary_borrow_conflicts_with(args, held, program, state, reporter);
     if name == "print" || program.test_asserts.contains(name) {
         for arg in args {
             check_expr_with_temporary_borrows(arg, &temporaries, program, state, reporter);
@@ -2151,13 +2171,32 @@ fn check_method_call(
         })
         .unwrap_or_default();
     store_borrows(receiver, &stored_origins, true, expr_span(receiver), state, reporter);
-    let temporaries = check_argument_temporary_borrow_conflicts_with(args, receiver_borrows, program, state, reporter);
+    // The `&mut` borrow of a receiver starts at the call, once the arguments
+    // have run: it conflicts with a borrow one of them passes in, not with
+    // what computing them borrows.
+    let borrow_starts_at_call =
+        matches!(signature.and_then(|signature| signature.params.first()), Some(Ty::Borrow { mutable: true, .. }));
+    let receiver_borrow_count = receiver_borrows.len();
+    let mut temporaries =
+        check_argument_temporary_borrow_conflicts_with(args, receiver_borrows, program, state, reporter);
+    if borrow_starts_at_call {
+        temporaries.drain(..receiver_borrow_count);
+    }
+    if place_root(receiver).is_none() {
+        // A receiver that is a borrow some call returned is live already.
+        temporaries.extend(temporary_borrows_for_expr(receiver, program, state));
+    }
+    let receiver_root =
+        place_root(receiver).filter(|root| state.get(root).is_some_and(|binding| binding.moved_at.is_none()));
     if receiver_is_copy || receiver_is_borrowed {
         check_expr_with_temporary_borrows(receiver, &temporaries, program, state, reporter);
     } else {
         consume_expr_with_temporary_borrows(receiver, &temporaries, program, state, reporter);
     }
     check_method_arguments(args, signature, &temporaries, program, state, reporter);
+    if borrow_starts_at_call && let Some(root) = receiver_root {
+        check_ident_use(root, state, reporter);
+    }
 }
 
 /// A method call's arguments, after its receiver: each one a `Copy`
@@ -2284,6 +2323,20 @@ fn temporary_borrows_for_expr(expr: &Expr, program: &Program, state: &OwnershipS
 
 fn same_borrow(left: &BorrowBinding, right: &BorrowBinding) -> bool {
     left.owner == right.owner && left.mutable == right.mutable
+}
+
+/// A shared borrow of the local `expr` is a part of, for an operand that is
+/// read in place only after its later siblings have run.
+fn held_place(expr: &Expr, state: &OwnershipState) -> Option<BorrowBinding> {
+    let root = place_root(expr).filter(|root| state.get(root).is_some())?;
+    Some(BorrowBinding {
+        owner: state.owner(root),
+        mutable: false,
+        created_at: expr_span(expr),
+        last_use: forever_span(),
+        local_escape: false,
+        field_path: None,
+    })
 }
 
 fn expr_span(expr: &Expr) -> Span {

@@ -1,0 +1,31 @@
+fn bump(x: &mut i64) -> i64 {
+    *x += 10;
+    1
+}
+fn show(a: i64, b: i64) { print(a); print(b); }
+struct P { n: i64,
+    pub fn new(a: i64, b: i64) -> P { P { n: a * 100 + b } }
+    pub fn plus(&self, a: i64, b: i64) -> i64 { self.n + a * 100 + b }
+}
+enum E { Two(i64, i64), }
+fn main() {
+    let mut x = 10;
+    show(x, bump(&mut x));
+    let mut y = 10;
+    show(y, { y = 50; 1 });
+    x = 1;
+    print(P::new(x, bump(&mut x)).n);
+    x = 1;
+    let p = P { n: 0 };
+    print(p.plus(x, bump(&mut x)));
+    x = 1;
+    match E::Two(x, bump(&mut x)) { E::Two(a, b) => show(a, b), }
+    let f = |a: i64, b: i64| a * 100 + b;
+    x = 1;
+    print(f(x, bump(&mut x)));
+    x = 1;
+    x = 1;
+    let rr = x..bump(&mut x) * 4; for i in rr { print(i); }
+    let mut i = 0;
+    let mut r: Vec<i64> = Vec::new(); r.push(10); r.push(20); r.push(30); print(r[i] + { i = 2; 1 });
+}

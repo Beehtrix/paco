@@ -14,8 +14,8 @@ impl Lowerer<'_> {
         result_ty: Type,
     ) -> Operand {
         let ty = Type::Int(width);
-        let left = self.lower_operand(receiver);
-        let right = self.lower_operand(arg);
+        let mut operands = self.lower_operand_values([receiver, arg]).into_iter();
+        let (Some(left), Some(right)) = (operands.next(), operands.next()) else { unreachable!("two operands") };
         let (wrapping, overflows) = match operation {
             "add" => (BinOp::WrappingAdd, BinOp::AddOverflows),
             "sub" => (BinOp::WrappingSub, BinOp::SubOverflows),
