@@ -504,8 +504,8 @@ fn borrowed_locals(body: &Body) -> HashSet<u32> {
 /// Whether `ty` is a struct/enum whose `Variable` already holds its own
 /// address by construction (built via `Rvalue::Aggregate`, which
 /// stack-allocates and returns that address) — `false` for a prelude
-/// opaque handle type (`Sender`/`Receiver`/`JoinHandle`/`Generator`, ADR
-/// 0022), which has no `Item::Struct` declaration and is never built via
+/// opaque handle type (`Sender`/`Receiver`/`JoinHandle`/`Generator`, RFC
+/// 0013, the prelude), which has no `Item::Struct` declaration and is never built via
 /// `Aggregate` at all, so it needs the same stack-slot promotion a scalar
 /// does when borrowed. See [`LocalStorage`].
 fn is_real_aggregate(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {

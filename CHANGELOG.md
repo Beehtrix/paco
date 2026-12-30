@@ -20,6 +20,10 @@ prints it.
   are `Clone`, so a borrowed config field or a value used twice can be copied
   without a sentinel
   ([#257](https://github.com/pacolang/paco/issues/257)).
+- In a struct literal, a bare field name is shorthand for the variable of the
+  same name: `Linear { w, b }` is `Linear { w: w, b: b }`. `paco fmt` writes the
+  shorthand wherever it applies
+  ([#256](https://github.com/pacolang/paco/issues/256)).
 
 - `mem::replace` (`stdlib::mem`) and `Option::take` move a value out of a place
   that cannot be moved from, such as a field reached through `&mut`, without
@@ -61,6 +65,9 @@ prints it.
   borrow keeps the borrows in its other arguments alive with it, so storing a
   borrow of a shorter-lived local is `PACO-E0602`
   ([#271](https://github.com/pacolang/paco/issues/271)).
+- `paco explain` links the governing RFC in `pacolang/rfcs` instead of a file
+  that no longer exists
+  ([#304](https://github.com/pacolang/paco/issues/304)).
 - One `Copy` predicate in `paco-types` now decides for the type checker, MIR
   and the borrow checker. An `extern "C"` function pointer is `Copy`.
   `Option<T>` and `Result<T, E>` derive `Copy` and are copied when their

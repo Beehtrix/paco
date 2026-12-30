@@ -29,8 +29,8 @@ and **MAY** (optional/future), RFC-style.
 - Tools: `fmt`, `test`, `build`, `doc`.
 - Dependency fetching: resolve `paco.mod` dependencies from their git URLs
   pinned to tags, with a lock file (§3.11).
-- FFI through the C ABI: `extern`, `unsafe` and raw pointers (RFC 0013,
-  RFC 0017), which is what makes BLAS, CUDA and NCCL reachable.
+- FFI through the C ABI: `extern`, `unsafe` and raw pointers
+  ([RFC 0018, foreign functions and `unsafe`](https://github.com/pacolang/rfcs/blob/main/text/0018-ffi-and-unsafe.md)), which is what makes BLAS, CUDA and NCCL reachable.
 
 ### Out of scope (for now)
 - IDE / language server (LSP).
@@ -121,7 +121,7 @@ responsibility. The order below is the order a file flows through the compiler.
 - MUST allow code generation that enters the pipeline as if hand-written.
 - Requires an **interpreter over the IR** (§3.8) for the comptime subset of the
   language. It is the compiler's only interpreter: programs themselves always
-  run compiled (RFC 0027). Its arithmetic and formatting MUST match compiled
+  run compiled. Its arithmetic and formatting MUST match compiled
   code.
 
 ### 3.8 IR (intermediate representation) and lowering
@@ -138,8 +138,7 @@ responsibility. The order below is the order a file flows through the compiler.
 - Both backends MUST produce programs with identical semantics (only perf differs).
 - `paco run` MUST compile through the dev backend and execute the binary, so
   it behaves exactly like the shipped program, and MUST reuse a
-  content-addressed build cache so an unchanged program is not recompiled
-  (RFC 0027).
+  content-addressed build cache so an unchanged program is not recompiled.
 - A panic in compiled code MUST report its message and Paco source location;
   debug builds MUST print a stack trace of Paco functions.
 - Status: both backends are implemented. `paco build --release` compiles
@@ -150,7 +149,7 @@ responsibility. The order below is the order a file flows through the compiler.
 ### 3.10 Formal grammar
 - `docs/grammar/grammar.ebnf` is the normative syntactic reference and
   `docs/grammar/tokens.md` the lexical one.
-- A change to either MUST be preceded by an RFC.
+- A change to either MUST come from a design issue or an RFC.
 
 ### 3.11 Modules and dependencies (decentralized)
 - MUST resolve a dependency from the URL of its source repository pinned to a
@@ -183,7 +182,7 @@ compiler that covers more of the language.
 - `struct` with methods (confirmed syntax: methods inside the struct), `enum` with data.
 - **Deliverable:** programs with custom, statically-checked types.
 
-### Phase 2b — Language surface from RFC 0013–0017
+### Phase 2b — Modules, constants, reduced-precision floats and FFI
 - Modules (a directory is a module), `module` declarations, `pub` visibility.
 - `const` declarations and type aliases; no mutable global state.
 - Reduced-precision float types: `f16`, `bf16`, `f8e4m3`, `f8e5m2`.
@@ -217,7 +216,7 @@ compiler that covers more of the language.
 
 ### Phase 7 — Dev codegen
 - Lowering typed AST -> IR -> dev backend -> native binary.
-- Drop the interpreter as the main path. (Later, RFC 0027: `paco run` itself
+- Drop the interpreter as the main path. (Later: `paco run` itself
   compiles and executes, and `comptime` runs on its own MIR interpreter.)
 - **Deliverable:** `paco build` produces a native binary.
 
@@ -244,7 +243,8 @@ compiler that covers more of the language.
 
 ### Phase 12 — Standard library (ongoing)
 - `stdlib::core`, collections, I/O, formatting.
-- `stdlib::blas` — safe wrappers over C ABI BLAS entry points (RFC 0017), so
+- `stdlib::blas` — safe wrappers over C ABI BLAS entry points
+  ([RFC 0018, foreign functions and `unsafe`](https://github.com/pacolang/rfcs/blob/main/text/0018-ffi-and-unsafe.md)), so
   numeric code has a hardware-backed path before any Paco-native kernel exists.
 - **Deliverable:** a language usable for real projects.
 
@@ -253,7 +253,8 @@ compiler that covers more of the language.
   const generics from Phase 6. A shape mismatch is a type error at the call
   site.
 - A defined story for genuinely dynamic dimensions (batch size, sequence length).
-- Reverse-mode autodiff as a compiler transformation over MIR (RFC 0026),
+- Reverse-mode autodiff as a compiler transformation over MIR
+  ([RFC 0021, automatic differentiation](https://github.com/pacolang/rfcs/blob/main/text/0021-automatic-differentiation.md)),
   available in both backends and therefore in `paco run`.
 - **Deliverable:** numeric and ML code is writable without reimplementing the
   foundation.
@@ -263,7 +264,7 @@ compiler that covers more of the language.
 - Address spaces in the type system; how ownership and borrowing behave across a
   host/device boundary. **This is unsolved research and the largest single piece
   of work in the roadmap.**
-- **Deliverable:** kernels written in Paco, not just called from it (RFC 0019).
+- **Deliverable:** kernels written in Paco, not just called from it.
 
 > Calling CUDA and BLAS through the C ABI is available from Phase 7. Phase 14 is
 > about *replacing* them, and it should not start until there is evidence that
@@ -295,7 +296,7 @@ compiler that covers more of the language.
 - Semantics MUST be identical across both backends and both profiles, and
   compile-time evaluation MUST agree with compiled code on the comptime
   subset; both are checked by differential tests. Because no second
-  implementation runs whole programs (RFC 0027), every conformance program's
+  implementation runs whole programs, every conformance program's
   expected output MUST be reviewed by hand.
 
 ---

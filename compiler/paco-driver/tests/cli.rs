@@ -159,7 +159,7 @@ fn explain_prints_the_registry_entry_with_or_without_the_prefix() {
         assert!(output.stdout.starts_with("PACO-E0342: cannot prove these dimensions are equal"), "{}", output.stdout);
         assert!(output.stdout.contains("polynomial normal forms"), "{}", output.stdout);
         assert!(output.stdout.contains("Fix: "), "{}", output.stdout);
-        assert!(output.stdout.contains("0029-named-dynamic-dimensions.md"), "{}", output.stdout);
+        assert!(output.stdout.contains("0020-shape-generics.md"), "{}", output.stdout);
     }
     let error = run(Cli::try_parse_from(["paco", "explain", "E9999"]).unwrap()).unwrap_err();
     assert!(error.contains("unknown diagnostic code `PACO-E9999`"), "{error}");
@@ -208,7 +208,7 @@ fn autodiff_codes_are_explained() {
     for code in ["E0810", "E0811", "E0812", "E0813", "E0814", "E0815"] {
         let output = run(Cli::try_parse_from(["paco", "explain", code]).unwrap()).unwrap();
         assert!(output.stdout.starts_with(&format!("PACO-{code}: ")), "{}", output.stdout);
-        assert!(output.stdout.contains("0026-native-autodiff.md"), "{}", output.stdout);
+        assert!(output.stdout.contains("0021-automatic-differentiation.md"), "{}", output.stdout);
     }
 }
 
@@ -260,7 +260,7 @@ fn every_named_dimension_code_is_explained() {
         let output = run(Cli::try_parse_from(["paco", "explain", code]).unwrap()).unwrap();
         assert!(output.stdout.starts_with(&format!("PACO-{code}: ")), "{}", output.stdout);
         assert!(
-            output.stdout.contains("ADR: docs/design/decisions/0029-named-dynamic-dimensions.md"),
+            output.stdout.contains("RFC: https://github.com/pacolang/rfcs/blob/main/text/0020-shape-generics.md"),
             "{code}: {}",
             output.stdout
         );

@@ -3,10 +3,10 @@ use paco_driver::{DriverOutput, run};
 
 use crate::scratch::write_temp_paco;
 
-/// The ADR 0017 `sgemm` example (`extern "C" { fn cblas_sgemm(...); }` plus a
+/// The `sgemm` example (`extern "C" { fn cblas_sgemm(...); }` plus a
 /// safe wrapper calling it through `unsafe { ... }`), trimmed to the numeric
 /// and pointer types this compiler actually supports today (`i64`,
-/// `*const i64`, `*mut i64`): the ADR's own example uses `i32`/`f32`, `as`
+/// `*const i64`, `*mut i64`): the RFC's own example uses `i32`/`f32`, `as`
 /// casts, `&[]f32` slices, and `.as_ptr()`/`.as_mut_ptr()` method calls, none
 /// of which are implemented yet (this proposal's own Non-Goals section notes
 /// a raw pointer has no in-language way to be *produced*, only received as a

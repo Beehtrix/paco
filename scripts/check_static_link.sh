@@ -3,7 +3,7 @@
 # NOT mark "marked for extraction" with `--link static`. `--link static`
 # rejects any `extern` block anywhere in the program (PACO-E0804), so a
 # passing build proves none of the modules staying in stdlib forces dynamic
-# linking on a program that imports them (RFC 0030). Modules marked for
+# linking on a program that imports them (RFC 0015, standard library scope). Modules marked for
 # extraction (currently numerics, math, blas) are excluded until
 # extract-domain-libraries removes them from stdlib/ and from
 # docs/ecosystem.md's table, at which point this script's exclusion list

@@ -11,7 +11,7 @@ No change starts without an issue. No branch exists without an issue number.
 
 1. Look for one that already covers the work: `gh issue list --repo pacolang/paco --search "<words>"`.
 2. If there is none, create it: `gh issue create --repo pacolang/paco --title "..." --body-file <file>`.
-3. A compiler bug uses `.github/ISSUE_TEMPLATE/bug_report.yml`. A design question is not an issue: it goes to `context.md`.
+3. A compiler bug uses `.github/ISSUE_TEMPLATE/bug_report.yml`. A design change uses `.github/ISSUE_TEMPLATE/design.yml`; see "Design issues" below.
 
 The issue is the maintainer proposing the change, in the first person. It is not a report about the project written from the outside, and it never says who or what drafted it.
 
@@ -19,7 +19,7 @@ The issue is the maintainer proposing the change, in the first person. It is not
 - Title: the gap or the problem, stated plainly. `Runtime has no way to end the process with a caller-chosen exit status`. No type prefix, no emoji.
 - Body: what is wrong or missing, a minimal example when one helps, why it matters, what I'm going to do. Short paragraphs. Bullets only for things that are a real list.
 - Every number is measured, never estimated.
-- No headings (`## Summary`, `## Motivation`, `## Acceptance criteria`), no filler ("this issue aims to", "comprehensive", "robust", "seamless", "leverage"), no closing recap, no AI footer.
+- Outside a design issue, no headings (`## Summary`, `## Motivation`, `## Acceptance criteria`), no filler ("this issue aims to", "comprehensive", "robust", "seamless", "leverage"), no closing recap, no AI footer.
 
 Right:
 
@@ -29,6 +29,13 @@ Wrong:
 
 > ## Summary
 > This issue proposes a comprehensive overhaul of the project's quality tooling to ensure robust code quality.
+
+### Design issues
+
+- Sections, in this order: Problem, Decision, Rules, Implementation, Acceptance, Out of scope, Depends on. Problem names the file and the function, never a line number. Rules are numbered and normative, ready to become spec text.
+- Label it `status/needs-decision` until Decision and Rules are written, and `status/ready` after.
+- The pull request that closes it adds the Rules to `docs/design/spec.md`, a row to `context.md` when the change is observable to a user, and the conformance cases Acceptance names. When the issue changes what an accepted RFC says, Implementation names the RFC, and a pull request in `pacolang/rfcs` edits it in place and adds a line to its "Changes" section: the date, the issue, one sentence.
+- An RFC is written only for a decision that needs more argument than an issue holds. Cite one by number and title, linked to its file: `[RFC 0006, integer overflow](https://github.com/pacolang/rfcs/blob/main/text/0006-integer-overflow.md)`.
 
 ## 2. Branch
 

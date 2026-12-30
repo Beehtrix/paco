@@ -9,7 +9,7 @@ parser):
    of `docs/ecosystem.md`, and the table has no row for a module that isn't
    really there.
 2. No `.paco` file under `stdlib/` imports anything other than another `stdlib`
-   module — `stdlib` imports only `stdlib` (ADR 0030).
+   module — `stdlib` imports only `stdlib` (RFC 0015, standard library scope).
 
 Exit 0 when clean, 1 with a description of every violation.
 """

@@ -15,7 +15,7 @@ fn parse(source: &str) -> paco_syntax::ast::Module {
 
 // `phase-9-comptime` task 6.2: `#[derive(Trait, ...)]` expands, via the
 // trait's own `#[derivable(fn_name)]` registration, to a real
-// `methods Foo { .. }` block — reachable by normal structural (ADR 0002)
+// `methods Foo { .. }` block — reachable by normal structural (RFC 0004, traits)
 // method resolution, never a nominal `impl` block (Paco has none).
 
 #[test]
