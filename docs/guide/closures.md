@@ -92,3 +92,5 @@ fn main() {
 - Call a function value in a field with parentheses: `(button.on_click)()`.
 - The types of the parameters come from where the closure is used. Annotate them when
   nothing says it: `|x: i64| x + 1`.
+- `return` and `?` leave the closure only. It must return a `Result` or an `Option` for
+  `?`: `run(|x| { check(x)?; Ok(()) })`.

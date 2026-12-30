@@ -165,7 +165,10 @@ fn run_under_qemu(
         &input.with_extension(std::env::consts::EXE_EXTENSION),
         target,
         None,
-        |command| paco_driver::output_with_stdin(command.current_dir(&work), &crate::conformance::stdin_of(&test.path)),
+        |command| {
+            let command = command.current_dir(&work).envs(&test.env);
+            paco_driver::output_with_stdin(command, &crate::conformance::stdin_of(&test.path))
+        },
     );
     let run = match run {
         paco_test_harness::TargetRun::Ran(run) => run,

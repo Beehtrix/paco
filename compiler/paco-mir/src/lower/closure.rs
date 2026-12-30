@@ -240,6 +240,7 @@ impl Lowerer<'_> {
             args: lowered,
             destination: destination.clone(),
             resume,
+            c_signature: None,
         });
         self.switch_to(resume);
         if ty == Type::Never {

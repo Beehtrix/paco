@@ -159,6 +159,7 @@ fn alignment_tokens(tokens: &[Token]) -> Vec<&Token> {
                     crate::lex::TokenKind::RightParen
                         | crate::lex::TokenKind::RightBracket
                         | crate::lex::TokenKind::RightBrace
+                        | crate::lex::TokenKind::Greater
                 )
             });
         // `w: w` in a struct literal is printed as `w`.
@@ -627,10 +628,15 @@ impl<'a> Formatter<'a> {
         if let Pat::Ident(ref name, _) = param.pattern {
             if name == "self" {
                 match &param.ty {
-                    Ty::Borrow { mutable, ty, .. } => {
+                    Ty::Borrow { mutable, lifetime, ty, .. } => {
                         if let Ty::Path(path, _) = &**ty {
                             if path.as_slice() == ["Self"] {
                                 self.write("&");
+                                if let Some(lifetime) = lifetime {
+                                    self.write("'");
+                                    self.write(lifetime);
+                                    self.write(" ");
+                                }
                                 if *mutable {
                                     self.write("mut ");
                                 }
@@ -658,7 +664,7 @@ impl<'a> Formatter<'a> {
         self.format_attributes(&struct_decl.attrs);
         self.write_indent();
         self.format_pub(struct_decl.is_pub);
-        self.write("struct ");
+        self.write(if struct_decl.is_union { "union " } else { "struct " });
         self.write(&struct_decl.name);
         self.format_generics(&struct_decl.generics);
         self.format_where(&struct_decl.generics);
@@ -849,6 +855,7 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_methods_block(&mut self, methods_block: &MethodsBlock) {
+        self.format_attributes(&methods_block.attrs);
         self.write_indent();
         self.write("methods");
         self.format_generics(&methods_block.generics);
@@ -1100,6 +1107,15 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// `[first; len]`, a type or a literal.
+    fn format_array(&mut self, first: impl FnOnce(&mut Self), len: &Ty) {
+        self.write("[");
+        first(self);
+        self.write("; ");
+        self.format_ty(len);
+        self.write("]");
+    }
+
     fn format_ty(&mut self, ty: &Ty) {
         match ty {
             Ty::Path(path, _) => self.write(&written_name(&path.join("::"))),
@@ -1128,6 +1144,7 @@ impl<'a> Formatter<'a> {
                 self.write("[]");
                 self.format_ty(inner);
             }
+            Ty::Array(args, _) => self.format_array(|this| this.format_ty(&args[0]), &args[1]),
             Ty::Borrow { mutable, lifetime, ty: inner, .. } => {
                 self.write("&");
                 if let Some(lt) = lifetime {
@@ -1254,7 +1271,9 @@ impl<'a> Formatter<'a> {
                 self.format_block(body);
             }
             Expr::Match { scrutinee, arms, .. } => self.format_match(scrutinee, arms),
-            Expr::Tuple(items, _) => self.format_tuple(items),
+            Expr::Tuple(items, _) => self.bracketed("(", ")", |f| f.format_list(items)),
+            Expr::Array(items, _) => self.bracketed("[", "]", |f| f.format_list(items)),
+            Expr::ArrayRepeat { value, len, .. } => self.format_array(|this| this.format_expr(value), len),
             Expr::Call { callee, type_args, args, .. } => self.format_call(callee, type_args, args),
             Expr::MethodCall { receiver, method, type_args, args, .. } => {
                 self.format_expr_with_precedence(receiver, 12);
@@ -1374,10 +1393,6 @@ impl<'a> Formatter<'a> {
         }
         self.write(" => ");
         self.format_expr(&arm.body);
-    }
-
-    fn format_tuple(&mut self, items: &[Expr]) {
-        self.bracketed("(", ")", |f| f.format_list(items));
     }
 
     fn format_call(&mut self, callee: &Expr, type_args: &[Ty], args: &[Expr]) {

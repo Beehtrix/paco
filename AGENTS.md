@@ -154,7 +154,9 @@ Ownership and borrowing (`paco-borrow`):
 - `PACO-E0601` — a borrow that outlives its owner.
 - `PACO-E0602` — a borrow stored in a holder that outlives its owner, or in the
   value it borrows from through a reference parameter.
-- `PACO-E0603` — an ambiguous returned reference lifetime; name it with `'a`.
+- `PACO-E0603` — a returned borrow whose lifetime is ambiguous, or that the
+  signature doesn't name; write `'a` on the parameter and on the return type. A
+  method's result follows `self` when nothing is written.
 - `PACO-E0604` — a borrow that conflicts with a live borrow of the same place, of
   one that contains it or of one inside it.
 - `PACO-E0605` — one call passing two conflicting borrows of one place.
@@ -173,6 +175,10 @@ Type, pattern and module errors:
 - `PACO-E0374` — a borrow of a packed struct's field, also by a `&self` method;
   copy the field into a local first.
 - `PACO-E0375` — a `#[repr]` the type cannot have.
+- `PACO-E0377` — a `pub` function, method or field whose type mentions a type
+  that is not `pub`.
+- `PACO-E0378` — an `#[allow]` that doesn't name a lint, or is on something that
+  can't have one.
 - `PACO-E0401` — a `match` that does not cover every case.
 - `PACO-E1005` — the `module` declaration does not match the directory name;
   `paco fmt` fixes it.
@@ -181,17 +187,30 @@ Type, pattern and module errors:
 - `PACO-E1010` — a dependency that uses `extern` or `unsafe` and isn't in the `ffi`
   list of `paco.mod`.
 
-Warnings:
+Warnings, each with the name `#[allow(name)]` takes:
 
-- `PACO-L0003` — an `extern` function called directly from a task instead of
+- `PACO-L0003`, `blocking_call_on_worker` — an `extern` function called directly from a task instead of
   inside `spawn_blocking`. The compiler cannot know which foreign functions
   block, so it warns rather than rejects
   ([RFC 0019, blocking calls](https://github.com/pacolang/rfcs/blob/main/text/0019-blocking-calls.md)).
-- `PACO-L0006` — an `extern` signature with a raw pointer to a struct that is
-  not `#[repr(C)]`.
+- `PACO-L0006`, `opaque_struct_pointer` — an `extern` signature with a raw pointer
+  to a struct that is not `#[repr(C)]`.
+- `PACO-L0007`, `unhandled_result` — a `Result` nobody looks at. Handle it, or
+  write `let _ = f();`.
+- `PACO-L0008`, `needless_move_self` — a method that takes `self` and only reads
+  it; take `&self`.
+- `PACO-L0009`, `string_byte_boundary` — a constant range of a constant string
+  that is out of range or splits a character, so `get` is always `None`.
+- `PACO-L0010`, `needless_unsafe` — an `unsafe` block with nothing in it that
+  needs one.
+- `PACO-L0011`, `unused_allow` — an `#[allow]` that silences nothing.
+- `PACO-L0012`, `emulated_float` — arithmetic on `f16` or `bf16`, which the
+  compiler emulates on every target; compute in `f32`.
 
-`#[allow]` is not implemented yet (#310); these diagnostics cannot be
-suppressed.
+`#[allow(name, ...)]` goes on a function, a method, a type, a trait, or a
+`methods` or `extern` block, and silences those lints inside it. An error can't be
+silenced. `paco check`, `build`, `run` and `test` fail on a warning with
+`--deny-warnings`.
 
 ### Diagnostic contract
 

@@ -35,8 +35,9 @@ fn main() {
 
 ## unsafe
 
-An `unsafe { ... }` block is an expression, and allows three more things: reading or
-writing through a raw pointer, calling an `unsafe fn`, and calling a C function. The
+An `unsafe { ... }` block is an expression, and allows four more things: reading or
+writing through a raw pointer, calling an `unsafe fn`, calling a C function, and reading
+a field of a `union`. The
 borrow checker works in it as anywhere else. Outside one they are errors:
 
 ```paco,error=E0325
@@ -68,7 +69,8 @@ Use `i32` for a C `int`, `u64` for `size_t`, `f64` for `double`, `*const u8` for
 `const char *`, and `*mut u8` for `void *`. A Paco `string` doesn't end in a zero byte:
 add one to its bytes before passing it.
 
-A struct or an enum that C sees needs `#[repr(C)]`, and crosses by pointer:
+A struct or an enum that C sees needs `#[repr(C)]`. It crosses by pointer or by value, as the
+C function declares it:
 
 ```paco
 module main;
@@ -98,10 +100,16 @@ fn main() {
 }
 ```
 
-- A struct passed by value is `PACO-E0371`.
+- `fn scale(p: Point) -> Point;` passes and returns a `#[repr(C)]` struct or union by value. One
+  that is `packed`, has an `align(N)`, or holds something C can't take is `PACO-E0371`.
+- A field `[T; N]` is C's `T name[N]`. An array isn't passed by value (`PACO-E0370`): take
+  `*const T` and pass `a.as_ptr()`, or `*mut T` and `a.as_mut_ptr()`.
 - `#[repr(align(N))]` raises the alignment and `#[repr(packed)]` removes the padding;
   both combine with `C`. `size_of<T>()`, `align_of<T>()` and `offset_of<T>(field)` are
   `i64` constants known at compile time: never write a size by hand.
+- `#[repr(C)] union Event { kind: u32, key: Key }` binds a C union. Build it with one field,
+  `Event { kind: 0 }`; writing a field is safe and reading one needs `unsafe`. For a value
+  that is one of several things in Paco itself, use an `enum`.
 - Paco frees its memory and C frees its own. Free what a library returns with that
   library's function, usually in a `drop` method.
 

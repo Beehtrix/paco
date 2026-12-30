@@ -51,6 +51,7 @@ pub fn scalar_layout(ty: &Type) -> Option<Layout> {
         Type::Struct(_, _)
         | Type::Enum(_, _)
         | Type::Tuple(_)
+        | Type::Array(_)
         | Type::Generic(_)
         | Type::Dyn(_)
         | Type::Unknown
@@ -78,6 +79,11 @@ pub fn struct_layout(fields: &[(String, Layout)], spec: ReprSpec) -> Layout {
     for (name, layout) in ordered {
         let field_align = if spec.packed { 1 } else { layout.align };
         align = align.max(field_align);
+        if spec.is_union {
+            field_layouts.push(FieldLayout { name: name.clone(), offset: 0 });
+            offset = offset.max(layout.size);
+            continue;
+        }
         offset = align_up(offset, field_align);
         field_layouts.push(FieldLayout { name: name.clone(), offset });
         offset += layout.size;

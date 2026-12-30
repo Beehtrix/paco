@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use paco_diag::Diagnostic;
 use paco_span::Span;
-use paco_syntax::ast::{self, Attribute, AttributeArg, BinaryOp, EnumDecl, Expr, Item, Literal, Module, UnaryOp};
+use paco_syntax::ast::{
+    self, Attribute, AttributeArg, BinaryOp, EnumDecl, Expr, Item, Literal, Module, StructDecl, UnaryOp,
+};
 
 use crate::{IntWidth, Type};
 
@@ -39,11 +41,13 @@ pub struct ReprSpec {
     pub packed: bool,
     /// `align(N)`: the alignment is at least `N`.
     pub align: Option<u64>,
+    /// A `union`: every field at offset 0.
+    pub is_union: bool,
 }
 
 impl ReprSpec {
     /// `#[repr(C)]` and nothing else.
-    pub const C: ReprSpec = ReprSpec { repr: Repr::C, packed: false, align: None };
+    pub const C: ReprSpec = ReprSpec { repr: Repr::C, packed: false, align: None, is_union: false };
 
     /// Whether the program can rely on where each byte is, which leaves no
     /// room for the hidden one of a type with `drop`.
@@ -130,14 +134,15 @@ fn repr_span(attrs: &[Attribute]) -> Span {
     attrs.iter().find(|attr| attr.name == "repr").map_or(Span::new_root(0, 0), |attr| attr.span)
 }
 
-pub fn struct_repr(attrs: &[Attribute]) -> Result<ReprSpec, Box<Diagnostic>> {
+pub fn struct_repr(decl: &StructDecl) -> Result<ReprSpec, Box<Diagnostic>> {
+    let attrs = &decl.attrs;
     let spec = repr_of(attrs)?;
     match spec.repr {
         Repr::Int(width) => Err(error(
             repr_span(attrs),
             format!("`#[repr({})]` applies to an enum; a struct takes `#[repr(C)]`", width.name()),
         )),
-        _ => Ok(spec),
+        _ => Ok(ReprSpec { is_union: decl.is_union, ..spec }),
     }
 }
 
@@ -289,7 +294,7 @@ impl Reprs {
             let (name, spec) = match item {
                 Item::Struct(decl) => {
                     decl.fields.iter().for_each(|field| held_by_value(&field.ty, &mut held));
-                    (&decl.name, struct_repr(&decl.attrs))
+                    (&decl.name, struct_repr(decl))
                 }
                 Item::Enum(decl) => {
                     let types = decl.variants.iter().flat_map(|variant| variant.fields.types());
@@ -325,7 +330,7 @@ impl Reprs {
     pub(crate) fn aligned_part(&self, ty: &Type) -> Option<String> {
         match ty {
             Type::Struct(name, _) | Type::Enum(name, _) => self.aligned_part_of(name, &mut HashSet::new()),
-            Type::Tuple(items) => items.iter().find_map(|item| self.aligned_part(item)),
+            Type::Tuple(items) | Type::Array(items) => items.iter().find_map(|item| self.aligned_part(item)),
             _ => None,
         }
     }
@@ -363,6 +368,9 @@ impl Reprs {
 
     /// Whether C can read a field of type `ty`.
     pub(crate) fn readable_in_c(&self, ty: &Type) -> bool {
+        if let Some((elem, _)) = ty.as_array() {
+            return self.readable_in_c(elem);
+        }
         matches!(ty, Type::Float(_))
             || matches!(ty, Type::Struct(..)) && self.of(ty).repr == Repr::C
             || self.enum_width(ty).is_some()
@@ -374,6 +382,7 @@ impl Reprs {
 fn held_by_value(ty: &ast::Ty, held: &mut Vec<String>) {
     match ty {
         ast::Ty::Path(path, _) | ast::Ty::Generic { path, .. } => held.push(path.join("::")),
+        ast::Ty::Array(args, _) => held_by_value(&args[0], held),
         ast::Ty::Tuple(items, _) => items.iter().for_each(|item| held_by_value(item, held)),
         _ => {}
     }

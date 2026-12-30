@@ -39,6 +39,7 @@ mod http_server_example;
 mod iterator_protocol;
 mod iterator_protocol_compiled;
 mod leak_check;
+mod lints;
 mod matrix_shapes;
 mod module_fetch;
 mod new_command;

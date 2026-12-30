@@ -16,10 +16,21 @@ pub const CALL_METHOD: &str = "call";
 pub const RANGE_TYPE: &str = "Range";
 pub const RANGE_INCLUSIVE_TYPE: &str = "RangeInclusive";
 
+/// Begins the name of the iterator that a `for` loop steps through.
+pub const FOR_CURSOR_PREFIX: &str = "$paco_for_iter_";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Module {
     pub name: Option<ModuleDecl>,
     pub items: Vec<Item>,
+    pub span: Span,
+}
+
+/// The name in front of a call's argument `index`, as in `f(capacity: 8)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArgName {
+    pub index: usize,
+    pub name: String,
     pub span: Span,
 }
 
@@ -252,8 +263,17 @@ pub struct StructDecl {
     /// `type Name = Ty;` members, e.g. `Differentiable`'s `Tangent`.
     pub assoc_types: Vec<AssocTypeDecl>,
     pub is_pub: bool,
+    /// Declared with `union`: every field is at offset 0.
+    pub is_union: bool,
     pub attrs: Vec<Attribute>,
     pub span: Span,
+}
+
+impl StructDecl {
+    /// Whether a value is duplicated by copying its bytes.
+    pub fn is_copy(&self) -> bool {
+        self.is_union || has_derive(&self.attrs, "Copy")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -369,6 +389,7 @@ pub struct MethodsBlock {
     pub consts: Vec<ConstDecl>,
     /// `type Name = Ty;` members, which only a qualified block may have.
     pub assoc_types: Vec<AssocTypeDecl>,
+    pub attrs: Vec<Attribute>,
     pub span: Span,
 }
 
@@ -500,6 +521,7 @@ pub enum Expr {
         callee: Box<Expr>,
         type_args: Vec<Ty>,
         args: Vec<Expr>,
+        names: Vec<ArgName>,
         span: Span,
     },
     MethodCall {
@@ -507,6 +529,7 @@ pub enum Expr {
         method: String,
         type_args: Vec<Ty>,
         args: Vec<Expr>,
+        names: Vec<ArgName>,
         span: Span,
     },
     /// `T::name(args)`, or the path `T::name` when `called` is false: a unit
@@ -515,6 +538,7 @@ pub enum Expr {
         ty: Ty,
         function: String,
         args: Vec<Expr>,
+        names: Vec<ArgName>,
         called: bool,
         span: Span,
     },
@@ -607,6 +631,14 @@ pub enum Expr {
     },
     /// `(a, b)`; `()` is the unit value.
     Tuple(Vec<Expr>, Span),
+    /// `[a, b, c]`
+    Array(Vec<Expr>, Span),
+    /// `[value; len]`, whose length is written like that of a `[T; N]`.
+    ArrayRepeat {
+        value: Box<Expr>,
+        len: Box<Ty>,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -800,6 +832,8 @@ pub enum Ty {
     },
     Tuple(Vec<Ty>, Span),
     Slice(Box<Ty>, Span),
+    /// `[T; N]`: the element type, then the length as a const generic argument.
+    Array(Vec<Ty>, Span),
     Borrow {
         mutable: bool,
         lifetime: Option<String>,
@@ -1058,11 +1092,12 @@ pub fn walk_expr<V: Visit + ?Sized>(visitor: &mut V, expr: &Expr) {
             }
         }
         Expr::Borrow { expr, .. } => visitor.visit_expr(expr),
-        Expr::Tuple(items, _) => {
+        Expr::Tuple(items, _) | Expr::Array(items, _) => {
             for item in items {
                 visitor.visit_expr(item);
             }
         }
+        Expr::ArrayRepeat { value, .. } => visitor.visit_expr(value),
         Expr::Try { expr, .. } => visitor.visit_expr(expr),
         Expr::Cast { expr, .. } => visitor.visit_expr(expr),
     }
@@ -1182,7 +1217,9 @@ fn walk_generics_mut<V: MutVisit + ?Sized>(visitor: &mut V, generics: &mut [Gene
 /// The types `ty` is made of.
 pub fn walk_ty_mut<V: MutVisit + ?Sized>(visitor: &mut V, ty: &mut Ty) {
     match ty {
-        Ty::Generic { args, .. } | Ty::Tuple(args, _) => args.iter_mut().for_each(|arg| visitor.visit_ty_mut(arg)),
+        Ty::Generic { args, .. } | Ty::Tuple(args, _) | Ty::Array(args, _) => {
+            args.iter_mut().for_each(|arg| visitor.visit_ty_mut(arg));
+        }
         Ty::Slice(ty, _) | Ty::Borrow { ty, .. } | Ty::RawPointer { ty, .. } | Ty::AssocBinding(_, ty, _) => {
             visitor.visit_ty_mut(ty);
         }
@@ -1329,13 +1366,14 @@ pub fn walk_expr_mut<V: MutVisit + ?Sized>(visitor: &mut V, expr: &mut Expr) {
                 visitor.visit_expr_mut(value);
             }
         }
-        Expr::Borrow { expr, .. } => visitor.visit_expr_mut(expr),
-        Expr::Tuple(items, _) => {
-            for item in items {
-                visitor.visit_expr_mut(item);
-            }
+        Expr::Tuple(items, _) | Expr::Array(items, _) => {
+            items.iter_mut().for_each(|item| visitor.visit_expr_mut(item));
         }
-        Expr::Try { expr, .. } => visitor.visit_expr_mut(expr),
+        Expr::ArrayRepeat { value, len, .. } => {
+            visitor.visit_expr_mut(value);
+            visitor.visit_ty_mut(len);
+        }
+        Expr::Borrow { expr, .. } | Expr::Try { expr, .. } => visitor.visit_expr_mut(expr),
         Expr::Cast { expr, ty, .. } => {
             visitor.visit_expr_mut(expr);
             visitor.visit_ty_mut(ty);
@@ -1358,7 +1396,7 @@ pub fn visit_template_ty_splices(body: &QuoteBody, f: &mut dyn FnMut(&Expr)) {
         fn ty(&mut self, ty: &Ty) {
             match ty {
                 Ty::Splice(inner, _) => (self.0)(inner),
-                Ty::Generic { args, .. } | Ty::Tuple(args, _) => {
+                Ty::Generic { args, .. } | Ty::Tuple(args, _) | Ty::Array(args, _) => {
                     for arg in args {
                         self.ty(arg);
                     }
