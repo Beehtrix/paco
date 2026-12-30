@@ -1,0 +1,64 @@
+struct Rows {
+    first: []i64,
+    second: []i64,
+}
+
+methods Rows: Index<(i64, i64)> {
+    type Output = []i64;
+
+    fn index(&self, i: (i64, i64)) -> &[]i64 {
+        let (row, column) = i;
+        if row + column == 0 { &self.first } else { &self.second }
+    }
+}
+
+methods Rows: IndexMut<(i64, i64)> {
+    type Output = []i64;
+
+    fn index_mut(&mut self, i: (i64, i64)) -> &mut []i64 {
+        let (row, column) = i;
+        if row + column == 0 { &mut self.first } else { &mut self.second }
+    }
+}
+
+fn total(xs: &[]i64) -> i64 {
+    let mut sum = 0;
+    for x in xs {
+        sum += *x;
+    }
+    sum
+}
+
+fn fill(xs: &mut []i64, value: i64) {
+    for i in 0..xs.len() {
+        xs[i] = value;
+    }
+}
+
+fn main() {
+    let mut rows: Vec<[]i64> = Vec::new();
+    rows.push(slice_of_zeros<i64>(3));
+    rows.push(slice_of_zeros<i64>(2));
+    rows[0][1] = 4;
+    rows[0][1] += 1;
+    print(rows[0][1]);
+    print(rows[0].len());
+    fill(&mut rows[1], 7);
+    print(total(&rows[1]));
+    print(total(&rows[0][1..3]));
+    rows[1] = slice_of_zeros<i64>(5);
+    print(rows[1].len());
+
+    let mut both = Rows { first: slice_of_zeros<i64>(1), second: slice_of_zeros<i64>(2) };
+    fill(&mut both[1, 0], 3);
+    both[0, 0][0] = 1;
+    both[0, 0] = slice_of_zeros<i64>(4);
+    print(total(&both[1, 0]) + both[0, 0].len());
+
+    let mut names: Vec<[]string> = Vec::new();
+    names.push(slice_of_zeros<string>(2));
+    names[0][1] = "a" + "b";
+    names[0] = slice_of_zeros<string>(1);
+    names[0][0] = "c" + "d";
+    print(names[0][0]);
+}

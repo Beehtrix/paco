@@ -1,0 +1,2 @@
+panic at input.paco:5:16: range -1..2 out of bounds for length 4
+   at main (input.paco:5:16)
