@@ -1411,7 +1411,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                 self.call_terminator(&target.0, args, destination.as_ref())?;
                 Ok(Flow::Goto(resume.0 as usize))
             }
-            Terminator::CallIndirect { callee, args, destination, resume } => {
+            Terminator::CallIndirect { callee, args, destination, resume, .. } => {
                 let pointer = self.pointer(callee)?;
                 let name = self.function_name(pointer)?;
                 let mut values = Vec::with_capacity(args.len());

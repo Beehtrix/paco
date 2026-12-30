@@ -17,8 +17,4 @@ union Many<T> {
 
 methods Good { fn read(&self) -> i32 { 1 } }
 
-extern "C" {
-    fn by_value(g: Good);
-}
-
 fn main() {}

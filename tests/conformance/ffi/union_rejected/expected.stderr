@@ -11,4 +11,3 @@ error[PACO-E0376] input.paco:9:48: field `t` of the union `Owner` has type `(i32
 error[PACO-E0376] input.paco:12:1: the union `Many` cannot have type parameters
 error[PACO-E0376] input.paco:15:5: the union `Many` can only declare fields
 error[PACO-E0376] input.paco:18:1: the union `Good` cannot have methods
-error[PACO-E0371] input.paco:21:20: `Good` cannot be passed to C by value; pass `*const Good` or `*mut Good`

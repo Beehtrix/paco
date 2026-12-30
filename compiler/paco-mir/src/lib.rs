@@ -23,7 +23,7 @@ pub use body::{
     BasicBlock, BasicBlockId, BinOp, BlockSpans, Body, CallTarget, Constant, Local, LocalDecl, MathOp, Operand, Place,
     Profile, QuoteTemplate, Rvalue, Statement, Terminator, UnOp,
 };
-pub use c_abi::lower_c_abi;
+pub use c_abi::{AbiReg, CAbi, PassMode, SigAbi, classify_signature, lower_c_abi, struct_signature};
 pub use comptime::{ComptimeKey, ComptimeValue, splice_sites};
 pub use exits::share_exits;
 pub use impls::ImplTable;

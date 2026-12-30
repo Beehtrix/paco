@@ -3162,8 +3162,14 @@ No function may be named `offset_of` (`PACO-E0379`).
 
 What crosses to C by value, in an `extern` block, an `extern "C" fn` item or an
 `extern "C" fn` pointer type, is an integer, `f32`, `f64`, `bool`, a raw
-pointer, an `extern "C" fn` pointer, or an enum with `C` or an integer type and
-no `align(N)`. Any other type is `PACO-E0371`; pass a pointer to it. An array is
+pointer, an `extern "C" fn` pointer, an enum with `C` or an integer type and
+no `align(N)`, or a `#[repr(C)]` struct or union. Such a struct or union has at
+least one field, no `packed` or `align(N)`, and only fields of these types or
+arrays of them. The compiler passes it as the target's C compiler does: by the
+[System V x86-64](https://gitlab.com/x86-psABIs/x86-64-ABI),
+[AAPCS64](https://github.com/ARM-software/abi-aa) or
+[Windows x64](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+rules. Any other type is `PACO-E0371`; pass a pointer to it. An array is
 `PACO-E0370`, because C passes none by value: declare the parameter as `*const T`
 and pass `a.as_ptr()`, or `*mut T` and `a.as_mut_ptr()`. C must return only values the enum
 declares, as it must return only 0 or 1 for a `bool`: any other value breaks the
