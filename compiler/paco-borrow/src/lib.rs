@@ -2412,7 +2412,7 @@ fn check_method_call(
 /// Whether the call is a method the compiler supplies on a `string` or a
 /// tuple, which only reads its receiver.
 fn is_native_method(receiver: &Expr, method: &str, program: &Program) -> bool {
-    matches!(method, "hash" | "eq" | "cmp")
+    matches!(method, "hash" | "eq" | "cmp" | "clone")
         && matches!(
             program.expr_types.get(&std::ptr::from_ref(receiver)),
             Some(paco_types::Type::String | paco_types::Type::Tuple(_))
@@ -3472,7 +3472,12 @@ fn method_call_borrow_origins(
     state: &OwnershipState,
 ) -> Vec<BorrowOrigin> {
     let Some(signature) = method_signature(receiver, method, program, state) else {
-        return Vec::new();
+        // A tuple's clone holds the borrows the tuple does.
+        return if method == "clone" && is_native_method(receiver, method, program) {
+            borrow_origins_from_expr(receiver, program, state)
+        } else {
+            Vec::new()
+        };
     };
     let Some(Ty::Borrow { mutable, lifetime: return_lifetime, .. }) = &signature.return_ty else {
         return held_borrow_origins(expr, Some((receiver, method)), signature, args, program, state);

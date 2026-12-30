@@ -1,0 +1,64 @@
+struct Loud {
+    name: string,
+
+    fn clone(&self) -> Loud {
+        print("clone " + self.name);
+        Loud { name: self.name + "'" }
+    }
+
+    fn drop(&mut self) {
+        print("drop " + self.name);
+    }
+}
+
+#[derive(Clone, Eq)]
+struct Entry {
+    key: (string, i64),
+    parent: Option<(i64, string)>,
+}
+
+fn copy_of<T: Clone>(value: &T) -> T {
+    value.clone()
+}
+
+fn loud() {
+    let pair = (Loud { name: "a" }, (1, Loud { name: "b" }));
+    let copy = pair.clone();
+    let (first, _) = copy;
+    print(first.name);
+}
+
+fn main() {
+    let key = (1, "na" + "me");
+    let copy = key.clone();
+    print(copy == key);
+    print(copy_of(&key) == key);
+    print((1, 2.5, 'c', true).clone() == (1, 2.5, 'c', true));
+
+    let mut counts: Map<(string, i64), i64> = Map::new();
+    let entry = ("k", 7);
+    counts.insert(entry.clone(), 1);
+    print(*counts.get(&entry).unwrap());
+
+    let mut pairs: Vec<(i64, string)> = Vec::new();
+    pairs.push((1, "one"));
+    let mut more = pairs.clone();
+    more.push((2, "two"));
+    print(pairs.len());
+    print(more.len());
+    print(more[0] == pairs[0]);
+
+    let made = Entry { key: ("k", 1), parent: Option::Some((2, "p")) };
+    print(made.clone() == made);
+
+    let shared = (Rc::new(5), 1);
+    let (count, _) = shared.clone();
+    print(count.strong_count());
+
+    let text = "borrowed";
+    let holder = (&text, 1);
+    let (borrow, _) = holder.clone();
+    print(*borrow);
+
+    loud();
+}

@@ -2276,6 +2276,7 @@ impl Program {
             );
         }
         if has_clone_and_count {
+            self.templates.insert((name.to_string(), "clone".to_string()), self_ty.clone());
             self.methods.insert(
                 (name.to_string(), "clone".to_string()),
                 FunctionSig {
@@ -6855,12 +6856,13 @@ fn infer_primitive_method(
         let bounds = [("Self".to_string(), vec![Bound::plain(id)])];
         let substitutions = HashMap::from([("Self".to_string(), receiver_ty.clone())]);
         check_bounds(&bounds, &substitutions, &format!("{id}::{method}"), span, program, Some(context), reporter);
-        let other = Type::Borrow { mutable: false, ty: Box::new(receiver_ty) };
-        let params = if method == "hash" { &[][..] } else { std::slice::from_ref(&other) };
+        let other = Type::Borrow { mutable: false, ty: Box::new(receiver_ty.clone()) };
+        let params = if matches!(method, "eq" | "cmp") { std::slice::from_ref(&other) } else { &[][..] };
         check_args(args, params, span, program, context, reporter, &mut HashMap::new(), None);
         return Some(match method {
             "hash" => Type::Int(IntWidth::U64),
             "eq" => Type::Bool,
+            "clone" => receiver_ty,
             _ => Type::Int(IntWidth::I64),
         });
     }

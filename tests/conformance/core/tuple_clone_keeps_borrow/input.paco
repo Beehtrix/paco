@@ -1,0 +1,12 @@
+fn take(text: string) {
+    print(text);
+}
+
+fn main() {
+    let text = "a" + "b";
+    let pair = (&text, 1);
+    let copy = pair.clone();
+    take(text);
+    let (borrow, _) = copy;
+    print(*borrow);
+}
