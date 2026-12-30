@@ -1,0 +1,29 @@
+enum Shape {
+    Rect { w: i64, h: i64 },
+    Line(i64),
+    Empty,
+}
+
+fn no_empty(s: Shape) -> i64 {
+    match s {
+        Shape::Rect { w, h } => w * h,
+        Shape::Line(length) => length,
+    }
+}
+
+fn only_one(s: Shape) -> i64 {
+    match s {
+        Shape::Rect { w: 1, .. } => 1,
+        Shape::Line(length) => length,
+        Shape::Empty => 0,
+    }
+}
+
+fn nested(s: Option<Shape>) -> i64 {
+    match s {
+        Some(Shape::Rect { w, .. }) => w,
+        Some(Shape::Line(_)) | None => 0,
+    }
+}
+
+fn main() {}

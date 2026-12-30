@@ -1,0 +1,10 @@
+error[PACO-E0311] input.paco:8:17: duplicate field `a`
+error[PACO-E0311] input.paco:12:19: missing field `h` for `Rect`
+error[PACO-E0311] input.paco:13:19: unknown field `d` for `Rect`
+error[PACO-E0311] input.paco:14:17: duplicate field `w`
+error[PACO-E0302] input.paco:15:22: type mismatch: expected i64, found string
+error[PACO-E0311] input.paco:16:22: variant `Rect` names its fields: write `Rect { w, h }`
+error[PACO-E0311] input.paco:17:17: variant `Line` has no field names: write `Line(..)`
+error[PACO-E0314] input.paco:18:18: variant `Square` not found for `Shape`
+error[PACO-E0311] input.paco:19:11: unknown field `w`
+

@@ -1,0 +1,1 @@
+error[PACO-E0505] input.paco:5:9: `self` cannot cross into another task: it is a bare reference; share it through `Arc`

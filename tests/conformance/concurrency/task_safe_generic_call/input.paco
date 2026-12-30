@@ -1,0 +1,30 @@
+struct Job<T> {
+    value: T,
+
+    fn start(self) {
+        run(self.value);
+    }
+}
+
+fn take<T>(v: T) {
+    print("taken");
+}
+
+fn run<T>(v: T) {
+    let _ = spawn take(v);
+}
+
+fn forward<U>(v: U) {
+    run(Some(v));
+}
+
+fn main() {
+    let n = 1;
+    run(n);
+    run(Rc::new(1));
+    run(&n);
+    forward(2);
+    forward(Cell::new(2));
+    let job = Job { value: Rc::new(3) };
+    job.start();
+}

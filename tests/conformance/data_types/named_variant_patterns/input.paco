@@ -1,0 +1,59 @@
+use stdlib::string;
+
+#[derive(Display, Clone, Eq)]
+enum Node {
+    Leaf(i64),
+    Pair { left: string, as_: i64 },
+    Nil,
+}
+
+enum Tree<T> {
+    Fork { value: T, next: Option<i64> },
+    End,
+}
+
+enum Only {
+    Two { a: i64, b: i64 },
+}
+
+fn say(n: i64) -> i64 {
+    print(n);
+    n
+}
+
+fn show(tree: Tree<string>) {
+    match tree {
+        Tree::Fork { value, next: Some(4) } => print(value),
+        Tree::Fork { value: _, next: None } => print("none"),
+        Tree::Fork { .. } => print("other"),
+        Tree::End => print("end"),
+    }
+}
+
+fn main() {
+    let pair = Node::Pair { as_: 2, left: "x" };
+    print(pair.clone());
+    print(pair == pair.clone());
+    print(pair == Node::Pair { left: "y", as_: 2 });
+    print(Node::Leaf(3));
+    print(&Node::Nil);
+
+    // The values run in the order written, not in the order declared.
+    let Only::Two { b, a } = Only::Two { b: say(1), a: say(2) };
+    print(a * 10 + b);
+
+    show(Tree<string>::Fork { value: "four", next: Some(4) });
+    show(Tree::Fork { value: "", next: None });
+    show(Tree::Fork { value: "", next: Some(1) });
+    show(Tree::End);
+
+    let mut counter = Tree::Fork { value: 1, next: None };
+    if let Tree::Fork { value, .. } = &mut counter {
+        *value += 4;
+    }
+    match counter {
+        Tree::Fork { value: 1 | 2, .. } => print("low"),
+        Tree::Fork { value: n, .. } => print(n),
+        Tree::End => {}
+    }
+}

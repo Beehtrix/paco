@@ -31,13 +31,31 @@ prints it.
   same name: `Linear { w, b }` is `Linear { w: w, b: b }`. `paco fmt` writes the
   shorthand wherever it applies
   ([#256](https://github.com/pacolang/paco/issues/256)).
-
+- An enum variant can name its fields: `Rect { w: i64, h: i64 }` is built with
+  `Shape::Rect { h: 2, w }` and matched with `Shape::Rect { w, .. }`. It used to
+  crash the compiler. `VariantInfo` has a `named` field, and a `quote` template
+  builds and matches such a variant
+  ([#299](https://github.com/pacolang/paco/issues/299)).
+- `#[derive(Display)]` works on an enum and shows the variant and its fields, and
+  `print` accepts any struct or enum that has a `display`. A type without one is
+  `PACO-E0314` instead of a compiler crash
+  ([#299](https://github.com/pacolang/paco/issues/299)).
 - `mem::replace` (`stdlib::mem`) and `Option::take` move a value out of a place
   that cannot be moved from, such as a field reached through `&mut`, without
   cloning it ([#271](https://github.com/pacolang/paco/issues/271)).
 
+- `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
+  resource behind it may be used from any task (`PACO-E0380` elsewhere)
+  ([#312](https://github.com/pacolang/paco/issues/312)).
+
 ### Changed
 
+- An `Rc`, `Cell`, `RefCell`, stored closure, generator or bare raw pointer can
+  no longer cross into another task, in a `spawn` argument, a capture, a channel
+  or a task's result (`PACO-E0505`). A generic function that spawns is checked at
+  each call that instantiates it. Use `Arc` and `Mutex`. A `spawn { }` block can no
+  longer capture `&self`
+  ([#312](https://github.com/pacolang/paco/issues/312)).
 - `for` has three forms: `for x in &c` calls `iter` and binds `&T`,
   `for x in &mut c` calls `iter_mut` and binds `&mut T`, and `for x in c` calls
   `into_iter`, binds `T` and consumes `c`. It used to copy every element twice.

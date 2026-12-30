@@ -178,6 +178,8 @@ fn quote_splices_of_names_lists_patterns_and_arms_survive_a_format_round_trip() 
     let c = quote { #(t)::#(n) };
     let d = quote { #(p) => 1 };
     let e = quote { #(n): self.x };
+    let f = quote { #(t)::#(n) { #(xs) } };
+    let g = quote { #(t)::Rect { w: 1 } };
     quote { match self { #(p) => 0, #(arms) } }
 }
 "#;
@@ -188,6 +190,8 @@ fn quote_splices_of_names_lists_patterns_and_arms_survive_a_format_round_trip() 
         "quote {#(t)::#(n)}",
         "quote {#(p) => 1}",
         "quote {#(n): self.x}",
+        "quote {#(t)::#(n) { #(xs) }}",
+        "quote {#(t)::Rect { w: 1 }}",
         "#(p) => 0,",
         "#(arms)",
     ] {
@@ -209,6 +213,15 @@ fn struct_literal_fields_use_the_shorthand_when_the_value_is_the_same_name() {
     let source = "fn main() {\n    let l = Linear { w: w, b, n: m, k: k.v };\n}\n";
     let formatted = format_module(&parse_source(source), Some(source));
     assert!(formatted.contains("Linear { w, b, n: m, k: k.v }"), "{formatted}");
+    assert_eq!(format_module(&parse_source(&formatted), Some(&formatted)), formatted);
+}
+
+#[test]
+fn pattern_fields_use_the_shorthand_when_they_bind_their_own_name() {
+    let source =
+        "fn f(s: Shape) {\n    match s {\n        Shape::Rect { w: w, h, d: _, .. } => {}\n        _ => {}\n    }\n}\n";
+    let formatted = format_module(&parse_source(source), Some(source));
+    assert!(formatted.contains("Shape::Rect { w, h, d: _, .. }"), "{formatted}");
     assert_eq!(format_module(&parse_source(&formatted), Some(&formatted)), formatted);
 }
 

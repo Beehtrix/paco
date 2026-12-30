@@ -1,0 +1,418 @@
+//! What crosses from one task into another (spec §3, "What may cross into a
+//! task"): the checks inside one function, and the ones a type parameter
+//! postpones to the call that instantiates it.
+
+use std::collections::BTreeMap;
+
+use paco_types::{Callee, GenericCall, TaskTypes, Type, TypedModule, UnsafeKind, UnsafePath};
+
+use super::*;
+
+/// What a type parameter has to be, because of where its values go.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Need {
+    TaskSafe(String),
+    /// Holds no borrow.
+    Owned(String),
+    /// Its method of this name is called, so what that method needs applies.
+    Method(String, String),
+}
+
+/// A module's part in [`check_task_needs`].
+#[derive(Clone, Debug, Default)]
+pub struct TaskSummary {
+    types: TaskTypes,
+    calls: Vec<GenericCall>,
+    /// Each function and `Type::method` declared here, with a method's `Self`.
+    items: HashMap<String, Option<Type>>,
+    needs: Needs,
+}
+
+/// Per item, what its type parameters have to be, with the place a value
+/// crosses and the type parameter's name there.
+type Needs = HashMap<String, BTreeMap<Need, (Span, String)>>;
+
+/// One module of a program, as [`check_task_needs`] reads it.
+pub struct TaskModule<'a> {
+    pub module: &'a Module,
+    pub imports: Vec<(String, &'a Module)>,
+    pub tasks: &'a TaskSummary,
+}
+
+impl TaskSummary {
+    pub(super) fn new(module: &Module, typed: &TypedModule<'_>) -> Self {
+        let mut items = HashMap::new();
+        for item in &module.items {
+            let methods = match item {
+                Item::Fn(function) => std::slice::from_ref(function),
+                Item::Struct(decl) => &decl.methods,
+                Item::Enum(decl) => &decl.methods,
+                Item::Methods(block) => &block.methods,
+                _ => continue,
+            };
+            for method in methods {
+                items.insert(item_key(method, typed), typed.self_type_of(method).cloned());
+            }
+        }
+        Self { types: typed.task_types().clone(), calls: typed.generic_calls().to_vec(), items, needs: HashMap::new() }
+    }
+
+    fn require(&mut self, item: &str, need: fn(String) -> Need, params: HashSet<String>, span: Span) {
+        for param in params {
+            let needs = self.needs.entry(item.to_string()).or_default();
+            needs.entry(need(param.clone())).or_insert((span, param));
+        }
+    }
+}
+
+/// The name a call records `function` under.
+pub(super) fn item_key(function: &FnDecl, typed: &TypedModule<'_>) -> String {
+    match typed.self_type_of(function).and_then(paco_types::target_type_name) {
+        Some(owner) => format!("{owner}::{}", function.name),
+        None => function.name.clone(),
+    }
+}
+
+fn cannot_cross(name: &str, path: &UnsafePath, span: Span) -> Diagnostic {
+    let (reason, note) = match path.kind {
+        UnsafeKind::SharedCell => ("it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`", None),
+        UnsafeKind::Function => (
+            "it holds a function value, which does not say what it captured",
+            Some("write the closure in the `spawn` itself, or pass the data and call a named function in the task"),
+        ),
+        UnsafeKind::Dyn => ("it holds a `dyn Trait` borrow, which hides the type behind it", None),
+        UnsafeKind::Generator => (
+            "it holds a generator, which runs in the task that made it",
+            Some("send the items through a channel, or create the generator in the task"),
+        ),
+        UnsafeKind::RawPointer => (
+            "it holds a raw pointer",
+            Some("wrap the pointer in a struct marked `#[task_safe]` if any thread may use what it points to"),
+        ),
+    };
+    let mut diagnostic =
+        Diagnostic::error("PACO-E0505", span, format!("`{name}` cannot cross into another task: {reason}"));
+    if let Some((member, span)) = &path.member {
+        diagnostic = diagnostic.with_secondary(*span, format!("`{member}` keeps the type in one task"));
+    }
+    match note {
+        Some(note) => diagnostic.with_note(note),
+        None => diagnostic,
+    }
+}
+
+/// Checks that a value of type `ty` may cross into another task, or records
+/// what that asks of the function's type parameters.
+fn check_type_crossing(
+    ty: &Type,
+    name: &str,
+    span: Span,
+    why: Option<(Span, String)>,
+    program: &Program,
+    reporter: &mut Reporter,
+) {
+    let mut params = HashSet::new();
+    let mut tasks = program.tasks.borrow_mut();
+    match tasks.types.is_task_safe(ty, &mut params) {
+        Ok(()) => tasks.require(&program.item.borrow(), Need::TaskSafe, params, span),
+        Err(path) => {
+            let mut diagnostic = cannot_cross(name, &path, span);
+            if let Some((span, message)) = why.filter(|_| path.member.is_none()) {
+                diagnostic = diagnostic.with_secondary(span, message);
+            }
+            reporter.push(diagnostic);
+        }
+    }
+}
+
+/// Records that the type parameters in `ty` may not be bound to a borrow.
+fn require_owned(ty: &Type, span: Span, program: &Program) {
+    let mut params = HashSet::new();
+    let mut tasks = program.tasks.borrow_mut();
+    tasks.types.holds_borrow(ty, &mut params);
+    tasks.require(&program.item.borrow(), Need::Owned, params, span);
+}
+
+/// A value the spawner computes and hands to a task: a borrow in the value
+/// is reported where it is written, and a borrowed local the expression
+/// reads is reported at the `spawn`.
+pub(super) fn check_value_crossing(
+    expr: &Expr,
+    span: Span,
+    program: &Program,
+    state: &OwnershipState,
+    reporter: &mut Reporter,
+) {
+    if let Expr::Closure { body, .. } = expr {
+        check_captures_crossing(body, span, program, state, reporter);
+        return;
+    }
+    let name = paco_syntax::fmt::format_expr(expr);
+    if let Some(direct) = bare_reference(expr, program, state) {
+        report_bare_reference(&name, direct, expr_span(expr), reporter);
+        return;
+    }
+    check_borrowed_captures(expr, span, program, state, reporter);
+    if let Some(ty) = program.expr_types.get(&(expr as *const Expr)) {
+        require_owned(ty, expr_span(expr), program);
+        let why = (span, "crosses into this task".to_string());
+        check_type_crossing(ty, &name, expr_span(expr), Some(why), program, reporter);
+    }
+}
+
+/// A local that a task's code names.
+struct Capture {
+    /// As [`bare_reference`] says.
+    borrow: Option<bool>,
+    /// `&self` or `&mut self`, whose uses have the type `Self`.
+    borrowed_self: bool,
+    ty: Option<Type>,
+    used_at: Span,
+}
+
+struct Captures<'p> {
+    program: &'p Program,
+    state: &'p OwnershipState,
+    found: BTreeMap<String, Capture>,
+}
+
+impl Visit for Captures<'_> {
+    fn visit_expr(&mut self, expr: &Expr) {
+        if let Some(binding) = self.state.get(expr) {
+            let borrow = bare_reference(expr, self.program, self.state);
+            let ty = self.program.expr_types.get(&(expr as *const Expr)).cloned();
+            let borrowed_self = binding.name == "self" && matches!(binding.ty, Some(Ty::Borrow { .. }));
+            let capture = Capture { borrow, borrowed_self, ty, used_at: expr_span(expr) };
+            self.found.entry(binding.name.clone()).or_insert(capture);
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn captures(expr: &Expr, program: &Program, state: &OwnershipState) -> BTreeMap<String, Capture> {
+    let mut captures = Captures { program, state, found: BTreeMap::new() };
+    captures.visit_expr(expr);
+    captures.found
+}
+
+/// Reports each borrowed local `expr` reads: a borrow's owner may be gone by
+/// the time the task runs. `Arc<T>`, an owned value, is the way to share.
+fn check_borrowed_captures(
+    expr: &Expr,
+    span: Span,
+    program: &Program,
+    state: &OwnershipState,
+    reporter: &mut Reporter,
+) {
+    for (name, capture) in captures(expr, program, state) {
+        if let Some(direct) = capture.borrow {
+            report_bare_reference(&name, direct, span, reporter);
+        }
+    }
+}
+
+/// Checks every local captured by `expr`, code that runs in another task.
+pub(super) fn check_captures_crossing(
+    expr: &Expr,
+    span: Span,
+    program: &Program,
+    state: &OwnershipState,
+    reporter: &mut Reporter,
+) {
+    for (name, capture) in captures(expr, program, state) {
+        if let Some(direct) = capture.borrow.or(capture.borrowed_self.then_some(true)) {
+            report_bare_reference(&name, direct, span, reporter);
+        } else if let Some(ty) = capture.ty {
+            require_owned(&ty, capture.used_at, program);
+            let why = (capture.used_at, format!("the task captures `{name}` here"));
+            check_type_crossing(&ty, &name, span, Some(why), program, reporter);
+        }
+    }
+}
+
+/// Checks the value `join` hands back from the task that runs `work`.
+pub(super) fn check_result_crossing(work: &Expr, span: Span, program: &Program, reporter: &mut Reporter) {
+    let result = match (work, program.expr_types.get(&(work as *const Expr))) {
+        (Expr::Closure { body, .. }, _) => program.expr_types.get(&(body.as_ref() as *const Expr)),
+        (_, Some(Type::Fn(_, result, ..))) if !matches!(work, Expr::Call { .. } | Expr::MethodCall { .. }) => {
+            Some(result.as_ref())
+        }
+        (_, ty) => ty,
+    };
+    if let Some(ty) = result {
+        let name = ty.name();
+        let why = (expr_span(work), format!("the task returns `{name}`"));
+        check_type_crossing(ty, &name, span, Some(why), program, reporter);
+    }
+}
+
+/// Checks the element type of `channel<T>(..)`: all that is sent crosses.
+pub(super) fn check_channel_crossing(call: &Expr, program: &Program, reporter: &mut Reporter) {
+    let Expr::Call { callee, type_args, .. } = call else { return };
+    if !matches!(callee.as_ref(), Expr::Ident(name, _) if name == "channel") {
+        return;
+    }
+    if let Some(Type::Tuple(ends)) = program.expr_types.get(&(call as *const Expr))
+        && let Some(Type::Struct(sender, element)) = ends.first()
+        && sender == "Sender"
+        && let [element] = element.as_slice()
+    {
+        let name = element.name();
+        let span = expr_span(call);
+        let written = type_args.first().map_or(span, paco_syntax::parse::ty_span);
+        let why = (written, format!("the channel carries `{name}`"));
+        check_type_crossing(element, &name, span, Some(why), program, reporter);
+    }
+}
+
+/// Checks a value given to `Sender::send`.
+pub(super) fn check_sent_value(value: &Expr, program: &Program, state: &OwnershipState, reporter: &mut Reporter) {
+    if let Some(direct) = bare_reference(value, program, state) {
+        report_bare_reference(&paco_syntax::fmt::format_expr(value), direct, expr_span(value), reporter);
+    } else if let Some(ty) = program.expr_types.get(&(value as *const Expr)) {
+        require_owned(ty, expr_span(value), program);
+    }
+}
+
+pub(super) fn report_bare_reference(name: &str, direct: bool, span: Span, reporter: &mut Reporter) {
+    let verb = if direct { "it is" } else { "it holds" };
+    reporter.push(Diagnostic::error(
+        "PACO-E0505",
+        span,
+        format!("`{name}` cannot cross into another task: {verb} a bare reference; share it through `Arc`"),
+    ));
+}
+
+/// Checks what each function asked of its type parameters against every call
+/// that instantiates them, across all the modules of a program.
+pub fn check_task_needs(modules: &[TaskModule<'_>], reporter: &mut Reporter) {
+    if modules.iter().all(|module| module.tasks.needs.is_empty()) {
+        return;
+    }
+    let mut solver = Solver {
+        modules,
+        needs: modules.iter().map(|module| module.tasks.needs.clone()).collect(),
+        found: BTreeMap::new(),
+        changed: true,
+    };
+    while std::mem::take(&mut solver.changed) {
+        for (index, module) in modules.iter().enumerate() {
+            for call in &module.tasks.calls {
+                match &call.callee {
+                    Callee::Item(name) => solver.call(index, call, name, &call.substitutions),
+                    Callee::Methods { on, names } => names.iter().for_each(|name| solver.method(index, call, on, name)),
+                }
+            }
+        }
+    }
+    for diagnostic in solver.found.into_values() {
+        reporter.push(diagnostic);
+    }
+}
+
+struct Solver<'a> {
+    modules: &'a [TaskModule<'a>],
+    needs: Vec<Needs>,
+    /// One diagnostic per call and message.
+    found: BTreeMap<(usize, usize, String), Diagnostic>,
+    changed: bool,
+}
+
+impl Solver<'_> {
+    fn add(&mut self, module: usize, item: &str, need: Need, origin: (Span, String)) {
+        let needs = self.needs[module].entry(item.to_string()).or_default();
+        if let std::collections::btree_map::Entry::Vacant(entry) = needs.entry(need) {
+            entry.insert(origin);
+            self.changed = true;
+        }
+    }
+
+    /// The module that declares the item `name` means in `module`, and the
+    /// name it has there.
+    fn resolve(&self, module: usize, name: &str) -> Option<(usize, String)> {
+        let declares = |index: usize, name: &str| {
+            self.modules[index].tasks.items.contains_key(name).then(|| (index, name.to_string()))
+        };
+        let index_of = |target: &Module| self.modules.iter().position(|module| std::ptr::eq(module.module, target));
+        let imports =
+            || self.modules[module].imports.iter().filter_map(|(name, target)| Some((name, index_of(target)?)));
+        let qualified = || {
+            imports().find_map(|(qualifier, index)| match qualifier.as_str() {
+                "" => declares(index, name),
+                qualifier => declares(index, name.strip_prefix(qualifier)?.strip_prefix("::")?),
+            })
+        };
+        // A type an import's signature brought along keeps its bare name.
+        let bare = || imports().find_map(|(_, index)| declares(index, name));
+        // `methods` on a type of a third module.
+        let extended = || {
+            let (_, name) = name.split_once("::")?;
+            imports().find_map(|(_, index)| declares(index, name))
+        };
+        declares(module, name).or_else(qualified).or_else(bare).or_else(extended)
+    }
+
+    fn call(&mut self, module: usize, call: &GenericCall, callee: &str, substitutions: &[(String, Type)]) {
+        let Some((home, item)) = self.resolve(module, callee) else { return };
+        let Some(needs) = self.needs[home].get(&item).cloned() else { return };
+        for (need, origin) in needs {
+            let (Need::TaskSafe(param) | Need::Owned(param) | Need::Method(param, _)) = &need;
+            let Some((_, ty)) = substitutions.iter().find(|(name, _)| name == param) else { continue };
+            let types = &self.modules[module].tasks.types;
+            let mut params = HashSet::new();
+            let violation = match &need {
+                Need::Method(_, name) => {
+                    self.method(module, call, ty, name);
+                    continue;
+                }
+                Need::TaskSafe(_) => {
+                    types.is_task_safe(ty, &mut params).err().map(|path| cannot_cross(&ty.name(), &path, call.span))
+                }
+                Need::Owned(_) => types.holds_borrow(ty, &mut params).then(|| {
+                    let verb = if matches!(ty, Type::Borrow { .. }) { "it is" } else { "it holds" };
+                    let message = format!(
+                        "`{}` cannot cross into another task: {verb} a bare reference; share it through `Arc`",
+                        ty.name()
+                    );
+                    Diagnostic::error("PACO-E0505", call.span, message)
+                }),
+            };
+            if let Some(diagnostic) = violation {
+                let key = (call.span.file_id().index(), call.span.start(), diagnostic.primary().message.clone());
+                self.found
+                    .entry(key)
+                    .or_insert(diagnostic.with_secondary(origin.0, format!("`{}` crosses into a task here", origin.1)));
+                continue;
+            }
+            for param in params {
+                let need = if matches!(need, Need::Owned(_)) { Need::Owned(param) } else { Need::TaskSafe(param) };
+                self.add(module, &call.caller, need, origin.clone());
+            }
+        }
+    }
+
+    /// A call of `on`'s method `name` where `on` stood for a type parameter or
+    /// was hidden behind a `dyn Trait`.
+    fn method(&mut self, module: usize, call: &GenericCall, on: &Type, name: &str) {
+        let on = match on {
+            Type::Borrow { ty, .. } => ty,
+            on => on,
+        };
+        if let Type::Generic(param) = on {
+            self.add(module, &call.caller, Need::Method(param.clone(), name.to_string()), (call.span, param.clone()));
+            return;
+        }
+        let Some(owner) = paco_types::target_type_name(on) else { return };
+        let callee = format!("{owner}::{name}");
+        let Some((home, item)) = self.resolve(module, &callee) else { return };
+        let Some(Some(template)) = self.modules[home].tasks.items.get(&item) else { return };
+        let (Type::Struct(_, params) | Type::Enum(_, params)) = template else { return };
+        let (Type::Struct(_, args) | Type::Enum(_, args)) = on else { return };
+        let bound = params.iter().zip(args).filter_map(|(param, arg)| match param {
+            Type::Generic(param) => Some((param.clone(), arg.clone())),
+            _ => None,
+        });
+        let bound: Vec<_> = bound.collect();
+        self.call(module, call, &callee, &bound);
+    }
+}

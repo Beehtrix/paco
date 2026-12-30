@@ -1,23 +1,84 @@
 module core;
 
-pub comptime fn derive_display(t: type) -> Code {
-    let mut acc = quote { #(type_name(t)) };
-    let mut first = true;
-    for field in fields_of(t) {
-        let label = if first {
-            string_concat(&" { ", &string_concat(&field.name, &": "))
-        } else {
-            string_concat(&", ", &string_concat(&field.name, &": "))
-        };
-        first = false;
-        acc = quote { string_concat(&string_concat(&#(acc), &#(label)), &self.#(field.name).display()) }
+/// The variant `v` of `t` holding `values`, in the order of its fields: an
+/// expression that builds it, or as a pattern one that matches it.
+comptime fn variant_code(t: type, v: &VariantInfo, values: &Vec<Code>) -> Code {
+    if v.fields.len() == 0 {
+        return quote { #(t)::#(&v.name) };
     }
-    let suffix = if first { " {  }" } else { " }" };
-    acc = quote { string_concat(&#(acc), &#(suffix)) };
-    quote {
-        methods #(t) {
-            pub fn display(&self) -> string {
-                #(acc)
+    if !v.named {
+        return quote { #(t)::#(&v.name)(#(values)) };
+    }
+    let mut fields: Vec<Code> = Vec::new();
+    let mut i = 0;
+    for f in &v.fields {
+        fields.push(quote { #(&f.name): #(&values[i]) });
+        i = i + 1;
+    }
+    quote { #(t)::#(&v.name) { #(&fields) } }
+}
+
+/// A name per field of `v`, each starting with `prefix`.
+comptime fn variant_binds(v: &VariantInfo, prefix: &string) -> Vec<Code> {
+    let mut binds: Vec<Code> = Vec::new();
+    for f in &v.fields {
+        binds.push(Code::ident(string_concat(prefix, &f.name)));
+    }
+    binds
+}
+
+/// `#[derive(Display)]`: `Point { x: 1, y: 2 }` for a struct. An enum shows its
+/// variant: `Rect { w: 1, h: 2 }`, `Line(3)` or `Empty`.
+pub comptime fn derive_display(t: type) -> Code {
+    if is_enum(t) {
+        let mut arms: Vec<Code> = Vec::new();
+        for v in variants_of(t) {
+            let pattern = variant_code(t, &v, &variant_binds(&v, &"a_"));
+            let mut acc = quote { #(&v.name) };
+            let mut first = true;
+            for f in &v.fields {
+                let open = if !first {
+                    ", "
+                } else if v.named {
+                    " { "
+                } else {
+                    "("
+                };
+                let label = if v.named {
+                    string_concat(&open, &string_concat(&f.name, &": "))
+                } else {
+                    open
+                };
+                let bind = Code::ident(string_concat(&"a_", &f.name));
+                first = false;
+                acc = quote { string_concat(&string_concat(&#(acc), &#(label)), &#(bind).display()) }
+            }
+            if !first {
+                let close = if v.named { " }" } else { ")" };
+                acc = quote { string_concat(&#(acc), &#(close)) };
+            }
+            arms.push(quote { #(pattern) => #(acc) });
+        }
+        quote { methods #(t) { pub fn display(&self) -> string { match self { #(&arms) } } } }
+    } else {
+        let mut acc = quote { #(type_name(t)) };
+        let mut first = true;
+        for field in fields_of(t) {
+            let label = if first {
+                string_concat(&" { ", &string_concat(&field.name, &": "))
+            } else {
+                string_concat(&", ", &string_concat(&field.name, &": "))
+            };
+            first = false;
+            acc = quote { string_concat(&string_concat(&#(acc), &#(label)), &self.#(field.name).display()) }
+        }
+        let suffix = if first { " {  }" } else { " }" };
+        acc = quote { string_concat(&#(acc), &#(suffix)) };
+        quote {
+            methods #(t) {
+                pub fn display(&self) -> string {
+                    #(acc)
+                }
             }
         }
     }
@@ -30,23 +91,13 @@ pub comptime fn derive_clone(t: type) -> Code {
     if is_enum(t) {
         let mut arms: Vec<Code> = Vec::new();
         for v in variants_of(t) {
-            let mut binds: Vec<Code> = Vec::new();
+            let binds = variant_binds(&v, &"a_");
             let mut copies: Vec<Code> = Vec::new();
-            for f in &v.fields {
-                let name = string_concat(&"a", &f.name);
-                binds.push(Code::ident(name.clone()));
-                copies.push(quote { #(Code::ident(name)).clone() });
+            for bind in &binds {
+                copies.push(quote { #(bind).clone() });
             }
-            let pattern = if binds.len() == 0 {
-                quote { #(t)::#(&v.name) }
-            } else {
-                quote { #(t)::#(&v.name)(#(&binds)) }
-            };
-            let body = if copies.len() == 0 {
-                quote { #(t)::#(&v.name) }
-            } else {
-                quote { #(t)::#(&v.name)(#(&copies)) }
-            };
+            let pattern = variant_code(t, &v, &binds);
+            let body = variant_code(t, &v, &copies);
             arms.push(quote { #(pattern) => #(body) });
         }
         quote { methods #(t) { pub fn clone(&self) -> #(t) { match self { #(&arms) } } } }
@@ -66,26 +117,10 @@ pub comptime fn derive_eq(t: type) -> Code {
     if is_enum(t) {
         let mut arms: Vec<Code> = Vec::new();
         for v in variants_of(t) {
-            let mut binds: Vec<Code> = Vec::new();
-            for f in &v.fields {
-                binds.push(Code::ident(string_concat(&"a", &f.name)));
-            }
-            let pattern = if binds.len() == 0 {
-                quote { #(t)::#(&v.name) }
-            } else {
-                quote { #(t)::#(&v.name)(#(&binds)) }
-            };
+            let pattern = variant_code(t, &v, &variant_binds(&v, &"a_"));
             let mut inner: Vec<Code> = Vec::new();
             for w in variants_of(t) {
-                let mut other_binds: Vec<Code> = Vec::new();
-                for f in &w.fields {
-                    other_binds.push(Code::ident(string_concat(&"b", &f.name)));
-                }
-                let other_pattern = if other_binds.len() == 0 {
-                    quote { #(t)::#(&w.name) }
-                } else {
-                    quote { #(t)::#(&w.name)(#(&other_binds)) }
-                };
+                let other_pattern = variant_code(t, &w, &variant_binds(&w, &"b_"));
                 let body = if v.name != w.name {
                     quote { false }
                 } else if v.fields.len() == 0 {
@@ -94,8 +129,8 @@ pub comptime fn derive_eq(t: type) -> Code {
                     let mut comparisons: Vec<Code> = Vec::new();
                     for f in &v.fields {
                         comparisons.push(quote {
-                            *#(Code::ident(string_concat(&"a", &f.name)))
-                                == *#(Code::ident(string_concat(&"b", &f.name)))
+                            *#(Code::ident(string_concat(&"a_", &f.name)))
+                                == *#(Code::ident(string_concat(&"b_", &f.name)))
                         });
                     }
                     Code::join(comparisons, " && ")

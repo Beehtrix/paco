@@ -11,7 +11,14 @@ use paco_diag::{Diagnostic, Reporter};
 use paco_span::Span;
 use paco_syntax::ast::{
     self, Block, ClosureParam, Expr, FnDecl, Item, LetStmt, Literal, MatchArm, Module, Pat, QuoteBody, SelectArm, Stmt,
-    Ty, UnaryOp, VariantFields, Visit, walk_expr,
+    Ty, UnaryOp, Visit, walk_expr,
+};
+
+mod tasks;
+
+pub use tasks::{TaskModule, TaskSummary, check_task_needs};
+use tasks::{
+    check_captures_crossing, check_channel_crossing, check_result_crossing, check_sent_value, check_value_crossing,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,10 +42,16 @@ enum ExitPoint {
 /// analysis from scratch" decision).
 pub struct DropPlan<'a> {
     points: HashMap<ExitPoint, Vec<LocalId>>,
+    tasks: TaskSummary,
     _module: PhantomData<&'a Module>,
 }
 
 impl<'a> DropPlan<'a> {
+    /// What this module sends between tasks, for [`check_task_needs`].
+    pub fn tasks(&self) -> &TaskSummary {
+        &self.tasks
+    }
+
     /// Locals to drop when control falls off the end of `block` normally.
     pub fn drops_at_block_end(&self, block: &Block) -> &[LocalId] {
         self.points.get(&ExitPoint::BlockEnd(block as *const Block)).map_or(&[], Vec::as_slice)
@@ -78,7 +91,7 @@ pub fn analyze_typed_module<'a>(
     if reporter.has_errors() {
         Err(BorrowError)
     } else {
-        Ok(DropPlan { points: program.drops.into_inner(), _module: PhantomData })
+        Ok(DropPlan { points: program.drops.into_inner(), tasks: program.tasks.into_inner(), _module: PhantomData })
     }
 }
 
@@ -99,8 +112,8 @@ pub fn check_typed_module(
     imports: &[(String, &Module)],
     typed: &paco_types::TypedModule<'_>,
     reporter: &mut Reporter,
-) -> Result<(), BorrowError> {
-    analyze_typed_module(module, imports, Some(typed), reporter).map(|_| ())
+) -> Result<TaskSummary, BorrowError> {
+    analyze_typed_module(module, imports, Some(typed), reporter).map(|plan| plan.tasks)
 }
 
 fn run_checks(
@@ -114,23 +127,30 @@ fn run_checks(
         program.expr_types = Rc::new(typed.expr_types().clone());
         program.referent_matches = Rc::new(typed.referent_matches().clone());
         program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
+        program.tasks = RefCell::new(TaskSummary::new(module, typed));
     }
+    let check_function = |function: &FnDecl, owner: Option<&str>, generics: &[_], reporter: &mut Reporter| {
+        if let Some(typed) = typed {
+            program.item.replace(tasks::item_key(function, typed));
+        }
+        check_function(function, owner, generics, &program, reporter);
+    };
     for item in &module.items {
         match item {
-            Item::Fn(function) => check_function(function, None, &[], &program, reporter),
+            Item::Fn(function) => check_function(function, None, &[], reporter),
             Item::Struct(decl) => {
                 for method in &decl.methods {
-                    check_function(method, Some(decl.name.as_str()), &decl.generics, &program, reporter);
+                    check_function(method, Some(decl.name.as_str()), &decl.generics, reporter);
                 }
             }
             Item::Enum(decl) => {
                 for method in &decl.methods {
-                    check_function(method, Some(decl.name.as_str()), &decl.generics, &program, reporter);
+                    check_function(method, Some(decl.name.as_str()), &decl.generics, reporter);
                 }
             }
             Item::Methods(block) => {
                 for method in &block.methods {
-                    check_function(method, type_name(&block.target).as_deref(), &block.generics, &program, reporter);
+                    check_function(method, type_name(&block.target).as_deref(), &block.generics, reporter);
                 }
             }
             Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
@@ -145,6 +165,9 @@ struct Program {
     iter_functions: HashSet<String>,
     methods: HashMap<(String, String), FunctionSignature>,
     fields: HashMap<(String, String), Ty>,
+    /// The field names of each variant that names its fields, in the order of
+    /// `variants`.
+    variant_names: HashMap<(String, String), Vec<String>>,
     variants: HashMap<(String, String), Vec<Ty>>,
     type_params: HashMap<String, Vec<String>>,
     drops: RefCell<HashMap<ExitPoint, Vec<LocalId>>>,
@@ -174,6 +197,9 @@ struct Program {
     expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
     referent_matches: Rc<HashSet<*const Expr>>,
     borrowed_matches: Rc<HashMap<*const Expr, bool>>,
+    tasks: RefCell<TaskSummary>,
+    /// The function being checked, as `tasks` names it.
+    item: RefCell<String>,
 }
 
 impl Program {
@@ -227,6 +253,13 @@ impl Program {
             self.copy_types.insert(name.to_string());
             self.copy_types.insert(plain.to_string());
         }
+    }
+
+    fn note_variant(&mut self, owner: &str, variant: &ast::EnumVariant) {
+        let key = (owner.to_string(), variant.name.clone());
+        let names = variant.fields.names().into_iter().map(str::to_string).collect();
+        self.variant_names.insert(key.clone(), names);
+        self.variants.insert(key, variant.fields.types().into_iter().cloned().collect());
     }
 
     fn note_trait(&mut self, decl: &ast::TraitDecl) {
@@ -329,12 +362,7 @@ impl Program {
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
-                        let fields = match &variant.fields {
-                            VariantFields::Unit => Vec::new(),
-                            VariantFields::Tuple(fields) => fields.clone(),
-                            VariantFields::Struct(fields) => fields.iter().map(|field| field.ty.clone()).collect(),
-                        };
-                        self.variants.insert((name.clone(), variant.name.clone()), fields);
+                        self.note_variant(&name, variant);
                     }
                     for method in &decl.methods {
                         self.methods.insert((name.clone(), method.name.clone()), FunctionSignature::from(method));
@@ -407,12 +435,7 @@ impl Program {
                     self.note_drop(&name, &decl.name, &decl.methods);
                     self.type_params.insert(name.clone(), paco_syntax::ast::generic_names(&decl.generics));
                     for variant in &decl.variants {
-                        let fields = match &variant.fields {
-                            VariantFields::Unit => Vec::new(),
-                            VariantFields::Tuple(fields) => fields.clone(),
-                            VariantFields::Struct(fields) => fields.iter().map(|field| field.ty.clone()).collect(),
-                        };
-                        self.variants.insert((name.clone(), variant.name.clone()), fields);
+                        self.note_variant(&name, variant);
                     }
                     for method in &decl.methods {
                         self.methods
@@ -1031,7 +1054,7 @@ fn local_binding_ty(statement: &LetStmt, scope: &EscapeScope, program: &Program)
 fn escape_expr_ty(expr: &Expr, scope: &EscapeScope, program: &Program) -> Option<Ty> {
     match expr {
         Expr::Ident(..) => scope.types.get(&program.locals.expr(expr)?).cloned(),
-        Expr::StructLiteral { ty, .. } => Some(ty.clone()),
+        Expr::StructLiteral { ty, .. } => Some(built_ty(ty, program)),
         Expr::Borrow { mutable, expr, span } => Some(Ty::Borrow {
             mutable: *mutable,
             lifetime: None,
@@ -1601,6 +1624,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         }
         Expr::Match { scrutinee, arms, .. } => check_match(scrutinee, arms, program, state, reporter),
         Expr::Call { callee, args, .. } => {
+            check_channel_crossing(expr, program, reporter);
             check_call(callee, args, program, state, reporter);
             if matches!(callee.as_ref(), Expr::Ident(name, _) if name == "panic" && !program.functions.contains_key(name))
             {
@@ -1796,17 +1820,8 @@ fn check_assign(
     }
 }
 
-/// A value the spawner computes and hands to a task: a borrow in the value
-/// is reported where it is written, and a borrowed local the expression
-/// reads is reported at the `spawn`.
-fn check_value_crossing(expr: &Expr, span: Span, program: &Program, state: &OwnershipState, reporter: &mut Reporter) {
-    match bare_reference(expr, program, state) {
-        Some(direct) => report_bare_reference(&paco_syntax::fmt::format_expr(expr), direct, expr_span(expr), reporter),
-        None => check_shared_without_sync_capture(expr, span, program, state, reporter),
-    }
-}
-
 fn check_spawn(expr: &Expr, span: Span, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
+    check_result_crossing(expr, span, program, reporter);
     if let Expr::Call { callee, args, .. } = expr {
         // `spawn f(a1, ..., an)` evaluates like an ordinary call: an
         // argument moves only if calling `f` ordinarily would move
@@ -1820,7 +1835,11 @@ fn check_spawn(expr: &Expr, span: Span, program: &Program, state: &mut Ownership
         for arg in args {
             check_value_crossing(arg, span, program, state, reporter);
         }
-        check_shared_without_sync_capture(callee, span, program, state, reporter);
+        match callee.as_ref() {
+            Expr::Closure { body, .. } => check_captures_crossing(body, span, program, state, reporter),
+            Expr::Ident(..) if state.get(callee).is_none() => {}
+            callee => check_value_crossing(callee, span, program, state, reporter),
+        }
         if matches!(callee.as_ref(), Expr::Ident(..)) && state.get(callee).is_some() {
             consume_expr(callee, program, state, reporter);
         } else {
@@ -1859,7 +1878,7 @@ fn check_spawn(expr: &Expr, span: Span, program: &Program, state: &mut Ownership
         check_method_arguments(args, signature, &temporaries, program, state, reporter);
         return;
     }
-    check_shared_without_sync_capture(expr, span, program, state, reporter);
+    check_captures_crossing(expr, span, program, state, reporter);
     consume_expr(expr, program, state, reporter);
     let mut uses = HashMap::new();
     collect_expr_uses(expr, &program.locals, &mut uses);
@@ -2004,9 +2023,11 @@ fn check_call(callee: &Expr, args: &[Expr], program: &Program, state: &mut Owner
     if state.get(callee).is_some() {
         check_ident_use(callee, state, reporter);
     } else if name == "spawn_blocking"
-        && let [Expr::Closure { body, span, .. }] = args
+        && let [work] = args
     {
-        check_shared_without_sync_capture(body, *span, program, state, reporter);
+        let span = expr_span(work);
+        check_value_crossing(work, span, program, state, reporter);
+        check_result_crossing(work, span, program, reporter);
     }
     let once_closure = if state.get(callee).is_none()
         && name == "spawn_blocking"
@@ -2221,10 +2242,9 @@ fn check_method_call(
     let receiver_ty = expr_ty(receiver, program, state);
     if method == "send"
         && receiver_ty.as_ref().and_then(type_name).as_deref() == Some("Sender")
-        && let Some(value_arg) = args.first()
-        && let Some(direct) = bare_reference(value_arg, program, state)
+        && let Some(value) = args.first()
     {
-        report_bare_reference(&paco_syntax::fmt::format_expr(value_arg), direct, expr_span(value_arg), reporter);
+        check_sent_value(value, program, state, reporter);
     }
     let signature = method_signature(receiver, method, program, state);
     let receiver_is_copy = typed_copy(receiver, program, state)
@@ -3022,10 +3042,14 @@ fn bind_pattern(pattern: &Pat, copy: bool, ty: Option<Ty>, program: &Program, st
                 bind_pattern(field, copy, ty.clone(), program, state);
             }
         }
-        Pat::Struct { fields, .. } => {
+        Pat::Struct { path, fields, .. } => {
+            let variant_tys = variant_tys_from_pattern(path, ty.as_ref(), program);
             for (name, field) in fields {
-                let field_ty =
-                    part(ty.as_ref().and_then(|ty| field_ty_from_type(ty, name, program))).or_else(|| whole.clone());
+                let field_ty = match variant_field_index(path, name, program) {
+                    Some(index) => variant_tys.get(index).cloned(),
+                    None => ty.as_ref().and_then(|ty| field_ty_from_type(ty, name, program)),
+                };
+                let field_ty = part(field_ty).or_else(|| whole.clone());
                 bind_pattern(
                     field,
                     field_ty.as_ref().map_or(copy, |ty| ty_is_copy(ty, &state.copy_names)),
@@ -3722,41 +3746,6 @@ fn collect_statement_uses(statement: &Stmt, locals: &Locals, uses: &mut HashMap<
     }
 }
 
-/// A bare `&T` cannot safely cross into a spawned task — its lifetime is
-/// tied to the spawning stack frame, which the task may outlive or run
-/// alongside. That holds for a borrow nested in a tuple, a slice, a generic
-/// argument (`Option<&T>`) or a field as much as for a bare one. `Arc<T>` (an
-/// owned value, not a borrow) is the sanctioned escape hatch, so it never
-/// trips this check.
-fn check_shared_without_sync_capture(
-    expr: &Expr,
-    span: Span,
-    program: &Program,
-    state: &OwnershipState,
-    reporter: &mut Reporter,
-) {
-    struct Captures<'p, 's> {
-        program: &'p Program,
-        state: &'s OwnershipState,
-        found: std::collections::BTreeMap<String, bool>,
-    }
-    impl Visit for Captures<'_, '_> {
-        fn visit_expr(&mut self, expr: &Expr) {
-            if let Some(binding) = self.state.get(expr)
-                && let Some(direct) = bare_reference(expr, self.program, self.state)
-            {
-                self.found.insert(binding.name.clone(), direct);
-            }
-            walk_expr(self, expr);
-        }
-    }
-    let mut captures = Captures { program, state, found: Default::default() };
-    captures.visit_expr(expr);
-    for (name, direct) in captures.found {
-        report_bare_reference(&name, direct, span, reporter);
-    }
-}
-
 /// A value of `expr`'s type crossing into another task: `Some(true)` when it
 /// is a borrow, `Some(false)` when it holds one, `None` when it holds none.
 fn bare_reference(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<bool> {
@@ -3805,15 +3794,6 @@ fn named_type_holds_borrow(name: &str, program: &Program, seen: &mut HashSet<Str
     let fields = program.fields.iter().filter(|((owner, _), _)| owner == name).map(|(_, ty)| ty);
     let variants = program.variants.iter().filter(|((owner, _), _)| owner == name).flat_map(|(_, tys)| tys);
     fields.chain(variants).any(|ty| ty_holds_borrow(ty, program, seen))
-}
-
-fn report_bare_reference(name: &str, direct: bool, span: Span, reporter: &mut Reporter) {
-    let verb = if direct { "it is" } else { "it holds" };
-    reporter.push(Diagnostic::error(
-        "PACO-E0505",
-        span,
-        format!("`{name}` cannot cross into another task: {verb} a bare reference; share it through `Arc`"),
-    ));
 }
 
 fn collect_expr_uses(expr: &Expr, locals: &Locals, uses: &mut HashMap<LocalId, Span>) {
@@ -4039,7 +4019,7 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
                 None
             }
         }
-        Expr::StructLiteral { ty, .. } => Some(ty.clone()),
+        Expr::StructLiteral { ty, .. } => Some(built_ty(ty, program)),
         Expr::Tuple(items, span) if !items.is_empty() => {
             Some(Ty::Tuple(items.iter().map(|item| expr_ty(item, program, state)).collect::<Option<Vec<_>>>()?, *span))
         }
@@ -4225,6 +4205,23 @@ fn field_ty_from_type(base_ty: &Ty, field: &str, program: &Program) -> Option<Ty
     let name = type_name(base_ty)?;
     let ty = program.fields.get(&(name, field.to_string()))?.clone();
     Some(substitute_ty(ty, &type_substitutions(base_ty, program)))
+}
+
+/// The type a literal builds: the enum for `Shape::Rect { .. }`.
+fn built_ty(ty: &Ty, program: &Program) -> Ty {
+    if let Ty::Path(path, _) | Ty::Generic { path, .. } = ty
+        && let Some((variant, owner)) = path.split_last()
+        && program.variants.contains_key(&(owner.join("::"), variant.clone()))
+    {
+        return ty.with_path(owner.to_vec());
+    }
+    ty.clone()
+}
+
+/// Where the field `name` of the variant a pattern's `path` names is in its payload.
+fn variant_field_index(path: &[String], name: &str, program: &Program) -> Option<usize> {
+    let [.., owner, variant] = path else { return None };
+    program.variant_names.get(&(owner.clone(), variant.clone()))?.iter().position(|field| field == name)
 }
 
 fn variant_tys_from_pattern(path: &[String], scrutinee_ty: Option<&Ty>, program: &Program) -> Vec<Ty> {

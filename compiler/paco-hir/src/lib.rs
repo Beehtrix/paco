@@ -176,18 +176,8 @@ impl Lowerer {
     }
 
     fn record_variant_refs(&mut self, owner: DefId, fields: &VariantFields) {
-        match fields {
-            VariantFields::Unit => {}
-            VariantFields::Tuple(types) => {
-                for ty in types {
-                    self.record_ty_ref(owner, ty);
-                }
-            }
-            VariantFields::Struct(fields) => {
-                for field in fields {
-                    self.record_ty_ref(owner, &field.ty);
-                }
-            }
+        for ty in fields.types() {
+            self.record_ty_ref(owner, ty);
         }
     }
 
