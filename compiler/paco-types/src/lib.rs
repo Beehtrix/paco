@@ -10755,12 +10755,13 @@ fn instantiated_struct_fields(ty: &Type, program: &Program, reporter: &mut Repor
         ));
         return Some(HashMap::new());
     }
-    Some(
-        info.fields
-            .iter()
-            .map(|(name, field, _)| (name.clone(), instantiate_ty(field, ty, program, reporter)))
-            .collect(),
-    )
+    // A field that this module can't name may have a type that it doesn't know.
+    let mut hidden = Reporter::new();
+    let fields = info.fields.iter().map(|(field, declared, _)| {
+        let reporter = if field_is_visible(program, name, field) { &mut *reporter } else { &mut hidden };
+        (field.clone(), instantiate_ty(declared, ty, program, reporter))
+    });
+    Some(fields.collect())
 }
 
 fn instantiate_ty(ty: &Ty, owner: &Type, program: &Program, reporter: &mut Reporter) -> Type {
