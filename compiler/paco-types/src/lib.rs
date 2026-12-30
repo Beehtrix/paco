@@ -8263,7 +8263,7 @@ fn infer_assign(
             field_ty
         }
         Expr::Index { base, index, .. } => {
-            let index_ty = infer_index(target, base, index, "IndexMut", span, None, program, context, reporter);
+            let index_ty = infer_index(target, base, index, "IndexMut", span, false, program, context, reporter);
             if !is_assignable_field_base(base, program, context) {
                 let message = "cannot assign through immutable binding or shared borrow";
                 let diagnostic = Diagnostic::error("PACO-E0307", span, message);

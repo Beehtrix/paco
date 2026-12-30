@@ -1044,6 +1044,10 @@ pub fn walk_item_mut<V: MutVisit + ?Sized>(visitor: &mut V, item: &mut Item) {
         Item::Methods(decl) => {
             walk_generics_mut(visitor, &mut decl.generics);
             visitor.visit_ty_mut(&mut decl.target);
+            if let Some(ty) = &mut decl.trait_ref {
+                visitor.visit_ty_mut(ty);
+            }
+            walk_assoc_types_mut(visitor, &mut decl.assoc_types);
             walk_members_mut(visitor, &mut decl.methods, &mut decl.consts);
         }
         Item::Const(constant) => walk_const_mut(visitor, constant),
@@ -1122,7 +1126,9 @@ fn walk_generics_mut<V: MutVisit + ?Sized>(visitor: &mut V, generics: &mut [Gene
 pub fn walk_ty_mut<V: MutVisit + ?Sized>(visitor: &mut V, ty: &mut Ty) {
     match ty {
         Ty::Generic { args, .. } | Ty::Tuple(args, _) => args.iter_mut().for_each(|arg| visitor.visit_ty_mut(arg)),
-        Ty::Slice(ty, _) | Ty::Borrow { ty, .. } | Ty::RawPointer { ty, .. } => visitor.visit_ty_mut(ty),
+        Ty::Slice(ty, _) | Ty::Borrow { ty, .. } | Ty::RawPointer { ty, .. } | Ty::AssocBinding(_, ty, _) => {
+            visitor.visit_ty_mut(ty);
+        }
         Ty::Fn { params, return_ty, .. } => {
             params.iter_mut().for_each(|param| visitor.visit_ty_mut(param));
             if let Some(ty) = return_ty {

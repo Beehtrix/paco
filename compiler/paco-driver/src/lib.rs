@@ -1762,6 +1762,24 @@ fn compile(file: &std::path::Path, options: BuildOptions, output: &std::path::Pa
     compile_parsed_module(module, heads, &file, sources, reporter, None, options, output)
 }
 
+/// Adds every file the build read to the inputs of its cache entry.
+fn add_source_inputs(inputs: &mut Vec<cache::Input>, sources: &SourceMap) {
+    for index in 0.. {
+        let id = paco_span::FileId::new(index);
+        let (Some(name), Some(text)) = (sources.file_name(id), sources.source(id)) else { break };
+        let path = fs::canonicalize(name).unwrap_or_else(|_| PathBuf::from(name));
+        // A file added next to it can join its module (spec §13), so its directory's listing is an input too.
+        if let Some(dir) = path.parent().filter(|dir| dir.is_dir())
+            && !inputs.iter().any(|input| input.path == dir)
+        {
+            inputs.push(cache::Input::directory(dir.to_path_buf()));
+        }
+        if !inputs.iter().any(|input| input.path == path) {
+            inputs.push(cache::Input::file(path, text.as_bytes()));
+        }
+    }
+}
+
 /// Runs the resolve → prelude → lower → codegen → link pipeline `compile`
 /// runs, against an already-built `module` instead of one read fresh from
 /// a single file on disk — `compile`'s own analogue of how
@@ -1879,20 +1897,7 @@ fn compile_parsed_module(
     LINKS.with(|links| links.set(links.get() + 1));
 
     inputs.push(cache::Input::directory(stdlib_root().join("core")));
-    for index in 0.. {
-        let id = paco_span::FileId::new(index);
-        let (Some(name), Some(text)) = (sources.file_name(id), sources.source(id)) else { break };
-        let path = fs::canonicalize(name).unwrap_or_else(|_| PathBuf::from(name));
-        // A file added next to it can join its module (spec §13), so its directory's listing is an input too.
-        if let Some(dir) = path.parent().filter(|dir| dir.is_dir())
-            && !inputs.iter().any(|input| input.path == dir)
-        {
-            inputs.push(cache::Input::directory(dir.to_path_buf()));
-        }
-        if !inputs.iter().any(|input| input.path == path) {
-            inputs.push(cache::Input::file(path, text.as_bytes()));
-        }
-    }
+    add_source_inputs(&mut inputs, &sources);
     // A successful build still runs `emit()` when there are warnings (e.g.
     // the moved-`stdlib`-module deprecation, task 4.1) — otherwise nothing
     // would ever surface a warning that did not also fail the build.

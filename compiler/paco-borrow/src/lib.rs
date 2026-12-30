@@ -2495,6 +2495,18 @@ fn collect_pattern_ids(pattern: &Pat, locals: &Locals, ids: &mut HashSet<LocalId
     }
 }
 
+/// Whether the call is the native `len` of a slice, which only reads it.
+fn is_slice_len(receiver: &Expr, method: &str, args: &[Expr], receiver_ty: Option<&Ty>, program: &Program) -> bool {
+    let receiver_ty = receiver_ty.map(|ty| match ty {
+        Ty::Borrow { ty, .. } => ty.as_ref(),
+        other => other,
+    });
+    method == "len"
+        && args.is_empty()
+        && (matches!(receiver_ty, Some(Ty::Slice(..)))
+            || matches!(program.expr_types.get(&std::ptr::from_ref(receiver)), Some(paco_types::Type::Slice(_))))
+}
+
 fn check_method_call(
     receiver: &Expr,
     method: &str,
@@ -2513,17 +2525,8 @@ fn check_method_call(
     let signature = method_signature(receiver, method, program, state);
     let receiver_is_copy = typed_copy(receiver, program, state)
         .unwrap_or_else(|| receiver_ty.as_ref().is_some_and(|ty| ty_is_copy(ty, &state.copy_names)));
-    let slice_len = method == "len"
-        && args.is_empty()
-        && (matches!(
-            receiver_ty.as_ref().map(|ty| match ty {
-                Ty::Borrow { ty, .. } => ty.as_ref(),
-                other => other,
-            }),
-            Some(Ty::Slice(..))
-        ) || matches!(program.expr_types.get(&std::ptr::from_ref(receiver)), Some(paco_types::Type::Slice(_))));
     let clones_fn = method == "clone" && callee_type(receiver, program).is_some();
-    let receiver_is_borrowed = slice_len
+    let receiver_is_borrowed = is_slice_len(receiver, method, args, receiver_ty.as_ref(), program)
         || signature.is_none() && is_native_method(receiver, method, program)
         || clones_fn
         || program.object_trait(receiver, method).is_some()

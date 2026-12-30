@@ -22,7 +22,7 @@ use crate::{
 /// runs faster when LLVM can specialise them for each exit. Runs once, right
 /// before code generation. No drop changes its place in the order.
 pub fn share_exits(bodies: &mut [(String, Body)], layouts: &TypeLayouts<'_>) {
-    let owning: HashSet<Type> = owning_types(bodies, layouts, &user_drop_fns(bodies)).into_iter().collect();
+    let owning: HashSet<Type> = owning_types(bodies, layouts, &user_drop_fns(bodies, layouts)).into_iter().collect();
     for (_, body) in bodies {
         if body.locals.iter().filter(|local| owning.contains(&local.ty)).count() > MAX_REGISTER_OWNERS {
             share_body_exits(body);

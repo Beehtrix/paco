@@ -3448,7 +3448,7 @@ impl<'a> Lowerer<'a> {
                 }
             };
             debug_assert!(held != Type::Unknown);
-            if crate::is_shared_view(&opened) {
+            if crate::is_slice_view(&opened) {
                 // Compiled code holds a `&[]T` as the pair itself, so the
                 // pointer in the box cannot be read as one.
                 let Type::Borrow { ty: owner, .. } = &ty else { unreachable!("a view opens a borrow") };
