@@ -1,0 +1,83 @@
+module main;
+
+#[repr(C)]
+enum Kind { Unset = -1, File = 7, Dir }
+
+#[repr(C)]
+struct Inner { tag: u8, x: f64 }
+
+#[repr(C)]
+struct Rec {
+    a: u8,
+    inner: Inner,
+    b: u16,
+    kind: Kind,
+    ok: bool,
+    f: f32,
+    dest: *mut i64,
+}
+
+#[repr(C)]
+#[derive(Copy)]
+struct Pair { x: i32, y: i32 }
+
+struct Guarded { before: i64, pair: Pair, after: i64 }
+
+extern "C" {
+    fn rec_size() -> i64;
+    fn rec_offsets() -> i64;
+    fn exchange(r: *mut Rec) -> f64;
+    fn sum_array(items: *mut Inner, n: i64) -> f64;
+    fn fill_pair(p: *mut Pair);
+}
+
+fn kind_name(kind: &Kind) -> string {
+    match kind {
+        Kind::Unset => "unset",
+        Kind::File => "file",
+        Kind::Dir => "dir",
+    }
+}
+
+fn main() {
+    let mut target: i64 = 5;
+    let mut rec = Rec {
+        a: 1,
+        inner: Inner { tag: 2, x: 0.5 },
+        b: 3,
+        kind: Kind::File,
+        ok: true,
+        f: 0.25,
+        dest: &mut target as *mut i64
+    };
+    unsafe {
+        print(rec_size());
+        print(rec_offsets());
+        print(exchange(&mut rec as *mut Rec));
+    }
+    print(rec.a);
+    print(rec.inner.tag);
+    print(rec.inner.x);
+    print(rec.b);
+    print(kind_name(&rec.kind));
+    print(rec.ok);
+    print(rec.f);
+    print(target);
+
+    let mut items: []Inner = slice_of_zeros(3);
+    items[0] = Inner { tag: 1, x: 1.5 };
+    items[1] = Inner { tag: 2, x: 2.5 };
+    items[2] = Inner { tag: 3, x: 3.5 };
+    let data = slice_as_mut_ptr(&mut items);
+    print(unsafe { sum_array(data, 3) });
+    print(items[0].tag);
+    print(items[1].tag);
+    print(items[2].tag);
+
+    let mut guarded = Guarded { before: 1, pair: Pair { x: 0, y: 0 }, after: 2 };
+    unsafe { fill_pair(&mut guarded.pair as *mut Pair) };
+    print(guarded.before);
+    print(guarded.pair.x);
+    print(guarded.pair.y);
+    print(guarded.after);
+}
