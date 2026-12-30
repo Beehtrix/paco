@@ -93,11 +93,6 @@ jobs:
           dist="$(scripts/dist.sh)"
           echo "dir=$dist" >> "$GITHUB_OUTPUT"
 
-      - name: Check the distribution
-        env:
-          DIST: ${{ steps.dist.outputs.dir }}
-        run: scripts/check-dist.sh "$DIST"
-
       - name: Archive
         env:
           DIST: ${{ steps.dist.outputs.dir }}
@@ -115,6 +110,20 @@ jobs:
           if command -v sha256sum > /dev/null; then sha256sum "$archive"; else shasum -a 256 "$archive"; fi > "$archive.sha256"
           cat "$archive.sha256"
           ls -l
+
+      # The archive as a user gets it, not the directory it was made from.
+      - name: Check the archive
+        env:
+          DIST: ${{ steps.dist.outputs.dir }}
+        run: |
+          name="$(basename "$DIST")"
+          unpacked="$(mktemp -d)"
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd "$unpacked" && 7z x -bso0 "$GITHUB_WORKSPACE/upload/$name.zip")
+          else
+            tar xzf "upload/$name.tar.gz" -C "$unpacked"
+          fi
+          scripts/check-dist.sh "$unpacked/$name"
 
       - name: Upload the archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
