@@ -267,6 +267,9 @@ prints it.
 
 ### Fixed
 
+- `#[derive(..)]` works on the types of every module of a program. In an imported
+  module it generated nothing and said nothing
+  ([#412](https://github.com/pacolang/paco/issues/412)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be
