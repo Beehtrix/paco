@@ -361,6 +361,9 @@ prints it.
   program could return any of them after the owner was freed. Calling a method of a
   string literal, as in `"abc".chars()`, borrows for as long as the program runs
   ([#555](https://github.com/pacolang/paco/issues/555)).
+- A `Copy` field of an element (`self.entries[0].id`) can be returned, passed or
+  stored. It was rejected as a move when its type was a struct
+  ([#550](https://github.com/pacolang/paco/issues/550)).
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).

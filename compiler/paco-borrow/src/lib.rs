@@ -3247,7 +3247,7 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             }
         }
         Expr::Field { base, span, .. } => {
-            if expr_ty(expr, program, state).as_ref().is_some_and(|ty| ty_is_copy(ty, &state.copy_names)) {
+            if expr_is_copy_or_unknown(expr, program, state) {
                 check_expr(base, program, state, reporter);
                 return;
             }
