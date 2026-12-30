@@ -5,6 +5,7 @@ use paco_syntax::ast::{
     self, Block, Expr, FnDecl, Item, Literal, MatchArm, MethodsBlock, MutVisit, Pat, QuoteBody, SPLICED_LIST,
     SPLICED_NAME, SPLICED_VARIANT, Stmt, Ty,
 };
+use paco_syntax::lex::TokenKind;
 use paco_syntax::parse::expr_span;
 use paco_types::{ConstExpr, Dim, FloatWidth, IntWidth, Type};
 
@@ -62,13 +63,24 @@ impl Splicer<'_> {
     /// The name an identifier-position `#(name)` evaluates to.
     fn name(&mut self, splice: &Expr) -> Option<String> {
         match self.value(expr_span(splice)) {
-            Some(Splice::String(name)) => Some(name),
+            Some(Splice::String(name)) => self.checked_name(name),
             Some(_) => {
                 self.fail("an identifier-position splice must evaluate to a string");
                 None
             }
             None => None,
         }
+    }
+
+    /// `name`, unless it is more than a name: `Code::join` renders code and
+    /// parses it again, so anything else here would become code.
+    fn checked_name(&mut self, name: String) -> Option<String> {
+        let is_position = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit());
+        if is_position || is_identifier(&name) {
+            return Some(name);
+        }
+        self.fail(&format!("an identifier-position splice must evaluate to a name, found {name:?}"));
+        None
     }
 
     /// The pieces of the `Vec<Code>` the list splice `splice` evaluated to.
@@ -248,7 +260,11 @@ impl Splicer<'_> {
     fn function(&mut self, function: &mut FnDecl) {
         if let Some(name) = function.name_splice.take() {
             match self.value(expr_span(&name)) {
-                Some(Splice::String(name)) => function.name = name,
+                Some(Splice::String(name)) => {
+                    if let Some(name) = self.checked_name(name) {
+                        function.name = name;
+                    }
+                }
                 Some(_) => self.error = Some("a function-name splice must evaluate to a string".to_string()),
                 None => {}
             }
@@ -321,7 +337,11 @@ impl MutVisit for Splicer<'_> {
                 let mut base = args[0].clone();
                 self.visit_expr_mut(&mut base);
                 match self.value(span) {
-                    Some(Splice::String(field)) => *expr = Expr::Field { base: Box::new(base), field, span },
+                    Some(Splice::String(field)) => {
+                        if let Some(field) = self.checked_name(field) {
+                            *expr = Expr::Field { base: Box::new(base), field, span };
+                        }
+                    }
                     Some(_) => self.error = Some("an identifier-position splice must evaluate to a string".to_string()),
                     None => {}
                 }
@@ -422,24 +442,46 @@ pub(crate) fn render(code: &QuoteBody) -> String {
     paco_syntax::fmt::format_quote_body(code)
 }
 
+/// The tokens of `text`, or `None` when it doesn't lex.
+fn tokens(text: &str) -> Option<Vec<paco_syntax::lex::Token>> {
+    let mut sources = paco_span::SourceMap::new();
+    let file = sources.add_file("<Code>", text);
+    let mut reporter = paco_diag::Reporter::new();
+    let tokens = paco_syntax::lex::lex(sources.source(file).unwrap_or(""), file, &mut reporter);
+    (!reporter.has_errors()).then_some(tokens)
+}
+
+/// The span of `name` when it lexes as one identifier and nothing else.
+fn identifier_span(name: &str) -> Option<Span> {
+    match tokens(name)?.as_slice() {
+        [token, rest @ ..]
+            if token.kind == TokenKind::Identifier
+                && token.lexeme == name
+                && rest.iter().all(|token| token.kind == TokenKind::Eof) =>
+        {
+            Some(token.span)
+        }
+        _ => None,
+    }
+}
+
+fn is_identifier(name: &str) -> bool {
+    identifier_span(name).is_some()
+}
+
 /// `Code::ident`: the expression naming `name`, which must lex as one
 /// identifier.
 pub(crate) fn ident(name: &str) -> Result<QuoteBody, String> {
-    let mut sources = paco_span::SourceMap::new();
-    let file = sources.add_file("<Code::ident>", name);
-    let mut reporter = paco_diag::Reporter::new();
-    let tokens = paco_syntax::lex::lex(sources.source(file).unwrap_or(""), file, &mut reporter);
-    match tokens.as_slice() {
-        [token, rest @ ..]
-            if token.kind == paco_syntax::lex::TokenKind::Identifier
-                && token.lexeme == name
-                && rest.iter().all(|token| token.kind == paco_syntax::lex::TokenKind::Eof)
-                && !reporter.has_errors() =>
-        {
-            Ok(QuoteBody::Expr(Expr::Ident(name.to_string(), token.span)))
-        }
-        _ => Err(format!("Code::ident expects an identifier, found {name:?}")),
+    match identifier_span(name) {
+        Some(span) => Ok(QuoteBody::Expr(Expr::Ident(name.to_string(), span))),
+        None => Err(format!("Code::ident expects an identifier, found {name:?}")),
     }
+}
+
+/// How many `unsafe` and `extern` tokens `text` has.
+fn native_tokens(text: &str) -> usize {
+    let is_native = |kind| matches!(kind, TokenKind::Unsafe | TokenKind::Extern);
+    tokens(text).map_or(0, |tokens| tokens.iter().filter(|token| is_native(token.kind)).count())
 }
 
 /// The pattern an expression `Code` spells: a name binds it, `T::V(..)`
@@ -489,6 +531,10 @@ pub(crate) fn join(pieces: Vec<QuoteBody>, separator: &str) -> Result<QuoteBody,
         }
     }
     let joined = rendered.join(separator);
+    // A dependency is searched for native code as it is written (`PACO-E1010`), and a string hides from that.
+    if native_tokens(&joined) > rendered.iter().map(|piece| native_tokens(piece)).sum() {
+        return Err("a Code::join separator cannot contain `unsafe` or `extern`; write it in a `quote`".to_string());
+    }
     let wrapped = format!("fn __code_join__() {{ {joined} }}");
     let mut sources = paco_span::SourceMap::new();
     let file = sources.add_file("<Code::join>", &wrapped);
