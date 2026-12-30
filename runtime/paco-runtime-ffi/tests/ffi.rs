@@ -318,7 +318,7 @@ fn tcp_connect_round_trips_ipv6_loopback() {
     let mut connected = [0u64; 2];
     // SAFETY: `host` points to live bytes, and `connected` is the 16-byte
     // payload slot of a `Result<TcpStream, i64>`.
-    let status = unsafe { paco_rt_tcp_connect(&host, i64::from(port), connected.as_mut_ptr().cast()) };
+    let status = unsafe { paco_rt_tcp_connect(&host, i64::from(port), u64::MAX, connected.as_mut_ptr().cast()) };
     assert_eq!(status, 1, "connect should succeed");
     // SAFETY: a success payload holds the `Arc` pointer `connect` wrote.
     let handle = unsafe { *connected.as_ptr().cast::<*const paco_runtime_ffi::StreamOpaque>() };

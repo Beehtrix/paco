@@ -24,11 +24,13 @@ impl TaskPanic {
 
 pub(crate) struct Slot<T> {
     value: Option<Result<T, TaskPanic>>,
+    /// Whether a joiner may take `value`.
+    finished: bool,
     waiters: Vec<Notify>,
 }
 
 pub(crate) fn new_slot<T>() -> Arc<Mutex<Slot<T>>> {
-    Arc::new(Mutex::new(Slot { value: None, waiters: Vec::new() }))
+    Arc::new(Mutex::new(Slot { value: None, finished: false, waiters: Vec::new() }))
 }
 
 /// Runs a task's or job's body to its result, which is the panic its compiled
@@ -43,15 +45,31 @@ pub(crate) fn run_body<T>(f: impl FnOnce() -> T) -> Result<T, TaskPanic> {
     }
 }
 
-pub(crate) fn complete<T>(slot: &Mutex<Slot<T>>, result: Result<T, TaskPanic>) {
-    let waiters = {
-        let mut guard = slot.lock().expect("join slot lock is never held across a panic");
-        guard.value = Some(result);
-        std::mem::take(&mut guard.waiters)
-    };
-    for waiter in waiters {
-        waiter.notify();
+/// What is left to do once a task's body has returned and its stack is gone.
+///
+/// A joiner woken from the task's own stack could end the program while that
+/// stack still held references of the task.
+pub(crate) trait Finish: Send + Sync {
+    fn finish(&self);
+}
+
+impl<T: Send> Finish for Mutex<Slot<T>> {
+    /// Lets the joiners see the result.
+    fn finish(&self) {
+        let waiters = {
+            let mut guard = self.lock().expect("join slot lock is never held across a panic");
+            guard.finished = true;
+            std::mem::take(&mut guard.waiters)
+        };
+        for waiter in waiters {
+            waiter.notify();
+        }
     }
+}
+
+/// Stores the result, which joiners see after [`Finish::finish`].
+pub(crate) fn store<T>(slot: &Mutex<Slot<T>>, result: Result<T, TaskPanic>) {
+    slot.lock().expect("join slot lock is never held across a panic").value = Some(result);
 }
 
 pub struct JoinHandle<T> {
@@ -71,7 +89,9 @@ impl<T: Send + 'static> JoinHandle<T> {
             let notify = Notify::current(&self.scheduler);
             {
                 let mut slot = self.slot.lock().expect("join slot lock is never held across a panic");
-                if let Some(result) = slot.value.take() {
+                if slot.finished
+                    && let Some(result) = slot.value.take()
+                {
                     return result;
                 }
                 slot.waiters.push(notify.clone());
@@ -88,6 +108,6 @@ where
 {
     let slot = new_slot();
     let body_slot = slot.clone();
-    runtime.spawn_raw(move || complete(&body_slot, run_body(f)));
+    runtime.spawn_raw(move || store(&body_slot, run_body(f)), slot.clone());
     JoinHandle::from_parts(slot, runtime.shared().clone())
 }

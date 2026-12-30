@@ -13,6 +13,7 @@ use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionTy
 use inkwell::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
 use inkwell::{AddressSpace, AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate, OptimizationLevel};
 
+use crate::c_struct::Callee;
 use paco_mir::generator::GeneratorFrame;
 use paco_mir::glue::{
     CELL_COUNT_OFFSET, CELL_LOCK, CELL_LOCK_OFFSET, CELL_POISONED_BIT, CELL_UNLOCK, CELL_VALUE_OFFSET, CELL_WRITER,
@@ -20,8 +21,8 @@ use paco_mir::glue::{
     VTABLE_HEADER, boxed, crosses_tasks, element_size,
 };
 use paco_mir::{
-    ALLOCATOR_ALIGN, BOX_NEW, BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile,
-    Rvalue, Statement, Target, Terminator, TypeLayouts, UnOp,
+    ALLOCATOR_ALIGN, BOX_NEW, BasicBlockId, BinOp, Body, CAbi, Constant, Local, MathOp, ObjectFile, Operand, Place,
+    Profile, Rvalue, SigAbi, Statement, Target, Terminator, TypeLayouts, UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
 
@@ -107,6 +108,15 @@ impl<'a> LlvmBackend<'a> {
             flag.set_initializer(&context.i8_type().const_int((entry.return_ty != Type::Unit) as u64, false));
             flag.set_constant(true);
         }
+        if target.triple.as_deref().unwrap_or(std::env::consts::OS).contains("linux") {
+            // A section per function lets `--gc-sections` drop the ones nothing
+            // calls, and the parts of the runtime only they use.
+            for (name, _) in &self.bodies {
+                if let Some(function) = module.get_function(name) {
+                    function.as_global_value().set_section(Some(&format!(".text.{name}")));
+                }
+            }
+        }
         module.verify().map_err(|error| format!("invalid LLVM module: {}", error.to_string()))?;
         if target.profile == Profile::Release {
             module
@@ -183,6 +193,10 @@ pub(crate) struct Generator<'ctx, 'm, 'a> {
     params: HashMap<String, Vec<Type>>,
     /// The layout of each generator, by its resume function.
     pub(crate) frames: HashMap<String, std::rc::Rc<GeneratorFrame>>,
+    /// The convention C uses on the target.
+    pub(crate) convention: CAbi,
+    /// The functions that pass a struct to C, or take one from it, by value.
+    c_abis: HashMap<String, SigAbi>,
     strings: HashMap<String, PointerValue<'ctx>>,
     locator: Option<&'a paco_mir::SourceLocator<'a>>,
     frame_pointers: bool,
@@ -226,7 +240,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 65] = [
+const RUNTIME_INTRINSICS: [&str; 69] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -263,11 +277,15 @@ const RUNTIME_INTRINSICS: [&str; 65] = [
     "rt_exit",
     "rt_tcp_listen",
     "rt_tcp_port",
+    "rt_tcp_stop_listening",
     "rt_tcp_connect",
     "rt_tcp_accept",
     "rt_tcp_read",
     "rt_tcp_read_string",
     "rt_tcp_write",
+    "rt_tcp_set_deadline",
+    "rt_tcp_close",
+    "rt_tls_start",
     "rt_fs_read",
     "rt_fs_write",
     "rt_fs_list",
@@ -295,13 +313,15 @@ const RUNTIME_INTRINSICS: [&str; 65] = [
 ];
 
 pub(crate) struct Frame<'ctx, 'b> {
-    body: &'b Body,
+    pub(crate) body: &'b Body,
     pub(crate) function: FunctionValue<'ctx>,
-    entry: BasicBlock<'ctx>,
+    pub(crate) entry: BasicBlock<'ctx>,
     pub(crate) blocks: Vec<BasicBlock<'ctx>>,
     locals: Vec<Storage<'ctx>>,
     flags: Vec<Option<PointerValue<'ctx>>>,
-    sret: Option<PointerValue<'ctx>>,
+    pub(crate) sret: Option<PointerValue<'ctx>>,
+    /// How the function crosses the C boundary, if structs do so by value.
+    pub(crate) c_abi: Option<SigAbi>,
     /// In the resume function of a generator.
     pub(crate) suspended: Option<Suspended<'ctx, 'b>>,
 }
@@ -322,6 +342,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             glue: HashMap::new(),
             params: HashMap::new(),
             frames: HashMap::new(),
+            convention: CAbi::of(&module.get_triple().as_str().to_string_lossy()),
+            c_abis: HashMap::new(),
             strings: HashMap::new(),
             locator,
             frame_pointers,
@@ -559,7 +581,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     }
 
     /// Leaves for the unwind block if the task is unwinding.
-    fn check_unwinding(&self) {
+    pub(crate) fn check_unwinding(&self) {
         if self.cleaning.get() {
             return;
         }
@@ -704,14 +726,24 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             self.module.add_function(name, ty, Some(Linkage::External));
         }
         for (name, params, return_ty) in externs {
+            if let Some(abi) = self.c_abi(params, return_ty) {
+                self.declare_c(name, &abi, params, return_ty);
+                self.c_abis.insert(name.clone(), abi);
+                continue;
+            }
             let params: Vec<_> = params.iter().filter_map(|param| self.llvm_ty(param)).collect();
             let ty = self.fn_type(&params, self.llvm_ty(return_ty));
             self.module.add_function(name, ty, Some(Linkage::External));
         }
         for (name, body) in bodies.iter().chain(imports) {
-            self.module.add_function(name, self.body_fn_type(body), Some(Linkage::External));
-            self.params
-                .insert(name.clone(), body.locals[..body.param_count].iter().map(|local| local.ty.clone()).collect());
+            let params: Vec<Type> = body.locals[..body.param_count].iter().map(|local| local.ty.clone()).collect();
+            if let Some(abi) = self.body_c_abi(body) {
+                self.declare_c(name, &abi, &params, &body.return_ty);
+                self.c_abis.insert(name.clone(), abi);
+            } else {
+                self.module.add_function(name, self.body_fn_type(body), Some(Linkage::External));
+            }
+            self.params.insert(name.clone(), params);
         }
     }
 
@@ -898,11 +930,14 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 })
             })
             .collect();
-        let mut frame = Frame { body, function, entry, blocks, locals, flags, sret: None, suspended };
+        let mut frame = Frame { body, function, entry, blocks, locals, flags, sret: None, c_abi: None, suspended };
 
-        let mut params = function.get_param_iter();
-        if self.is_real_aggregate(&body.return_ty) {
-            frame.sret = Some(params.next().expect("sret parameter").into_pointer_value());
+        let mut params: Vec<_> = function.get_param_iter().collect();
+        if let Some(abi) = self.c_abis.get(name) {
+            params = self.receive(&mut frame, abi);
+            frame.c_abi = Some(abi.clone());
+        } else if self.is_real_aggregate(&body.return_ty) {
+            frame.sret = Some(params.remove(0).into_pointer_value());
         }
         let param_locals = (0..body.param_count).filter(|index| self.llvm_ty(&body.locals[*index].ty).is_some());
         for (index, value) in param_locals.zip(params) {
@@ -952,7 +987,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         self.cleaning.set(false);
         // The caller is unwinding too, and never reads what this returns.
         match (frame.sret, self.llvm_ty(&frame.body.return_ty)) {
-            (Some(sret), _) => self.builder.build_return(Some(&sret)),
+            (Some(sret), _) => return self.return_aggregate(frame, sret),
             (None, None) => self.builder.build_return(None),
             (None, Some(ty)) => self.builder.build_return(Some(&ty.const_zero())),
         }
@@ -987,7 +1022,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    fn place_ty(&self, frame: &Frame<'ctx, '_>, place: &Place) -> Type {
+    pub(crate) fn place_ty(&self, frame: &Frame<'ctx, '_>, place: &Place) -> Type {
         match place {
             Place::Local(local) => frame.body.locals[local.0 as usize].ty.clone(),
             Place::Field { base, field } => self.field_of(&self.place_ty(frame, base), field).0,
@@ -1028,6 +1063,15 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
+    /// The address of what `place` holds, for reaching a part of it: a local that
+    /// is a borrow stands for what it points at, wherever the borrow itself is.
+    fn held_address(&self, frame: &Frame<'ctx, '_>, place: &Place) -> (PointerValue<'ctx>, Type) {
+        match place {
+            Place::Local(_) => (self.as_ptr(self.read_place(frame, place)), self.place_ty(frame, place)),
+            _ => self.place_address(frame, place),
+        }
+    }
+
     fn place_address(&self, frame: &Frame<'ctx, '_>, place: &Place) -> (PointerValue<'ctx>, Type) {
         match place {
             Place::Local(local) => {
@@ -1041,18 +1085,18 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 (address, ty)
             }
             Place::Field { base, field } => {
-                let (base_address, base_ty) = self.place_address(frame, base);
+                let (base_address, base_ty) = self.held_address(frame, base);
                 let (field_ty, offset) = self.field_of(&base_ty, field);
                 (self.offset(base_address, offset as i64), field_ty)
             }
             Place::VariantField { base, variant, index } => {
-                let (base_address, base_ty) = self.place_address(frame, base);
+                let (base_address, base_ty) = self.held_address(frame, base);
                 let (name, args) = enum_name_of(&base_ty);
                 let (field_ty, offset) = self.layouts.enum_variant_field(&name, &args, variant, *index);
                 (self.offset(base_address, offset as i64), field_ty)
             }
             Place::Index { base, index } => {
-                let (base_address, base_ty) = self.place_address(frame, base);
+                let (base_address, base_ty) = self.held_address(frame, base);
                 let elem_ty = slice_elem_of(&base_ty);
                 let view = self.elements_at(base_address, &base_ty);
                 (self.element_address(frame, view, index, &elem_ty), elem_ty)
@@ -1133,7 +1177,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
-    fn write_place(&self, frame: &Frame<'ctx, '_>, place: &Place, value: BasicValueEnum<'ctx>) {
+    pub(crate) fn write_place(&self, frame: &Frame<'ctx, '_>, place: &Place, value: BasicValueEnum<'ctx>) {
         match place {
             Place::Local(local) => {
                 self.drop_local_if_owned(frame, *local, false);
@@ -1469,7 +1513,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             }
             Rvalue::Subslice { place, start, end } => self.subslice(frame, place, start, end),
             Rvalue::Discriminant(place) => {
-                let (address, ty) = self.place_address(frame, place);
+                let (address, ty) = self.held_address(frame, place);
                 let width = self.layouts.enum_tag_width(strip_borrow(&ty));
                 let tag = self.load(self.int_type(width).into(), address, 0).into_int_value();
                 if width.is_signed() {
@@ -2052,7 +2096,17 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 }
                 builder.build_unconditional_branch(frame.blocks[block_index(*resume)]).expect("br");
             }
-            Terminator::CallIndirect { callee, args, destination, resume } => {
+            Terminator::CallIndirect { callee, args, destination, resume, c_signature }
+                if let Some((params, ret)) = c_signature.as_deref()
+                    && let Some(abi) = self.c_abi(params, ret) =>
+            {
+                let callee =
+                    Callee::Pointer(self.c_fn_type(&abi, params, ret), self.as_ptr(self.operand(frame, callee)));
+                let values: Vec<_> = args.iter().map(|arg| self.operand(frame, arg)).collect();
+                self.call_c(frame, callee, &abi, (params, &values), destination.as_ref());
+                builder.build_unconditional_branch(frame.blocks[block_index(*resume)]).expect("br");
+            }
+            Terminator::CallIndirect { callee, args, destination, resume, .. } => {
                 let callee = self.as_ptr(self.operand(frame, callee));
                 let result_ty = destination.as_ref().map(|place| self.place_ty(frame, place));
                 let mut values: Vec<BasicValueEnum<'ctx>> = Vec::with_capacity(args.len() + 1);
@@ -2086,7 +2140,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                         let (size, _) = self.size_align(return_ty);
                         self.memcpy(sret, self.as_ptr(value), size);
                         self.drop_all_owned(frame);
-                        builder.build_return(Some(&sret)).expect("ret");
+                        self.return_aggregate(frame, sret);
                     }
                     (Some(ty), operand) => {
                         let value = self.coerce(self.owned_operand(frame, operand), ty);
@@ -2108,7 +2162,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     fn direct_call(&self, frame: &Frame<'ctx, '_>, name: &str, args: &[Operand], destination: Option<&Place>) {
         let function = self.module.get_function(name).unwrap_or_else(|| panic!("undeclared function `{name}`"));
         let mut values = Vec::with_capacity(args.len() + 1);
-        if let Some(place) = destination {
+        let c_abi = self.c_abis.get(name);
+        if let (Some(place), None) = (destination, c_abi) {
             let result_ty = self.place_ty(frame, place);
             if self.is_real_aggregate(&result_ty) {
                 let (size, align) = self.size_align(&result_ty);
@@ -2125,6 +2180,11 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             } else {
                 self.operand(frame, arg)
             });
+        }
+        if let Some(abi) = c_abi {
+            let types: Vec<Type> = args.iter().map(|arg| self.operand_ty(frame, arg)).collect();
+            self.call_c(frame, Callee::Function(function), abi, (&types, &values), destination);
+            return;
         }
         let result = self.call(function, &values);
         self.check_unwinding();
@@ -2281,14 +2341,20 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             }
             "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
             | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
-            | "rt_tcp_write" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir" | "rt_env_current_exe"
-            | "rt_path_part" => {
+            | "rt_tcp_write" | "rt_tls_start" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir"
+            | "rt_env_current_exe" | "rt_path_part" => {
                 self.enum_builtin(frame, &runtime_name, values, destination());
             }
             _ if name.starts_with("rt_fs_") => {
                 self.enum_builtin(frame, &runtime_name, values, destination());
             }
-            "stderr_write" | "slice_sort" | "rt_sleep_ns" | "rt_exit" => {
+            "stderr_write"
+            | "slice_sort"
+            | "rt_sleep_ns"
+            | "rt_exit"
+            | "rt_tcp_stop_listening"
+            | "rt_tcp_set_deadline"
+            | "rt_tcp_close" => {
                 self.call_runtime(&runtime_name, &values, None);
             }
             _ => {

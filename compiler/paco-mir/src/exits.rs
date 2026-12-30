@@ -94,17 +94,9 @@ fn share_body_exits(body: &mut Body) {
     }
 }
 
-/// The reachable blocks that return. The one left behind an early exit says
-/// `Return` too, but nothing jumps to it.
+/// The reachable blocks that return.
 fn exits(body: &Body) -> Vec<usize> {
-    let mut reached = vec![false; body.blocks.len()];
-    let mut pending = vec![0];
-    while let Some(index) = pending.pop() {
-        if std::mem::replace(&mut reached[index], true) {
-            continue;
-        }
-        pending.extend(body.blocks[index].terminator.successors().iter().map(|id| id.0 as usize));
-    }
+    let reached = body.reached();
     (0..body.blocks.len())
         .filter(|&index| reached[index] && matches!(body.blocks[index].terminator, Terminator::Return(_)))
         .collect()

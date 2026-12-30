@@ -104,9 +104,8 @@ pub struct TypeRegistry<'a> {
     /// `Type::method` of each method an imported module adds to a type it does
     /// not declare, mapped to the symbol in the module that holds the block.
     added_methods: HashMap<String, String>,
-    /// Symbols of the entry module, for a generic body lowered in another
-    /// module: its own `Type::method` is not local there, and the bare type
-    /// name it sees names the entry module's type.
+    /// Symbols of the program (see `program_symbols`), for a generic body
+    /// lowered in a module that doesn't declare the type it is given.
     global_symbols: HashMap<String, String>,
     /// The generic parameters of the `methods<T> []T` block.
     slice_generics: &'a [GenericParam],
@@ -761,7 +760,7 @@ pub fn mangled_name(method_name: &str, type_args: &[Type]) -> String {
 /// for a method and `name` for a free function. Used as a fallback when a
 /// generic body declared in another module (the prelude, or an imported
 /// helper) is instantiated with one of this module's types.
-pub fn collect_symbols(module: &Module, prefix: &str) -> HashMap<String, String> {
+fn collect_symbols(module: &Module, prefix: &str) -> HashMap<String, String> {
     let qualifies = |name: &str| if prefix.is_empty() { name.to_string() } else { format!("{prefix}::{name}") };
     let mut symbols = HashMap::new();
     let mut record = |name: String| {
@@ -792,6 +791,25 @@ pub fn collect_symbols(module: &Module, prefix: &str) -> HashMap<String, String>
                 }
             }
             _ => {}
+        }
+    }
+    symbols
+}
+
+/// The symbols that a generic body reaches by a type's bare name, whichever
+/// module declares the type: no two types of a program share a name. `entry` is
+/// the entry module and `others` the rest, each with its symbols' prefix.
+pub fn program_symbols<'m>(
+    entry: (&Module, &str),
+    others: impl IntoIterator<Item = (&'m Module, &'m str)>,
+) -> HashMap<String, String> {
+    let mut symbols = collect_symbols(entry.0, entry.1);
+    for (module, prefix) in others {
+        for (name, symbol) in collect_symbols(module, prefix) {
+            // A function's name is its module's alone.
+            if name.contains("::") {
+                symbols.entry(name).or_insert(symbol);
+            }
         }
     }
     symbols
@@ -1303,7 +1321,7 @@ impl<'a> Lowerer<'a> {
         return_ty: Type,
         span: Span,
     ) -> (Body, Vec<(String, Body)>) {
-        let body = Body {
+        let mut body = Body {
             locals: self.locals,
             blocks: self.blocks,
             profile,
@@ -1314,6 +1332,7 @@ impl<'a> Lowerer<'a> {
             span,
             spans: self.spans,
         };
+        body.clear_unreached();
         (body, self.outlined)
     }
 
@@ -1677,7 +1696,15 @@ impl<'a> Lowerer<'a> {
 
     fn lower_projection_base_at(&mut self, base: &Expr) -> Place {
         let ty = self.type_of(base);
-        let Type::Borrow { ty: referent, .. } = &ty else { return self.lower_place(base) };
+        let Type::Borrow { ty: referent, .. } = &ty else {
+            return match self.borrowed_self(base) {
+                // A closure's environment holds the borrow, so it is followed here too.
+                Some(Captured { place: place @ Place::Deref { .. }, .. }) => {
+                    Place::Deref { address: Box::new(Operand::Copy(place)), ty }
+                }
+                _ => self.lower_place(base),
+            };
+        };
         if matches!(referent.as_ref(), Type::Borrow { .. }) {
             return self.lower_place_through_borrows(base);
         }
@@ -1721,6 +1748,7 @@ impl<'a> Lowerer<'a> {
             args: vec![generator, Operand::Copy(Place::Local(value_ptr))],
             destination: Some(Place::Local(yielded)),
             resume,
+            c_signature: None,
         });
         self.switch_to(resume);
 
@@ -2190,7 +2218,9 @@ impl<'a> Lowerer<'a> {
             .map(|(operand, arg)| self.enum_as_int(operand, &self.type_of(arg)))
             .collect();
         let ty = self.type_of(expr);
-        let returned = self.layouts.enum_repr_width(&ty).map_or(ty.clone(), Type::Int);
+        let in_c = |ty: Type| self.layouts.enum_repr_width(strip_borrow(&ty)).map_or(ty, Type::Int);
+        let returned = in_c(ty.clone());
+        let params = args.iter().map(|arg| in_c(self.type_of(arg))).collect();
         let destination = if matches!(ty, Type::Unit) {
             None
         } else {
@@ -2202,6 +2232,7 @@ impl<'a> Lowerer<'a> {
             args: lowered,
             destination: destination.clone(),
             resume,
+            c_signature: Some(Box::new((params, returned.clone()))),
         });
         self.switch_to(resume);
         if let (true, Some(Place::Local(int))) = (returned != ty, &destination) {
@@ -2730,7 +2761,7 @@ impl<'a> Lowerer<'a> {
     /// its `display` returns. `None` for a primitive.
     fn lower_displayed(&mut self, arg: &Expr, call: &Expr) -> Option<Operand> {
         match strip_borrow(&self.type_of(arg)) {
-            Type::Struct(..) | Type::Enum(..) | Type::Array(..) => {
+            Type::Struct(..) | Type::Enum(..) | Type::Array(..) | Type::Slice(_) => {
                 Some(self.lower_method_call_with(arg, "display", &[], call, false, Some(Type::String)))
             }
             Type::Tuple(items) if !items.is_empty() => Some(self.lower_native_display(arg)),
@@ -2756,6 +2787,8 @@ impl<'a> Lowerer<'a> {
             Type::Bool => ("bool_to_string", operand),
             Type::Char => ("char_to_string", operand),
             Type::Float(_) => ("float_to_string", operand),
+            // The operand never finishes, so this text is never read.
+            Type::Never => return Operand::Constant(Constant::Str(String::new())),
             other => panic!("no text form is lowered for {other:?}"),
         };
         self.emit_call(CallTarget(builtin.to_string()), vec![operand], Type::String)
@@ -3629,6 +3662,12 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_place(&mut self, expr: &Expr) -> Place {
+        // A place in the source has a location even when its type is `Never`.
+        let is_place = matches!(expr, Expr::Ident(..) | Expr::Field { .. } | Expr::Index { .. } | Expr::Unary { .. });
+        if !is_place && self.type_of(expr) == Type::Never {
+            self.lower_operand(expr);
+            return Place::Local(self.declare_local(None, Type::Never, false));
+        }
         self.at(expr_span(expr), |this| this.lower_place_at(expr))
     }
 
@@ -3686,6 +3725,10 @@ impl<'a> Lowerer<'a> {
     /// that lowering `expr` later finds the element as it is by then.
     /// `effects` says whether anything that runs in between may write.
     fn evaluate_place_operands(&mut self, expr: &Expr, effects: bool) {
+        // The left side of `place op= value` is the place, already evaluated.
+        if self.evaluated_places.contains_key(&std::ptr::from_ref(expr)) {
+            return;
+        }
         match expr {
             Expr::Ident(..) => {}
             Expr::Field { base, .. } => self.evaluate_place_operands(base, effects),
@@ -3765,7 +3808,15 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Call { .. } => match self.lower_call(expr) {
                 Operand::Copy(place) | Operand::Move(place) => place,
-                Operand::Constant(_) => panic!("a unit-returning call has no place"),
+                // The call returns `()`, or lowering already knows its value.
+                value @ Operand::Constant(_) => {
+                    let ty = self.type_of(expr);
+                    let temp = Place::Local(self.declare_local(None, ty.clone(), false));
+                    if ty != Type::Unit {
+                        self.push(Statement::Assign(temp.clone(), Rvalue::Use(value)));
+                    }
+                    temp
+                }
             },
             Expr::Unary { op: AstUnOp::Deref, expr: inner, .. } if self.boxed(&self.type_of(inner)).is_some() => {
                 let ty = self.type_of(expr);
@@ -4712,6 +4763,9 @@ impl<'a> Lowerer<'a> {
         {
             return len;
         }
+        if matches!((method, strip_borrow(&receiver_ty)), ("as_ptr" | "as_mut_ptr", Type::Slice(_))) {
+            return self.lower_slice_ptr_method(receiver, method, call_expr, result_ty);
+        }
         if let Type::RawPointer { ty: pointee, .. } = strip_borrow(&receiver_ty) {
             let pointee = pointee.as_ref().clone();
             return self.lower_pointer_method(receiver, &pointee, method, args, call_expr);
@@ -4751,6 +4805,23 @@ impl<'a> Lowerer<'a> {
         }
         let callee = self.callee(&self.symbolic_type_of(receiver), &type_name, method, trait_call);
         self.lower_callee(callee, receiver, args, call_expr, borrow_args, result_ty)
+    }
+
+    /// Lowers `slice.as_ptr()` / `slice.as_mut_ptr()` as a call to the
+    /// `slice_as_ptr` / `slice_as_mut_ptr` intrinsic already handled by
+    /// comptime, Cranelift, LLVM and autodiff.
+    fn lower_slice_ptr_method(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        call_expr: &Expr,
+        result_ty: Option<Type>,
+    ) -> Operand {
+        self.single_borrow(receiver);
+        let place = self.lower_place(receiver);
+        let target = if method == "as_mut_ptr" { "slice_as_mut_ptr" } else { "slice_as_ptr" };
+        let ty = result_ty.unwrap_or_else(|| self.type_of(call_expr));
+        self.emit_call(CallTarget(target.to_string()), vec![Operand::Copy(place)], ty)
     }
 
     /// Inlined so a failed check reports the caller's location.

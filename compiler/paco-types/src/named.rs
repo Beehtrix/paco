@@ -1222,7 +1222,7 @@ pub(crate) fn solve_from_hint(
     // parameters — a plain type parameter like `Vec<T>`'s `T` needs this too.
     let unbound = params.iter().any(|param| {
         param.takes_argument()
-    } && matches!(substitutions.get(&param.name), Some(Type::Generic(name)) if name == &param.name));
+    } && matches!(substitutions.get(&param.name), Some(Type::Generic(name)) if name == &param.name || name.contains('#')));
     if !unbound {
         return;
     }

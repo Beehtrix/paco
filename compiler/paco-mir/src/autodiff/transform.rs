@@ -1358,7 +1358,7 @@ impl<'j, 'l, 'a> Job<'j, 'l, 'a> {
                 }
                 builder.finish(Terminator::SwitchInt { discriminant, targets: mapped, otherwise: next });
             }
-            Terminator::CallIndirect { callee, args, destination, resume } => {
+            Terminator::CallIndirect { callee, args, destination, resume, c_signature } => {
                 let mut callee = callee.clone();
                 map_operand(&mut callee, shift);
                 let mut args = args.clone();
@@ -1372,7 +1372,8 @@ impl<'j, 'l, 'a> Job<'j, 'l, 'a> {
                 if self.preds[to].len() + usize::from(to == 0) > 1 {
                     trampolines.push((next, block, to));
                 }
-                builder.finish(Terminator::CallIndirect { callee, args, destination, resume: next });
+                let c_signature = c_signature.clone();
+                builder.finish(Terminator::CallIndirect { callee, args, destination, resume: next, c_signature });
             }
             Terminator::Unreachable => {
                 builder.finish(Terminator::Unreachable);

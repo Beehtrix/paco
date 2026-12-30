@@ -120,8 +120,9 @@ later use that determines it: `v.push(1)`, an argument of a known type, a struct
 left incomplete, shown with `_` in the message, and the compiler cannot lay the value out. An empty array \
 `[]` has no element to take a type from, so it needs an expected type (`let a: [i64; 0] = [];`). The operands \
 of a comparison complete each other (`x == Option::None`), so two that both leave the type open, as in \
-`Option::None == Option::None`, have the same problem."""
-cause = "An unannotated `let` holds a value whose generic parameter no later use determines, or neither operand of a comparison determines it."
+`Option::None == Option::None`, have the same problem. So does a value outside a `let` that nothing \
+completes, as in `None;` or `Vec::new().len()`."""
+cause = "An unannotated `let` holds a value whose generic parameter no later use determines, neither operand of a comparison determines it, or nothing around a value does."
 fix = "Annotate the binding (`let v: Vec<i64> = Vec::new();`), or use it in a way that fixes the type. Bind an operand to an annotated `let` first."
 spec_ref = "docs/design/spec.md#collection-construction"
 introduced_in = "first-beta"
@@ -237,14 +238,15 @@ status = "active"
 lint = false
 
 [E0365]
-message_template = "a pattern splice `#(..)` belongs inside a `quote`"
+message_template = "a splice `#(..)` belongs inside a `quote`"
 severity = "error"
 explanation = """
-`#(p)` in a pattern is a splice point of a `quote` template: when the template is evaluated, a \
-`Code` expression spelling a pattern takes its place. Ordinary code has no template to fill, so \
-the splice has nothing to stand for."""
-cause = "A `match` arm, `let` or other pattern outside a `quote { .. }` starts with `#(`."
-fix = "Write the pattern itself, or move the code into a `quote` that a `comptime` function evaluates."
+`#(expr)` is a splice point of a `quote` template: when the template is evaluated, the value of \
+the expression takes its place. Ordinary code has no template to fill, so the splice has nothing \
+to stand for. The expression inside a splice is ordinary code too, and needs a `quote` of its own \
+to hold another splice."""
+cause = "An expression, type, pattern, field or function name outside a `quote { .. }` is written `#(..)`."
+fix = "Write the code itself, or move it into a `quote` that a `comptime` function evaluates."
 spec_ref = "docs/design/spec.md#building-code-reflection-and-quote"
 introduced_in = "first-beta"
 status = "active"
@@ -1179,8 +1181,8 @@ lint = false
 message_template = "cannot mutate immutable `{name}`"
 severity = "error"
 explanation = """
-Mutability belongs to the binding. Assigning to a binding, taking `&mut` of it, or calling a `&mut self` method on it requires `let mut`. A `&mut []T` changes elements and never replaces the buffer it views: `*r = other` through one is rejected, also in a generic function called with a `[]T`."""
-cause = "The binding (or the place behind it) was declared without `mut`, or a `[]T` was replaced through a `&mut` borrow of it."
+Mutability belongs to the binding. Assigning to a binding, taking `&mut` of it, or calling a `&mut self` method on it requires `let mut`. A shared borrow in a field or an element is never written through, even when the binding is `mut`. A `&mut []T` changes elements and never replaces the buffer it views: `*r = other` through one is rejected, also in a generic function called with a `[]T`. A function, a constant, a type and an enum variant are not bindings, and nothing can be assigned to their names."""
+cause = "The binding (or the place behind it) was declared without `mut`, a `[]T` was replaced through a `&mut` borrow of it, or the name assigned to is not a variable."
 fix = "Declare the binding with `let mut`, or borrow it mutably from a mutable owner. To replace a `[]T`, assign to its owner, or call `Vec::set` for an element."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0002-mutability.md"
@@ -1276,12 +1278,13 @@ status = "active"
 lint = false
 
 [E0317]
-message_template = "duplicate constant `{name}`"
+message_template = "duplicate {kind} `{name}`"
 severity = "error"
 explanation = """
-Each `const` name is declared once per module."""
-cause = "Two `const` declarations in the same module share a name."
-fix = "Rename or remove one of the constants."
+The functions and constants of a module share one set of names, so that a use of a name means \
+one thing. Each name is declared once per module, and an associated constant once per type."""
+cause = "Two functions, two constants, or a function and a constant in the same module share a name."
+fix = "Rename or remove one of them. To give several types a function of the same name, write it as a method."
 spec_ref = "docs/design/spec.md#17-constants-and-compile-time-values"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0008-constants.md"
 introduced_in = "phase-6"
@@ -1531,9 +1534,9 @@ lint = false
 message_template = "`{type}` cannot be passed to C by value; pass `*const {type}` or `*mut {type}`"
 severity = "error"
 explanation = """
-How C passes a struct by value depends on the target, its size and its fields, and Paco does not implement those rules. Passing one anyway would let each side read the other's registers or stack wrongly, with no error. A signature that crosses to C therefore takes only integers, `f32`, `f64`, `bool`, raw pointers, `extern "C" fn` pointers, and enums with a `#[repr]`."""
+A signature that crosses to C takes integers, `f32`, `f64`, `bool`, raw pointers, `extern "C" fn` pointers, enums with a `#[repr]`, and `#[repr(C)]` structs and unions made of these. C has no way to receive anything else: each side would read the other's registers or stack wrongly, with no error. A struct that is empty, `packed` or has an `align(N)` is left out because C compilers disagree on how to pass it."""
 cause = "An `extern` function, an exported `extern \"C\" fn` or an `extern \"C\" fn` pointer type takes or returns another type by value."
-fix = "Pass a pointer to a `#[repr(C)]` struct, through a small C wrapper if the library takes the struct by value. Give an enum without payloads a `#[repr]`."
+fix = "Give the struct a `#[repr(C)]`, or an enum without payloads a `#[repr]`, if C declares it that way. Otherwise pass a pointer."
 spec_ref = "docs/design/spec.md#18-foreign-function-interface"
 introduced_in = "1.0.0"
 status = "active"
@@ -1674,6 +1677,18 @@ introduced_in = "1.0.0"
 status = "active"
 lint = false
 
+[E0384]
+message_template = "this argument is for the parameter `{expected}`, not `{name}`"
+severity = "error"
+explanation = """
+Arguments go to parameters by position, and a name in front of one, `f(capacity: 8)`, states which parameter it is for. It must be the name of the parameter in that position: `sub(b: 1, a: 5)` does not reorder the arguments. Built-in functions other than `channel`, enum variants and function values have no parameter names."""
+cause = "A named argument has a name that is not the one of the parameter in its position."
+fix = "Put the arguments in the order of the parameters, correct the name, or remove it."
+spec_ref = "docs/design/spec.md#2-basic-syntax"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0401]
 message_template = "non-exhaustive match: missing `{witness}`"
 severity = "error"
@@ -1798,9 +1813,9 @@ lint = false
 message_template = "ambiguous returned reference lifetime in `{fn}`; add an explicit `'a` lifetime annotation"
 severity = "error"
 explanation = """
-When a function returns a reference and takes more than one borrowed parameter, the compiler cannot tell which parameter the result borrows from."""
-cause = "A function returns a reference, takes two or more borrowed parameters, and names no lifetime on the return type."
-fix = "Annotate the return type and the intended parameter with the same explicit lifetime, such as `fn pick<'a>(a: &'a T, b: &T) -> &'a T`."
+When a function returns a reference and takes more than one borrowed parameter, the compiler cannot tell which parameter the result borrows from. What a method that borrows `self` returns follows `self`. A caller goes by the signature, so a body that returns a borrow of a parameter the signature leaves out is rejected too, and so is a method of `methods T: Trait` whose result borrows more than the trait's declaration says."""
+cause = "A function returns a reference, takes two or more borrowed parameters, and names no lifetime on the return type; or it returns a borrow of a parameter that its signature, or its trait's, doesn't name."
+fix = "Annotate the return type and the intended parameter with the same explicit lifetime, such as `fn pick<'a>(a: &'a T, b: &T) -> &'a T`, or `&'a self` for a receiver."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "1.0.0"
 status = "active"

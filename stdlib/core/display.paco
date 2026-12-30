@@ -66,6 +66,17 @@ pub methods<T: Display> Vec<T> {
     }
 }
 
+/// `[1, 2]`, as a `Vec` shows itself.
+pub methods<T: Display> []T {
+    pub fn display(&self) -> string {
+        let mut items: Vec<string> = Vec::new();
+        for i in 0..self.len() {
+            items.push(self[i].display());
+        }
+        "[" + items.join(&", ") + "]"
+    }
+}
+
 /// `{a: 1, b: 2}`, in the order `iter` gives the entries.
 pub methods<K: Display, V: Display> Map<K, V> {
     pub fn display(&self) -> string {

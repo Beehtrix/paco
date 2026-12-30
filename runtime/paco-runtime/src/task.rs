@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 
+use crate::join::Finish;
 use crate::locals::Locals;
 use crate::scheduler::SchedulerShared;
 use crate::stack::{Stack, StackFrame, new_stack};
@@ -43,9 +44,16 @@ thread_local! {
 
 pub(crate) type TaskCoroutine = Coroutine<(), (), (), Stack>;
 
+struct Unfinished {
+    coroutine: TaskCoroutine,
+    /// The task's locals while it is parked.
+    locals: Locals,
+    completion: Arc<dyn Finish>,
+}
+
 pub(crate) struct TaskEntry {
-    /// The coroutine and, while it is parked, the task's locals.
-    coroutine: std::sync::Mutex<Option<(TaskCoroutine, Locals)>>,
+    /// None once the task has finished.
+    coroutine: std::sync::Mutex<Option<Unfinished>>,
     yielder: Arc<AtomicUsize>,
     stack: StackFrame,
 }
@@ -105,7 +113,7 @@ thread_local! {
     static CURRENT_TASK: std::cell::RefCell<Option<TaskRef>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn spawn_task<F>(body: F) -> TaskRef
+pub(crate) fn spawn_task<F>(body: F, completion: Arc<dyn Finish>) -> TaskRef
 where
     F: FnOnce() + Send + 'static,
 {
@@ -119,7 +127,11 @@ where
         CURRENT_YIELDER.with(|cell| cell.set(ptr));
         body();
     });
-    Arc::new(TaskEntry { coroutine: std::sync::Mutex::new(Some((coroutine, Locals::new()))), yielder, stack: frame })
+    Arc::new(TaskEntry {
+        coroutine: std::sync::Mutex::new(Some(Unfinished { coroutine, locals: Locals::new(), completion })),
+        yielder,
+        stack: frame,
+    })
 }
 
 pub(crate) fn resume(task: &TaskRef, scheduler: &Arc<SchedulerShared>) -> TaskPoll {
@@ -128,7 +140,7 @@ pub(crate) fn resume(task: &TaskRef, scheduler: &Arc<SchedulerShared>) -> TaskPo
     CURRENT_WAKER.with(|cell| *cell.borrow_mut() = waker);
 
     let mut guard = task.coroutine.lock().expect("task lock is never held across a panic: the task's own is caught");
-    let (coroutine, locals) = guard.as_mut().expect("resumed a finished task");
+    let Unfinished { coroutine, locals, .. } = guard.as_mut().expect("resumed a finished task");
     locals.stack = &task.stack;
     CURRENT_YIELDER.with(|cell| cell.set(task.yielder.load(Ordering::Acquire) as *const ()));
     let outcome = crate::locals::run_with(locals, || catch_unwind(AssertUnwindSafe(|| coroutine.resume(()))));
@@ -140,7 +152,12 @@ pub(crate) fn resume(task: &TaskRef, scheduler: &Arc<SchedulerShared>) -> TaskPo
     match outcome {
         Ok(CoroutineResult::Yield(())) => TaskPoll::Suspended,
         Ok(CoroutineResult::Return(())) | Err(_) => {
-            *guard = None;
+            let finished = guard.take();
+            drop(guard);
+            if let Some(Unfinished { coroutine, completion, .. }) = finished {
+                drop(coroutine);
+                completion.finish();
+            }
             TaskPoll::Finished
         }
     }
@@ -149,4 +166,38 @@ pub(crate) fn resume(task: &TaskRef, scheduler: &Arc<SchedulerShared>) -> TaskPo
 pub(crate) enum TaskPoll {
     Suspended,
     Finished,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Weak;
+
+    use super::*;
+
+    struct ReleasedBefore {
+        held: Weak<()>,
+        released: AtomicBool,
+    }
+
+    impl Finish for ReleasedBefore {
+        fn finish(&self) {
+            self.released.store(self.held.upgrade().is_none(), Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn a_task_finishes_after_its_stack_let_go_of_everything() {
+        let runtime = crate::scheduler::Runtime::new(1);
+        let held = Arc::new(());
+        let completion = Arc::new(ReleasedBefore { held: Arc::downgrade(&held), released: AtomicBool::new(false) });
+        runtime.spawn_raw(
+            move || {
+                let _held = held;
+                yield_now();
+            },
+            completion.clone(),
+        );
+        runtime.run_until_idle();
+        assert!(completion.released.load(Ordering::Acquire));
+    }
 }

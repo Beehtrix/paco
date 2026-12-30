@@ -165,3 +165,11 @@ fn an_attribute_with_a_call_and_an_offset_of_keep_their_form() {
     let (module, comments) = parsed(source).expect("parses");
     assert_eq!(format_module_with_comments(&module, source, &comments), source);
 }
+
+#[test]
+fn a_trailing_comma_in_type_arguments_goes_in_a_file_with_comments() {
+    let source = "// c\nfn f(m: Map<i64,   i64,>) {}\n";
+    let (module, comments) = parsed(source).expect("parses");
+    let formatted = format_module_with_comments(&module, source, &comments);
+    assert!(formatted.contains("m: Map<i64, i64>)"), "{formatted}");
+}

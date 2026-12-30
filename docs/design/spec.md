@@ -106,11 +106,22 @@ Decisions:
   last expression of a block, without `;`, is its value; an expression ending
   in a block (`if`, `match`, `while`, `for`, `loop`, `{ }`) used as a statement
   needs no `;`.
-- **Last expression is the return**, but `return` exists for early exit.
+- **Last expression is the return**, but `return` exists for early exit. Code
+  after it in the same block is checked like the rest, and never runs.
+- **`return`, `break`, `continue` and `panic(..)` are expressions that give no
+  value**, so they go where a value of any type is expected: `None => return,` in a
+  `match`, or `let n: i64 = panic("not yet");`.
+- **The functions and constants of a module share one set of names.** Declaring a
+  name twice is `PACO-E0317`, and assigning to one is `PACO-E0307`: only variables
+  can be assigned to.
+- **Every comma-separated list may end in a comma.** `paco fmt` prints a list on one
+  line without it.
 - **Named arguments are optional at the call site.** `f(capacity: 8)` and
   `f(8)` are both valid; a named argument must match the parameter's declared
-  name. Naming is a readability choice, not part of the signature — there are no
-  keyword-only parameters and no defaults.
+  name (`PACO-E0384`). Arguments go in the order of the parameters, and a name
+  does not move one. Naming is a readability choice, not part of the signature:
+  there are no keyword-only parameters and no defaults. Built-in functions other
+  than `channel`, enum variants and function values take arguments by position only.
 - **A bare field name in a struct literal is shorthand**: `Linear { w, b }` means
   `Linear { w: w, b: b }`, and the two forms mix (`Linear { w, b: 3 }`).
 - **A struct literal in the header of `if`, `while`, `for` or `match` goes inside
@@ -134,7 +145,8 @@ is evaluated: `f(x, bump(&mut x))` passes the value `x` had before `bump` ran.
 3. `place = value` evaluates the place's sub-expressions (the index in
    `v[i]`), then `value`, then stores. `place op= value` evaluates the place's
    sub-expressions once, then `value`, then reads the place, applies the
-   operator and stores.
+   operator and stores. What a call in the place borrows stays borrowed until
+   the store: in `*f(&mut v) = value`, `value` cannot change `v` (`PACO-E0604`).
 4. A struct, enum or union literal evaluates its field expressions in the
    order written, not declaration order. Tuples and arrays evaluate elements
    left to right; `[value; N]` evaluates `value` once.
@@ -407,6 +419,18 @@ struct Lexer {
   ```
 
   A value whose drop runs no such method keeps its borrows only while it is used.
+- A borrow taken through another borrow is of what that one points to, not of the
+  variable or temporary that holds it. After `let inner = self.inner();`, both
+  `&inner.items` and `&self.inner().items` borrow `self` and may be returned.
+- A borrow read out of a field, an element or a call's result (`holder.r`,
+  `list[0]`, `*rr`) stays a borrow of what it points to, and not of the value it
+  was read from. A shared one can't be written through, even when the variable it
+  is reached from is `mut` (`PACO-E0307`).
+- A generator holds every borrow its `iter fn` was given, and dropping it uses
+  them: the drop runs the `drop` methods of the locals its body still holds, and
+  `Generator<T>` doesn't show them. The borrows are live until the generator is
+  dropped or moved, as into the `for` that consumes it (`PACO-E0604`). A cell or
+  an object that hides its type can't hold a generator (`PACO-E0602`).
 
 A function used as a value has one of two types, `fn(A) -> R` and
 `move fn(A) -> R`: see "Closures" below.
@@ -556,6 +580,15 @@ Types:
     function that wrote it, stored in a value that outlives that block, or kept
     across iterations of a loop whose body wrote it (`PACO-E0602`; the fix is
     `move`).
+
+Leaving early:
+
+- `return` and `?` leave the closure, not the function that wrote it. Where the place
+  the closure is written says what it returns, as a parameter does, they follow the
+  rules of a function that returns that type.
+- Anywhere else, a closure returns the type of its body and of its `return`s, which
+  have to agree (`PACO-E0302`). `|x| { if x < 0 { return None; } Some(x) }` returns an
+  `Option`. `?` then doesn't convert an error: another type is `PACO-E0324`.
 
 Calls:
 
@@ -1102,7 +1135,7 @@ none:
 `#[derive(Display)]` shows a value by its variant: `Rectangle { width: 1, height: 2 }`,
 `Circle(1)` or `Point`. `print(e)` of a struct or an enum prints what its
 `display` returns, and is an error when the type has none. `Option` and `Result`
-show their variant, `Some(1)`; `Vec` shows `[1, 2]`, `Map` `{a: 1}`, `Set` `{1, 2}`, a
+show their variant, `Some(1)`; `Vec` and a slice show `[1, 2]`, `Map` `{a: 1}`, `Set` `{1, 2}`, a
 tuple `(1, a)` and a `Box` what it holds, each when its parts satisfy `Display`. There
 is no separate `Debug`: `display` already names the type and its fields.
 
@@ -1504,8 +1537,8 @@ and is masked to the width in release builds, matching the overflow rule of §9.
 
 A compound assignment `place op= value`, for `op` one of `+ - * / % & | ^ << >>`,
 is `place = place op value` with the place evaluated once: the expressions that
-locate it (an index, a call) run first, then the place is read, then `value` runs,
-and the result is written back, so `v[next()] += 1` calls `next` once. It needs
+locate it (an index, a call) run first, then `value`, then the place is read
+and the result is written back (§2, rule 3), so `v[next()] += 1` calls `next` once. It needs
 what `op` needs (`Add` for `+=`, two strings for `+=` on a `string`), a numeric
 literal `value` takes the place's type (`x += 1` on an `i32`), and the place must
 be assignable, as for `=`.
@@ -2531,6 +2564,26 @@ the admission criteria and the target organization. The one marker trait the
 compiler satisfies natively for them, `Numeric`, is in the prelude with the
 other traits it resolves.
 
+Rules of `stdlib::net` for time, closing and TLS:
+
+- Without a deadline, `connect`, `read` and `write` wait as long as the peer does.
+  `connect_timeout(&host, port, limit)` bounds the name lookup and every address
+  tried together. `stream.set_deadline(limit)` bounds everything done on the stream
+  from then on, together, until it is set again or `clear_deadline()` takes it away:
+  a peer that sends a byte at a time gains nothing. Past it, an operation is a
+  `TimedOut` error, and so is the next one.
+- `listener.close()` and `stream.close()` take `&self`. A task waiting in `accept`,
+  `read` or `write` on it wakes, and that call and every later one is a
+  `NotConnected` error.
+- `listen(port)` listens on every IPv4 interface; `listen_on(&address, port)` on one
+  address, such as `127.0.0.1`.
+- `stream.start_tls(&host)` makes the connection a TLS one, as the client of `host`.
+  It speaks TLS 1.2 and 1.3 and always checks the certificate and the name; nothing
+  turns the check off. An error says which check failed and closes the connection. The
+  trusted roots are Mozilla's, built into the program, or those in the PEM file named
+  by the environment variable `SSL_CERT_FILE`. An end the peer doesn't announce is an
+  `UnexpectedEof` error. There is no server side yet.
+
 `print` ends every value with a line break and does not report an error.
 `stdlib::io` writes without one and returns `Result<(), IoError>`:
 
@@ -2886,6 +2939,9 @@ ambiguous; the compiler reports it and suggests the annotation:
 // No annotation:
 fn first(s: &string) -> &string { ... }
 
+// A method's result follows `self`:
+fn row(&self, at: &i64) -> &Row { &self.rows[*at] }
+
 // Ambiguous: which input does the return follow? Then you annotate.
 fn longest<'a>(x: &'a string, y: &'a string) -> &'a string {
     if x.len() > y.len() { x } else { y }
@@ -2893,6 +2949,13 @@ fn longest<'a>(x: &'a string, y: &'a string) -> &'a string {
 ```
 
 - A struct that holds a borrow rarely needs a lifetime parameter (§3).
+- A borrow returned by a method that takes `&self` or `&mut self` follows `self`
+  unless a lifetime says otherwise, whatever other borrows it takes. A receiver
+  can carry a lifetime too: `&'a self`, `&'a mut self`.
+- The signature is what a caller goes by, so the body is held to it: returning a
+  borrow of a parameter that the signature leaves out is `PACO-E0603`. So is a
+  method of `methods T: Trait` whose result borrows a parameter that the trait's
+  declaration leaves out.
 - `'static` is deduced, not written.
 - The diagnostic contains the exact annotation to paste.
 
@@ -3142,8 +3205,14 @@ No function may be named `offset_of` (`PACO-E0379`).
 
 What crosses to C by value, in an `extern` block, an `extern "C" fn` item or an
 `extern "C" fn` pointer type, is an integer, `f32`, `f64`, `bool`, a raw
-pointer, an `extern "C" fn` pointer, or an enum with `C` or an integer type and
-no `align(N)`. Any other type is `PACO-E0371`; pass a pointer to it. An array is
+pointer, an `extern "C" fn` pointer, an enum with `C` or an integer type and
+no `align(N)`, or a `#[repr(C)]` struct or union. Such a struct or union has at
+least one field, no `packed` or `align(N)`, and only fields of these types or
+arrays of them. The compiler passes it as the target's C compiler does: by the
+[System V x86-64](https://gitlab.com/x86-psABIs/x86-64-ABI),
+[AAPCS64](https://github.com/ARM-software/abi-aa) or
+[Windows x64](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention)
+rules. Any other type is `PACO-E0371`; pass a pointer to it. An array is
 `PACO-E0370`, because C passes none by value: declare the parameter as `*const T`
 and pass `a.as_ptr()`, or `*mut T` and `a.as_mut_ptr()`. C must return only values the enum
 declares, as it must return only 0 or 1 for a `bool`: any other value breaks the

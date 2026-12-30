@@ -60,7 +60,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # The same tests take twice as long on some of the hosted runners.
+    timeout-minutes: 40
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
@@ -125,6 +126,11 @@ jobs:
         if: ${{ !cancelled() && !matrix.leaks }}
         working-directory: runtime
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Third-party notices are up to date (Linux)
+        if: runner.os == 'Linux' && !cancelled()
+        working-directory: .
+        run: scripts/third_party_notices.py --check
 
       - name: Static link every std module (Linux)
         if: runner.os == 'Linux' && !cancelled() && !matrix.leaks

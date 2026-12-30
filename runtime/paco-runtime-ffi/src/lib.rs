@@ -28,6 +28,7 @@ mod panic;
 mod process;
 mod stdin;
 mod time;
+mod tls;
 mod trace;
 pub use env::*;
 #[cfg(unix)]
@@ -35,6 +36,7 @@ pub use fd::*;
 pub use fs::*;
 pub use helpers::*;
 pub use net::*;
+pub use os_error::{paco_rt_os_error_kind, paco_rt_os_error_message};
 pub use panic::*;
 pub use process::*;
 pub use stdin::*;
