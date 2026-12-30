@@ -7162,8 +7162,10 @@ fn infer_call(
                     Diagnostic::error("PACO-E0314", span, message)
                         .with_note(format!("`#[derive(Display)]` on `{name}` generates it")),
                 );
-            } else if !matches!(ty, Type::Error | Type::Unknown | Type::Never | Type::TypeValue(_) | Type::Code)
-                && !matches!(ty, Type::Struct(_, args) | Type::Enum(_, args) if args.is_empty())
+            } else if !matches!(
+                ty,
+                Type::Error | Type::Unknown | Type::Never | Type::TypeValue(_) | Type::Code | Type::Float(_)
+            ) && !matches!(ty, Type::Struct(_, args) | Type::Enum(_, args) if args.is_empty())
                 && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
             {
                 let message = format!("`{}` does not satisfy `Display`; `print` requires it", ty.name());
