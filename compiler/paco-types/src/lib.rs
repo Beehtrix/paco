@@ -4183,7 +4183,8 @@ fn infer_test_assert_call(
     Type::Unit
 }
 
-fn nominal_self_type(name: &str, params: &[ast::GenericParam], is_enum: bool) -> Type {
+/// The type `Self` names in the declaration of `name`: `Pair<T>`.
+pub fn nominal_self_type(name: &str, params: &[ast::GenericParam], is_enum: bool) -> Type {
     let args = ast::generic_names(params).into_iter().map(Type::Generic).collect();
     if is_enum { Type::Enum(name.to_string(), args) } else { Type::Struct(name.to_string(), args) }
 }

@@ -1189,6 +1189,13 @@ struct User {
 }
 ```
 
+The block a derive generates for a type with parameters declares them, each type
+parameter bounded by the derived trait as well as by the type's own bounds:
+`#[derive(Clone)] struct Pair<T>` generates `methods<T: Clone> Pair<T>`, so a
+`Pair<T>` has `clone` when `T` does. A `const` or `dim` parameter takes no bound, and
+a template that writes its own parameters, `methods<..> #(t)`, keeps them. `type_name(t)`
+is the name without the parameters.
+
 Typical uses are generated parsers and serializers: the generation runs at
 compile time, so it costs nothing at run time.
 
