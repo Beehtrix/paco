@@ -1,0 +1,8 @@
+fn show(n: Rc<i64>) {
+    print(n.get());
+}
+
+fn main() {
+    let rc = Rc::new(1);
+    spawn show(rc);
+}

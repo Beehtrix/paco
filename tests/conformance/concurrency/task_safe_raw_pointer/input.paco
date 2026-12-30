@@ -1,0 +1,21 @@
+extern "C" {
+    fn malloc(size: u64) -> *mut u8;
+}
+
+struct Handle {
+    raw: *mut u8,
+}
+
+fn use_ptr(p: *mut u8) {
+    print("pointer");
+}
+
+fn use_handle(h: Handle) {
+    print("handle");
+}
+
+fn main() {
+    let p = unsafe { malloc(8 as u64) };
+    spawn use_ptr(p);
+    spawn use_handle(Handle { raw: p });
+}

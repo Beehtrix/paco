@@ -1404,6 +1404,18 @@ introduced_in = "phase-13"
 status = "active"
 lint = false
 
+[E0380]
+message_template = "`#[task_safe]` on `{name}` has no effect: only a struct with a raw-pointer field needs it"
+severity = "error"
+explanation = """
+`#[task_safe]` is the author's promise about the foreign resource behind a raw pointer: any thread may use and drop it, the struct's `&self` methods may run at the same moment, and what needs to be alone takes `&mut self`. For every other field the compiler decides by itself, so on a struct without a raw pointer, or on an enum, there is nothing to promise."""
+cause = "The attribute marks a type that has no raw-pointer field."
+fix = "Remove the attribute. If the type cannot cross into a task, change the field `PACO-E0505` points at."
+spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0381]
 message_template = "cannot assign to `{name}` inside a closure: the closure holds a copy"
 severity = "error"
@@ -1504,10 +1516,10 @@ lint = false
 message_template = "`{name}` cannot cross into another task: {reason}"
 severity = "error"
 explanation = """
-A spawned task may run on another worker thread, concurrently with the code that spawned it and after that code's stack frame is gone. Values shared across that boundary must be safe to use from two tasks at once: owned, not borrowed, and not an `Rc`, `Cell` or `RefCell`."""
-cause = "A `spawn` argument, a captured value, a channel element or a task result holds a borrow or a single-task cell."
-fix = "Use `Arc` for shared ownership, `Arc<Mutex<T>>` when both tasks write, and `move` closures that own what they capture."
-spec_ref = "docs/design/spec.md#8-concurrency-tasks-generators-and-channels"
+A spawned task may run on another worker thread, concurrently with the code that spawned it and after that code's stack frame is gone. Values shared across that boundary must be safe to use from two tasks at once: owned, not borrowed, and free of `Rc`, `Cell`, `RefCell`, function values, `dyn Trait` borrows, generators and bare raw pointers. A type parameter is judged by the type each call gives it."""
+cause = "A `spawn` argument, a captured value, a channel element or a task result holds a borrow or a part that only works inside one task."
+fix = "Use `Arc` for shared ownership and `Arc<Mutex<T>>` when both tasks write. Write a closure in the `spawn` itself. Wrap a raw pointer in a struct marked `#[task_safe]`."
+spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "1.0.0"
 status = "active"
 lint = false

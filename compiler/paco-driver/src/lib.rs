@@ -1800,7 +1800,7 @@ fn compile_parsed_module(
     let mut comptime_output = lowering::ComptimeOutput::default();
     let expanded = expand_derives_with_output(&module, &imports, &mut reporter, &mut comptime_output);
     apply_tensor_missing_library_hint(&mut reporter, project.as_ref());
-    let module = expanded.map_err(|_| emit_with_hints(&mut reporter, &sources))?;
+    let (module, _) = expanded.map_err(|_| emit_with_hints(&mut reporter, &sources))?;
 
     if !module.items.iter().any(|item| matches!(item, Item::Fn(function) if function.name == "main")) {
         reporter.push(Diagnostic::error("PACO-E0001", module.span, "main function was not found"));
@@ -1973,6 +1973,7 @@ fn module_contexts<'a>(
         .with_global_symbols(global_symbols.clone());
     let mut contexts =
         vec![ModuleContext { module, qualifier: String::new(), symbol_prefix: root_symbol, typed, registry, drops }];
+    let mut context_imports = vec![imports.to_vec()];
     for discovered_file in discovered {
         let mut file_imports = visible_imports(&discovered_file.module, discovered);
         if discovered_file.qualifier != "core"
@@ -1995,6 +1996,7 @@ fn module_contexts<'a>(
             registry,
             drops,
         });
+        context_imports.push(file_imports);
     }
     if !discovered.iter().any(|discovered_file| discovered_file.qualifier == "core")
         && let Some(prelude_module) = prelude
@@ -2008,8 +2010,19 @@ fn module_contexts<'a>(
             registry: registry.with_global_symbols(global_symbols),
             drops,
         });
+        context_imports.push(Vec::new());
     }
-    Ok(contexts)
+    let tasks: Vec<_> = contexts
+        .iter()
+        .zip(context_imports)
+        .map(|(context, imports)| paco_borrow::TaskModule {
+            module: context.module,
+            imports,
+            tasks: context.drops.tasks(),
+        })
+        .collect();
+    paco_borrow::check_task_needs(&tasks, reporter);
+    if reporter.has_errors() { Err(()) } else { Ok(contexts) }
 }
 
 fn emit_object(
@@ -2263,11 +2276,14 @@ fn check_parsed_module(
     }
     let prelude = load_prelude(&mut sources)?;
     let (module, prelude) = if is_prelude_file(file) { (prelude.unwrap_or(module), None) } else { (module, prelude) };
+    let mut prelude_tasks = paco_borrow::TaskSummary::default();
     if !discovered.iter().any(|discovered_file| discovered_file.qualifier == "core")
         && let Some(prelude_module) = &prelude
-        && check_prelude_module(prelude_module, &mut reporter).is_err()
     {
-        return Err(emit(&reporter, &sources));
+        match check_prelude_module(prelude_module, &mut reporter) {
+            Ok((_, drops, _)) => prelude_tasks = drops.tasks().clone(),
+            Err(()) => return Err(emit(&reporter, &sources)),
+        }
     }
     let mut imports = visible_imports(&module, &discovered);
     if let Some(prelude_module) = &prelude {
@@ -2277,7 +2293,8 @@ fn check_parsed_module(
     let mut output = lowering::ComptimeOutput::default();
     let expanded = expand_derives_with_output(&module, &imports, &mut reporter, &mut output);
     apply_tensor_missing_library_hint(&mut reporter, project.as_ref());
-    let module = expanded.map_err(|_| emit_with_hints(&mut reporter, &sources))?;
+    let (module, tasks) = expanded.map_err(|_| emit_with_hints(&mut reporter, &sources))?;
+    let mut summaries = vec![(&module, imports, tasks)];
     for discovered_file in &discovered {
         let mut file_imports = visible_imports(&discovered_file.module, &discovered);
         if discovered_file.qualifier != "core"
@@ -2287,8 +2304,20 @@ fn check_parsed_module(
         }
         let typed = paco_types::infer_module_with_imports(&discovered_file.module, &file_imports, &mut reporter)
             .map_err(|_| emit_with_hints(&mut reporter, &sources))?;
-        paco_borrow::check_typed_module(&discovered_file.module, &file_imports, &typed, &mut reporter)
+        let tasks = paco_borrow::check_typed_module(&discovered_file.module, &file_imports, &typed, &mut reporter)
             .map_err(|_| emit(&reporter, &sources))?;
+        summaries.push((&discovered_file.module, file_imports, tasks));
+    }
+    if let Some(prelude_module) = &prelude {
+        summaries.push((prelude_module, Vec::new(), prelude_tasks));
+    }
+    let tasks: Vec<_> = summaries
+        .iter()
+        .map(|(module, imports, tasks)| paco_borrow::TaskModule { module, imports: imports.clone(), tasks })
+        .collect();
+    paco_borrow::check_task_needs(&tasks, &mut reporter);
+    if reporter.has_errors() {
+        return Err(emit(&reporter, &sources));
     }
 
     Ok(CheckedProgram { sources, module, reporter, discovered, prelude, output })
@@ -2344,12 +2373,11 @@ fn run_check_pipeline(
     module: &Module,
     imports: &[(String, &Module)],
     reporter: &mut Reporter,
-) -> Result<(), GeneratedItemError> {
+) -> Result<paco_borrow::TaskSummary, GeneratedItemError> {
     let resolve_names = resolve_names_from_imports(imports);
     paco_resolve::resolve_module_with_imports(module, &resolve_names, reporter).map_err(|_| GeneratedItemError)?;
     let typed = paco_types::infer_module_with_imports(module, imports, reporter).map_err(|_| GeneratedItemError)?;
-    paco_borrow::check_typed_module(module, imports, &typed, reporter).map_err(|_| GeneratedItemError)?;
-    Ok(())
+    paco_borrow::check_typed_module(module, imports, &typed, reporter).map_err(|_| GeneratedItemError)
 }
 
 pub fn check_generated_item(
@@ -2384,6 +2412,7 @@ pub fn expand_derives(
     reporter: &mut Reporter,
 ) -> Result<Module, GeneratedItemError> {
     expand_derives_with_output(module, imports, reporter, &mut lowering::ComptimeOutput::default())
+        .map(|(expanded, _)| expanded)
 }
 
 struct DeriveRequest {
@@ -2397,7 +2426,7 @@ fn expand_derives_with_output(
     imports: &[(String, &Module)],
     reporter: &mut Reporter,
     output: &mut lowering::ComptimeOutput,
-) -> Result<Module, GeneratedItemError> {
+) -> Result<(Module, paco_borrow::TaskSummary), GeneratedItemError> {
     // `#[derivable(..)]` most often lives on a prelude trait declaration
     // (e.g. `Display`), not the user's own module, so every import's own
     // traits are scanned too, not just `module`'s.
@@ -2447,8 +2476,8 @@ fn expand_derives_with_output(
     if reporter.has_errors() {
         return Err(GeneratedItemError);
     }
-    run_check_pipeline(&expanded, imports, reporter)?;
-    Ok(expanded)
+    let tasks = run_check_pipeline(&expanded, imports, reporter)?;
+    Ok((expanded, tasks))
 }
 
 /// Runs each derive function on its type at compile time and returns the

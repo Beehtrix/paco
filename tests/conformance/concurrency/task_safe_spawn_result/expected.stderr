@@ -1,0 +1,2 @@
+error[PACO-E0505] input.paco:6:13: `Rc<i64>` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
+  note at input.paco:6:19: the task returns `Rc<i64>`

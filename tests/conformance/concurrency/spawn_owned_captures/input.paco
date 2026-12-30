@@ -31,8 +31,7 @@ fn start_blocking(word: string) -> JoinHandle<i64> {
 
 fn start_closure(tag: string) -> JoinHandle<i64> {
     let suffix = string_concat(&tag, &"!");
-    let shout = |n: i64| n * 2 + score(&suffix, &"beta!");
-    spawn shout(20)
+    spawn (|n: i64| n * 2 + score(&suffix, &"beta!"))(20)
 }
 
 fn report(handle: JoinHandle<i64>) {

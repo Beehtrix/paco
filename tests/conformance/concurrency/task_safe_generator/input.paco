@@ -1,0 +1,11 @@
+iter fn numbers() -> i64 {
+    yield 1;
+}
+
+fn drain(it: Generator<i64>) {
+    for n in it { print(n) }
+}
+
+fn main() {
+    spawn drain(numbers());
+}

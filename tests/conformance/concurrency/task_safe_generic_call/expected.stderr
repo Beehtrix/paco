@@ -1,0 +1,8 @@
+error[PACO-E0505] input.paco:24:5: `Rc<i64>` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
+  note at input.paco:14:24: `T` crosses into a task here
+error[PACO-E0505] input.paco:25:5: `&i64` cannot cross into another task: it is a bare reference; share it through `Arc`
+  note at input.paco:14:24: `T` crosses into a task here
+error[PACO-E0505] input.paco:27:5: `Cell<i64>` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
+  note at input.paco:14:24: `T` crosses into a task here
+error[PACO-E0505] input.paco:29:5: `Rc<i64>` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
+  note at input.paco:14:24: `T` crosses into a task here

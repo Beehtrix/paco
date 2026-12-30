@@ -25,8 +25,18 @@ prints it.
   that cannot be moved from, such as a field reached through `&mut`, without
   cloning it ([#271](https://github.com/pacolang/paco/issues/271)).
 
+- `#[task_safe]` on a struct with a raw-pointer field promises that the foreign
+  resource behind it may be used from any task (`PACO-E0380` elsewhere)
+  ([#312](https://github.com/pacolang/paco/issues/312)).
+
 ### Changed
 
+- An `Rc`, `Cell`, `RefCell`, stored closure, generator or bare raw pointer can
+  no longer cross into another task, in a `spawn` argument, a capture, a channel
+  or a task's result (`PACO-E0505`). A generic function that spawns is checked at
+  each call that instantiates it. Use `Arc` and `Mutex`. A `spawn { }` block can no
+  longer capture `&self`
+  ([#312](https://github.com/pacolang/paco/issues/312)).
 - `for` has three forms: `for x in &c` calls `iter` and binds `&T`,
   `for x in &mut c` calls `iter_mut` and binds `&mut T`, and `for x in c` calls
   `into_iter`, binds `T` and consumes `c`. It used to copy every element twice.
