@@ -2096,7 +2096,9 @@ fn check_file(file: PathBuf) -> Result<DriverOutput, String> {
     modules.extend(discovered.iter().map(|file| &file.module));
     modules.extend(prelude.as_ref());
     if !reporter.has_errors()
-        && (lowering::has_comptime(&modules) || modules.iter().any(|module| find_grad_call(module).is_some()))
+        && (lowering::has_comptime(&modules)
+            || lowering::may_replace_view(&modules)
+            || modules.iter().any(|module| find_grad_call(module).is_some()))
     {
         let mut imports = visible_imports(&module, &discovered);
         imports.extend(prelude.as_ref().map(|prelude| (String::new(), prelude)));

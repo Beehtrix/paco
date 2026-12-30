@@ -269,13 +269,20 @@ and has type `&[]T`. The index is a `Range<i64>`. The view borrows what `buf`
 borrows, so a function that receives `buf` as `&[]T` may return a part of it.
 The range fits when `0 <= a`, `a <= b` and `b <= buf.len()`; otherwise the borrow
 panics in every profile, as an index out of bounds does. `&buf[n..n]` is an empty
-view, also when `n` is the length. `buf[a..b]` without the `&` is `PACO-E0331`:
-it would be an owned `[]T`. `&mut buf[a..b]` is `PACO-E0331` until
-[#351](https://github.com/pacolang/paco/issues/351) decides what it means to
-assign through it. A gradient does not flow through a view of a range
-(`PACO-E0811`).
+view, also when `n` is the length. `&mut buf[a..b]` is a `&mut []T` over the same
+range, under the same rules, and borrows `buf` mutably. `buf[a..b]` without the
+`&` is `PACO-E0331`: it would be an owned `[]T`. A gradient does not flow through
+a view of a range (`PACO-E0811`).
 
-`&[]T` is represented as a fat pointer — data pointer plus length — so indexing
+A `&mut []T` changes elements and never replaces the buffer: it may cover only a
+part of an allocation, so there is no owner to give another buffer to.
+`*r = other` with `r: &mut []T` is `PACO-E0307`, and so is a call of a generic
+function that does it with a type parameter that is a `[]T`, `mem::replace`
+included. Assign to the owner instead (`buf = other`, `self.data = other`).
+`rows[0] = other` on a `Vec<[]T>` writes through `index_mut`, so it is rejected
+too; `rows.set(0, other)` replaces the element.
+
+`&[]T` and `&mut []T` are represented as a fat pointer — data pointer plus length — so indexing
 through a borrow costs one indirection, not two. See
 [RFC 0009, arrays and slices](https://github.com/pacolang/rfcs/blob/main/text/0009-arrays-and-slices.md).
 

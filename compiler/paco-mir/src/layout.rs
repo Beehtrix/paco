@@ -21,11 +21,10 @@ pub struct Layout {
     pub fields: Vec<FieldLayout>,
 }
 
-/// Whether `ty` is `&[]T`, held as its own data pointer and length like a
-/// `[]T`. `&mut []T` is a pointer to its owner's pair instead, since assigning
-/// through it replaces the owner's buffer.
-pub fn is_shared_view(ty: &Type) -> bool {
-    matches!(ty, Type::Borrow { mutable: false, ty } if matches!(ty.as_ref(), Type::Slice(_)))
+/// Whether `ty` is `&[]T` or `&mut []T`, held as its own data pointer and
+/// length like a `[]T`.
+pub fn is_slice_view(ty: &Type) -> bool {
+    matches!(ty, Type::Borrow { ty, .. } if matches!(ty.as_ref(), Type::Slice(_)))
 }
 
 pub fn scalar_layout(ty: &Type) -> Option<Layout> {

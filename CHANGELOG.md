@@ -61,6 +61,9 @@ prints it.
   range that doesn't fit panics with its bounds and the length. `&[]T` is now a
   data pointer and a length in compiled code, not a pointer to its owner's
   ([#350](https://github.com/pacolang/paco/issues/350)).
+- `&mut buf[a..b]` borrows a range of a `[]T`, or of a `&mut []T`, as a
+  `&mut []T`, under the same bounds rule
+  ([#351](https://github.com/pacolang/paco/issues/351)).
 - An enum variant can name its fields: `Rect { w: i64, h: i64 }` is built with
   `Shape::Rect { h: 2, w }` and matched with `Shape::Rect { w, .. }`. It used to
   crash the compiler. `VariantInfo` has a `named` field, and a `quote` template
@@ -126,6 +129,11 @@ prints it.
   imports that module, directly or through another import. It used to be enough
   for any module of the program to import it
   ([#366](https://github.com/pacolang/paco/issues/366)).
+- A `&mut []T` changes elements and never replaces the buffer. `*r = other` with
+  `r: &mut []T` is `PACO-E0307`, and so are a call of a generic function that
+  assigns through a `&mut T` with `T = []X`, such as `mem::replace`, and
+  `rows[0] = other` on a `Vec<[]T>`. Assign to the owner, or call `Vec::set`
+  ([#351](https://github.com/pacolang/paco/issues/351)).
 - A closure borrows what it captures instead of copying it, so it can change a
   captured variable and never allocates. `move |x| ..` captures by value and has
   the new type `move fn(..) -> ..`, which can be returned, stored past its block,

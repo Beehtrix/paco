@@ -4981,7 +4981,7 @@ fn infer_expr_uncached(
         }
         Expr::Cast { expr, ty, span } => infer_cast(expr, ty, *span, program, context, reporter),
         Expr::Index { base, index, span } => {
-            infer_index(expr, base, index, "Index", *span, None, program, context, reporter)
+            infer_index(expr, base, index, "Index", *span, false, program, context, reporter)
         }
         Expr::Closure { is_move, params, body, .. } => {
             infer_closure(expr, *is_move, params, body, program, context, reporter)
@@ -5250,7 +5250,7 @@ fn infer_borrow(
     let ty = match expr {
         Expr::Index { base, index, span } => {
             let trait_id = if mutable { "IndexMut" } else { "Index" };
-            let ty = infer_index(expr, base, index, trait_id, *span, Some(mutable), program, context, reporter);
+            let ty = infer_index(expr, base, index, trait_id, *span, true, program, context, reporter);
             program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
             ty
         }
@@ -5263,6 +5263,22 @@ fn infer_borrow(
         reporter.push(frozen_capture_note(diagnostic, expr, program, context));
     }
     Type::Borrow { mutable, ty: Box::new(ty) }
+}
+
+fn is_slice_or_view(ty: &Type) -> bool {
+    match ty {
+        Type::Borrow { ty, .. } => is_slice_or_view(ty),
+        ty => matches!(ty, Type::Slice(_)),
+    }
+}
+
+/// `PACO-E0307` for a write that would replace a whole `[]T` through a borrow.
+fn replaces_view(span: Span, instead: &str) -> Diagnostic {
+    Diagnostic::error(
+        "PACO-E0307",
+        span,
+        format!("cannot replace a `[]T` through a `&mut` borrow: a `&mut []T` only changes elements; {instead}"),
+    )
 }
 
 /// The type of the bounds of a prelude `Range`, what `a..b` makes.
@@ -7924,14 +7940,13 @@ fn report_private_field(struct_name: &str, field: &str, span: Span, reporter: &m
     reporter.push(Diagnostic::error("PACO-E0333", span, format!("field `{field}` is private in `{module}`")));
 }
 
-/// Why a slice can't be indexed by `range`, whose bounds are `bound`, under
-/// this `borrow`.
-fn range_problem(bound: &Type, range: &Type, borrow: Option<bool>) -> Option<String> {
-    match borrow {
-        Some(false) if compatible(bound, &Type::Int(IntWidth::I64)) => None,
-        Some(false) => Some(format!("a slice range must be `Range<i64>`, found {}", range.name())),
-        Some(true) => Some("a range of a slice can only be borrowed with `&`, not `&mut`".to_string()),
-        None => Some("a range of a slice must be borrowed: write `&` before it".to_string()),
+/// Why a slice can't be indexed by `range`, whose bounds are `bound`, when the
+/// index is `borrowed` or not.
+fn range_problem(bound: &Type, range: &Type, borrowed: bool) -> Option<String> {
+    match borrowed {
+        true if compatible(bound, &Type::Int(IntWidth::I64)) => None,
+        true => Some(format!("a slice range must be `Range<i64>`, found {}", range.name())),
+        false => Some("a range of a slice must be borrowed: write `&` or `&mut` before it".to_string()),
     }
 }
 
@@ -7941,8 +7956,8 @@ fn range_problem(bound: &Type, range: &Type, borrow: Option<bool>) -> Option<Str
 /// other type through its `methods T: Index<Idx>` block, the one whose `Idx`
 /// is the index's type (spec §6).
 ///
-/// `borrow` is the mutability of the `&` written right before the index, if
-/// any: only there may a slice be indexed by a range, which gives a `[]T`
+/// `borrowed` says that a `&` or `&mut` is written right before the index: only
+/// there may a slice be indexed by a range, which gives a `[]T`
 /// place that exists only as the view.
 #[allow(clippy::too_many_arguments)]
 fn infer_index(
@@ -7951,7 +7966,7 @@ fn infer_index(
     index: &[Expr],
     trait_id: &str,
     span: Span,
-    borrow: Option<bool>,
+    borrowed: bool,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
@@ -7976,7 +7991,7 @@ fn infer_index(
             return Type::Error;
         }
         if let Some(bound) = range_bound(&index_tys[0]) {
-            let Some(problem) = range_problem(bound, &index_tys[0], borrow) else { return receiver_ty };
+            let Some(problem) = range_problem(bound, &index_tys[0], borrowed) else { return receiver_ty };
             reporter.push(Diagnostic::error("PACO-E0331", span, problem));
             return Type::Error;
         }
@@ -8261,10 +8276,19 @@ fn infer_assign(
             // lowering needs for this same `Expr::Index` node when the
             // receiver isn't a native slice. Cache it the same way.
             program.types.borrow_mut().insert(target as *const Expr, index_ty.clone());
+            let base_ty = program.types.borrow().get(&(base.as_ref() as *const Expr)).cloned();
+            if matches!(index_ty, Type::Slice(_)) && !base_ty.is_some_and(|ty| is_slice_or_view(&ty)) {
+                reporter.push(replaces_view(span, "use a method that takes the new element, such as `Vec::set`"));
+                return Type::Unit;
+            }
             index_ty
         }
         Expr::Unary { op: UnaryOp::Deref, expr: pointer, .. } => {
             let pointee = match infer_expr(pointer, program, context, reporter) {
+                Type::Borrow { mutable: true, ty } if matches!(*ty, Type::Slice(_)) => {
+                    reporter.push(replaces_view(span, "assign to the owner instead"));
+                    Type::Error
+                }
                 Type::Borrow { mutable: true, ty } => *ty,
                 Type::RawPointer { mutable: true, ty } => {
                     require_unsafe(reporter, span, context.in_unsafe, "dereferencing a raw pointer");
