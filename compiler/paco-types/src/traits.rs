@@ -212,7 +212,15 @@ pub(crate) enum Member {
     Found(String, Option<TraitCall>),
     Missing,
     /// Several blocks define it, and the arguments do not pick one.
-    Ambiguous(Vec<String>),
+    Ambiguous(Definers),
+}
+
+/// Who defines an ambiguous method.
+pub(crate) enum Definers {
+    /// Qualified blocks, by the trait of each.
+    Traits(Vec<String>),
+    /// Imported modules that add an inherent method to another module's type.
+    Modules(Vec<String>),
 }
 
 /// Why a type does not satisfy a trait, when there is more to say.
@@ -1585,7 +1593,11 @@ impl Program {
         arg_types: &mut dyn FnMut() -> Vec<Type>,
     ) -> Member {
         let table = if has_receiver { &self.methods } else { &self.associated };
-        if table.contains_key(&(type_name.to_string(), method.to_string())) {
+        let key = (type_name.to_string(), method.to_string());
+        if let Some(modules) = self.added_by.get(&key).filter(|modules| modules.len() > 1) {
+            return Member::Ambiguous(Definers::Modules(modules.clone()));
+        }
+        if table.contains_key(&key) {
             return Member::Found(method.to_string(), None);
         }
         let mut found = Vec::new();
@@ -1627,9 +1639,9 @@ impl Program {
                     inherits: None,
                 }),
             ),
-            _ => Member::Ambiguous(
+            _ => Member::Ambiguous(Definers::Traits(
                 found.iter().map(|(info, _, _, bound)| info.bound().substituted(bound).text()).collect(),
-            ),
+            )),
         }
     }
 

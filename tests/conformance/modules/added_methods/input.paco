@@ -1,0 +1,22 @@
+use extras;
+use shapes;
+
+fn held<T>(holder: &shapes::Holder<T>) -> &T {
+    holder.get()
+}
+
+fn main() {
+    let sq = shapes::Sq { n: 4 };
+    print(sq.twice());
+    print(shapes::Sq::unit().n);
+    print(sq.tag(&"tag"));
+    print(shapes::Kind::Big(7).size());
+    print(shapes::Kind::Small.size());
+    let holder = shapes::Holder { value: "held" };
+    print(*holder.get());
+    print(*held(&shapes::Holder { value: 9 }));
+    print(Option::Some(3).count());
+    let twice = |sq: &shapes::Sq| sq.twice();
+    print(twice(&sq));
+    print(extras::own_call());
+}
