@@ -10,6 +10,8 @@ prints it.
 
 ### Added
 
+- The release archives carry the license
+  ([#483](https://github.com/pacolang/paco/issues/483)).
 - `size_of<T>()`, `align_of<T>()` and `offset_of<T>(field)` are prelude functions
   known at compile time. `#[repr(align(N))]` raises the alignment of a struct or
   enum, on the stack and in `Box`, `Vec`, `Rc` and the like, and
@@ -165,11 +167,13 @@ prints it.
 
 ### Changed
 
+- The spec says what a release may change, and how the changelog announces it (§13,
+  [#292](https://github.com/pacolang/paco/issues/292)).
 - `paco build --release` drops the symbol table and the runtime's debug
   information: a one-line program on x86-64 Linux goes from 5.2 MB to 0.9 MB.
   `--symbols` keeps the symbol table, for profilers and debuggers
   ([#437](https://github.com/pacolang/paco/issues/437)).
-- A dependency that uses `extern` or `unsafe` is the error `PACO-E1010` until the
+- **Breaking:** A dependency that uses `extern` or `unsafe` is the error `PACO-E1010` until the
   project lists it in the new `ffi` field of `paco.mod`. `paco fix` adds the entry
   with the `blas` dependency
   ([#367](https://github.com/pacolang/paco/issues/367)).
@@ -195,10 +199,10 @@ prints it.
   one as `PACO-E0324`. `v[i] = x` calls `index_mut`, where it used to call
   `index`. New codes: `PACO-E0367`, `PACO-E0368` and `PACO-E0369`
   ([#274](https://github.com/pacolang/paco/issues/274)).
-- An unknown escape in a string or `char` literal, such as `"\q"` or `"\'"`, is
+- **Breaking:** An unknown escape in a string or `char` literal, such as `"\q"` or `"\'"`, is
   `PACO-E0105`. It used to lose its backslash and compile
   ([#376](https://github.com/pacolang/paco/issues/376)).
-- Reading a field that a live `&mut` borrows, or that a method's `&mut` result
+- **Breaking:** Reading a field that a live `&mut` borrows, or that a method's `&mut` result
   may point to, is `PACO-E0604`
   ([#387](https://github.com/pacolang/paco/issues/387)).
 - **Breaking:** `--json` replaces `--format`, and every command except `paco run`
@@ -211,16 +215,16 @@ prints it.
   ([#303](https://github.com/pacolang/paco/issues/303)).
 - Columns in diagnostics and panics count bytes, not characters
   ([#303](https://github.com/pacolang/paco/issues/303)).
-- A module can call the methods another module adds to a type only when it
+- **Breaking:** A module can call the methods another module adds to a type only when it
   imports that module, directly or through another import. It used to be enough
   for any module of the program to import it
   ([#366](https://github.com/pacolang/paco/issues/366)).
-- A `&mut []T` changes elements and never replaces the buffer. `*r = other` with
+- **Breaking:** A `&mut []T` changes elements and never replaces the buffer. `*r = other` with
   `r: &mut []T` is `PACO-E0307`, and so are a call of a generic function that
   assigns through a `&mut T` with `T = []X`, such as `mem::replace`, and
   `rows[0] = other` on a `Vec<[]T>`. Assign to the owner, or call `Vec::set`
   ([#351](https://github.com/pacolang/paco/issues/351)).
-- A closure borrows what it captures instead of copying it, so it can change a
+- **Breaking:** A closure borrows what it captures instead of copying it, so it can change a
   captured variable and never allocates. `move |x| ..` captures by value and has
   the new type `move fn(..) -> ..`, which can be returned, stored past its block,
   cloned and handed to a task; `fn(..) -> ..` cannot (`PACO-E0602`,
@@ -228,7 +232,7 @@ prints it.
   `move`, a function value is moved when it is passed or assigned, and calling a
   `fn` value through `&` is `PACO-E0608`. `move` is a keyword. `PACO-E0381` is
   retired ([#273](https://github.com/pacolang/paco/issues/273)).
-- `Rc`, `Arc` and the cells lend their value instead of copying it. `Rc::get` and
+- **Breaking:** `Rc`, `Arc` and the cells lend their value instead of copying it. `Rc::get` and
   `Arc::get` return `&T`, and methods and fields see through the handle:
   `names.len()`, `user.name`. `RefCell`, `Mutex` and `RwLock` have
   `read(|v| ..)`, `update(|v| ..)`, `set` and `replace`; their `get`, `lock` and
@@ -238,47 +242,47 @@ prints it.
   itself panics with `` `RefCell` is already borrowed ``. A panic inside
   `read` or `update` gives the access back
   ([#307](https://github.com/pacolang/paco/issues/307)).
-- `MIN / -1` yields `MIN` in release builds, like every other overflow; it still
+- **Breaking:** `MIN / -1` yields `MIN` in release builds, like every other overflow; it still
   panics in debug. Integer to float rounds once, so `i64 as f32` is the nearest
   `f32`. Only a `u8` converts to `char` with `as`; another number is
   `PACO-E0330`. The spec now defines division, remainder and `as`
   ([#301](https://github.com/pacolang/paco/issues/301)).
-- An `Rc`, `Cell`, `RefCell`, stored closure, generator or bare raw pointer can
+- **Breaking:** An `Rc`, `Cell`, `RefCell`, stored closure, generator or bare raw pointer can
   no longer cross into another task, in a `spawn` argument, a capture, a channel
   or a task's result (`PACO-E0505`). A generic function that spawns is checked at
   each call that instantiates it. Use `Arc` and `Mutex`. A `spawn { }` block can no
   longer capture `&self`
   ([#312](https://github.com/pacolang/paco/issues/312)).
-- `for` has three forms: `for x in &c` calls `iter` and binds `&T`,
+- **Breaking:** `for` has three forms: `for x in &c` calls `iter` and binds `&T`,
   `for x in &mut c` calls `iter_mut` and binds `&mut T`, and `for x in c` calls
   `into_iter`, binds `T` and consumes `c`. It used to copy every element twice.
   `Vec::get`, `Vec::last` and `Map::get` return a borrow; `first`, `get_mut`,
   `iter_mut`, `into_iter`, `keys`, `values` and `values_mut` are new
   ([#271](https://github.com/pacolang/paco/issues/271)).
-- A `match` that looks inside a borrow binds each payload to a borrow, `&P`
+- **Breaking:** A `match` that looks inside a borrow binds each payload to a borrow, `&P`
   through `&E` and `&mut P` through `&mut E`, instead of copying it, and keeps
   the matched value borrowed while the names are used. A `match` on a place that
   can't be moved from (`self.field` behind a borrow, `v[i]`, a captured value)
   borrows it too. Code that used a payload as a value now reads it with `*n` or
   copies it with `.clone()`. `==` on two borrows of a primitive compares the
   values ([#271](https://github.com/pacolang/paco/issues/271)).
-- The compiler no longer clones behind the program's back. Taking a non-`Copy`
+- **Breaking:** The compiler no longer clones behind the program's back. Taking a non-`Copy`
   value out of `*r`, `r.field`, `v[i]`, a borrowed `self`, a closure's capture or
   an `&x` pattern is `PACO-E0504`, including in a function's or closure's last
   expression, where it used to copy; write `.clone()` or borrow. Taking a field
   out of a temporary whose type has a `drop` is `PACO-E0503`. A `match` arm with a
   guard or an or-pattern moves what it binds and gives it back when the guard is
   false ([#271](https://github.com/pacolang/paco/issues/271)).
-- An iterator whose items borrow the iterator itself no longer satisfies the
+- **Breaking:** An iterator whose items borrow the iterator itself no longer satisfies the
   bound `Iter` (`PACO-E0340`); drive it with `for` or by calling `next`.
   `#[builtin(detached)]`, which turns that analysis off, is reserved for the
   standard library (`PACO-E0382`)
   ([#271](https://github.com/pacolang/paco/issues/271)).
-- `Eq::eq` and `Ord::cmp` take `other: &Self`. A non-`Copy` type whose method
+- **Breaking:** `Eq::eq` and `Ord::cmp` take `other: &Self`. A non-`Copy` type whose method
   takes `other` by value no longer satisfies the bound (`PACO-E0340`). A
   parameter bounded by `Numeric` or `Float` is `Copy`
   ([#271](https://github.com/pacolang/paco/issues/271)).
-- `let b = a;` moves a `&mut` binding; passing it to a call or calling a method
+- **Breaking:** `let b = a;` moves a `&mut` binding; passing it to a call or calling a method
   on it reborrows it. A call that takes a `&mut` to something that can hold a
   borrow keeps the borrows in its other arguments alive with it, so storing a
   borrow of a shorter-lived local is `PACO-E0602`
@@ -291,7 +295,7 @@ prints it.
   `Option<T>` and `Result<T, E>` derive `Copy` and are copied when their
   contents are, so `Option<i64>` no longer moves
   ([#271](https://github.com/pacolang/paco/issues/271)).
-- `int`, `uint` and `byte` are no longer type names. `int` and `uint` still
+- **Breaking:** `int`, `uint` and `byte` are no longer type names. `int` and `uint` still
   report `PACO-E0328` naming `i64` and `u64`; `byte` now reports the same code
   naming `u8`, and the stdlib spells byte buffers `[]u8`. Identifiers are
   ASCII (`PACO-E0100`), and the documentation checker rejects an `int` after a
@@ -305,7 +309,7 @@ prints it.
   with a `drop` method is `PACO-E0503`; moving through a borrow or an element
   is `PACO-E0504`
   ([#283](https://github.com/pacolang/paco/issues/283)).
-- A `select` arm binds the `Result` of its operation: `v = rx.recv() => ..` gives a
+- **Breaking:** A `select` arm binds the `Result` of its operation: `v = rx.recv() => ..` gives a
   `Result<T, RecvError>` where it gave the bare value, since a closed channel makes
   the arm ready too. When several arms are ready, one is picked at random instead
   of the first, and arms of different types are `PACO-E0304`

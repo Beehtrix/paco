@@ -2637,6 +2637,29 @@ cannot declare them (`PACO-E0379`). They remain free after a dot or a path.
   dependency that uses `extern` or `unsafe` must be listed in `ffi` (§18). See
   [RFC 0014, packages](https://github.com/pacolang/rfcs/blob/main/text/0014-packages.md).
 
+### What a release may change
+
+1. A version is `MAJOR.MINOR.PATCH`. The compiler, the runtime and the standard
+   library share one.
+2. A version comes out first as a release candidate, `v0.1.0-rc.1`, `-rc.2` and
+   so on. The version without a suffix comes out when no known bug is left.
+3. Before `1.0.0`, any release may break any program. `CHANGELOG.md` marks each
+   such change **Breaking** and says how to change old code.
+4. From `1.0.0`, these do not change within a major version: that a program which
+   compiles without warnings compiles; what it prints and returns; the public API
+   of the standard library; the meaning of a diagnostic code; the fields of the
+   `--json` output, though new ones may appear; and the formats of `paco.mod`,
+   the lock file and `api.pacoi`.
+5. Two exceptions, each announced in `CHANGELOG.md`: a fix to a soundness bug may
+   reject a program that could corrupt memory or race, and behavior this document
+   calls unspecified may change.
+6. Never promised: compile time, binary size, the wording of diagnostics, the
+   layout of a type without `#[repr(C)]`, the iteration order of `Map` and `Set`,
+   and the output of a command meant for people.
+
+Marking a feature as unstable and an item as deprecated is not implemented yet
+([#292](https://github.com/pacolang/paco/issues/292)).
+
 ---
 
 ## 14. Feature index
