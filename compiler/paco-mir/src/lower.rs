@@ -3768,8 +3768,12 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// An identifier: a local, a unit enum variant, a const generic, a type
-    /// value, a C function's address or a `const`.
+    /// Whether `name` is a `self` read as the borrow `ty` while its local holds
+    /// the value: a method that borrows a `Copy` receiver is passed a copy.
+    fn is_borrow_of_copied_self(&self, name: &str, ty: &Type, held: &Type) -> bool {
+        name == "self" && matches!(ty, Type::Borrow { ty, .. } if **ty == *held)
+    }
+
     /// The local of a `self` the method takes by borrow, when `expr` names it.
     /// The checker gives such a `self` its referent's type; the local holds
     /// the borrow.
@@ -3779,10 +3783,18 @@ impl<'a> Lowerer<'a> {
         (matches!(local.ty, Type::Borrow { .. }) && !matches!(self.type_of(expr), Type::Borrow { .. })).then_some(local)
     }
 
+    /// An identifier: a local, a unit enum variant, a const generic, a type
+    /// value, a C function's address or a `const`.
     fn lower_ident(&mut self, name: &str, expr: &Expr) -> Operand {
         match self.try_resolve(expr) {
             Some(local) => {
                 let ty = self.type_of(expr);
+                if self.is_borrow_of_copied_self(name, &ty, &local.ty) {
+                    let temp = self.declare_local(None, ty, false);
+                    let borrow = Rvalue::Ref { mutable: false, place: local.place };
+                    self.push(Statement::Assign(Place::Local(temp), borrow));
+                    return Operand::Copy(Place::Local(temp));
+                }
                 if self.is_copy(&ty) && self.borrowed_self(expr).is_some() {
                     return Operand::Copy(Place::Deref { address: Box::new(Operand::Copy(local.place)), ty });
                 }

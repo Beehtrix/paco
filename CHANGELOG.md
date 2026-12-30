@@ -133,6 +133,9 @@ prints it.
 
 ### Fixed
 
+- `self` in a tuple is the borrow the method declares, so `match (self, other)`
+  binds borrows on both sides instead of the values inside `self`
+  ([#378](https://github.com/pacolang/paco/issues/378)).
 - A borrow that a method stores in a struct which already holds one is tracked,
   so the struct can no longer be used after the borrowed value is gone
   ([#273](https://github.com/pacolang/paco/issues/273)).

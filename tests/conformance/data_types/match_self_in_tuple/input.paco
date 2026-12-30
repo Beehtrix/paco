@@ -1,0 +1,103 @@
+use stdlib::string;
+
+// `self` in a tuple is the borrow the method declares, like any other
+// parameter: what a pattern binds inside it is a borrow too.
+enum A {
+    X(i64),
+    S(string),
+    Y,
+
+    fn sum(&self, b: &A) -> i64 {
+        match (self, b) {
+            (A::X(n), A::X(m)) => *n + *m,
+            _ => 0,
+        }
+    }
+
+    fn eq(&self, other: &A) -> bool {
+        match (self, other) {
+            (A::X(a), A::X(b)) => *a == *b,
+            (A::S(a), A::S(b)) => *a == *b,
+            (A::Y, A::Y) => true,
+            _ => false,
+        }
+    }
+
+    fn longer(&self, other: &A) -> string {
+        match (self, other) {
+            (A::S(a), A::S(b)) => if a.len() > b.len() { a.clone() } else { b.clone() },
+            _ => "none",
+        }
+    }
+
+    fn absorb(&mut self, other: &A) {
+        match (self, other) {
+            (A::X(a), A::X(b)) => { *a = *a + *b; }
+            _ => {}
+        }
+    }
+
+    fn in_closure(&self, other: &A) -> bool {
+        let same = || match (self, other) {
+            (A::Y, A::Y) => true,
+            _ => false,
+        };
+        same()
+    }
+
+    fn nested(&self, other: &A) -> i64 {
+        let t = ((self, 1), other);
+        match t {
+            ((A::X(a), k), A::X(b)) => *a * *b + k,
+            _ => 0,
+        }
+    }
+
+    fn paired(&self) -> (&A, i64) { (self, 1) }
+}
+
+enum E<T> {
+    Full(T),
+    Empty,
+
+    fn full(&self, other: &E<T>) -> i64 {
+        match (self, other) {
+            (E::Full(_), E::Full(_)) => 2,
+            (E::Empty, E::Empty) => 0,
+            _ => 1,
+        }
+    }
+}
+
+// A `Copy` receiver is passed by value; in the tuple it is a borrow all the same.
+methods i64 {
+    fn same(&self, other: &i64) -> bool {
+        match (self, other) {
+            (a, b) => *a == *b,
+        }
+    }
+
+    fn twice(&self) -> (i64, i64) { (self, self) }
+}
+
+fn main() {
+    print(A::X(1).sum(&A::X(2)));
+    print(A::S("ab").eq(&A::S("ab")));
+    print(A::S("ab").eq(&A::S("ac")));
+    print(A::S("ab") == A::S("ab"));
+    print(A::S("ab").longer(&A::S("abc")));
+
+    let mut a = A::X(5);
+    a.absorb(&A::X(7));
+    print(a.sum(&A::X(0)));
+    print(A::Y.in_closure(&A::Y));
+    print(a.nested(&A::X(2)));
+    let (whole, k) = a.paired();
+    print(whole.sum(&A::X(k)));
+
+    print(E::Full("x").full(&E::Full("y")));
+    print(4.same(&4));
+    print(4.same(&5));
+    let (x, y) = 9.twice();
+    print(x + y);
+}
