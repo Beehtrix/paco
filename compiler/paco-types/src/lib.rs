@@ -14,6 +14,7 @@ mod named;
 mod repr;
 mod task_safe;
 mod traits;
+mod unsettled;
 
 pub use boxes::{BOX, Coercion, CoercionKind, SeeThrough, dyn_owner};
 pub use captures::{CaptureMode, Captures};
@@ -4769,11 +4770,9 @@ fn check_function(
         program,
         &mut first_pass,
     );
-    if closure_params.is_empty() && solved_lets.is_empty() {
-        for diagnostic in first_pass.diagnostics() {
-            reporter.push(diagnostic.clone());
-        }
-    } else {
+    let mut last_pass = first_pass;
+    if !closure_params.is_empty() || !solved_lets.is_empty() {
+        last_pass = Reporter::new();
         program.instantiations.borrow_mut().truncate(recorded);
         check_function_body(
             function,
@@ -4785,8 +4784,14 @@ fn check_function(
             closure_params,
             solved_lets,
             program,
-            reporter,
+            &mut last_pass,
         );
+    }
+    if !last_pass.has_errors() {
+        unsettled::report(&function.body, &generics, program, &mut last_pass);
+    }
+    for diagnostic in last_pass.diagnostics() {
+        reporter.push(diagnostic.clone());
     }
     named::set_rigid(previous_rigid);
 }

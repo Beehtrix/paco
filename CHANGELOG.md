@@ -319,6 +319,9 @@ prints it.
   `Vec::new()` does, and is `PACO-E0360` when nothing decides it. It crashed the
   compiler, and `let mut x = None; x = Some(1);` was rejected
   ([#394](https://github.com/pacolang/paco/issues/394)).
+- A value whose type nothing decides is `PACO-E0360` wherever it is, as in `None;`,
+  `f(None)` or `Vec::new().len()`, and a call that returns nothing can be borrowed.
+  Both crashed the compiler ([#534](https://github.com/pacolang/paco/issues/534)).
 - `TaskPanic`, `SendError` and `RecvError` can be printed, so `print(h.join())`
   works. Printing an `Option`, a `Result` or a collection of something without
   `display` is `PACO-E0340`; both crashed the compiler

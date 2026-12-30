@@ -3836,7 +3836,15 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Call { .. } => match self.lower_call(expr) {
                 Operand::Copy(place) | Operand::Move(place) => place,
-                Operand::Constant(_) => panic!("a unit-returning call has no place"),
+                // The call returns `()`, or lowering already knows its value.
+                value @ Operand::Constant(_) => {
+                    let ty = self.type_of(expr);
+                    let temp = Place::Local(self.declare_local(None, ty.clone(), false));
+                    if ty != Type::Unit {
+                        self.push(Statement::Assign(temp.clone(), Rvalue::Use(value)));
+                    }
+                    temp
+                }
             },
             Expr::Unary { op: AstUnOp::Deref, expr: inner, .. } if self.boxed(&self.type_of(inner)).is_some() => {
                 let ty = self.type_of(expr);
