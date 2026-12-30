@@ -20,6 +20,11 @@ prints it.
   are `Clone`, so a borrowed config field or a value used twice can be copied
   without a sentinel
   ([#257](https://github.com/pacolang/paco/issues/257)).
+- `%` works on floats, at compile time and on both backends: the result is C
+  `fmod`, and gradients flow through it. Integers have the `wrapping_`,
+  `saturating_`, `checked_` and `overflowing_` forms of `div` and `rem`, and
+  `bool as` integer is 0 or 1
+  ([#301](https://github.com/pacolang/paco/issues/301)).
 - `#[repr(C)]` gives a struct the target's C layout, and `#[repr(C)]` or an
   integer `#[repr]` makes an enum without payloads an integer that C can read,
   receive and return. Its variants may have values (`Red = 4`), and `as`
@@ -50,6 +55,11 @@ prints it.
 
 ### Changed
 
+- `MIN / -1` yields `MIN` in release builds, like every other overflow; it still
+  panics in debug. Integer to float rounds once, so `i64 as f32` is the nearest
+  `f32`. Only a `u8` converts to `char` with `as`; another number is
+  `PACO-E0330`. The spec now defines division, remainder and `as`
+  ([#301](https://github.com/pacolang/paco/issues/301)).
 - An `Rc`, `Cell`, `RefCell`, stored closure, generator or bare raw pointer can
   no longer cross into another task, in a `spawn` argument, a capture, a channel
   or a task's result (`PACO-E0505`). A generic function that spawns is checked at
@@ -115,11 +125,9 @@ prints it.
 
 ### Fixed
 
-- `paco fmt` keeps attributes, `pub`, explicit type arguments and `comptime`
-  in files without comments, where it used to delete them. A file whose
-  formatted text would not mean the same as its source is left as it is
-  ([#347](https://github.com/pacolang/paco/issues/347),
-  [#348](https://github.com/pacolang/paco/issues/348)).
+- Casting a float to an 8- or 16-bit integer, `%` between floats, and a `const`
+  whose value divides by zero or overflows no longer crash the compiler
+  ([#301](https://github.com/pacolang/paco/issues/301)).
 - A borrow used inside a loop stays live for the whole loop: changing a `Vec`
   after reading it through a borrow the next iteration reads again compiled
   ([#271](https://github.com/pacolang/paco/issues/271)).
@@ -161,6 +169,11 @@ prints it.
   number of arguments to a variant is reported at the call, with the
   declaration as a secondary label
   ([#266](https://github.com/pacolang/paco/issues/266)).
+- `paco fmt` keeps attributes, `pub`, explicit type arguments and `comptime`
+  in files without comments, where it used to delete them. A file whose
+  formatted text would not mean the same as its source is left as it is
+  ([#347](https://github.com/pacolang/paco/issues/347),
+  [#348](https://github.com/pacolang/paco/issues/348)).
 
 ## [0.1.0-beta.1] - 2026-12-09
 

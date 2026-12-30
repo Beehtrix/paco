@@ -492,6 +492,13 @@ pub extern "C" fn paco_float_from_f64(value: f64, code: i32) -> u32 {
     paco_runtime::float_from_f64(value, code)
 }
 
+/// `value` is a `u64` bit pattern unless `signed` is nonzero.
+#[unsafe(no_mangle)]
+pub extern "C" fn paco_float_from_int(value: i64, signed: i32, code: i32) -> u32 {
+    let value = if signed != 0 { i128::from(value) } else { i128::from(value as u64) };
+    paco_runtime::float_from_int(value, code)
+}
+
 unsafe extern "C" {
     static __paco_entry_returns_value: i8;
     fn __paco_entry() -> i64;
