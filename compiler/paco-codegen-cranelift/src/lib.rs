@@ -41,6 +41,9 @@ fn target_isa_with(triple: Option<&str>, frame_pointers: bool, opt_level: &str) 
     let mut flag_builder = settings::builder();
     flag_builder.set("is_pic", "true").map_err(|error| error.to_string())?;
     flag_builder.set("opt_level", opt_level).map_err(|error| error.to_string())?;
+    // A frame larger than the guard page below the stack must not step over it.
+    flag_builder.set("enable_probestack", "true").map_err(|error| error.to_string())?;
+    flag_builder.set("probestack_strategy", "inline").map_err(|error| error.to_string())?;
     if frame_pointers {
         flag_builder.set("preserve_frame_pointers", "true").map_err(|error| error.to_string())?;
     }

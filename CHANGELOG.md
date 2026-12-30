@@ -17,6 +17,11 @@ prints it.
   `PACO-E0373`, as is an unknown word in `#[repr]`, which was `PACO-E0375`; a
   borrow of a packed field that could be misaligned is `PACO-E0374`
   ([#279](https://github.com/pacolang/paco/issues/279)).
+- A stack overflow in a task or a generator prints `fatal: stack overflow in a task`
+  with the stack's size and ends the process, where it used to die of a bare signal.
+  `PACO_TASK_STACK=<bytes>` sets the size, 1 MiB by default. On Linux 6.13 and later
+  a program can have more than about 32 000 tasks at a time
+  ([#276](https://github.com/pacolang/paco/issues/276)).
 - Structs, enums and tuples can be `Map` keys and `Set` elements.
   `#[derive(Hash)]` hashes a type's fields, a tuple satisfies `Eq` and `Hash` when
   its elements do, `hash` can be called on every type that satisfies `Hash`,
