@@ -7016,6 +7016,41 @@ fn infer_object_call(
     Some(infer_dyn_method_call(receiver, trait_name, owner, mutable, method, args, span, program, context, reporter))
 }
 
+/// Native methods of `[]T`: `len`, `as_ptr` and `as_mut_ptr` (spec §18).
+#[allow(clippy::too_many_arguments)]
+fn infer_slice_method(
+    receiver: &Expr,
+    elem: &Type,
+    receiver_borrow: Option<bool>,
+    method: &str,
+    args: &[Expr],
+    span: Span,
+    program: &Program,
+    context: &mut FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Option<Type> {
+    match method {
+        "len" if args.is_empty() => Some(Type::Int(IntWidth::I64)),
+        "as_ptr" | "as_mut_ptr" => {
+            let mutable = method == "as_mut_ptr";
+            if mutable || receiver_borrow.is_none() {
+                program.receivers.borrow_mut().insert(receiver as *const Expr, mutable);
+            }
+            if mutable
+                && !receiver_borrow
+                    .unwrap_or_else(|| is_temporary(receiver) || is_mutable_place(receiver, program, context))
+            {
+                let message = "mutable method receiver requires a mutable binding";
+                let diagnostic = Diagnostic::error("PACO-E0307", span, message);
+                reporter.push(frozen_capture_note(diagnostic, receiver, program, context));
+            }
+            check_args(args, &[], span, program, context, reporter, &mut HashMap::new(), None);
+            Some(Type::RawPointer { mutable, ty: Box::new(elem.clone()) })
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_method_call(
     call: &Expr,
@@ -7036,8 +7071,11 @@ fn infer_method_call(
         Err(ty) => return ty,
     };
     let (receiver_ty, receiver_borrow) = cells::method_receiver(receiver, receiver_ty, method, program);
-    if matches!(receiver_ty, Type::Slice(_)) && method == "len" && args.is_empty() {
-        return Type::Int(IntWidth::I64);
+    if let Type::Slice(elem) = &receiver_ty
+        && let Some(ty) =
+            infer_slice_method(receiver, elem, receiver_borrow, method, args, span, program, context, reporter)
+    {
+        return ty;
     }
     if matches!(receiver_ty, Type::Fn(_, _, None, ..)) && method == "clone" {
         return infer_fn_clone(receiver, receiver_ty, args, span, program, context, reporter);

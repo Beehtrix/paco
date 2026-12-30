@@ -694,20 +694,19 @@ impl Program {
             },
         );
         self.register_comptime_builtins(root);
-        for (name, mutable) in [("slice_as_ptr", false), ("slice_as_mut_ptr", true)] {
-            self.functions.insert(
-                name.to_string(),
-                FunctionSignature {
-                    generics: vec!["T".to_string()],
-                    params: vec![Ty::Borrow {
-                        mutable,
-                        lifetime: None,
-                        ty: Box::new(Ty::Slice(Box::new(t()), root)),
-                        span: root,
-                    }],
-                    return_ty: Some(Ty::RawPointer { mutable, ty: Box::new(t()), span: root }),
-                },
-            );
+        for (name, method, mutable) in [("slice_as_ptr", "as_ptr", false), ("slice_as_mut_ptr", "as_mut_ptr", true)] {
+            let signature = FunctionSignature {
+                generics: vec!["T".to_string()],
+                params: vec![Ty::Borrow {
+                    mutable,
+                    lifetime: None,
+                    ty: Box::new(Ty::Slice(Box::new(t()), root)),
+                    span: root,
+                }],
+                return_ty: Some(Ty::RawPointer { mutable, ty: Box::new(t()), span: root }),
+            };
+            self.functions.insert(name.to_string(), signature.clone());
+            self.methods.insert((paco_types::SLICE_TYPE_NAME.to_string(), method.to_string()), signature);
         }
         self.register_shared_cells(root, &self_ref);
         if !self.own_box {

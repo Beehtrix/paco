@@ -267,6 +267,10 @@ prints it.
 
 ### Fixed
 
+- Slices (`[]T`, `&[]T` and `&mut []T`) have `as_ptr()` and `as_mut_ptr()`,
+  returning `*const T` and `*mut T` as spec §18 shows; `as_mut_ptr()` requires a
+  mutable receiver and counts as a mutable borrow
+  ([#377](https://github.com/pacolang/paco/issues/377)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be
