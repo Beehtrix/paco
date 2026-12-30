@@ -1,0 +1,9 @@
+use one;
+use shapes;
+use two;
+
+fn main() {
+    let sq = shapes::Sq::from_one();
+    print(sq.twice());
+    print(shapes::Sq::from_two().n);
+}

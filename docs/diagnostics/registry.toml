@@ -206,9 +206,10 @@ severity = "error"
 explanation = """
 A call on a concrete type looks at the type's own methods first and then at its `methods T: Trait` \
 blocks. When several blocks define the name, the argument types choose between instantiations of one \
-generic trait. If none fits, or more than one does, the call has to name the trait."""
-cause = "Several `methods T: Trait` blocks define the method and the arguments do not single one out."
-fix = "Write the call as `Trait<Args>::method(value, args)`."
+generic trait. If none fits, or more than one does, the call has to name the trait. \
+Two imported modules that each add a method of one name to another module's type are ambiguous too."""
+cause = "Several `methods T: Trait` blocks define the method and the arguments do not single one out, or two imported modules add it to the same type."
+fix = "Write the call as `Trait<Args>::method(value, args)`, or rename the method in one of the modules."
 spec_ref = "docs/design/spec.md#6-traits-and-implicit-interfaces"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0004-traits.md"
 introduced_in = "trait-signatures"
