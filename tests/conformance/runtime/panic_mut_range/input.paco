@@ -1,0 +1,8 @@
+module main;
+
+fn main() {
+    let mut values = slice_of_zeros<i64>(4);
+    let end = 5;
+    let part = &mut values[3..end];
+    part[0] = 1;
+}

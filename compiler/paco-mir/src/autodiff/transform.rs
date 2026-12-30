@@ -501,7 +501,13 @@ fn operand_as_place(operand: &Operand) -> Option<Place> {
 }
 
 fn reference(builder: &mut Builder, place: Place, ty: Type) -> Operand {
-    let local = builder.temp(Type::Borrow { mutable: true, ty: Box::new(ty) }, Rvalue::Ref { mutable: true, place });
+    // The runtime writes a shadow's pointer and length through this, which a
+    // `&mut []T`, a copy of the pair, can't carry.
+    let ty = match ty {
+        Type::Slice(_) => Type::RawPointer { mutable: true, ty: Box::new(ty) },
+        _ => Type::Borrow { mutable: true, ty: Box::new(ty) },
+    };
+    let local = builder.temp(ty, Rvalue::Ref { mutable: true, place });
     copy(local)
 }
 

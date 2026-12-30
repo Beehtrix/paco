@@ -552,7 +552,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     pub(crate) fn is_real_aggregate(&self, ty: &Type) -> bool {
         matches!(ty, Type::Struct(name, _) if self.layouts.has_struct(name))
             || matches!(ty, Type::Enum(..) | Type::Tuple(_) | Type::Slice(_) | Type::String)
-            || paco_mir::is_shared_view(ty)
+            || paco_mir::is_slice_view(ty)
     }
 
     fn size_align(&self, ty: &Type) -> (u64, u64) {

@@ -304,9 +304,9 @@ fn clif_type(ty: &Type) -> Option<types::Type> {
         // struct/enum, a `[]T`-typed local's `Variable` holds the
         // descriptor's own address, not the descriptor itself.
         Type::Slice(_) | Type::String => Some(types::I64),
-        // A borrow is the address of what it points at. `&[]T` is an aggregate
+        // A borrow is the address of what it points at. A view is an aggregate
         // like `[]T` (see `is_real_aggregate`): the address of its own
-        // `[data_ptr, len]` pair. `&mut []T` is the address of its owner's.
+        // `[data_ptr, len]` pair.
         Type::Borrow { .. } | Type::RawPointer { .. } | Type::Fn(..) => Some(types::I64),
         other => panic!("codegen for this type is not implemented yet: {other:?}"),
     }
@@ -511,7 +511,7 @@ fn is_real_aggregate(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
         // today, eventually `slice_of_zeros`'s own codegen — returns an
         // address, matching `Rvalue::Aggregate`'s convention for structs).
         || matches!(ty, Type::Slice(_) | Type::String)
-        || paco_mir::is_shared_view(ty)
+        || paco_mir::is_slice_view(ty)
 }
 
 pub fn compile_function<M: Module>(
@@ -1284,7 +1284,7 @@ fn store_field(
         // that address's 8 bytes into the field, leaving the descriptor's
         // `len` half as uninitialized stack garbage.
         Type::Slice(_) | Type::String => copy_bytes(builder, value, dest_addr, offset, 16),
-        ty if paco_mir::is_shared_view(ty) => copy_bytes(builder, value, dest_addr, offset, 16),
+        ty if paco_mir::is_slice_view(ty) => copy_bytes(builder, value, dest_addr, offset, 16),
         _ => {
             builder.ins().store(MemFlagsData::trusted(), value, dest_addr, offset);
         }
@@ -1631,7 +1631,7 @@ fn read_place(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
                 // field's own address, not a scalar load through it.
                 Type::Struct(ref name, _) if cx.layouts.has_struct(name) => addr,
                 Type::Enum(_, _) | Type::Tuple(_) | Type::Slice(_) | Type::String => addr,
-                ref ty if paco_mir::is_shared_view(ty) => addr,
+                ref ty if paco_mir::is_slice_view(ty) => addr,
                 _ => {
                     let clif_ty = clif_type(&ty).unwrap_or_else(|| panic!("cannot load a unit-typed field: {ty:?}"));
                     builder.ins().load(clif_ty, MemFlagsData::trusted(), addr, 0)

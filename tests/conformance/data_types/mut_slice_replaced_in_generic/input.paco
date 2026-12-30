@@ -1,0 +1,23 @@
+module main;
+
+struct Slot<T> {
+    value: T,
+
+    fn swap(&mut self, value: T) {
+        let place = &mut self.value;
+        *place = value;
+    }
+}
+
+fn put<T>(r: &mut T, v: T) {
+    *r = v;
+}
+
+fn main() {
+    let mut buf = slice_of_zeros<i64>(4);
+    let mut n = 1;
+    put(&mut n, 2);
+    put(&mut buf, slice_of_zeros<i64>(2));
+    let mut slot = Slot { value: slice_of_zeros<i64>(1) };
+    slot.swap(slice_of_zeros<i64>(2));
+}

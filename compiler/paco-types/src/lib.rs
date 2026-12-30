@@ -4672,7 +4672,7 @@ fn infer_expr_uncached(
             infer_try(inner, *span, program, context, reporter)
         }
         Expr::Cast { expr, ty, span } => infer_cast(expr, ty, *span, program, context, reporter),
-        Expr::Index { base, index, span } => infer_index(base, index, *span, None, program, context, reporter),
+        Expr::Index { base, index, span } => infer_index(base, index, *span, false, program, context, reporter),
         Expr::Closure { params, body, .. } => infer_closure(expr, params, body, program, context, reporter),
         Expr::Spawn { expr, .. } => {
             warn_blocking_calls_on_worker(expr, program, reporter);
@@ -4913,13 +4913,29 @@ fn infer_borrow(
     }
     let ty = match expr {
         Expr::Index { base, index, span } => {
-            let ty = infer_index(base, index, *span, Some(mutable), program, context, reporter);
+            let ty = infer_index(base, index, *span, true, program, context, reporter);
             program.types.borrow_mut().insert(expr as *const Expr, ty.clone());
             ty
         }
         _ => infer_expr(expr, program, context, reporter),
     };
     Type::Borrow { mutable, ty: Box::new(ty) }
+}
+
+fn is_slice_or_view(ty: &Type) -> bool {
+    match ty {
+        Type::Borrow { ty, .. } => is_slice_or_view(ty),
+        ty => matches!(ty, Type::Slice(_)),
+    }
+}
+
+/// `PACO-E0307` for a write that would replace a whole `[]T` through a borrow.
+fn replaces_view(span: Span, instead: &str) -> Diagnostic {
+    Diagnostic::error(
+        "PACO-E0307",
+        span,
+        format!("cannot replace a `[]T` through a `&mut` borrow: a `&mut []T` only changes elements; {instead}"),
+    )
 }
 
 /// The type of the bounds of a prelude `Range`, what `a..b` makes.
@@ -6898,14 +6914,14 @@ fn report_private_field(struct_name: &str, field: &str, span: Span, reporter: &m
 /// same `program.methods` lookup an ordinary `a.method()` call uses,
 /// keyed on the method name `index` instead of a caller-given name.
 ///
-/// `borrow` is the mutability of the `&` written right before the index, if
-/// any: only there may a slice be indexed by a range, which gives a `[]T`
+/// `borrowed` says that a `&` or `&mut` is written right before the index: only
+/// there may a slice be indexed by a range, which gives a `[]T`
 /// place that exists only as the view.
 fn infer_index(
     base: &Expr,
     index: &[Expr],
     span: Span,
-    borrow: Option<bool>,
+    borrowed: bool,
     program: &Program,
     context: &mut FunctionContext<'_>,
     reporter: &mut Reporter,
@@ -6928,11 +6944,10 @@ fn infer_index(
             return Type::Error;
         }
         if let Some(bound) = range_bound(&index_tys[0]) {
-            let problem = match borrow {
-                Some(false) if compatible(bound, &Type::Int(IntWidth::I64)) => return receiver_ty,
-                Some(false) => format!("a slice range must be `Range<i64>`, found {}", index_tys[0].name()),
-                Some(true) => "a range of a slice can only be borrowed with `&`, not `&mut`".to_string(),
-                None => "a range of a slice must be borrowed: write `&` before it".to_string(),
+            let problem = match borrowed {
+                true if compatible(bound, &Type::Int(IntWidth::I64)) => return receiver_ty,
+                true => format!("a slice range must be `Range<i64>`, found {}", index_tys[0].name()),
+                false => "a range of a slice must be borrowed: write `&` or `&mut` before it".to_string(),
             };
             reporter.push(Diagnostic::error("PACO-E0331", span, problem));
             return Type::Error;
@@ -7259,10 +7274,19 @@ fn infer_assign(
             // lowering needs for this same `Expr::Index` node when the
             // receiver isn't a native slice. Cache it the same way.
             program.types.borrow_mut().insert(target as *const Expr, index_ty.clone());
+            let base_ty = program.types.borrow().get(&(base.as_ref() as *const Expr)).cloned();
+            if matches!(index_ty, Type::Slice(_)) && !base_ty.is_some_and(|ty| is_slice_or_view(&ty)) {
+                reporter.push(replaces_view(span, "use a method that takes the new element, such as `Vec::set`"));
+                return Type::Unit;
+            }
             index_ty
         }
         Expr::Unary { op: UnaryOp::Deref, expr: pointer, .. } => {
             match infer_expr(pointer, program, context, reporter) {
+                Type::Borrow { mutable: true, ty } if matches!(*ty, Type::Slice(_)) => {
+                    reporter.push(replaces_view(span, "assign to the owner instead"));
+                    Type::Error
+                }
                 Type::Borrow { mutable: true, ty } => *ty,
                 Type::RawPointer { mutable: true, ty } => {
                     require_unsafe(reporter, span, context.in_unsafe, "dereferencing a raw pointer");
