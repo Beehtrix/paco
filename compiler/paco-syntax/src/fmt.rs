@@ -159,6 +159,7 @@ fn alignment_tokens(tokens: &[Token]) -> Vec<&Token> {
                     crate::lex::TokenKind::RightParen
                         | crate::lex::TokenKind::RightBracket
                         | crate::lex::TokenKind::RightBrace
+                        | crate::lex::TokenKind::Greater
                 )
             });
         // `w: w` in a struct literal is printed as `w`.

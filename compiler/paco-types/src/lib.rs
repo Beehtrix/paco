@@ -3104,7 +3104,21 @@ impl Program {
         }
     }
 
+    /// What a name that is not a variable stands for, as a message says it.
+    fn kind_of_name(&self, name: &str) -> &'static str {
+        if self.consts.contains_key(name) {
+            "a constant"
+        } else if self.structs.contains_key(name) || self.enums.contains_key(name) {
+            "a type"
+        } else if self.enums.values().any(|info| info.variants.iter().any(|variant| variant.name == name)) {
+            "an enum variant"
+        } else {
+            "a function"
+        }
+    }
+
     fn collect_functions(&mut self, module: &Module, reporter: &mut Reporter) {
+        check_repeated_names(module, reporter);
         let declared = declared_types(module);
         for item in &module.items {
             match item {
@@ -5166,6 +5180,9 @@ fn infer_tuple(
             ty = Type::Borrow { mutable, ty: Box::new(ty) };
             program.types.borrow_mut().insert(std::ptr::from_ref(item), ty.clone());
         }
+        if let (Type::Never, Some(expected)) = (&ty, expected.get(index)) {
+            ty = coerce(item, expected, ty, program, context, reporter);
+        }
         types.push(ty);
     }
     Type::Tuple(types)
@@ -6126,10 +6143,8 @@ fn bind_pattern_types(
             bind_pattern_types(inner, &referent, program, context, reporter);
             report_moves_in_pattern(inner, "it is behind a borrow", program, context, reporter);
         }
-        Pat::Splice(_, span) => {
-            reporter.push(Diagnostic::error("PACO-E0365", *span, "a pattern splice `#(..)` belongs inside a `quote`"));
-        }
-        Pat::Wildcard(_) => {}
+        // The parser rejects a splice outside a `quote`.
+        Pat::Wildcard(_) | Pat::Splice(..) => {}
         Pat::Literal(literal, span) => {
             let actual = match (literal, subject) {
                 (Literal::Int(_), Type::Int(width)) => Type::Int(*width),
@@ -6972,7 +6987,7 @@ fn infer_closure_call(
     }
     for (arg, param) in args.iter().zip(params) {
         let actual = infer_expr(arg, program, context, reporter);
-        if !compatible(&actual, param) {
+        if actual != Type::Never && !compatible(&actual, param) {
             reporter.push(mismatch_diagnostic(paco_syntax::parse::expr_span(arg), "", param, &actual));
         }
     }
@@ -9237,6 +9252,57 @@ fn infer_operator_method(
     Some(substitute_generics(&signature.return_ty, &substitutions))
 }
 
+/// Reports a function that has the name of another function or of a constant
+/// of the module: a use of the name could only mean one of them. `declare_const`
+/// reports two constants.
+fn check_repeated_names(module: &Module, reporter: &mut Reporter) {
+    let mut seen: HashMap<&str, (&str, Span)> = HashMap::new();
+    let names = module.items.iter().filter_map(|item| match item {
+        Item::Fn(function) => Some((function.name.as_str(), "function", function.span)),
+        Item::Const(decl) => Some((decl.name.as_str(), "constant", decl.span)),
+        _ => None,
+    });
+    for (name, kind, span) in names {
+        let Some((first_kind, first)) = seen.get(name) else {
+            seen.insert(name, (kind, span));
+            continue;
+        };
+        if (*first_kind, kind) == ("constant", "constant") {
+            continue;
+        }
+        let message = if *first_kind == kind {
+            format!("duplicate {kind} `{name}`")
+        } else {
+            format!("duplicate name `{name}`: it is already a {first_kind}")
+        };
+        reporter.push(
+            Diagnostic::error("PACO-E0317", span, message).with_secondary(*first, "the first one is declared here"),
+        );
+    }
+}
+
+/// The type of the variable `name`, which `target` assigns to.
+fn infer_assigned_name(
+    target: &Expr,
+    name: &str,
+    span: Span,
+    program: &Program,
+    context: &FunctionContext<'_>,
+    reporter: &mut Reporter,
+) -> Type {
+    let Some(binding) = lookup(program, &context.scopes, target) else {
+        let kind = program.kind_of_name(name);
+        let message = format!("cannot assign to `{name}`: it is {kind}, not a variable");
+        reporter.push(Diagnostic::error("PACO-E0307", expr_span(target), message));
+        return Type::Error;
+    };
+    if !binding.mutable {
+        let diagnostic = Diagnostic::error("PACO-E0307", span, format!("cannot assign to immutable binding `{name}`"));
+        reporter.push(frozen_capture_note(diagnostic, target, program, context));
+    }
+    binding.ty
+}
+
 fn infer_assign(
     target: &Expr,
     value: &Expr,
@@ -9247,17 +9313,7 @@ fn infer_assign(
 ) -> Type {
     program.note_written(target);
     let target_ty = match target {
-        Expr::Ident(name, _) => {
-            let binding = lookup(program, &context.scopes, target);
-            if let Some(binding) = &binding
-                && !binding.mutable
-            {
-                let diagnostic =
-                    Diagnostic::error("PACO-E0307", span, format!("cannot assign to immutable binding `{name}`"));
-                reporter.push(frozen_capture_note(diagnostic, target, program, context));
-            }
-            binding.map(|binding| binding.ty).unwrap_or(Type::Unknown)
-        }
+        Expr::Ident(name, _) => infer_assigned_name(target, name, span, program, context, reporter),
         Expr::Field { base, field, .. } => {
             let field_ty = infer_field(base, field, span, program, context, reporter);
             if !is_assignable_field_base(base, program, context) {
@@ -11009,6 +11065,10 @@ fn coerce(
     reporter: &mut Reporter,
 ) -> Type {
     program.coercions.borrow_mut().remove(&std::ptr::from_ref(expr));
+    if actual == Type::Never && !type_has_foreign_generic(expected, &context.generics) {
+        // It never gives a value, so any type will do.
+        return expected.clone();
+    }
     if expected.is_exclusive_fn()
         && let Type::Fn(params, ret, None, _, true) = actual
     {

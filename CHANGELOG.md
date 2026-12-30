@@ -352,6 +352,24 @@ prints it.
   statement. It compiled, and read freed memory. `&"text"`, or a borrow of a
   constant string, is now valid for as long as the program runs
   ([#553](https://github.com/pacolang/paco/issues/553)).
+- `panic(..)`, `return`, `break` and `continue` are accepted where a value of any type
+  is expected: a `let` with a type, an argument, a field, an assignment, a tuple's
+  element ([#524](https://github.com/pacolang/paco/issues/524)). Printing or borrowing
+  one, or giving it to `panic` or `match`, no longer crashes the compiler
+  ([#529](https://github.com/pacolang/paco/issues/529)).
+- Assigning to a function, a constant, a type or an enum variant is `PACO-E0307`. It
+  crashed the compiler ([#527](https://github.com/pacolang/paco/issues/527)).
+- A second function with the same name, or one with a constant's name, is
+  `PACO-E0317`. It was ignored
+  ([#528](https://github.com/pacolang/paco/issues/528)).
+- A trailing comma is accepted in struct literals, tuple types and patterns, enum
+  variants and type arguments, as it was in calls, and `paco fmt` drops it from type
+  arguments ([#517](https://github.com/pacolang/paco/issues/517)).
+- `return` with no value can be the body of a `match` arm that another follows
+  ([#518](https://github.com/pacolang/paco/issues/518)).
+- Every splice `#(..)` outside a `quote` is `PACO-E0365`. Only one in a pattern was;
+  the others crashed the compiler, were ignored, or got an error about something else
+  ([#530](https://github.com/pacolang/paco/issues/530)).
 - A `channel<()>`, and a borrow of any `()`, no longer crash the compiler
   ([#512](https://github.com/pacolang/paco/issues/512)).
 - `let x = None;` takes its type from a later use, an assignment included, as

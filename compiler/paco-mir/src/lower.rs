@@ -1302,7 +1302,7 @@ impl<'a> Lowerer<'a> {
         return_ty: Type,
         span: Span,
     ) -> (Body, Vec<(String, Body)>) {
-        let body = Body {
+        let mut body = Body {
             locals: self.locals,
             blocks: self.blocks,
             profile,
@@ -1312,6 +1312,7 @@ impl<'a> Lowerer<'a> {
             span,
             spans: self.spans,
         };
+        body.clear_unreached();
         (body, self.outlined)
     }
 
@@ -2859,6 +2860,8 @@ impl<'a> Lowerer<'a> {
             Type::Bool => ("bool_to_string", operand),
             Type::Char => ("char_to_string", operand),
             Type::Float(_) => ("float_to_string", operand),
+            // The operand never finishes, so this text is never read.
+            Type::Never => return Operand::Constant(Constant::Str(String::new())),
             other => panic!("no text form is lowered for {other:?}"),
         };
         self.emit_call(CallTarget(builtin.to_string()), vec![operand], Type::String)
@@ -3732,6 +3735,12 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_place(&mut self, expr: &Expr) -> Place {
+        // A place in the source has a location even when its type is `Never`.
+        let is_place = matches!(expr, Expr::Ident(..) | Expr::Field { .. } | Expr::Index { .. } | Expr::Unary { .. });
+        if !is_place && self.type_of(expr) == Type::Never {
+            self.lower_operand(expr);
+            return Place::Local(self.declare_local(None, Type::Never, false));
+        }
         self.at(expr_span(expr), |this| this.lower_place_at(expr))
     }
 

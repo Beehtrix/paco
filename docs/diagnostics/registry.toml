@@ -238,14 +238,15 @@ status = "active"
 lint = false
 
 [E0365]
-message_template = "a pattern splice `#(..)` belongs inside a `quote`"
+message_template = "a splice `#(..)` belongs inside a `quote`"
 severity = "error"
 explanation = """
-`#(p)` in a pattern is a splice point of a `quote` template: when the template is evaluated, a \
-`Code` expression spelling a pattern takes its place. Ordinary code has no template to fill, so \
-the splice has nothing to stand for."""
-cause = "A `match` arm, `let` or other pattern outside a `quote { .. }` starts with `#(`."
-fix = "Write the pattern itself, or move the code into a `quote` that a `comptime` function evaluates."
+`#(expr)` is a splice point of a `quote` template: when the template is evaluated, the value of \
+the expression takes its place. Ordinary code has no template to fill, so the splice has nothing \
+to stand for. The expression inside a splice is ordinary code too, and needs a `quote` of its own \
+to hold another splice."""
+cause = "An expression, type, pattern, field or function name outside a `quote { .. }` is written `#(..)`."
+fix = "Write the code itself, or move it into a `quote` that a `comptime` function evaluates."
 spec_ref = "docs/design/spec.md#building-code-reflection-and-quote"
 introduced_in = "first-beta"
 status = "active"
@@ -1180,8 +1181,8 @@ lint = false
 message_template = "cannot mutate immutable `{name}`"
 severity = "error"
 explanation = """
-Mutability belongs to the binding. Assigning to a binding, taking `&mut` of it, or calling a `&mut self` method on it requires `let mut`. A `&mut []T` changes elements and never replaces the buffer it views: `*r = other` through one is rejected, also in a generic function called with a `[]T`."""
-cause = "The binding (or the place behind it) was declared without `mut`, or a `[]T` was replaced through a `&mut` borrow of it."
+Mutability belongs to the binding. Assigning to a binding, taking `&mut` of it, or calling a `&mut self` method on it requires `let mut`. A `&mut []T` changes elements and never replaces the buffer it views: `*r = other` through one is rejected, also in a generic function called with a `[]T`. A function, a constant, a type and an enum variant are not bindings, and nothing can be assigned to their names."""
+cause = "The binding (or the place behind it) was declared without `mut`, a `[]T` was replaced through a `&mut` borrow of it, or the name assigned to is not a variable."
 fix = "Declare the binding with `let mut`, or borrow it mutably from a mutable owner. To replace a `[]T`, assign to its owner, or call `Vec::set` for an element."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0002-mutability.md"
@@ -1277,12 +1278,13 @@ status = "active"
 lint = false
 
 [E0317]
-message_template = "duplicate constant `{name}`"
+message_template = "duplicate {kind} `{name}`"
 severity = "error"
 explanation = """
-Each `const` name is declared once per module."""
-cause = "Two `const` declarations in the same module share a name."
-fix = "Rename or remove one of the constants."
+The functions and constants of a module share one set of names, so that a use of a name means \
+one thing. Each name is declared once per module, and an associated constant once per type."""
+cause = "Two functions, two constants, or a function and a constant in the same module share a name."
+fix = "Rename or remove one of them. To give several types a function of the same name, write it as a method."
 spec_ref = "docs/design/spec.md#17-constants-and-compile-time-values"
 adr_ref = "https://github.com/pacolang/rfcs/blob/main/text/0008-constants.md"
 introduced_in = "phase-6"
