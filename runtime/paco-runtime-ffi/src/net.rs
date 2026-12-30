@@ -128,6 +128,8 @@ fn retry<S: paco_runtime::Source, T>(
                     Err(error) => return Err(code_of(&error)),
                 }
             }
+            // A close between the check above and the attempt fails the attempt.
+            Err(_) if closed.fired() => return Err(CLOSED),
             Err(error) => return Err(code_of(&error)),
         }
     }
@@ -321,9 +323,14 @@ pub unsafe extern "C" fn paco_rt_tcp_accept(listener: *const *const ListenerOpaq
 fn read_bytes(stream: &StreamOpaque, max: usize) -> Result<Vec<u8>, i64> {
     let mut buf = vec![0u8; max];
     let n = match stream.tls.get() {
-        Some(tls) => tls.read(stream, &mut buf)?,
-        None => stream.retry(Interest::Read, |mut socket| socket.read(&mut buf))?,
+        Some(tls) => tls.read(stream, &mut buf),
+        None => stream.retry(Interest::Read, |mut socket| socket.read(&mut buf)),
     };
+    // A close while the socket is being read looks like the peer's end.
+    if stream.closed.fired() && !matches!(n, Ok(1..)) {
+        return Err(CLOSED);
+    }
+    let n = n?;
     buf.truncate(n);
     Ok(buf)
 }
@@ -495,3 +502,33 @@ pub unsafe extern "C" fn paco_rt_tls_start(
 // `paco_rt_os_error_message`, shared with `stdlib::io`.
 // `net` only uses the shared error vocabulary; the two exported functions are
 // in `os_error.rs`.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_close_during_a_read_is_not_the_peers_end() {
+        crate::paco_rt_init();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let address = listener.local_addr().expect("its address");
+        for round in 0..2000 {
+            let near = TcpStream::connect(address).expect("a connection");
+            let _far = listener.accept().expect("its other end");
+            near.set_nonblocking(true).expect("a non-blocking socket");
+            let stream = Arc::new(StreamOpaque::new(near));
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let (reader, ready) = (stream.clone(), start.clone());
+            let reading = std::thread::spawn(move || {
+                ready.wait();
+                read_bytes(&reader, 8)
+            });
+            start.wait();
+            for _ in 0..round % 50 {
+                std::hint::spin_loop();
+            }
+            stream.close();
+            assert_eq!(reading.join().expect("no panic"), Err(CLOSED), "round {round}");
+        }
+    }
+}
