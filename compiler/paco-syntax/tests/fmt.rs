@@ -287,6 +287,13 @@ pub enum Color {
     Green,
 }
 
+#[allow(needless_move_self)]
+methods P {
+    pub fn first(self) -> u8 {
+        self.a
+    }
+}
+
 pub trait Grad {
     type Tangent;
 

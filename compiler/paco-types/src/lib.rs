@@ -12,6 +12,7 @@ mod cells;
 mod dims;
 mod floats;
 mod layout_queries;
+mod lints;
 mod named;
 mod repr;
 mod task_safe;
@@ -574,6 +575,7 @@ pub fn infer_module_with_imports<'a>(
     reporter: &mut Reporter,
 ) -> Result<TypedModule<'a>, TypeError> {
     let mut program = run_checks_with_imports(module, imports, reporter);
+    lints::check(module, &program, reporter);
 
     if reporter.has_errors() {
         Err(TypeError)
@@ -1063,6 +1065,8 @@ struct Program {
     /// The type of each constant, by its initializer.
     const_types: RefCell<HashMap<*const Expr, Type>>,
     types: RefCell<HashMap<*const Expr, Type>>,
+    /// Where each operation is that needs an `unsafe` block.
+    unsafe_operations: RefCell<Vec<Span>>,
     param_types: RefCell<HashMap<*const Param, Type>>,
     return_types: RefCell<HashMap<*const FnDecl, Type>>,
     call_generics: RefCell<HashMap<*const Expr, Vec<Type>>>,
@@ -3182,9 +3186,9 @@ impl Program {
             {
                 let name = pointee.name();
                 reporter.push(
-                    Diagnostic::new(
+                    Diagnostic::lint(
                         "PACO-L0006",
-                        paco_diag::Severity::Warning,
+                        lints::OPAQUE_STRUCT_POINTER,
                         span,
                         format!("C reaches `{name}` through this pointer, and `{name}` is not `#[repr(C)]`"),
                     )
@@ -6607,7 +6611,8 @@ fn report_wrong_variant_form(variant: &VariantInfo, span: Span, reporter: &mut R
     reporter.push(Diagnostic::error("PACO-E0311", span, message));
 }
 
-fn require_unsafe(reporter: &mut Reporter, span: Span, in_unsafe: bool, what: &str) {
+fn require_unsafe(program: &Program, reporter: &mut Reporter, span: Span, in_unsafe: bool, what: &str) {
+    program.unsafe_operations.borrow_mut().push(span);
     if !in_unsafe {
         reporter.push(Diagnostic::error("PACO-E0325", span, format!("{what} requires an `unsafe` block")));
     }
@@ -6932,7 +6937,7 @@ fn infer_closure_call(
         return Type::Error;
     };
     if extern_abi.is_some() {
-        require_unsafe(reporter, span, context.in_unsafe, "calling a C function pointer");
+        require_unsafe(program, reporter, span, context.in_unsafe, "calling a C function pointer");
     }
     if let Some(closure) = binding.closure
         && params.contains(&Type::Unknown)
@@ -7238,7 +7243,7 @@ fn infer_function_signature_call(
         return infer_test_assert_call(call, name, args, span, program, context, reporter);
     }
     if signature.requires_unsafe {
-        require_unsafe(reporter, span, context.in_unsafe, &format!("calling `{name}`"));
+        require_unsafe(program, reporter, span, context.in_unsafe, &format!("calling `{name}`"));
     }
     if signature.requires_comptime {
         require_comptime(reporter, span, context.in_comptime, &format!("`{name}`"));
@@ -7926,7 +7931,7 @@ fn infer_pointer_method(
             Type::Bool
         }
         "read" => {
-            require_unsafe(reporter, span, context.in_unsafe, "reading through a raw pointer");
+            require_unsafe(program, reporter, span, context.in_unsafe, "reading through a raw pointer");
             for arg in args {
                 infer_expr(arg, program, context, reporter);
             }
@@ -7940,7 +7945,7 @@ fn infer_pointer_method(
             pointee.clone()
         }
         "write" => {
-            require_unsafe(reporter, span, context.in_unsafe, "writing through a raw pointer");
+            require_unsafe(program, reporter, span, context.in_unsafe, "writing through a raw pointer");
             if !mutable {
                 reporter.push(Diagnostic::error(
                     "PACO-E0330",
@@ -9238,7 +9243,7 @@ fn infer_assign(
                 }
                 Type::Borrow { mutable: true, ty } => *ty,
                 Type::RawPointer { mutable: true, ty } => {
-                    require_unsafe(reporter, span, context.in_unsafe, "dereferencing a raw pointer");
+                    require_unsafe(program, reporter, span, context.in_unsafe, "dereferencing a raw pointer");
                     *ty
                 }
                 Type::Error | Type::Unknown => Type::Error,
@@ -9834,7 +9839,7 @@ fn infer_unary(
         }
         UnaryOp::Deref => match ty {
             Type::RawPointer { ty: pointee, .. } => {
-                require_unsafe(reporter, span, context.in_unsafe, "dereferencing a raw pointer");
+                require_unsafe(program, reporter, span, context.in_unsafe, "dereferencing a raw pointer");
                 *pointee
             }
             Type::Borrow { ty: pointee, .. } => *pointee,
@@ -10879,9 +10884,9 @@ fn warn_blocking_calls_on_worker(expr: &Expr, program: &Program, reporter: &mut 
     };
     finder.visit_expr(expr);
     for (name, span) in finder.found {
-        reporter.push(Diagnostic::new(
+        reporter.push(Diagnostic::lint(
             "PACO-L0003",
-            paco_diag::Severity::Warning,
+            lints::BLOCKING_CALL_ON_WORKER,
             span,
             format!(
                 "direct call to extern function `{name}` inside a spawned task may stall the worker pool; wrap it in `spawn_blocking`"
