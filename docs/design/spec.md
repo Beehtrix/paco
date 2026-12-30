@@ -17,10 +17,9 @@ Services and APIs, command-line tools, games and interactive applications,
 critical flows, compilers and language tooling, and AI systems are all
 first-class uses of the same foundation.
 
-AI systems get special weight: Paco aims to cover them end to end (data
-loading, preprocessing, kernel authoring, training, inference and serving) in
-one language, in one binary, with no Python in the loop and without dropping to
-C++ or CUDA C for performance.
+Paco stands between Go and Rust: the simplicity of the first with the
+guarantees of the second. It is written by people and by coding agents, and it
+has to be easy to check for both.
 
 It combines:
 
@@ -28,22 +27,34 @@ It combines:
 - Concurrency by messaging, single binary, implicit interfaces, integrated tooling.
 - Ownership, memory safety, strong enums and pattern matching, errors as values.
 
-The golden rule when two decisions conflict: **the one that serves building AI
-systems end to end wins**, provided it breaks neither memory safety nor the
-single-binary promise. The rule applies only to a conflict: a feature that
-serves another domain without costing AI work is judged on its own merits, and
-a missing foundation feature is a gap to close whatever domain exposes it.
-Concurrency is a first-class strength, but it is not the tie-breaker.
+Two promises are never traded: memory safety without a garbage collector, and one
+self-contained binary. When two designs that keep both conflict, the first of
+these that tells them apart decides:
 
-Two consequences of that rule:
+1. **The one a reader can check locally.** What a line does, costs and can fail
+   with is visible in that line and in the signatures it names.
+2. **The simpler one to use.** If Go's answer is safe in Paco, it wins over a more
+   expressive one.
+3. **The faster one**, when the difference is measured. Rust is the reference.
+
+No domain wins by being that domain. A feature that only one of them needs is
+judged by what it costs the others, and belongs in a library when a library can
+do it. A missing foundation feature is a gap to close whatever domain exposes it.
+
+Tools are part of the design: what the compiler knows is available as data, and a
+diagnostic says how to fix what it reports. An RFC or issue that settles a
+conflict names the rule above that decided it.
+
+Two standing decisions:
 
 - **Paco does not interoperate with Python.** The interop boundary is the C ABI
-  (§18), not CPython. Everything above it — autograd, layers, optimisers, data
-  loading — is written in Paco. The cost is a library ecosystem that must be
-  built; the benefit is that no Python semantics leak into the language.
-- **Speed is not the differentiator; compile-time shape checking is.** A tensor
-  shape mismatch is rejected before the program runs: const generics with a
-  `Dyn` marker for the dimensions known only at run time
+  (§18), not CPython. Everything above it, such as autograd, layers and data
+  loading, is written in Paco. The cost is a library ecosystem that must be
+  built; the benefit is that no Python semantics leak into the language and the
+  binary stays whole.
+- **Tensor shapes are checked at compile time.** A shape mismatch is rejected
+  before the program runs: const generics with a `Dyn` marker for the dimensions
+  known only at run time
   ([RFC 0020, shape generics](https://github.com/pacolang/rfcs/blob/main/text/0020-shape-generics.md)).
 
 Three principles guide the design:

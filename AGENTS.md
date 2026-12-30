@@ -28,7 +28,8 @@ doesn't compile or that contradicts the design.
 - **What Paco is for**: general-purpose programming — services, CLIs, games,
   critical flows, compilers and AI systems on one foundation, in one binary.
   **No Python interop**: the boundary is the C ABI. When two designs conflict,
-  the one that serves building AI systems end to end wins (spec §0).
+  memory safety and the single binary come first; then the one a reader can check
+  locally, then the simpler one to use, then the faster one (spec §0).
 - **Modules**: a directory is a module. Every file starts with `module <name>`
   matching the directory, then `use` imports, then items — in that order, always.
   Imports bind whole modules (`use stdlib::io` → `io::read_file(...)`); there is no
