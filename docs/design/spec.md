@@ -1970,7 +1970,8 @@ problem the language creates.
 | Free functions | `print`, `panic` |
 
 Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`),
-I/O (`stdlib::io`), the file system (`stdlib::fs`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
+I/O (`stdlib::io`), the file system (`stdlib::fs`), other programs
+(`stdlib::process`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
 (`stdlib::autodiff`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
@@ -1998,6 +1999,33 @@ it in `spawn_blocking` when the file system may be slow.
 | `exists(&path) -> bool` | Whether `metadata` succeeds. |
 | `canonical(&path) -> Result<string, IoError>` | The absolute path with symbolic links resolved. On Windows it has no `\\?\` prefix when the path is valid without one. |
 | `set_executable(&path)` | Lets everyone who can read the file run it. On Windows it only checks that the file exists. |
+
+`stdlib::process` runs another program, without a shell: each argument reaches
+it as written. Waiting suspends the task.
+
+```paco
+let mut git = process::Command::new("git");
+git.arg("rev-parse");
+git.arg("HEAD");
+git.dir("vendor/json");
+let output = git.output()?;             // Err: git could not be started
+if !output.status.success() { ... }     // git ran and failed
+```
+
+| Method of `Command` | What it does |
+|---|---|
+| `new(program)` | A name without a separator is searched in `PATH`. A path is relative to this process's directory, also after `dir`. |
+| `arg(a)`, `args(list)` | Add arguments. |
+| `env(name, value)` | Sets a variable; the program inherits the others. |
+| `dir(path)` | The directory it starts in. When it doesn't exist, the error's path is the directory. |
+| `stdin(text)` | All the program reads from stdin. A program that ends without reading it is not an error. |
+| `status() -> Result<ExitStatus, IoError>` | Runs it on this process's stdin, stdout and stderr. What this process printed comes out first. |
+| `output() -> Result<Output, IoError>` | Runs it and keeps `stdout` and `stderr`, as `[]u8`, with the `status`. Its stdin is empty unless `stdin` was called. |
+| `replace() -> IoError` | Replaces this process, and returns only on failure. On Windows it runs the program, waits and exits with its code. After `stdin(text)` it is an `InvalidInput` error. |
+
+`ExitStatus` has `success()`, `code() -> Option<i32>` and
+`signal() -> Option<i32>`: a program ended by a signal has no code. A NUL byte
+in an argument, and a variable name that is empty or has `=`, are `InvalidInput`.
 
 `Bencher` is not imported either; the `#[bench]` attribute brings it into scope
 the way a parameter would.

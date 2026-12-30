@@ -67,7 +67,8 @@ doesn't compile or that contradicts the design.
   `Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`RwLock`, `channel`/`Sender`/`Receiver`/
   `spawn_blocking`/`TaskPanic`, and `print`/`panic` are in scope without import.
   Everything else is imported — including `Duration` (`stdlib::time`), `stdlib::io`
-  (text), `stdlib::fs` (bytes, directories, metadata) and `stdlib::math`. Full table in spec §13
+  (text), `stdlib::fs` (bytes, directories, metadata), `stdlib::process`
+  (run a program: `process::Command`) and `stdlib::math`. Full table in spec §13
   ([RFC 0013, the prelude](https://github.com/pacolang/rfcs/blob/main/text/0013-prelude.md)).
 - **Integer overflow**: checked in debug, **wrapping** in release
   ([RFC 0006, integer overflow](https://github.com/pacolang/rfcs/blob/main/text/0006-integer-overflow.md)).

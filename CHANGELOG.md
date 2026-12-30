@@ -10,6 +10,9 @@ prints it.
 
 ### Added
 
+- `stdlib::process` runs another program with `Command`, which passes its
+  arguments as written, feeds its stdin, and captures its output or leaves it on
+  the terminal ([#383](https://github.com/pacolang/paco/issues/383)).
 - `stdlib::fs` reads and writes files as bytes, lists, creates and removes
   directories, renames, and tells a file's kind, size and date.
   `io::ErrorKind` has `NotADirectory` and `DirectoryNotEmpty`, which used to be

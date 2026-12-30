@@ -93,6 +93,8 @@ const PRELUDE_VALUES: &[&str] = &[
     "rt_fs_metadata",
     "rt_fs_canonical",
     "rt_fs_set_executable",
+    "rt_process_run",
+    "rt_process_replace",
     "rt_os_error_kind",
     "rt_os_error_message",
 ];

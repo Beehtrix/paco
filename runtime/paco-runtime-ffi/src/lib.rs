@@ -25,6 +25,7 @@ mod math;
 mod net;
 mod os_error;
 mod panic;
+mod process;
 mod stdin;
 mod time;
 mod trace;
@@ -34,6 +35,7 @@ pub use fs::*;
 pub use helpers::*;
 pub use net::*;
 pub use panic::*;
+pub use process::*;
 pub use stdin::*;
 pub use time::*;
 
