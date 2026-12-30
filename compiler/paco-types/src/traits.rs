@@ -44,6 +44,7 @@ const BUILTIN_TRAITS: &[&str] = &[
     "IndexMut",
     "Iter",
     "Call",
+    "Default",
 ];
 
 /// The traits that are a property of the type, not a set of methods.
@@ -1128,6 +1129,21 @@ impl Program {
         members.iter().find(|(assoc, _)| assoc == name).map(|(_, ty)| ty)
     }
 
+    /// Whether `ty` satisfies the trait `id`, or why not, where its parameters
+    /// have the bounds `scope` gives them.
+    pub(crate) fn unmet_among(&self, ty: &Type, id: &str, scope: &Bounds) -> Result<(), Unmet> {
+        let mut bounds: HashMap<String, Vec<Bound>> = HashMap::new();
+        for (param, more) in scope {
+            bounds.entry(param.clone()).or_default().extend(more.iter().cloned());
+        }
+        self.holds(ty, &Bound::plain(id), &bounds, true)
+    }
+
+    /// Whether the trait `id` has a method its types must define called `name`.
+    pub(crate) fn requires_method(&self, id: &str, name: &str) -> bool {
+        self.trait_info(id).is_some_and(|info| info.required.contains(name))
+    }
+
     /// Whether `ty` satisfies `bound`, or why not.
     pub(crate) fn unmet(&self, ty: &Type, bound: &Bound, context: Option<&FunctionContext<'_>>) -> Result<(), Unmet> {
         let empty = HashMap::new();
@@ -1217,7 +1233,7 @@ impl Program {
             return items.iter().try_for_each(|item| self.satisfied(item, bound, scope, with_impls));
         }
         if let Type::Tuple(items) = ty
-            && matches!(id, "Eq" | "Hash" | "Clone")
+            && matches!(id, "Eq" | "Ord" | "Hash" | "Clone" | "Display")
         {
             return items.iter().try_for_each(|item| {
                 self.holds(item, bound, scope, with_impls).map_err(|note| {
@@ -1565,6 +1581,7 @@ pub(crate) fn native_trait(ty: &Type, method: &str) -> Option<&'static str> {
         "eq" => "Eq",
         "cmp" => "Ord",
         "clone" if matches!(ty, Type::Tuple(_)) => "Clone",
+        "display" if !matches!(ty, Type::String) => "Display",
         _ => return None,
     };
     (native_satisfies(id, ty) || matches!(ty, Type::Tuple(_))).then_some(id)

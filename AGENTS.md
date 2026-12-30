@@ -129,7 +129,8 @@ doesn't compile or that contradicts the design.
 - **Generics**: `fn f<T>(v: T)`, bounds via `T: Trait`. Monomorphized (zero cost).
 - **Metaprogramming**: `comptime` (compile-time execution, type introspection,
   code generation) + special traits (`Add`, `Index`, `Display`, `Iter`...).
-  Derives via attribute: `#[derive(Display, Clone, Eq, Hash)]`. On a generic
+  Derives via attribute: `#[derive(Display, Clone, Eq, Ord, Hash, Default)]`;
+  there is no `Debug`, `Display` shows the fields. On a generic
   type, each type parameter is bounded by the derived trait. A `Map` key or a
   `Set` element needs `Eq` and `Hash`; a tuple has both when its elements do.
 - **Tests**: `#[test]`, `#[bench]`, `#[should_panic]` above the function, in a

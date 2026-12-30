@@ -1,0 +1,59 @@
+#[derive(Default, Display)]
+struct Inner {
+    id: i64,
+    label: string,
+}
+
+#[derive(Default, Display)]
+struct All {
+    int: i64,
+    byte: u8,
+    half: f16,
+    single: f32,
+    double: f64,
+    flag: bool,
+    text: string,
+    list: Vec<string>,
+    map: Map<string, Vec<i64>>,
+    set: Set<i64>,
+    maybe: Option<Inner>,
+    inner: Inner,
+    boxed: Box<Inner>,
+}
+
+#[derive(Default, Display)]
+struct Wrap<T> {
+    value: T,
+}
+
+enum Level {
+    Low,
+    High,
+}
+
+methods Level: Default {
+    fn default() -> Level {
+        Level::Low
+    }
+}
+
+#[derive(Default)]
+struct Config {
+    level: Level,
+}
+
+fn make<T: Default>() -> T {
+    T::default()
+}
+
+fn main() {
+    print(All::default());
+    print(Wrap<string>::default());
+    print(make<Wrap<i64>>());
+    let config = Config::default();
+    match config.level {
+        Level::Low => print("low"),
+        Level::High => print("high"),
+    }
+    print(i64::default());
+}

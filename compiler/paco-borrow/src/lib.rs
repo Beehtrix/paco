@@ -2608,7 +2608,7 @@ fn check_method_call(
 /// Whether the call is a method the compiler supplies on a `string` or a
 /// tuple, which only reads its receiver.
 fn is_native_method(receiver: &Expr, method: &str, program: &Program) -> bool {
-    matches!(method, "hash" | "eq" | "cmp" | "clone")
+    matches!(method, "hash" | "eq" | "cmp" | "clone" | "display")
         && matches!(
             program.expr_types.get(&std::ptr::from_ref(receiver)),
             Some(paco_types::Type::String | paco_types::Type::Tuple(_))

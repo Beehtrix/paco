@@ -2503,11 +2503,20 @@ fn expand_derives_with_output(
                         generics,
                         span: *span,
                     }),
-                    None => reporter.push(Diagnostic::error(
-                        "PACO-E0353",
-                        *span,
-                        format!("cannot derive `{trait_name}`: no `#[derivable(..)]` registration found"),
-                    )),
+                    None => {
+                        let diagnostic = Diagnostic::error(
+                            "PACO-E0353",
+                            *span,
+                            format!("cannot derive `{trait_name}`: no `#[derivable(..)]` registration found"),
+                        );
+                        reporter.push(if trait_name == "Debug" {
+                            diagnostic.with_note(
+                                "Paco has no `Debug`: `#[derive(Display)]` shows a value with its type and field names",
+                            )
+                        } else {
+                            diagnostic
+                        });
+                    }
                 }
             }
         }

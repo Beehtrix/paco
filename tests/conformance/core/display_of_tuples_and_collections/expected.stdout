@@ -1,0 +1,6 @@
+[(1, one), (2, two)]
+(1, own, (true, 2.5))
+(1, own, (true, 2.5))
+-7
+None
+Report { small: 255, ratio: 0.5, counts: {a: 1}, seen: {x}, pairs: [(1, one), (2, two)], last: Some(3), outcome: Err(bad), next: 4 }

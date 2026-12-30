@@ -19,6 +19,15 @@ prints it.
 - `eq` and `cmp` can be called on the primitives, `a.cmp(&b)`, and `cmp` on a
   `T: Ord` bound to one no longer crashes the compiler
   ([#391](https://github.com/pacolang/paco/issues/391)).
+- `#[derive(Ord)]` orders a type by its fields in declaration order, and an enum
+  by its variants first. `#[derive(Default)]` builds a struct from the default of
+  each field, through the new prelude trait `Default`. `Option`, `Vec` and tuples
+  satisfy `Ord` when their contents do, so `(a, b) < (c, d)` works
+  ([#381](https://github.com/pacolang/paco/issues/381)).
+- `Option`, `Result`, `Vec`, `Map`, `Set`, `Box` and tuples satisfy `Display` when
+  their contents do, so `print` shows them and a type with such fields can derive
+  `Display`. `#[derive(Debug)]` says to derive `Display`
+  ([#381](https://github.com/pacolang/paco/issues/381)).
 - A tuple has `clone`, and satisfies `Clone`, when its elements do
   ([#392](https://github.com/pacolang/paco/issues/392)).
 - `#[derive(..)]` works on a type with type parameters: each one is bounded by
@@ -242,6 +251,12 @@ prints it.
   of crashing the program, and an argument that can't is an error: the parameter
   accepted any value. A trait's signature may name a trait declared after it
   ([#397](https://github.com/pacolang/paco/issues/397)).
+- `display` works on every integer and float type: `#[derive(Display)]` on a
+  struct with an `i32` or `f32` field, or `t.display()` with `T: Display` bound to
+  one, was an error. `fields_of` and `variants_of` give a field's type when it has
+  type arguments or is a tuple, where they gave `unknown`. `paco fmt` writes
+  `methods<T> Vec<T>` without a space after `methods`
+  ([#381](https://github.com/pacolang/paco/issues/381)).
 - A borrow passes the expected type on to its operand, and a bare `None` takes
   the type its context expects: `f(&None)`, `f(&(None, true))` and
   `v.contains(&Vec::new())` no longer crash the compiler, and `&2` is a `&u8`

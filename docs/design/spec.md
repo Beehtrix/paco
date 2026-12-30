@@ -996,7 +996,10 @@ none:
 
 `#[derive(Display)]` shows a value by its variant: `Rectangle { width: 1, height: 2 }`,
 `Circle(1)` or `Point`. `print(e)` of a struct or an enum prints what its
-`display` returns, and is an error when the type has none.
+`display` returns, and is an error when the type has none. `Option` and `Result`
+show their variant, `Some(1)`; `Vec` shows `[1, 2]`, `Map` `{a: 1}`, `Set` `{1, 2}`, a
+tuple `(1, a)` and a `Box` what it holds, each when its parts satisfy `Display`. There
+is no separate `Debug`: `display` already names the type and its fields.
 
 A variant without a payload may have an integer value when the enum has a
 `#[repr]` (§18). The value is a constant integer expression; a variant without
@@ -1189,9 +1192,10 @@ associated type of another parameter.
 `Add`, `Sub`, `Mul`, `Div`, `Rem` and `Neg` on the numeric types that have the
 operator, `Add` on `string`, `Eq` and `Ord` on the integers, `bool`, `char`, `string`
 and the floats, `Hash` on the same types except the floats, and `Display` and `Clone`
-on all of them. A tuple satisfies `Eq` when each of its elements does, and the same goes
-for `Hash` and `Clone`, whose `clone` clones the elements in order. The methods of `Eq`, `Ord` and `Hash` can be called on them directly
-(`a.cmp(&b)`) or through a bound; `cmp` on a primitive is -1, 0 or 1, and on floats it
+on all of them. A tuple satisfies `Eq`, `Ord`, `Hash`, `Clone` or `Display` when each of
+its elements does: `cmp` is that of the first elements that differ, and `clone` clones
+the elements in order. The methods of `Eq`, `Ord`, `Hash` and `Display` can be called on
+them directly (`a.cmp(&b)`) or through a bound; `cmp` on a primitive is -1, 0 or 1, and on floats it
 follows the IEEE total order, as `sort()` does. Calling a method through a reference looks through to the referent
 (`r.clone()` on a `&User` gives a `User`). A bound is stricter, and a reference type
 satisfies only these:
@@ -1310,8 +1314,8 @@ evaluate `a.cmp(b)` against `0`, as `Ord` requires; a type without `cmp` cannot 
 ordered. On a struct or enum, `a == b` is `a.eq(b)` and `a != b` is `!a.eq(b)`, as
 `Eq` requires; a struct or enum without `eq` cannot be compared. Two tuples of the
 same type compare element by element, left to right, stopping at the first difference;
-an element that does not satisfy `Eq` makes the comparison `PACO-E0334`. Neither
-tuple is moved. `==` and `!=` on
+an element that does not satisfy `Eq` makes `==` `PACO-E0334`, and one that does not
+satisfy `Ord` makes `<` `PACO-E0301`. Neither tuple is moved. `==` and `!=` on
 two borrows of a primitive compare the values. Of the primitives,
 the integers, the floats except FP8, `char`, `bool` (`false < true`) and `string`
 (byte by byte) satisfy `Ord`.
@@ -1352,6 +1356,22 @@ parameter bounded by the derived trait as well as by the type's own bounds:
 `Pair<T>` has `clone` when `T` does. A `const` or `dim` parameter takes no bound, and
 a template that writes its own parameters, `methods<..> #(t)`, keeps them. `type_name(t)`
 is the name without the parameters.
+
+The prelude's derives work on the fields in declaration order:
+
+| Derive | On a struct | On an enum |
+|---|---|---|
+| `Display` | the type's name and each field with its name | the variant's name and its fields |
+| `Clone` | each field's clone | the same variant with its fields' clones |
+| `Eq` | every field is equal | the same variant, with equal fields |
+| `Ord` | the order of the first fields that differ | an earlier variant is smaller; the same variant compares its fields |
+| `Hash` | the fields' hashes, combined | the variant's position and its fields' hashes |
+| `Default` | each field's default | not derivable: write `default` with the variant it gives |
+
+A field that does not satisfy the trait is `PACO-E0354`, at the field. `Default`
+declares `fn default() -> Self`. The numbers give 0, `bool` gives `false`, `string` is
+empty, and so are `Vec`, `Map` and `Set`; `Option` is `None`, and a `Box` holds the
+default of its type.
 
 Typical uses are generated parsers and serializers: the generation runs at
 compile time, so it costs nothing at run time.
@@ -2249,7 +2269,7 @@ problem the language creates.
 | Group | Names |
 |---|---|
 | Desugaring targets | `Option`, `Some`, `None`, `Result`, `Ok`, `Err`, `Range`, `RangeInclusive` |
-| Traits the compiler resolves | `From`, `Into`, `Display`, `Clone`, `Copy`, `Drop`, `Eq`, `Ord`, `Hash`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `IndexMut`, `Iter`, `Call`, `Numeric` |
+| Traits the compiler resolves | `From`, `Into`, `Display`, `Clone`, `Copy`, `Drop`, `Eq`, `Ord`, `Hash`, `Default`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `IndexMut`, `Iter`, `Call`, `Numeric` |
 | Collections | `Vec`, `Map`, `Set`, `StringBuf` |
 | Ownership escape hatches | `Box`, `Rc`, `Arc`, `Cell`, `RefCell`, `Mutex`, `RwLock` |
 | Concurrency | `channel`, `Sender`, `Receiver`, `spawn_blocking`, `TaskPanic` |
@@ -2337,7 +2357,7 @@ every integer type, `bool`, `char` and `string` do natively (floats do not), as 
 a tuple of such types. A user type does with `#[derive(Eq, Hash)]`, which hashes the
 fields `eq` compares, or by declaring `fn hash(&self) -> u64`, which can combine
 its fields as `(self.a.hash(), self.b.hash()).hash()`. Equal keys must hash equally.
-`Option<T>` and `Vec<T>` satisfy `Eq` and `Hash` when `T` does. `insert`, `get`,
+`Option<T>` and `Vec<T>` satisfy `Eq`, `Ord` and `Hash` when `T` does. `insert`, `get`,
 `get_or_insert`, `remove` and `contains_key` take expected constant time.
 `Map::remove(&mut self, key: &K) -> Option<V>` returns the value it took out
 and leaves a tombstone, so keys that collided past the removed slot remain

@@ -927,6 +927,8 @@ impl TraitInfo {
 struct Program {
     /// User types marked `#[derive(Copy)]`, by plain and qualified name.
     copy_types: HashSet<String>,
+    /// What this module's types derive.
+    derives: HashMap<String, Derives>,
     /// Iterators whose items don't borrow the iterator, by plain and
     /// qualified name. Only these satisfy `Iter`.
     detached: HashSet<String>,
@@ -2980,7 +2982,46 @@ impl Program {
         }
     }
 
-    fn validate_declared_types(&self, module: &Module, reporter: &mut Reporter) {
+    fn record_derives(
+        &mut self,
+        name: &str,
+        attrs: &[ast::Attribute],
+        generics: &[ast::GenericParam],
+        fields: &[(String, Type, Span)],
+    ) {
+        let args = attrs.iter().filter(|attr| attr.name == "derive").flat_map(|attr| &attr.args);
+        let traits: Vec<String> = args
+            .filter_map(|arg| match arg {
+                ast::AttributeArg::Path(path, _) => self.trait_id(path).filter(|id| !id.contains("::")),
+                _ => None,
+            })
+            .collect();
+        if !traits.is_empty() {
+            let derives = Derives { traits, params: generics.to_vec(), fields: fields.to_vec() };
+            self.derives.insert(name.to_string(), derives);
+        }
+    }
+
+    /// Why `id` cannot be derived: the first field that does not satisfy it.
+    fn underivable_field(&self, id: &str, derives: &Derives) -> Option<Diagnostic> {
+        let env = generic_substitutions(&ast::generic_names(&derives.params));
+        let mut scope = self.resolve_bounds(&derives.params, &env);
+        for param in &derives.params {
+            scope.push((param.name.clone(), vec![Bound::plain(id)]));
+        }
+        derives.fields.iter().find_map(|(name, ty, span)| {
+            let reason = self.unmet_among(ty, id, &scope).err()?;
+            let message =
+                format!("cannot derive `{id}`: field `{name}` has type `{}`, which does not satisfy `{id}`", ty.name());
+            let diagnostic = Diagnostic::error("PACO-E0354", *span, message);
+            Some(match reason {
+                Some(reason) => diagnostic.with_note(reason),
+                None => diagnostic,
+            })
+        })
+    }
+
+    fn validate_declared_types(&mut self, module: &Module, reporter: &mut Reporter) {
         let consts = module_consts(module);
         for item in &module.items {
             match item {
@@ -2992,6 +3033,7 @@ impl Program {
                         .map(|field| (field.name.clone(), self.ty_from_ast(&field.ty, &env, reporter), field.span))
                         .collect();
                     self.check_derived_copy(&decl.attrs, &decl.generics, &fields, reporter);
+                    self.record_derives(&decl.name, &decl.attrs, &decl.generics, &fields);
                     if !decl.fields.iter().any(|field| task_safe::names_raw_pointer(&field.ty)) {
                         report_idle_task_safe(&decl.name, &decl.attrs, reporter);
                     }
@@ -3019,6 +3061,7 @@ impl Program {
                         }
                     }
                     self.check_derived_copy(&decl.attrs, &decl.generics, &payloads, reporter);
+                    self.record_derives(&decl.name, &decl.attrs, &decl.generics, &payloads);
                     report_idle_task_safe(&decl.name, &decl.attrs, reporter);
                     if let Err(diagnostic) = enum_repr(decl, &consts) {
                         reporter.push(*diagnostic);
@@ -4335,6 +4378,37 @@ fn const_value_types(params: &[ast::GenericParam]) -> impl Iterator<Item = (Stri
     })
 }
 
+/// The traits a type derives, and its fields.
+#[derive(Clone, Debug, Default)]
+struct Derives {
+    traits: Vec<String>,
+    params: Vec<ast::GenericParam>,
+    fields: Vec<(String, Type, Span)>,
+}
+
+/// Checks the body of `methods`' `function`. Errors in one a derive generated
+/// that come from a field without the trait are one error, at the field.
+fn check_derived_function(
+    function: &FnDecl,
+    type_name: &str,
+    program: &Program,
+    reporter: &mut Reporter,
+    check: impl FnOnce(&mut Reporter),
+) {
+    let derived = program.derives.get(type_name).and_then(|derives| {
+        let id = derives.traits.iter().find(|id| program.requires_method(id, &function.name))?;
+        Some((id, derives))
+    });
+    let Some((id, derives)) = derived else { return check(reporter) };
+    let mut own = Reporter::new();
+    check(&mut own);
+    let missing = own.has_errors().then(|| program.underivable_field(id, derives)).flatten();
+    match missing {
+        Some(diagnostic) => reporter.push(diagnostic),
+        None => own.diagnostics().iter().for_each(|diagnostic| reporter.push(diagnostic.clone())),
+    }
+}
+
 fn check_methods_block(block: &MethodsBlock, program: &Program, reporter: &mut Reporter) {
     let target_ty =
         program.ty_from_ast(&block.target, &generic_substitutions(&ast::generic_names(&block.generics)), reporter);
@@ -4358,7 +4432,9 @@ fn check_methods_block(block: &MethodsBlock, program: &Program, reporter: &mut R
         }
     }
     for method in &block.methods {
-        check_attached_function(method, &type_name, &target_ty, &owner_params, program, reporter);
+        check_derived_function(method, &type_name, program, reporter, |reporter| {
+            check_attached_function(method, &type_name, &target_ty, &owner_params, program, reporter);
+        });
     }
 }
 
@@ -6626,6 +6702,15 @@ fn infer_call(
                     Diagnostic::error("PACO-E0314", span, message)
                         .with_note(format!("`#[derive(Display)]` on `{name}` generates it")),
                 );
+            } else if matches!(ty, Type::Tuple(items) if !items.is_empty())
+                && let Err(reason) = program.unmet(ty, &Bound::plain("Display"), Some(context))
+            {
+                let message = format!("`{}` does not satisfy `Display`; `print` requires it", ty.name());
+                let diagnostic = Diagnostic::error("PACO-E0340", span, message);
+                reporter.push(match reason {
+                    Some(reason) => diagnostic.with_note(reason),
+                    None => diagnostic,
+                });
             }
         }
         return Type::Unit;
@@ -7159,6 +7244,7 @@ fn infer_primitive_method(
             "hash" => Type::Int(IntWidth::U64),
             "eq" => Type::Bool,
             "clone" => receiver_ty,
+            "display" => Type::String,
             _ => Type::Int(IntWidth::I64),
         });
     }
@@ -8713,8 +8799,8 @@ fn infer_ordering(
         Type::Error
     } else if (matches!(&left_ty, Type::Int(_) | Type::Char | Type::Float(_) | Type::Bool | Type::String)
         && compatible(&left_ty, &right_ty))
-        || (matches!(&left_ty, Type::Generic(_))
-            && left_ty == right_ty
+        || (matches!(&left_ty, Type::Generic(_) | Type::Tuple(_))
+            && compatible(&left_ty, &right_ty)
             && satisfies(&left_ty, "Ord", program, Some(context)))
     {
         Type::Bool

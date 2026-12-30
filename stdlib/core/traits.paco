@@ -32,6 +32,10 @@ pub trait Eq {
     fn eq(&self, other: &Self) -> bool;
 }
 
+/// Satisfied natively by every arithmetic type, `bool`, `char` and `string`,
+/// and by a tuple whose elements satisfy it. `cmp` is negative when `self`
+/// orders first, zero when both are equal and positive otherwise.
+#[derivable(derive_ord)]
 pub trait Ord {
     fn cmp(&self, other: &Self) -> i64;
 }
@@ -41,6 +45,12 @@ pub trait Ord {
 #[derivable(derive_hash)]
 pub trait Hash {
     fn hash(&self) -> u64;
+}
+
+/// A value to start from: zero, `false`, an empty string or collection, `None`.
+#[derivable(derive_default)]
+pub trait Default {
+    fn default() -> Self;
 }
 
 /// Satisfied natively by every arithmetic type and by `string`, whose

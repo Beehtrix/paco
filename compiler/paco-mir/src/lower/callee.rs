@@ -28,6 +28,7 @@ fn operator_trait(method: &str) -> Option<&'static str> {
         "eq" => "Eq",
         "cmp" => "Ord",
         "hash" => "Hash",
+        "display" => "Display",
         "clone" => "Clone",
         "extent" => "Shaped",
         "next" => "Iter",
