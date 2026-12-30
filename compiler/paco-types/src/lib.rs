@@ -4776,8 +4776,12 @@ fn report_unresolved_closure_params(context: &FunctionContext<'_>, reporter: &mu
     }
 }
 
+/// Types a block. What follows a statement that never finishes is checked too:
+/// it is lowered like the rest, into code nothing reaches. A block without a
+/// final value never finishes when one of its statements doesn't.
 fn infer_block(block: &Block, program: &Program, context: &mut FunctionContext<'_>, reporter: &mut Reporter) -> Type {
     context.scopes.push(HashMap::new());
+    let mut finishes = true;
     for statement in &block.stmts {
         match statement {
             Stmt::Let(statement) => {
@@ -4786,16 +4790,13 @@ fn infer_block(block: &Block, program: &Program, context: &mut FunctionContext<'
             }
             Stmt::Expr(expr) => {
                 context.dims.statement = Some(expr_span(expr));
-                if infer_expr(expr, program, context, reporter) == Type::Never {
-                    context.scopes.pop();
-                    named::end_scope(Type::Never, program, context);
-                    return Type::Never;
-                }
+                finishes &= infer_expr(expr, program, context, reporter) != Type::Never;
             }
             Stmt::Item(_) => {}
         }
     }
-    let result = block.tail.as_ref().map_or(Type::Unit, |expr| {
+    let without_tail = if finishes { Type::Unit } else { Type::Never };
+    let result = block.tail.as_ref().map_or(without_tail, |expr| {
         context.dims.statement = Some(expr_span(expr));
         infer_expr(expr, program, context, reporter)
     });

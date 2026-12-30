@@ -267,6 +267,11 @@ prints it.
 
 ### Fixed
 
+- Code after a `return`, `break`, `continue` or a call that never returns is
+  checked like the rest. It was not checked at all, and a block whose final value
+  came after a `return`, or a `for` whose body always leaves the loop, crashed the
+  compiler
+  ([#510](https://github.com/pacolang/paco/issues/510)).
 - A module bound to another name (`use n as q`) works everywhere its own name
   does: a call through it crashed the compiler. Two modules with the same name in
   different directories are different modules, where the second one used to be

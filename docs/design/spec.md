@@ -106,7 +106,8 @@ Decisions:
   last expression of a block, without `;`, is its value; an expression ending
   in a block (`if`, `match`, `while`, `for`, `loop`, `{ }`) used as a statement
   needs no `;`.
-- **Last expression is the return**, but `return` exists for early exit.
+- **Last expression is the return**, but `return` exists for early exit. Code
+  after it in the same block is checked like the rest, and never runs.
 - **Named arguments are optional at the call site.** `f(capacity: 8)` and
   `f(8)` are both valid; a named argument must match the parameter's declared
   name. Naming is a readability choice, not part of the signature — there are no
