@@ -51,6 +51,7 @@ pub fn scalar_layout(ty: &Type) -> Option<Layout> {
         Type::Struct(_, _)
         | Type::Enum(_, _)
         | Type::Tuple(_)
+        | Type::Array(_)
         | Type::Generic(_)
         | Type::Dyn(_)
         | Type::Unknown

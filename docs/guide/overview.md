@@ -49,8 +49,8 @@ fn main() {
   parameters, or with no required method, needs `methods T: Trait { ... }`.
 - The owned text type is `string` and its builder is `StringBuf`. A literal is
   a `string`, and a parameter that only reads text is `&string`. There is no `str`.
-- A slice is `[]T` (owned) and its view is `&[]T`. There is no `[a, b, c]` literal and no
-  `[T; N]`: push into a `Vec`.
+- `[a, b, c]` is an array `[T; N]`, stored inline, never a `Vec`. A slice is `[]T` (owned)
+  and its view is `&[]T`; `&array` is accepted where a `&[]T` is expected.
 - `use` binds a whole module and calls stay qualified: `io::read_file(&path)`.
   No selective or wildcard import.
 - Lengths and indices are `i64`. There is no `usize`.

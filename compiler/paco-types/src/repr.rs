@@ -325,7 +325,7 @@ impl Reprs {
     pub(crate) fn aligned_part(&self, ty: &Type) -> Option<String> {
         match ty {
             Type::Struct(name, _) | Type::Enum(name, _) => self.aligned_part_of(name, &mut HashSet::new()),
-            Type::Tuple(items) => items.iter().find_map(|item| self.aligned_part(item)),
+            Type::Tuple(items) | Type::Array(items) => items.iter().find_map(|item| self.aligned_part(item)),
             _ => None,
         }
     }
@@ -363,6 +363,9 @@ impl Reprs {
 
     /// Whether C can read a field of type `ty`.
     pub(crate) fn readable_in_c(&self, ty: &Type) -> bool {
+        if let Some((elem, _)) = ty.as_array() {
+            return self.readable_in_c(elem);
+        }
         matches!(ty, Type::Float(_))
             || matches!(ty, Type::Struct(..)) && self.of(ty).repr == Repr::C
             || self.enum_width(ty).is_some()

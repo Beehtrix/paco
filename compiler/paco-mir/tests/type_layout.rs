@@ -127,6 +127,22 @@ fn repr_enum_is_as_large_as_its_integer() {
 }
 
 #[test]
+fn an_array_is_its_elements_side_by_side() {
+    let module = parsed_module("struct Pair { a: i64, b: u8 }");
+    let layouts = TypeLayouts::from_module(&module);
+    let float = paco_types::Type::Float(paco_types::FloatWidth::F32);
+    let pair = paco_types::Type::Struct("Pair".to_string(), Vec::new());
+    let array = |elem, len| {
+        paco_types::Type::array(elem, paco_types::Type::Dim(paco_types::Dim::Const(paco_types::ConstExpr::lit(len))))
+    };
+
+    assert_eq!(layouts.size_align(&array(float.clone(), 3)), (12, 4));
+    assert_eq!(layouts.size_align(&array(array(float.clone(), 4), 4)), (64, 4));
+    assert_eq!(layouts.size_align(&array(pair, 3)), (48, 8));
+    assert_eq!(layouts.size_align(&array(float, 0)), (0, 4));
+}
+
+#[test]
 fn a_box_is_one_pointer_and_an_owned_trait_object_is_two() {
     let module = parsed_module("struct Small { a: bool } struct Tree { left: Box<Tree>, value: u8 }");
     let layouts = TypeLayouts::from_module(&module);

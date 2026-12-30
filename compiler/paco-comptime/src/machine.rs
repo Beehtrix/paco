@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use paco_mir::arrays::elements;
 use paco_mir::glue::{
     CELL_COUNT_OFFSET, CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, CellRelease,
     OBJECT_VTABLE_OFFSET, SLICE_DATA_OFFSET, SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, children,
@@ -190,6 +191,7 @@ fn strip_borrow(ty: &Type) -> &Type {
 fn slice_elem(ty: &Type) -> Type {
     match strip_borrow(ty) {
         Type::Slice(elem) => elem.as_ref().clone(),
+        Type::Array(args) => args[0].clone(),
         other => panic!("expected a slice type, found {other:?}"),
     }
 }
@@ -282,7 +284,7 @@ impl<'p, 'b> Machine<'p, 'b> {
 
     fn is_real_aggregate(&self, ty: &Type) -> bool {
         matches!(ty, Type::Struct(name, _) if self.layouts.has_struct(name))
-            || matches!(ty, Type::Enum(..) | Type::Tuple(_) | Type::Slice(_) | Type::String)
+            || matches!(ty, Type::Enum(..) | Type::Tuple(_) | Type::Array(_) | Type::Slice(_) | Type::String)
     }
 
     fn size_of(&self, ty: &Type) -> usize {
@@ -293,6 +295,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             }
             Type::Enum(name, args) => self.layouts.enum_layout(name, args).size as usize,
             Type::Tuple(items) => self.layouts.tuple_layout(items).size as usize,
+            Type::Array(_) => self.layouts.size_of(ty) as usize,
             Type::Slice(_) | Type::String => 16,
             Type::Int(width) => width.bytes() as usize,
             Type::Float(width) => width.bytes() as usize,
@@ -362,7 +365,8 @@ impl<'p, 'b> Machine<'p, 'b> {
             _ if CellGuard::of(ty).is_some() || boxed(ty, self.layouts).is_some() || dyn_owner(ty).is_some() => true,
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
-            Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) => {
+            Type::Array(_) if elements(ty) == 0 => false,
+            Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) | Type::Array(_) => {
                 self.user_drop(ty).is_some() || children(ty, self.layouts).iter().any(|child| self.needs_drop(child))
             }
             _ => false,
@@ -467,8 +471,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             Place::Index { base, index } => {
                 let (base_address, base_ty) = self.place_address(base)?;
                 let elem = slice_elem(&base_ty);
-                let data = self.memory.read_u64(base_address + SLICE_DATA_OFFSET as u64)?;
-                let len = self.memory.read_u64(base_address + SLICE_LEN_OFFSET as u64)?;
+                let (data, len) = self.elements_at(base_address, &base_ty)?;
                 let index_ty = self.operand_ty(index);
                 let index = self.int_operand(index, &index_ty)? as u64;
                 if index >= len {
@@ -481,6 +484,17 @@ impl<'p, 'b> Machine<'p, 'b> {
                 Ok((address, ty.clone()))
             }
         }
+    }
+
+    /// Where the elements of the array or slice at `address` start, and how
+    /// many there are.
+    fn elements_at(&self, address: u64, ty: &Type) -> Result<(u64, u64), Error> {
+        let ty = strip_borrow(ty);
+        if matches!(ty, Type::Array(_)) {
+            return Ok((address, elements(ty)));
+        }
+        let data = self.memory.read_u64(address + SLICE_DATA_OFFSET as u64)?;
+        Ok((data, self.memory.read_u64(address + SLICE_LEN_OFFSET as u64)?))
     }
 
     fn read_place(&mut self, place: &Place) -> Result<Vec<u8>, Error> {
@@ -694,6 +708,30 @@ impl<'p, 'b> Machine<'p, 'b> {
         self.memory.write_u64(state, left)
     }
 
+    /// Gives back the count that the closure at `address` holds on its
+    /// environment.
+    fn drop_closure(&mut self, address: u64) -> Result<(), Error> {
+        let env = self.memory.read_u64(address)?;
+        if env == 0 {
+            return Ok(());
+        }
+        let header = env - CLOSURE_HEADER as u64;
+        let count = self.memory.read_u64(header)?;
+        if count == STATIC_ENV_COUNT as u64 {
+            return Ok(());
+        }
+        self.memory.write_u64(header, count.wrapping_sub(1))?;
+        if count == 1 {
+            let drop_fn = self.memory.read_u64(env + CLOSURE_DROP_FN as u64)?;
+            if drop_fn != 0 {
+                let name = self.function_name(drop_fn)?;
+                self.call(&name, vec![env.to_le_bytes().to_vec()])?;
+            }
+            self.memory.free(header)?;
+        }
+        Ok(())
+    }
+
     fn drop_at(&mut self, ty: &Type, address: u64) -> Result<(), Error> {
         if !self.needs_drop(ty) {
             return Ok(());
@@ -714,26 +752,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             return self.release_cell(guard, address);
         }
         match ty {
-            Type::Fn(..) => {
-                let env = self.memory.read_u64(address)?;
-                if env == 0 {
-                    return Ok(());
-                }
-                let header = env - CLOSURE_HEADER as u64;
-                let count = self.memory.read_u64(header)?;
-                if count == STATIC_ENV_COUNT as u64 {
-                    return Ok(());
-                }
-                self.memory.write_u64(header, count.wrapping_sub(1))?;
-                if count == 1 {
-                    let drop_fn = self.memory.read_u64(env + CLOSURE_DROP_FN as u64)?;
-                    if drop_fn != 0 {
-                        let name = self.function_name(drop_fn)?;
-                        self.call(&name, vec![env.to_le_bytes().to_vec()])?;
-                    }
-                    self.memory.free(header)?;
-                }
-            }
+            Type::Fn(..) => self.drop_closure(address)?,
             Type::String | Type::Slice(_) => {
                 let data = self.memory.read_u64(address + SLICE_DATA_OFFSET as u64)?;
                 if let Type::Slice(elem) = ty
@@ -773,6 +792,12 @@ impl<'p, 'b> Machine<'p, 'b> {
                         self.drop_at(inner, cell + CELL_VALUE_OFFSET as u64)?;
                     }
                     self.memory.free(cell)?;
+                }
+            }
+            Type::Array(args) => {
+                let size = element_size(&args[0], self.layouts);
+                for index in 0..elements(ty) {
+                    self.drop_at(&args[0], address + index * size)?;
                 }
             }
             Type::Enum(name, args) => {
@@ -853,6 +878,12 @@ impl<'p, 'b> Machine<'p, 'b> {
                 if cell != 0 {
                     let count = self.memory.read_u64(cell + CELL_COUNT_OFFSET as u64)?;
                     self.memory.write_u64(cell + CELL_COUNT_OFFSET as u64, count + 1)?;
+                }
+            }
+            Type::Array(args) => {
+                let size = element_size(&args[0], self.layouts);
+                for index in 0..elements(ty) {
+                    self.clone_at(&args[0], address + index * size)?;
                 }
             }
             Type::Enum(name, args) => {
@@ -1092,10 +1123,16 @@ impl<'p, 'b> Machine<'p, 'b> {
     /// `&place[start..end]`. Here `&[]T` is the address of its pair, as every
     /// borrow is, so the pair gets memory that lasts as long as the machine.
     fn subslice(&mut self, place: &Place, start: &Operand, end: &Operand) -> Result<Vec<u8>, Error> {
-        let descriptor = self.descriptor(place)?;
-        let elem = slice_elem(&self.place_ty(place));
-        let data = u64::from_le_bytes(descriptor[..8].try_into().expect("a pointer"));
-        let len = u64::from_le_bytes(descriptor[8..16].try_into().expect("a length"));
+        let ty = self.place_ty(place);
+        let elem = slice_elem(&ty);
+        let (data, len) = if let Type::Array(_) = strip_borrow(&ty) {
+            let (address, _) = self.place_address(place)?;
+            self.elements_at(address, &ty)?
+        } else {
+            let descriptor = self.descriptor(place)?;
+            let word = |at: usize| u64::from_le_bytes(descriptor[at..at + 8].try_into().expect("a word"));
+            (word(0), word(8))
+        };
         let start = self.int_operand(start, &Type::Int(IntWidth::I64))? as u64;
         let end = self.int_operand(end, &Type::Int(IntWidth::I64))? as u64;
         if end > len || start > end {
@@ -1167,6 +1204,16 @@ impl<'p, 'b> Machine<'p, 'b> {
                     let (_, offset) = self.layouts.tuple_field(items, index);
                     let value = self.owned_operand(field)?;
                     bytes[offset as usize..offset as usize + value.len()].copy_from_slice(&value);
+                }
+            }
+            (Type::Array(args), None) => {
+                let stride = element_size(&args[0], self.layouts) as usize;
+                for (index, field) in fields.iter().enumerate() {
+                    if self.operand_ty(field) == Type::Unit {
+                        continue;
+                    }
+                    let value = self.owned_operand(field)?;
+                    bytes[index * stride..index * stride + value.len()].copy_from_slice(&value);
                 }
             }
             _ => return self.fail(format!("cannot build a value of {ty:?}")),
@@ -2020,6 +2067,14 @@ impl<'p, 'b> Machine<'p, 'b> {
                     fields.push(self.decode(&field_ty, &bytes[offset as usize..offset as usize + size])?);
                 }
                 ComptimeValue::Record(ty.clone(), fields)
+            }
+            Type::Array(args) => {
+                let size = self.size_of(&args[0]);
+                let mut items = Vec::new();
+                for index in 0..elements(ty) as usize {
+                    items.push(self.decode(&args[0], &bytes[index * size..(index + 1) * size])?);
+                }
+                ComptimeValue::Record(ty.clone(), items)
             }
             Type::Struct(name, args) if self.layouts.has_struct(name) => {
                 let mut fields = Vec::new();

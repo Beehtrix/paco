@@ -388,6 +388,7 @@ impl<'a> TypeLayouts<'a> {
             Type::Struct(name, args) => Type::Struct(name_of(name), all(args)),
             Type::Enum(name, args) => Type::Enum(name_of(name), all(args)),
             Type::Tuple(items) => Type::Tuple(all(items)),
+            Type::Array(args) => Type::Array(all(args)),
             Type::Pack(items) => Type::Pack(all(items)),
             Type::Slice(item) => Type::Slice(Box::new(self.canonical(item))),
             Type::Borrow { mutable, ty } => Type::Borrow { mutable: *mutable, ty: Box::new(self.canonical(ty)) },
@@ -703,6 +704,9 @@ impl<'a> TypeLayouts<'a> {
             Ty::RawPointer { mutable, ty, .. } => {
                 Type::RawPointer { mutable: *mutable, ty: Box::new(self.resolve_ty_template(ty, generics)) }
             }
+            Ty::Array(args, _) => {
+                Type::array(self.resolve_ty_template(&args[0], generics), paco_types::written_len(&args[1], generics))
+            }
             Ty::Tuple(items, _) if items.is_empty() => Type::Unit,
             Ty::Tuple(items, _) => {
                 Type::Tuple(items.iter().map(|item| self.resolve_ty_template(item, generics)).collect())
@@ -778,6 +782,12 @@ impl<'a> TypeLayouts<'a> {
             Type::Struct(name, args) => self.struct_layout(name, args),
             Type::Enum(name, args) => self.enum_layout(name, args),
             Type::Tuple(items) => self.tuple_layout(items),
+            Type::Array(args) => {
+                let elem = self.layout_of(&args[0]);
+                // Bounded, so that no sum of sizes overflows before `arrays::check`.
+                let size = elem.size.saturating_mul(crate::arrays::elements(ty)).min(1 << 40);
+                Layout { size, align: elem.align, fields: Vec::new() }
+            }
             Type::Generic(name) => {
                 panic!("unresolved generic type parameter `{name}` in aggregate layout (substitution bug)")
             }

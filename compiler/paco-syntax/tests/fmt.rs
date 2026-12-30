@@ -93,6 +93,16 @@ fn closures_round_trip_through_parse_and_fmt() {
 }
 
 #[test]
+fn arrays_round_trip_through_parse_and_fmt() {
+    let source = "const N: i64 = 4;\nstruct Mat { m: [[f32; N]; 4], one: [i64; N + 1] }\nfn main() {\n    let a: [i64; 0] = [];\n    let b = [[0.0; 4]; N];\n    let c = f<[u8; 3]>([1, 2, 3]);\n}\n";
+    let formatted = format_module(&parse_source(source), Some(source));
+    for part in ["[[f32; N]; 4]", "[i64; N + 1]", "[i64; 0] = []", "[[0.0; 4]; N]", "f<[u8; 3]>([1, 2, 3])"] {
+        assert!(formatted.contains(part), "{part}: {formatted}");
+    }
+    assert_eq!(format_module(&parse_source(&formatted), Some(&formatted)), formatted);
+}
+
+#[test]
 fn function_types_round_trip_through_parse_and_fmt() {
     let source = "struct S { op: fn(i64) -> i64, }\nfn make(n: i64) -> fn(i64, bool) -> fn() {\n    let f: fn(Vec<fn(string) -> string>) = |v| ();\n    f\n}\n";
     let module = parse_source(source);
