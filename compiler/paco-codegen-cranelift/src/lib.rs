@@ -1079,6 +1079,19 @@ fn place_is_unit(place: &Place, body: &Body) -> bool {
     matches!(place, Place::Local(local) if matches!(body.locals[local.0 as usize].ty, Type::Unit | Type::Never))
 }
 
+/// The tag of the enum at `place`, widened to 64 bits.
+fn compile_discriminant(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
+    let (addr, ty) = place_address(builder, place, cx);
+    let width = cx.layouts.enum_tag_width(strip_borrow(&ty));
+    let tag_ty = clif_type(&Type::Int(width)).expect("an integer has a type");
+    let tag = builder.ins().load(tag_ty, MemFlagsData::trusted(), addr, 0);
+    match (tag_ty, width.is_signed()) {
+        (types::I64, _) => tag,
+        (_, true) => builder.ins().sextend(types::I64, tag),
+        (_, false) => builder.ins().uextend(types::I64, tag),
+    }
+}
+
 fn compile_rvalue<M: Module>(
     module: &mut M,
     builder: &mut FunctionBuilder,
@@ -1139,17 +1152,7 @@ fn compile_rvalue<M: Module>(
             builder.ins().load(types::I64, MemFlagsData::trusted(), descriptor, SLICE_LEN_OFFSET)
         }
         Rvalue::Subslice { place, start, end } => compile_subslice(builder, place, start, end, cx),
-        Rvalue::Discriminant(place) => {
-            let (addr, ty) = place_address(builder, place, cx);
-            let width = cx.layouts.enum_tag_width(strip_borrow(&ty));
-            let tag_ty = clif_type(&Type::Int(width)).expect("an integer has a type");
-            let tag = builder.ins().load(tag_ty, MemFlagsData::trusted(), addr, 0);
-            match (tag_ty, width.is_signed()) {
-                (types::I64, _) => tag,
-                (_, true) => builder.ins().sextend(types::I64, tag),
-                (_, false) => builder.ins().uextend(types::I64, tag),
-            }
-        }
+        Rvalue::Discriminant(place) => compile_discriminant(builder, place, cx),
         Rvalue::Load { address, ty } => {
             let addr = compile_operand(builder, address, cx);
             let clif_ty = clif_type(ty).unwrap_or_else(|| panic!("cannot load a unit-typed value"));
