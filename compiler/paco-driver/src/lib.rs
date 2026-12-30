@@ -439,7 +439,7 @@ pub fn explain_in(registry: &str, code: &str) -> Result<String, String> {
         field("cause"),
         field("fix")
     );
-    for (label, name) in [("Spec", "spec_ref"), ("ADR", "adr_ref")] {
+    for (label, name) in [("Spec", "spec_ref"), ("RFC", "adr_ref")] {
         let value = field(name);
         if !value.is_empty() {
             out.push_str(&format!("{label}: {value}\n"));

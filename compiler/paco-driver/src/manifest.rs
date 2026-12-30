@@ -225,7 +225,7 @@ impl Lockfile {
 
 /// Splits a `paco.mod` dependency key (e.g. `"example.com/team/json"`)
 /// into the same flattened segment form a parsed `Domain`-kind
-/// `UseDecl.path` has: ADR 0015's domain grammar collapses `.` and `/`
+/// `UseDecl.path` has: the domain grammar of RFC 0012, modules and visibility, collapses `.` and `/`
 /// into the same segment boundary at parse time (`module_path()`,
 /// `paco-syntax`), so this is the only representation both a manifest key
 /// and a parsed `use` path share.

@@ -422,7 +422,7 @@ impl Program {
         }
     }
 
-    /// ADR 0022 prelude, mirroring `paco_types::Program::register_prelude` —
+    /// The prelude (RFC 0013, the prelude), mirroring `paco_types::Program::register_prelude` —
     /// paco-borrow keeps its own parallel signature tables (syntax `Ty`, not
     /// the type checker's `Type`), so these builtins need registering here
     /// too for `tx.send(value)`-style calls to resolve to a known,
@@ -3355,7 +3355,7 @@ fn collect_statement_uses(statement: &Stmt, locals: &Locals, uses: &mut HashMap<
     }
 }
 
-/// ADR: a bare `&T` cannot safely cross into a spawned task — its lifetime is
+/// A bare `&T` cannot safely cross into a spawned task — its lifetime is
 /// tied to the spawning stack frame, which the task may outlive or run
 /// alongside. That holds for a borrow nested in a tuple, a slice, a generic
 /// argument (`Option<&T>`) or a field as much as for a bare one. `Arc<T>` (an

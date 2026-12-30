@@ -36,7 +36,7 @@ pub fn cache_dir_for(root: &Path, dependency_path: &str, tag: &str) -> PathBuf {
     dir
 }
 
-/// The git URL a domain-shaped dependency path names, per ADR 0005 (a
+/// The git URL a domain-shaped dependency path names, per RFC 0014, packages (a
 /// `paco.mod` dependency key is itself the repository's domain path, `go
 /// get`-style — `example.com/team/json` fetches from
 /// `https://example.com/team/json`).

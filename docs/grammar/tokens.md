@@ -138,4 +138,4 @@ nested generic argument list such as `Vec<Vec<i64>>` closes one `>` at a time.
 ```
 
 `@` is **not** an attribute sigil. It means pattern binding and nothing else
-(`n @ 1..=9`). See RFC 0020.
+(`n @ 1..=9`). See [RFC 0016, compile-time execution](https://github.com/pacolang/rfcs/blob/main/text/0016-comptime.md).
