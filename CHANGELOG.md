@@ -344,6 +344,10 @@ prints it.
 
 ### Fixed
 
+- `break value` gives a `loop` its value, as the grammar says: `let n = loop { break 5; };`
+  ([#519](https://github.com/pacolang/paco/issues/519)).
+- A `break` or `continue` inside `spawn` or `comptime` that has no loop of its own is
+  `PACO-E0308`, also when there is a loop outside.
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).

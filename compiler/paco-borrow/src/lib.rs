@@ -290,6 +290,8 @@ struct Program {
     /// Closures checked as code that another task runs.
     crossed: RefCell<HashSet<*const Expr>>,
     tasks: RefCell<TaskSummary>,
+    /// What the value of each checked `loop` borrows, by its body.
+    loop_values: RefCell<HashMap<*const Block, Vec<BorrowOrigin>>>,
     /// The function being checked, as `tasks` names it.
     item: RefCell<String>,
 }
@@ -1037,6 +1039,8 @@ impl From<BorrowOrigin> for BorrowBinding {
 struct LoopExits {
     breaks: Vec<OwnershipState>,
     continues: Vec<OwnershipState>,
+    /// What the values of its `break`s borrow.
+    values: Vec<BorrowOrigin>,
 }
 
 #[derive(Clone, Debug)]
@@ -1904,6 +1908,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         Expr::Return(value, _) => check_return(expr, value.as_deref(), program, state, reporter),
         Expr::Break(value, _) => {
             if let Some(value) = value {
+                check_break_value(value, program, state, reporter);
                 consume_expr(value, program, state, reporter);
             }
             leave_loop_body(expr, program, state, |exits| &mut exits.breaks);
@@ -2391,6 +2396,41 @@ fn leave_loop_body(
     state.reachable = false;
 }
 
+/// A `break` gives what `value` borrows to the `loop`, unless the owner is
+/// dropped with this iteration.
+fn check_break_value(value: &Expr, program: &Program, state: &OwnershipState, reporter: &mut Reporter) {
+    let Some(exits) = state.loop_exits.last() else { return };
+    let boundary = state.loop_boundaries.last().copied().unwrap_or(0);
+    let ends_here = |origin: &BorrowOrigin| {
+        let in_body = |id| state.scopes[boundary..].iter().any(|scope| scope.contains_key(&id));
+        origin.local_escape
+            || origin.owner.is_temporary()
+            || origin_is_local(origin, state) && origin.owner.id.is_some_and(in_body)
+    };
+    let origins = borrow_origins_from_expr(value, program, state);
+    if let Some(origin) = origins.iter().find(|origin| ends_here(origin)) {
+        let drop_span = state.binding_scope_span(origin.owner.id).map(end_of_span);
+        reporter.push(escaped_origin(origin, expr_span(value), drop_span));
+        return;
+    }
+    exits.borrow_mut().values.extend(origins);
+}
+
+/// What the value of the `loop` with `body` borrows. The `break`s know, so a
+/// loop not checked yet is checked on the side.
+fn loop_origins(expr: &Expr, span: Span, body: &Block, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
+    if !program.expr_types.get(&std::ptr::from_ref(expr)).is_some_and(|ty| program.type_may_hold(ty)) {
+        return Vec::new();
+    }
+    let known = || program.loop_values.borrow().get(&std::ptr::from_ref(body)).cloned();
+    known().unwrap_or_else(|| {
+        check_again(program, &mut Reporter::new(), |found| {
+            check_loop_body(span, body, None, program, &mut state.clone(), found);
+        });
+        known().unwrap_or_default()
+    })
+}
+
 /// Checks a loop body, then leaves `state` as it is after the loop: the merge
 /// of every `break` and, for a `while` (one with a `condition`), of the loop's
 /// entry, where its condition can first be false.
@@ -2416,7 +2456,8 @@ fn check_loop_body(
             check_iteration(body, &entry, program, again)
         });
     }
-    let LoopExits { mut breaks, continues } = exits;
+    let LoopExits { mut breaks, continues, values } = exits;
+    program.loop_values.borrow_mut().insert(body, values);
     // Every path that starts another iteration: the end of the body and each `continue`.
     let repeats: Vec<_> = std::iter::once(&body_state).chain(&continues).filter(|repeat| repeat.reachable).collect();
     for scope_index in 0..before.scopes.len() {
@@ -3787,6 +3828,7 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
         }
         Expr::ArrayRepeat { value, .. } => borrow_origins_from_expr(value, program, state),
         Expr::Closure { body, is_move, .. } => closure_origins(expr, *is_move, body, program, state),
+        Expr::Loop { body, span } => loop_origins(expr, *span, body, program, state),
         Expr::If { then_branch, else_branch, .. } => {
             let mut origins = borrow_origins_from_block(then_branch, program, state);
             if let Some(else_branch) = else_branch.as_deref() {
@@ -4739,7 +4781,7 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
         Expr::Literal(literal, span) => Some(literal_ty(literal, *span)),
         Expr::Ident(..) => state.get(expr).and_then(|binding| binding.ty.clone()),
         Expr::Block(block) | Expr::Unsafe(block, _) => block_ty(block, program, state),
-        Expr::Try { .. } | Expr::Select { .. } => typed(),
+        Expr::Try { .. } | Expr::Select { .. } | Expr::Loop { .. } => typed(),
         Expr::If { then_branch, else_branch, .. } => {
             let then_ty = block_ty(then_branch, program, state)?;
             let else_ty = else_branch.as_ref().and_then(|branch| expr_ty(branch, program, state))?;

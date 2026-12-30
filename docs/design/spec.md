@@ -111,6 +111,11 @@ Decisions:
 - **`return`, `break`, `continue` and `panic(..)` are expressions that give no
   value**, so they go where a value of any type is expected: `None => return,` in a
   `match`, or `let n: i64 = panic("not yet");`.
+- **`break value` gives a `loop` its value.** Every `break` of the `loop` gives the
+  same type, and one without a value gives `()` (`PACO-E0304`). A `loop` that no
+  `break` leaves gives no value. A `while` or a `for` can end without a `break`, so a
+  value in one is `PACO-E0308`. The value leaves the loop's body: it can't borrow
+  what the body owns (`PACO-E0601`).
 - **The functions and constants of a module share one set of names.** Declaring a
   name twice is `PACO-E0317`, and assigning to one is `PACO-E0307`: only variables
   can be assigned to.

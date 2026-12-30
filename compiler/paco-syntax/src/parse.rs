@@ -1572,8 +1572,9 @@ impl Parser<'_, '_> {
             return self.return_expr();
         }
         if self.matches(TokenKind::Break) {
-            let token = self.previous();
-            return Ok(Expr::Break(None, token.span));
+            let start = self.previous().span;
+            let (value, span) = self.exit_value(start)?;
+            return Ok(Expr::Break(value, span));
         }
         if self.matches(TokenKind::Continue) {
             let token = self.previous();
@@ -1861,6 +1862,12 @@ impl Parser<'_, '_> {
 
     fn return_expr(&mut self) -> ParseResult<Expr> {
         let start = self.previous().span;
+        let (value, span) = self.exit_value(start)?;
+        Ok(Expr::Return(value, span))
+    }
+
+    /// The value after the `return` or `break` at `start`, and the span of both.
+    fn exit_value(&mut self, start: Span) -> ParseResult<(Option<Box<Expr>>, Span)> {
         let ends = [
             TokenKind::RightBrace,
             TokenKind::Semicolon,
@@ -1870,7 +1877,7 @@ impl Parser<'_, '_> {
         ];
         let value = if ends.into_iter().any(|kind| self.check(kind)) { None } else { Some(Box::new(self.expr()?)) };
         let end = value.as_ref().map_or(start.end(), |expr| expr_span(expr).end());
-        Ok(Expr::Return(value, Span::new(start.file_id(), start.start(), end)))
+        Ok((value, Span::new(start.file_id(), start.start(), end)))
     }
 
     /// `[T; N]`, after its `[`.
