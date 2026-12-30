@@ -1,0 +1,7 @@
+error[PACO-E0329] input.paco:3:9: integer literal `-1` does not fit in `u8` (range 0..=255)
+error[PACO-E0329] input.paco:4:9: integer literal `256` does not fit in `u8` (range 0..=255)
+error[PACO-E0329] input.paco:5:13: integer literal `300` does not fit in `u8` (range 0..=255)
+error[PACO-E0329] input.paco:12:9: integer literal `-129` does not fit in `i8` (range -128..=127)
+error[PACO-E0329] input.paco:13:9: integer literal `128` does not fit in `i8` (range -128..=127)
+error[PACO-E0302] input.paco:20:9: pattern type mismatch: expected string, found i64
+

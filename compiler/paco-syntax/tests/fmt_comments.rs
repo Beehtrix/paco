@@ -68,6 +68,31 @@ fn main() {
 }
 
 #[test]
+fn a_file_without_comments_never_loses_what_it_says() {
+    let format = |source: &str| {
+        let (module, comments) = parsed(source).expect("source parses");
+        format_module_with_comments(&module, source, &comments)
+    };
+
+    let kept = format("#[repr(C)]\npub struct P { pub a: u8 }\ncomptime fn five() -> i64 { 5 }\n");
+    assert_eq!(kept, "#[repr(C)]\npub struct P {\n    pub a: u8,\n}\n\ncomptime fn five() -> i64 {\n    5\n}\n",);
+
+    // The printer cannot write these yet: an argument's label, and the
+    // parentheses around a called field.
+    for source in ["fn main() { let c = channel<i64>(capacity: 4); }\n", "fn main() { print((counter.step)(32)); }\n"] {
+        assert_eq!(format(source), source);
+    }
+}
+
+#[test]
+fn the_shorthand_applies_in_a_file_with_comments() {
+    let source = "// note\nfn main() {\n    let l = Linear { w: w, b: 1 };\n}\n";
+    let (module, comments) = parsed(source).expect("source parses");
+    let formatted = format_module_with_comments(&module, source, &comments);
+    assert_eq!(formatted, source.replace("w: w", "w"));
+}
+
+#[test]
 fn every_accepted_stdlib_and_conformance_file_keeps_its_comments_and_is_idempotent() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).expect("workspace root");
     let files = paco_files(&[root.join("stdlib"), root.join("tests").join("conformance")]);
@@ -122,4 +147,12 @@ fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
             files.push(path);
         }
     }
+}
+
+#[test]
+fn a_negative_integer_pattern_keeps_its_base_and_separators() {
+    let source = "fn f(x: i64) -> i64 {\n    match x {\n        - 0xFF => 1,\n        -1_000..=-5 => 2,\n        _ => 3,\n    }\n}\n";
+    let (module, comments) = parsed(source).expect("parses");
+    let formatted = format_module_with_comments(&module, source, &comments);
+    assert!(formatted.contains("        -0xFF => 1,\n        -1_000..=-5 => 2,\n"), "{formatted}");
 }

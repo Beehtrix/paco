@@ -1729,7 +1729,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             Type::TypeValue(_) => Splice::Type(self.type_of_handle(handle())?),
             Type::Code => Splice::Code(Box::new(self.code(handle())?.clone())),
             Type::String => Splice::String(String::from_utf8_lossy(&self.descriptor_bytes(value)?).into_owned()),
-            Type::Int(width) => Splice::Int(int_value(value, *width) as i64),
+            Type::Int(width) => Splice::Int(int_value(value, *width)),
             Type::Float(width) => Splice::Float(float_value(value, *width)),
             Type::Bool => Splice::Bool(value[0] != 0),
             Type::Char => Splice::Char(char::from_u32(int_value(value, IntWidth::U32) as u32).unwrap_or('\u{FFFD}')),

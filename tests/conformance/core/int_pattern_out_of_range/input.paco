@@ -1,0 +1,28 @@
+fn unsigned(x: u8) -> string {
+    match x {
+        -1 => "negative",
+        256 => "too big",
+        0..=300 => "range",
+        _ => "other",
+    }
+}
+
+fn signed(x: i8) -> string {
+    match x {
+        -129 => "too small",
+        128 => "too big",
+        _ => "other",
+    }
+}
+
+fn text(x: string) -> string {
+    match x {
+        1 => "number",
+        _ => "other",
+    }
+}
+
+fn main() {
+    print(unsigned(0));
+    print(signed(0));
+}
