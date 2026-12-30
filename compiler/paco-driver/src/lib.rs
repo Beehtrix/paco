@@ -3137,9 +3137,6 @@ fn collect_operator_rewrites(
                     "mul" => Some("checked_mul"),
                     _ => None,
                 };
-                if new_method.is_some() {
-                    eprintln!("DEBUG method={method} receiver_type={:?}", self.typed.type_of(receiver));
-                }
                 if let Some(new_method) = new_method
                     && receiver_is_tensor(self.typed, receiver)
                     && let Some((start, end)) =

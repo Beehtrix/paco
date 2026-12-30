@@ -267,6 +267,8 @@ prints it.
 
 ### Fixed
 
+- `paco fix` no longer prints a debug line for every call to a method named `add`,
+  `sub` or `mul` ([#365](https://github.com/pacolang/paco/issues/365)).
 - A file in a subdirectory of a project, such as `src/main.paco`, can import the
   dependencies that `paco.mod` declares. `paco check`, `run` and `build` only
   looked for `paco.mod` next to the file
