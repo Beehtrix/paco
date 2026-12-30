@@ -12,15 +12,17 @@ mod vtable;
 use std::collections::HashMap;
 
 use paco_borrow::DropPlan;
+use paco_diag::Diagnostic;
 use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::UnaryOp as AstUnOp;
 use paco_syntax::ast::{
-    BinaryOp, Block, ClosureParam, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam, GenericParamKind, Item,
-    Literal, MatchArm, Module, Pat, SelectArm, Stmt, StructDecl, Ty, Visit, generic_names, walk_expr,
+    BinaryOp, Block, CALL_METHOD, ClosureParam, ConstDecl, EnumDecl, Expr, FOR_ITER_METHOD, FnDecl, GenericParam,
+    GenericParamKind, Item, Literal, MatchArm, Module, Pat, SelectArm, SelectOperation, Stmt, StructDecl, Ty, Visit,
+    generic_names, walk_expr,
 };
 use paco_syntax::parse::expr_span;
-use paco_types::{FloatWidth, IntWidth, Type, TypedModule};
+use paco_types::{ConstPath, FloatWidth, IntWidth, Type, TypedModule};
 
 use crate::body::{
     BasicBlock, BasicBlockId, BinOp, BlockSpans, Body, CallTarget, Constant, Local, LocalDecl, MathOp, Operand, Place,
@@ -214,13 +216,11 @@ impl<'a> TypeRegistry<'a> {
 
     fn collect_module(&mut self, module: &'a Module, qualifier: &str) {
         let key = |name: &str| if qualifier.is_empty() { name.to_string() } else { format!("{qualifier}::{name}") };
+        self.consts.extend(module_constants(module).map(|(name, decl)| (key(&name), &decl.value)));
         for item in &module.items {
             match item {
                 Item::Enum(decl) => {
                     self.enums.insert(key(&decl.name), decl);
-                }
-                Item::Const(decl) => {
-                    self.consts.insert(key(&decl.name), &decl.value);
                 }
                 Item::Struct(decl) => {
                     self.structs.insert(key(&decl.name), decl);
@@ -300,6 +300,10 @@ impl<'a> TypeRegistry<'a> {
 
     pub fn impls(&self) -> Option<&ImplTable<'a>> {
         self.impls.as_deref()
+    }
+
+    pub fn shared_impls(&self) -> Option<std::rc::Rc<ImplTable<'a>>> {
+        self.impls.clone()
     }
 
     pub fn with_global_symbols(mut self, symbols: HashMap<String, String>) -> Self {
@@ -391,9 +395,8 @@ impl<'a> TypeRegistry<'a> {
     /// arguments.
     fn resolve_ty_identity_with_generics(&self, ty: &Ty, generics: &[String]) -> Type {
         match ty {
-            Ty::Path(path, _) if path.len() == 1 && generics.iter().any(|g| g == &path[0]) => {
-                Type::Generic(path[0].clone())
-            }
+            // `T`, or `I::Item`, which `instantiated` resolves.
+            Ty::Path(path, _) if generics.contains(&path[0]) => Type::Generic(path.join("::")),
             Ty::Path(path, _) if path.len() == 1 => match path[0].as_str() {
                 "i8" => Type::Int(IntWidth::I8),
                 "i16" => Type::Int(IntWidth::I16),
@@ -502,6 +505,14 @@ impl<'a> TypeRegistry<'a> {
         }
     }
 
+    /// The type of a field of `owner` for the type arguments in `bound`.
+    fn instantiated(&self, owner: &str, template: &Type, bound: HashMap<String, Type>) -> Type {
+        match &self.impls {
+            Some(impls) => impls.field_type(owner, template, bound),
+            None => paco_types::substitute_generics(template, &bound),
+        }
+    }
+
     fn enum_variant_field_ty(&self, enum_name: &str, type_args: &[Type], variant_name: &str, index: usize) -> Type {
         let Some(decl) = self.enums.get(enum_name) else {
             return Type::Unknown;
@@ -518,7 +529,7 @@ impl<'a> TypeRegistry<'a> {
         }
         let substitutions: HashMap<String, Type> =
             generic_names(&decl.generics).into_iter().zip(type_args.iter().cloned()).collect();
-        paco_types::substitute_generics(&template, &substitutions)
+        self.instantiated(enum_name, &template, substitutions)
     }
 
     fn struct_field_ty(&self, struct_name: &str, type_args: &[Type], field_name: &str) -> Type {
@@ -534,7 +545,7 @@ impl<'a> TypeRegistry<'a> {
         }
         let substitutions: HashMap<String, Type> =
             generic_names(&decl.generics).into_iter().zip(type_args.iter().cloned()).collect();
-        paco_types::substitute_generics(&template, &substitutions)
+        self.instantiated(struct_name, &template, substitutions)
     }
 
     fn struct_field_order(&self, struct_name: &str) -> Option<Vec<&str>> {
@@ -619,6 +630,7 @@ pub struct InstantiationRegistry {
     max_instantiations: std::cell::Cell<usize>,
     comptime_values: std::cell::RefCell<HashMap<ComptimeKey, ComptimeValue>>,
     comptime_sites: std::cell::RefCell<Vec<ComptimeSite>>,
+    misaligned: std::cell::RefCell<Vec<Diagnostic>>,
 }
 
 /// A `comptime` block lowering outlined into the body `name`, to be
@@ -691,6 +703,12 @@ impl InstantiationRegistry {
 
     fn record_comptime_site(&self, site: ComptimeSite) {
         self.comptime_sites.borrow_mut().push(site);
+    }
+
+    /// A `PACO-E0374` for each method receiver that lowering found to borrow a
+    /// field of a packed struct, since the last call.
+    pub fn take_misaligned(&self) -> Vec<Diagnostic> {
+        std::mem::take(&mut *self.misaligned.borrow_mut())
     }
 
     pub fn has_comptime_sites(&self) -> bool {
@@ -809,6 +827,25 @@ fn mangle_type(ty: &Type) -> String {
         }
         _ => "unknown".to_string(),
     }
+}
+
+fn word(value: i64) -> Operand {
+    Operand::Constant(Constant::Int(value, IntWidth::I64))
+}
+
+/// What one arm of a `select` waits for, evaluated.
+enum SelectWait {
+    Channel(SelectChannel),
+    /// The limit in nanoseconds.
+    Timeout(Operand),
+}
+
+struct SelectChannel {
+    handle: Local,
+    /// Where a received value goes, or the value offered.
+    value: Local,
+    address: Local,
+    sends: bool,
 }
 
 struct LoopTargets {
@@ -1137,12 +1174,59 @@ impl<'a> Lowerer<'a> {
             .unwrap_or_default()
     }
 
+    /// A constant of this module, by the name `module_constants` gives it.
     fn lower_const(&mut self, name: &str) -> Operand {
         let init = *self.registry.consts.get(name).unwrap_or_else(|| panic!("unresolved local `{name}`"));
-        match fold_const(init, &self.registry.consts, self.typed) {
-            Some(constant) => Operand::Constant(constant),
-            None => self.lower_operand(init),
+        if let Some(constant) = fold_const(init, &self.registry.consts, self.typed, &|expr| self.layout_query(expr)) {
+            return Operand::Constant(constant);
         }
+        let ty = self.typed.type_of_const(init).cloned().unwrap_or(Type::Unknown);
+        self.lower_evaluated_const(&const_symbol(&self.registry.own_qualifier, name), ty)
+    }
+
+    fn lower_const_path(&mut self, path: &ConstPath, expr: &Expr) -> Operand {
+        match path {
+            ConstPath::Own(name) => self.lower_const(name),
+            ConstPath::Imported(path) => self.lower_evaluated_const(&const_symbol("", path), self.type_of(expr)),
+        }
+    }
+
+    /// The value compile-time evaluation gives the initializer whose body is
+    /// `symbol`, lowered in the module that declares it (`lower_const_body`).
+    fn lower_evaluated_const(&mut self, symbol: &str, ty: Type) -> Operand {
+        let key: ComptimeKey = (0, symbol.to_string());
+        if !self.in_comptime {
+            if let Some(value) = self.instantiations.comptime_value(&key) {
+                return self.materialize(&value);
+            }
+            self.instantiations.record_comptime_site(ComptimeSite {
+                name: symbol.to_string(),
+                key,
+                span: self.span,
+                ty: ty.clone(),
+            });
+        }
+        self.emit_call(CallTarget(symbol.to_string()), Vec::new(), ty)
+    }
+
+    /// The value of a call of `size_of`, `align_of` or `offset_of`; `None` when
+    /// `expr` is anything else.
+    fn layout_query(&self, expr: &Expr) -> Option<Constant> {
+        let Expr::Call { callee, args, .. } = expr else { return None };
+        let Expr::Ident(name, _) = callee.as_ref() else { return None };
+        if !paco_types::is_layout_query(name) || self.registry.function(name).is_some() {
+            return None;
+        }
+        let ty = paco_types::erase_symbolic(self.own_generic_args(expr).first()?);
+        let value = match (name.as_str(), &ty, args.as_slice()) {
+            ("size_of", ..) => self.layouts.size_of(&ty),
+            ("align_of", ..) => self.layouts.align_of(&ty),
+            (_, Type::Struct(owner, owner_args), [Expr::Literal(Literal::String(field), _)]) => {
+                self.layouts.struct_field(owner, owner_args, field).1
+            }
+            _ => return None,
+        };
+        Some(Constant::Int(i64::try_from(value).ok()?, IntWidth::I64))
     }
 
     /// The address of a bare `extern "C" fn` item's or foreign function's
@@ -1876,7 +1960,10 @@ impl<'a> Lowerer<'a> {
 
         let captures_size = (arg_values.len() as i64) * 8;
         let buffer = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.push(Statement::Assign(Place::Local(buffer), Rvalue::RawAlloc { size: captures_size as u64 }));
+        self.push(Statement::Assign(
+            Place::Local(buffer),
+            Rvalue::RawAlloc { size: captures_size as u64, align: 8, offset: 0 },
+        ));
         for (index, (operand, ty)) in arg_values.into_iter().enumerate() {
             let slot_addr = self.offset_address(buffer, (index as i64) * 8);
             self.push(Statement::Store { address: Operand::Copy(Place::Local(slot_addr)), value: operand, ty });
@@ -1965,6 +2052,10 @@ impl<'a> Lowerer<'a> {
     /// into the task, which owns what `m` borrows.
     fn lower_spawn(&mut self, operand: &Expr) -> Operand {
         match operand {
+            Expr::Call { callee, args, .. } if self.calls_value(operand) => {
+                let evaluated: Vec<&Expr> = std::iter::once(callee.as_ref()).chain(args).collect();
+                self.lower_spawn_via(operand, None, &evaluated, "paco_rt_spawn")
+            }
             Expr::Call { callee, args, .. } if self.lowers_arguments_as_operands(callee) => {
                 let args: Vec<&Expr> = args.iter().collect();
                 self.lower_spawn_via(operand, Some(callee), &args, "paco_rt_spawn")
@@ -1988,7 +2079,7 @@ impl<'a> Lowerer<'a> {
             Some(function) => {
                 !is_comptime_only(function) && !is_builtin_grad(function) && !is_builtin_test_assert(function)
             }
-            None => !matches!(name.as_str(), "hash_of" | "slice_sort_native"),
+            None => !matches!(name.as_str(), "hash_of" | "slice_sort_native") && !paco_types::is_layout_query(name),
         }
     }
 
@@ -2012,7 +2103,10 @@ impl<'a> Lowerer<'a> {
         let slots = captures.len() + args.len();
         let captures_size = ((slots + dims.len()) as i64) * 8;
         let buffer = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.push(Statement::Assign(Place::Local(buffer), Rvalue::RawAlloc { size: captures_size as u64 }));
+        self.push(Statement::Assign(
+            Place::Local(buffer),
+            Rvalue::RawAlloc { size: captures_size as u64, align: 8, offset: 0 },
+        ));
         for (index, (value, ty)) in arg_values.into_iter().enumerate() {
             let slot_addr = self.offset_address(buffer, ((captures.len() + index) as i64) * 8);
             self.push(Statement::Store { address: Operand::Copy(Place::Local(slot_addr)), value, ty });
@@ -2203,8 +2297,27 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A call of a prelude function that lowering expands in place; `None` when
+    /// `name` is no such function.
+    fn lower_builtin(&mut self, name: &str, args: &[Expr], call: &Expr) -> Option<Operand> {
+        match (name, args) {
+            ("ptr_null" | "ptr_null_mut", []) => Some(Operand::Constant(Constant::Int(0, IntWidth::I64))),
+            ("hash_of", [arg]) => Some(self.lower_hash_of(arg)),
+            ("slice_sort_native", [xs, len]) => Some(self.lower_slice_sort_native(xs, len)),
+            _ => self.layout_query(call).map(Operand::Constant),
+        }
+    }
+
+    /// Whether `call` is a `value(..)` that calls the value's `call` method.
+    fn calls_value(&self, call: &Expr) -> bool {
+        self.typed.value_calls().contains(&std::ptr::from_ref(call))
+    }
+
     fn lower_call(&mut self, expr: &Expr) -> Operand {
         let Expr::Call { callee, args, .. } = expr else { unreachable!() };
+        if self.calls_value(expr) {
+            return self.lower_method_call(callee, CALL_METHOD, args, expr);
+        }
         let Expr::Ident(name, _) = callee.as_ref() else {
             let place = self.lower_place(callee);
             let (place, ty) = self.function_place(place, self.type_of(callee));
@@ -2227,28 +2340,13 @@ impl<'a> Lowerer<'a> {
         if !self.in_comptime && self.registry.function(name).is_some_and(is_comptime_only) {
             return self.lower_comptime(expr, expr);
         }
-        if (name == "ptr_null" || name == "ptr_null_mut") && self.registry.function(name).is_none() && args.is_empty() {
-            return Operand::Constant(Constant::Int(0, IntWidth::I64));
-        }
-        if name == "hash_of"
-            && self.registry.function(name).is_none()
-            && let [arg] = args.as_slice()
+        if self.registry.function(name).is_none()
+            && let Some(value) = self.lower_builtin(name, args, expr)
         {
-            return self.lower_hash_of(arg);
-        }
-        if name == "slice_sort_native"
-            && self.registry.function(name).is_none()
-            && let [xs, len] = args.as_slice()
-        {
-            return self.lower_slice_sort_native(xs, len);
+            return value;
         }
         if name == "panic" && self.registry.function(name).is_none() {
-            let message = match args.first() {
-                Some(arg) => self.panic_message(arg),
-                None => Operand::Constant(Constant::Str("explicit panic".to_string())),
-            };
-            self.lower_panic(message);
-            return Operand::Constant(Constant::Unit);
+            return self.lower_explicit_panic(args.first());
         }
         if name == "print"
             && let [arg] = args.as_slice()
@@ -2290,19 +2388,16 @@ impl<'a> Lowerer<'a> {
         let mut args = self.hidden_values(&[], callee, &slots, &symbolic, &lowered);
         args.extend(lowered.into_iter().map(|(operand, _)| operand));
         let ty = self.type_of(expr);
-        let destination = if matches!(ty, Type::Unit) {
-            None
-        } else {
-            Some(Place::Local(self.declare_local(None, ty.clone(), false)))
+        self.emit_call(target, args, ty)
+    }
+
+    fn lower_explicit_panic(&mut self, message: Option<&Expr>) -> Operand {
+        let message = match message {
+            Some(message) => self.panic_message(message),
+            None => Operand::Constant(Constant::Str("explicit panic".to_string())),
         };
-        let resume = self.reserve_block();
-        self.finish_current(Terminator::Call { target, args, destination: destination.clone(), resume });
-        self.switch_to(resume);
-        match destination {
-            Some(place) if self.is_copy(&ty) => Operand::Copy(place),
-            Some(place) => Operand::Move(place),
-            None => Operand::Constant(Constant::Unit),
-        }
+        self.lower_panic(message);
+        Operand::Constant(Constant::Unit)
     }
 
     /// `grad(f, inputs)` becomes a call to `GRAD_PREFIX` + `f`'s instance
@@ -2922,7 +3017,12 @@ impl<'a> Lowerer<'a> {
         let otherwise =
             otherwise.unwrap_or_else(|| arm_ids.last().copied().expect("a match always has at least one arm"));
 
-        self.finish_current(Terminator::SwitchInt { discriminant, targets, otherwise });
+        // With nothing to test, the value may be of a type that can't be switched on.
+        self.finish_current(if targets.is_empty() {
+            Terminator::Goto(otherwise)
+        } else {
+            Terminator::SwitchInt { discriminant, targets, otherwise }
+        });
 
         for (arm, &arm_id) in arms.iter().zip(&arm_ids) {
             self.switch_to(arm_id);
@@ -2944,102 +3044,62 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Lowers `select { arms.. default }` to a chain of readiness checks,
-    /// one per arm: `is_ready()`, and only if ready, `recv()`, else the next
-    /// arm; `default` when none is ready.
+    /// Lowers a `select` to one `paco_rt_select` call, which waits for an arm
+    /// and moves its value, and a switch to the body of the arm it returns.
+    /// What the arms wait for is evaluated once, in order, before the call;
+    /// the temporaries that takes live until the `select` ends.
     fn lower_select(&mut self, arms: &[SelectArm], default: Option<&Block>, ty: Type) -> Operand {
-        let Some(default) = default else {
-            panic!("`select` without a `default` arm is not lowered yet (codegen requires a default arm)");
-        };
-
         let result = (!matches!(ty, Type::Unit)).then(|| self.declare_local(None, ty.clone(), false));
         let join_id = self.reserve_block();
 
-        let extracted = Self::select_recv_operations(arms);
-
-        // Every arm's receiver is evaluated once, before any polling. The
-        // `select` only reads the handle it holds.
-        let receivers: Vec<Operand> = extracted
-            .iter()
-            .map(|(_, receiver_expr)| match self.lower_handle_receiver(receiver_expr) {
-                Operand::Move(place) => Operand::Copy(place),
-                operand => operand,
-            })
-            .collect();
-
-        let check_ids: Vec<BasicBlockId> = arms.iter().map(|_| self.reserve_block()).collect();
-        let arm_ids: Vec<BasicBlockId> = arms.iter().map(|_| self.reserve_block()).collect();
-        let default_id = self.reserve_block();
-
-        self.finish_current(Terminator::Goto(check_ids[0]));
-
-        for index in 0..arms.len() {
-            self.switch_to(check_ids[index]);
-            let ready_local = self.declare_local(None, Type::Int(IntWidth::I32), false);
-            let resume = self.reserve_block();
-            self.finish_current(Terminator::Call {
-                target: CallTarget("paco_rt_receiver_is_ready".to_string()),
-                args: vec![receivers[index].clone()],
-                destination: Some(Place::Local(ready_local)),
-                resume,
-            });
-            self.switch_to(resume);
-            let next = check_ids.get(index + 1).copied().unwrap_or(default_id);
-            self.finish_current(Terminator::SwitchInt {
-                discriminant: Operand::Copy(Place::Local(ready_local)),
-                targets: vec![(0, next)],
-                otherwise: arm_ids[index],
-            });
+        self.push_scope();
+        let first_temp = self.locals.len();
+        let mut channels = Vec::new();
+        let mut timeout = None;
+        for arm in arms {
+            match self.lower_select_operation(arm) {
+                SelectWait::Channel(channel) => channels.push((arm, channel)),
+                SelectWait::Timeout(limit) => timeout = Some((&arm.body, limit)),
+            }
         }
+        let temporaries = first_temp..self.locals.len();
+        self.scope_locals
+            .last_mut()
+            .expect("the select's scope is open")
+            .extend(temporaries.map(|index| Local(index as u32)));
 
-        for (index, (arm, (binding, receiver_expr))) in arms.iter().zip(&extracted).enumerate() {
+        let limit = match (default, &timeout) {
+            (Some(_), _) => word(0),
+            (None, Some((_, limit))) => limit.clone(),
+            (None, None) => word(-1),
+        };
+        let (words, chosen) = self.call_select(channels.iter().map(|(_, channel)| channel), limit);
+        let arm_ids: Vec<BasicBlockId> = channels.iter().map(|_| self.reserve_block()).collect();
+        let none_id = self.reserve_block();
+        self.finish_current(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::Local(chosen)),
+            targets: arm_ids.iter().enumerate().map(|(index, &id)| (index as i128, id)).collect(),
+            otherwise: none_id,
+        });
+
+        for (index, (arm, channel)) in channels.into_iter().enumerate() {
             self.switch_to(arm_ids[index]);
             self.push_scope();
-
-            let elem_ty = match strip_borrow(&self.type_of(receiver_expr)) {
-                Type::Struct(name, args) if name == "Receiver" => {
-                    args.first().cloned().expect("Receiver<T> always has one type argument")
-                }
-                other => panic!("select arm receiver is not a channel Receiver: {other:?}"),
-            };
-            let binding_name = binding.and_then(|target| match target {
-                Expr::Ident(name, _) => Some(name.clone()),
-                _ => None,
-            });
-            let value_local = self.declare_local(binding_name, elem_ty.clone(), false);
-            let value_ptr = self.declare_local(None, Type::Int(IntWidth::I64), false);
-            self.push(Statement::Assign(
-                Place::Local(value_ptr),
-                Rvalue::Ref { mutable: true, place: Place::Local(value_local) },
-            ));
-            let recv_resume = self.reserve_block();
-            self.finish_current(Terminator::Call {
-                target: CallTarget("paco_rt_recv".to_string()),
-                args: vec![receivers[index].clone(), Operand::Copy(Place::Local(value_ptr))],
-                destination: None,
-                resume: recv_resume,
-            });
-            self.switch_to(recv_resume);
-            if let Some(id) = binding.and_then(|target| self.typed.locals().expr(target)) {
-                self.bind(id, value_local);
-            }
-
-            let arm_value = self.lower_block(&arm.body);
-            if let Some(result) = result {
-                self.push(Statement::Assign(Place::Local(result), Rvalue::Use(arm_value)));
-            }
-            self.end_arm_scope();
-            self.finish_current(Terminator::Goto(join_id));
+            let status = Place::Field { base: Box::new(Place::Local(words)), field: (index * 3).to_string() };
+            self.bind_select_result(arm, channel, Operand::Copy(status));
+            self.lower_select_body(&arm.body, result, join_id);
         }
-
-        self.switch_to(default_id);
-        let default_value = self.lower_block(default);
-        if let Some(result) = result {
-            self.push(Statement::Assign(Place::Local(result), Rvalue::Use(default_value)));
+        self.switch_to(none_id);
+        match default.or(timeout.map(|(body, _)| body)) {
+            Some(body) => {
+                self.push_scope();
+                self.lower_select_body(body, result, join_id);
+            }
+            None => self.finish_current(Terminator::Unreachable),
         }
-        self.finish_current(Terminator::Goto(join_id));
 
         self.switch_to(join_id);
+        self.end_arm_scope();
         match result {
             Some(local) if self.is_copy(&ty) => Operand::Copy(Place::Local(local)),
             Some(local) => Operand::Move(Place::Local(local)),
@@ -3047,28 +3107,133 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Each `select` arm's `.recv()`: the identifier it binds, if any, and
-    /// the receiver it reads.
-    fn select_recv_operations(arms: &[SelectArm]) -> Vec<(Option<&Expr>, &Expr)> {
-        arms.iter()
-            .map(|arm| match &arm.operation {
-                Expr::Assign { target, value, .. } => {
-                    let Expr::Ident(..) = target.as_ref() else {
-                        panic!("select binding target must be an identifier");
-                    };
-                    let Expr::MethodCall { receiver, method, .. } = value.as_ref() else {
-                        panic!("select arm operation must be a `.recv()` call");
-                    };
-                    assert_eq!(method, "recv", "select does not support `.{method}()` arms yet");
-                    (Some(target.as_ref()), receiver.as_ref())
-                }
-                Expr::MethodCall { receiver, method, .. } => {
-                    assert_eq!(method, "recv", "select does not support `.{method}()` arms yet");
-                    (None, receiver.as_ref())
-                }
-                _ => panic!("select arm operation must be a `.recv()` call"),
+    /// Lowers the body of the arm whose scope is open, and closes it.
+    fn lower_select_body(&mut self, body: &Block, result: Option<Local>, join_id: BasicBlockId) {
+        let value = self.lower_block(body);
+        if let Some(result) = result {
+            self.push(Statement::Assign(Place::Local(result), Rvalue::Use(value)));
+        }
+        self.end_arm_scope();
+        self.finish_current(Terminator::Goto(join_id));
+    }
+
+    fn lower_select_operation(&mut self, arm: &SelectArm) -> SelectWait {
+        let (channel, value, sends) = match arm.waits_for() {
+            Some(SelectOperation::Timeout { limit }) => {
+                let ty = self.type_of(limit);
+                let limit = self.lower_operand(limit);
+                let duration = self.declare_local(None, ty, false);
+                self.push(Statement::Assign(Place::Local(duration), Rvalue::Use(limit)));
+                let nanos = Place::Field { base: Box::new(Place::Local(duration)), field: "nanos".to_string() };
+                return SelectWait::Timeout(Operand::Copy(nanos));
+            }
+            Some(SelectOperation::Recv { receiver }) => {
+                let channel = self.lower_handle_receiver(receiver);
+                let Type::Enum(_, args) = self.type_of(&arm.operation) else {
+                    panic!("`recv` type-checks to a `Result`");
+                };
+                (channel, self.declare_local(None, args[0].clone(), false), false)
+            }
+            Some(SelectOperation::Send { sender, value }) => {
+                let channel = self.lower_handle_receiver(sender);
+                (channel, self.lower_select_value(value), true)
+            }
+            None => panic!("the type checker accepts no other select arm"),
+        };
+        // The `select` reads the handle, a word, without taking it.
+        let (Operand::Copy(channel) | Operand::Move(channel)) = channel else {
+            unreachable!("a channel's handle is never a constant");
+        };
+        let slot = self.address_of(channel, false);
+        let handle = self.declare_local(None, Type::Int(IntWidth::I64), false);
+        self.push(Statement::Assign(
+            Place::Local(handle),
+            Rvalue::Load { address: Operand::Copy(Place::Local(slot)), ty: Type::Int(IntWidth::I64) },
+        ));
+        let address = self.address_of(Place::Local(value), !sends);
+        SelectWait::Channel(SelectChannel { handle, value, address, sends })
+    }
+
+    fn address_of(&mut self, place: Place, mutable: bool) -> Local {
+        let address = self.declare_local(None, Type::Int(IntWidth::I64), false);
+        self.push(Statement::Assign(Place::Local(address), Rvalue::Ref { mutable, place }));
+        address
+    }
+
+    /// The local that holds what a `send` arm offers. A variable is offered in
+    /// place, since it moves only if its arm runs; `offers_variable` in
+    /// `paco-borrow` draws the same line.
+    fn lower_select_value(&mut self, value: &Expr) -> Local {
+        let ty = self.type_of(value);
+        if matches!(value, Expr::Ident(..))
+            && self.typed.coercion(value).is_none()
+            && !self.opens_box(value)
+            && !self.is_copy(&ty)
+            && let Some(Captured { place: Place::Local(local), .. }) = self.try_resolve(value)
+        {
+            return local;
+        }
+        let rvalue = self.lower_rvalue(value);
+        let local = self.declare_local(None, ty, false);
+        self.push(Statement::Assign(Place::Local(local), rvalue));
+        local
+    }
+
+    /// Calls `paco_rt_select` with three words for each arm: its kind, which
+    /// the arm that runs has replaced by its status, its channel and its
+    /// value's address. Returns the words and the index of the arm.
+    fn call_select<'c>(
+        &mut self,
+        channels: impl ExactSizeIterator<Item = &'c SelectChannel>,
+        limit: Operand,
+    ) -> (Local, Local) {
+        let count = channels.len();
+        let i64_ty = Type::Int(IntWidth::I64);
+        let words_ty = Type::Tuple(vec![i64_ty.clone(); count * 3]);
+        let words = self.declare_local(None, if count == 0 { i64_ty.clone() } else { words_ty.clone() }, true);
+        let fields: Vec<Operand> = channels
+            .flat_map(|channel| {
+                let kind = word(i64::from(channel.sends));
+                [kind, Operand::Copy(Place::Local(channel.handle)), Operand::Copy(Place::Local(channel.address))]
             })
-            .collect()
+            .collect();
+        let filled =
+            if count == 0 { Rvalue::Use(word(0)) } else { Rvalue::Aggregate { ty: words_ty, variant: None, fields } };
+        self.push(Statement::Assign(Place::Local(words), filled));
+        let address = self.address_of(Place::Local(words), true);
+
+        let chosen = self.declare_local(None, i64_ty, false);
+        let resume = self.reserve_block();
+        self.finish_current(Terminator::Call {
+            target: CallTarget("paco_rt_select".to_string()),
+            args: vec![Operand::Copy(Place::Local(address)), word(count as i64), limit],
+            destination: Some(Place::Local(chosen)),
+            resume,
+        });
+        self.switch_to(resume);
+        (words, chosen)
+    }
+
+    /// Builds the `Result` of the arm that ran and binds it for its body.
+    fn bind_select_result(&mut self, arm: &SelectArm, channel: SelectChannel, status: Operand) {
+        let ty = self.type_of(&arm.operation);
+        let (done, error) = if channel.sends {
+            // The runtime has the value: queued, or dropped if the channel is closed.
+            self.push(Statement::Forget(Place::Local(channel.value)));
+            (Operand::Constant(Constant::Unit), "SendError")
+        } else {
+            (Operand::Move(Place::Local(channel.value)), "RecvError")
+        };
+        let error = self.lower_empty_error_struct(error);
+        let Operand::Move(place) = self.lower_ffi_result(status, ty.clone(), done, error) else {
+            unreachable!("a `Result` is built in a local of its own");
+        };
+        if let Place::Local(local) = place {
+            self.scope_locals.last_mut().expect("the arm's scope is open").push(local);
+        }
+        if let Some(binding) = &arm.binding {
+            self.bind_pattern_at(binding, place, ty, false, None);
+        }
     }
 
     /// Tests each arm in order, falling through to the next on a failed
@@ -3785,6 +3950,38 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Reports `receiver`, which a method borrows, when it is a field of a
+    /// packed struct. Lowering passes it without an `Rvalue::Ref`, where
+    /// `packed::check_borrows` would find the borrow.
+    fn check_receiver_alignment(&self, receiver: &Expr) {
+        let mut part = receiver;
+        let mut path = Vec::new();
+        while let Expr::Field { base, field, .. } = part {
+            path.insert(0, field.as_str());
+            let mut holder = self.type_of(base);
+            let mut behind_pointer = false;
+            while let Some(inner) = crate::packed::pointee(&holder) {
+                holder = inner.clone();
+                behind_pointer = true;
+            }
+            if let Type::Struct(owner, _) = &holder
+                && self.layouts.is_packed(owner)
+            {
+                let ty = self.type_of(receiver);
+                let align = self.layouts.align_of(&ty);
+                if align > 1 {
+                    let error = crate::packed::misaligned(expr_span(receiver), owner, &path.join("."), &ty, align);
+                    self.instantiations.misaligned.borrow_mut().push(error);
+                }
+                return;
+            }
+            if behind_pointer {
+                return;
+            }
+            part = base;
+        }
+    }
+
     /// Lowers a method call's receiver, then its arguments. A receiver the
     /// method takes by `&mut` is located after the arguments, where its
     /// borrow starts; only its operands run before them.
@@ -3811,6 +4008,9 @@ impl<'a> Lowerer<'a> {
             return std::iter::once((value, scalar)).chain(self.lower_arguments(args, borrow_args)).collect();
         }
         let by_ref = matches!(self_param, Some(Ty::Borrow { .. })) && !matches!(receiver_ty, Type::Borrow { .. });
+        if by_ref {
+            self.check_receiver_alignment(receiver);
+        }
         if effects && by_ref && matches!(self_param, Some(Ty::Borrow { mutable: true, .. })) {
             self.evaluate_place_operands(receiver, true);
             let args = self.lower_arguments(args, borrow_args);
@@ -4185,6 +4385,9 @@ impl<'a> Lowerer<'a> {
 
     fn lower_associated_call(&mut self, ty: &Ty, function: &str, args: &[Expr], call_expr: &Expr) -> Operand {
         let typed = self.typed;
+        if let Some(path) = typed.const_path(call_expr) {
+            return self.lower_const_path(path, call_expr);
+        }
         if let Some(call) = typed.trait_call(call_expr) {
             if call.receiver_is_argument {
                 let (receiver, args) = args.split_first().expect("the type checker requires the receiver");
@@ -4554,10 +4757,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Type::Int(width) = receiver_ty
             && let Some((family, operation)) = paco_types::int_overflow_method(method)
-            && let [arg] = args
         {
             let result_ty = self.type_of(call_expr);
-            return self.lower_overflow_method(receiver, family, operation, arg, width, result_ty);
+            return self.lower_overflow_method(receiver, family, operation, args.first(), width, result_ty);
         }
         if method == "len" && slice_elem_ty(&receiver_ty).is_some() {
             let place = self.lower_place(receiver);
@@ -4650,7 +4852,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn emit_call(&mut self, target: CallTarget, call_args: Vec<Operand>, ty: Type) -> Operand {
-        let destination = if matches!(ty, Type::Unit) {
+        let destination = if matches!(ty, Type::Unit | Type::Never) {
             None
         } else {
             Some(Place::Local(self.declare_local(None, ty.clone(), false)))
@@ -4658,6 +4860,9 @@ impl<'a> Lowerer<'a> {
         let resume = self.reserve_block();
         self.finish_current(Terminator::Call { target, args: call_args, destination: destination.clone(), resume });
         self.switch_to(resume);
+        if ty == Type::Never {
+            self.terminate_and_abandon(Terminator::Unreachable);
+        }
         match destination {
             Some(place) if self.is_copy(&ty) => Operand::Copy(place),
             Some(place) => Operand::Move(place),
@@ -4665,72 +4870,72 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// `operand?`: the payload of `Ok` or `Some`, or an early return with the
+    /// `Err`, converted by `From` when the types differ, or with `None`.
     fn lower_try(&mut self, expr: &Expr, operand: &Expr) -> Operand {
         let operand_ty = self.type_of(operand);
-        let Type::Enum(_, type_args) = &operand_ty else {
-            panic!("`?` operand is not an enum-typed Result: {operand_ty:?}");
+        let Type::Enum(name, type_args) = &operand_ty else {
+            panic!("`?` operand is not a Result or an Option: {operand_ty:?}");
         };
-        let ok_ty = type_args[0].clone();
-        let src_err_ty = type_args[1].clone();
+        let (kept, returned) = if name == "Option" { ("Some", "None") } else { ("Ok", "Err") };
+        let kept_ty = type_args[0].clone();
 
         let scrutinee_place = self.lower_place(operand);
-        let ok_index = self.variant_tag(&operand_ty, "Ok");
+        let kept_index = self.variant_tag(&operand_ty, kept);
 
         let discriminant_temp = self.declare_local(None, Type::Int(IntWidth::I64), false);
         self.push(Statement::Assign(Place::Local(discriminant_temp), Rvalue::Discriminant(scrutinee_place.clone())));
 
-        let ok_block = self.reserve_block();
-        let err_block = self.reserve_block();
+        let kept_block = self.reserve_block();
+        let return_block = self.reserve_block();
         self.finish_current(Terminator::SwitchInt {
             discriminant: Operand::Copy(Place::Local(discriminant_temp)),
-            targets: vec![(i128::from(ok_index), ok_block)],
-            otherwise: err_block,
+            targets: vec![(i128::from(kept_index), kept_block)],
+            otherwise: return_block,
         });
 
-        self.switch_to(err_block);
-        let err_payload =
-            Place::VariantField { base: Box::new(scrutinee_place.clone()), variant: "Err".to_string(), index: 0 };
-        let err_operand =
-            if self.is_copy(&src_err_ty) { Operand::Copy(err_payload) } else { Operand::Move(err_payload) };
-
+        self.switch_to(return_block);
+        let fields = match type_args.get(1) {
+            Some(src_err_ty) => vec![self.lower_try_error(expr, &scrutinee_place, src_err_ty.clone())],
+            None => Vec::new(),
+        };
         let expected_return = self.expected_return.clone();
-        let Type::Enum(_, return_args) = &expected_return else {
-            panic!("enclosing function's return type is not a Result: {expected_return:?}");
-        };
-        let dst_err_ty = return_args[1].clone();
-
-        let converted_operand = if dst_err_ty == src_err_ty {
-            err_operand
-        } else {
-            let typed = self.typed;
-            let call = typed.trait_call(expr).expect("the type checker found the conversion");
-            let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
-            let callee = self
-                .trait_callee(&dst_err_ty, &call.trait_id, &args, &call.method)
-                .unwrap_or_else(|| panic!("no `From` block converts {src_err_ty:?} to {dst_err_ty:?}"));
-            let (target, slots) = self.instance(&callee, &callee.args);
-            let lowered = [(err_operand, src_err_ty)];
-            let mut call_args = self.hidden_values(callee.owner, callee.function, &slots, &callee.args, &lowered);
-            call_args.extend(lowered.into_iter().map(|(operand, _)| operand));
-            self.emit_call(target, call_args, dst_err_ty)
-        };
-
-        let err_result_local = self.declare_local(None, expected_return.clone(), false);
+        let early_result = self.declare_local(None, expected_return.clone(), false);
         self.push(Statement::Assign(
-            Place::Local(err_result_local),
-            Rvalue::Aggregate {
-                ty: expected_return,
-                variant: Some("Err".to_string()),
-                fields: vec![converted_operand],
-            },
+            Place::Local(early_result),
+            Rvalue::Aggregate { ty: expected_return, variant: Some(returned.to_string()), fields },
         ));
         self.drop_scopes_from(1);
-        self.terminate_and_abandon(Terminator::Return(Operand::Move(Place::Local(err_result_local))));
+        self.terminate_and_abandon(Terminator::Return(Operand::Move(Place::Local(early_result))));
 
-        self.switch_to(ok_block);
-        let ok_payload = Place::VariantField { base: Box::new(scrutinee_place), variant: "Ok".to_string(), index: 0 };
-        let ok_local = self.place_as_local_alias(ok_payload, ok_ty.clone());
-        if self.is_copy(&ok_ty) { Operand::Copy(Place::Local(ok_local)) } else { Operand::Move(Place::Local(ok_local)) }
+        self.switch_to(kept_block);
+        let payload = Place::VariantField { base: Box::new(scrutinee_place), variant: kept.to_string(), index: 0 };
+        let local = self.place_as_local_alias(payload, kept_ty.clone());
+        if self.is_copy(&kept_ty) { Operand::Copy(Place::Local(local)) } else { Operand::Move(Place::Local(local)) }
+    }
+
+    /// The error `?` returns: the operand's own, or what `From` makes of it.
+    fn lower_try_error(&mut self, expr: &Expr, scrutinee: &Place, src_err_ty: Type) -> Operand {
+        let payload = Place::VariantField { base: Box::new(scrutinee.clone()), variant: "Err".to_string(), index: 0 };
+        let error = if self.is_copy(&src_err_ty) { Operand::Copy(payload) } else { Operand::Move(payload) };
+        let Type::Enum(_, return_args) = &self.expected_return else {
+            panic!("enclosing function's return type is not a Result: {:?}", self.expected_return);
+        };
+        let dst_err_ty = return_args[1].clone();
+        if dst_err_ty == src_err_ty {
+            return error;
+        }
+        let typed = self.typed;
+        let call = typed.trait_call(expr).expect("the type checker found the conversion");
+        let args: Vec<Type> = call.args.iter().map(|arg| self.symbolic(arg)).collect();
+        let callee = self
+            .trait_callee(&dst_err_ty, &call.trait_id, &args, &call.method)
+            .unwrap_or_else(|| panic!("no `From` block converts {src_err_ty:?} to {dst_err_ty:?}"));
+        let (target, slots) = self.instance(&callee, &callee.args);
+        let lowered = [(error, src_err_ty)];
+        let mut call_args = self.hidden_values(callee.owner, callee.function, &slots, &callee.args, &lowered);
+        call_args.extend(lowered.into_iter().map(|(operand, _)| operand));
+        self.emit_call(target, call_args, dst_err_ty)
     }
 }
 
@@ -4871,17 +5076,26 @@ fn lower_literal(literal: &Literal, ty: &Type) -> Constant {
 /// other constants (e.g. a `comptime` block), or when folding it would panic
 /// (a zero divisor, an overflow): it is then lowered in place, and panics or
 /// wraps as the same expression does anywhere else.
-fn fold_const(expr: &Expr, consts: &HashMap<String, &Expr>, typed: &TypedModule<'_>) -> Option<Constant> {
+fn fold_const(
+    expr: &Expr,
+    consts: &HashMap<String, &Expr>,
+    typed: &TypedModule<'_>,
+    query: &dyn Fn(&Expr) -> Option<Constant>,
+) -> Option<Constant> {
+    let fold = |expr: &Expr| fold_const(expr, consts, typed, query);
     Some(match expr {
         Expr::Literal(literal, _) => {
             let ty = typed.type_of(expr).cloned().unwrap_or(Type::Int(IntWidth::I64));
             lower_literal(literal, &ty)
         }
-        Expr::Ident(name, _) => fold_const(consts.get(name.as_str())?, consts, typed)?,
-        Expr::Unary { op, expr, .. } => fold_unary(*op, fold_const(expr, consts, typed)?)?,
-        Expr::Binary { op, left, right, .. } => {
-            fold_binary(*op, fold_const(left, consts, typed)?, fold_const(right, consts, typed)?)?
-        }
+        Expr::Ident(name, _) => fold(consts.get(name.as_str())?)?,
+        Expr::AssociatedCall { .. } => match typed.const_path(expr)? {
+            ConstPath::Own(name) => fold(consts.get(name.as_str())?)?,
+            ConstPath::Imported(_) => return None,
+        },
+        Expr::Unary { op, expr, .. } => fold_unary(*op, fold(expr)?)?,
+        Expr::Binary { op, left, right, .. } => fold_binary(*op, fold(left)?, fold(right)?)?,
+        Expr::Call { .. } => query(expr)?,
         _ => return None,
     })
 }
@@ -5040,6 +5254,52 @@ pub fn lower_function(
         &HashMap::new(),
         &InstantiationRegistry::new(),
     )
+}
+
+/// Each constant `module` declares, a type's by `Type::NAME`.
+pub fn module_constants(module: &Module) -> impl Iterator<Item = (String, &ConstDecl)> {
+    module.items.iter().flat_map(|item| {
+        let (owner, consts) = match item {
+            Item::Const(decl) => (None, std::slice::from_ref(decl)),
+            Item::Struct(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+            Item::Enum(decl) => (Some(decl.name.clone()), decl.consts.as_slice()),
+            Item::Methods(block) => (block_owner(&block.target), block.consts.as_slice()),
+            _ => (None, &[][..]),
+        };
+        consts.iter().map(move |decl| match &owner {
+            Some(owner) => (format!("{owner}::{}", decl.name), decl),
+            None => (decl.name.clone(), decl),
+        })
+    })
+}
+
+/// The symbol of a constant's initializer, which only compile-time evaluation
+/// runs. No function's symbol has a space.
+pub fn const_symbol(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() { format!("const {name}") } else { format!("const {prefix}::{name}") }
+}
+
+/// The initializer of `decl` as a function without parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_const_body(
+    decl: &ConstDecl,
+    typed: &TypedModule<'_>,
+    registry: &TypeRegistry<'_>,
+    drops: &DropPlan<'_>,
+    layouts: &TypeLayouts<'_>,
+    profile: Profile,
+    instantiations: &InstantiationRegistry,
+    source_text: &HashMap<Span, String>,
+) -> (Body, Vec<(String, Body)>) {
+    let ty = typed.type_of_const(&decl.value).cloned().unwrap_or(Type::Unknown);
+    let substitutions = HashMap::new();
+    let mut lowerer =
+        Lowerer::new(typed, registry, drops, ty.clone(), profile, &substitutions, instantiations, layouts, source_text);
+    lowerer.in_comptime = true;
+    lowerer.span = decl.span;
+    let value = lowerer.lower_operand(&decl.value);
+    lowerer.finish_current(Terminator::Return(value));
+    lowerer.into_body(profile, 0, ty, decl.span)
 }
 
 /// Same as [`lower_function`], but every type read from `typed` (the

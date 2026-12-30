@@ -10,8 +10,8 @@ use paco_resolve::{LocalId, Locals};
 use paco_diag::{Diagnostic, Reporter};
 use paco_span::Span;
 use paco_syntax::ast::{
-    self, Block, ClosureParam, Expr, FnDecl, Item, LetStmt, Literal, MatchArm, Module, Pat, QuoteBody, SelectArm, Stmt,
-    Ty, UnaryOp, Visit, walk_expr,
+    self, Block, ClosureParam, Expr, FnDecl, Item, LetStmt, Literal, MatchArm, Module, Pat, QuoteBody, SelectArm,
+    SelectOperation, Stmt, Ty, UnaryOp, Visit, walk_expr,
 };
 
 mod closures;
@@ -133,7 +133,9 @@ fn run_checks(
     if let Some(typed) = typed {
         program.expr_types = Rc::new(typed.expr_types().clone());
         program.referent_matches = Rc::new(typed.referent_matches().clone());
+        program.value_calls = Rc::new(typed.value_calls().clone());
         program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
+        program.coerced = Rc::new(typed.coerced().collect());
         program.seen_through = Rc::new(typed.seen_through().clone());
         let mut calls = TraitCalls { typed, resolved: HashMap::new(), trait_paths: HashSet::new() };
         calls.visit_module(module);
@@ -156,21 +158,25 @@ fn run_checks(
         match item {
             Item::Fn(function) => check_function(function, None, &[], reporter),
             Item::Struct(decl) => {
+                check_constants(&decl.consts, &program, reporter);
                 for method in &decl.methods {
                     check_function(method, Some(decl.name.as_str()), &decl.generics, reporter);
                 }
             }
             Item::Enum(decl) => {
+                check_constants(&decl.consts, &program, reporter);
                 for method in &decl.methods {
                     check_function(method, Some(decl.name.as_str()), &decl.generics, reporter);
                 }
             }
             Item::Methods(block) => {
+                check_constants(&block.consts, &program, reporter);
                 for method in &block.methods {
                     check_function(method, type_name(&block.target).as_deref(), &block.generics, reporter);
                 }
             }
-            Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
+            Item::Const(decl) => check_constants(std::slice::from_ref(decl), &program, reporter),
+            Item::Trait(_) | Item::Use(_) | Item::Extern(_) => {}
         }
     }
     program
@@ -188,7 +194,9 @@ impl Visit for TraitCalls<'_> {
     fn visit_expr(&mut self, expr: &Expr) {
         if let Some(call) = self.typed.trait_call(expr) {
             let key: Option<*const ()> = match expr {
-                Expr::MethodCall { receiver, .. } => Some(std::ptr::from_ref(receiver.as_ref()).cast()),
+                Expr::MethodCall { receiver, .. } | Expr::Call { callee: receiver, .. } => {
+                    Some(std::ptr::from_ref(receiver.as_ref()).cast())
+                }
                 Expr::Binary { left, .. } => Some(std::ptr::from_ref(left.as_ref()).cast()),
                 Expr::AssociatedCall { ty, args, .. } if call.receiver_is_argument => {
                     self.trait_paths.insert(ty);
@@ -252,7 +260,10 @@ struct Program {
     traits: HashMap<String, HashMap<String, FunctionSignature>>,
     expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
     referent_matches: Rc<HashSet<*const Expr>>,
+    value_calls: Rc<HashSet<*const Expr>>,
     borrowed_matches: Rc<HashMap<*const Expr, bool>>,
+    /// Expressions converted to a trait object where they are used.
+    coerced: Rc<HashSet<*const Expr>>,
     /// Receivers and field bases used through `Rc`s and `Arc`s, and how many.
     seen_through: Rc<HashMap<*const Expr, usize>>,
     /// How each closure captures the outer locals it names.
@@ -268,6 +279,11 @@ struct Program {
 }
 
 impl Program {
+    /// Whether `call` is a `value(..)` that calls the value's `call` method.
+    fn calls_value(&self, call: &Expr) -> bool {
+        self.value_calls.contains(&(call as *const Expr))
+    }
+
     fn from_module_with_imports(module: &Module, imports: &[(String, &Module)]) -> Self {
         let mut program = Self { locals: Rc::new(paco_resolve::resolve_locals([module])), ..Self::default() };
         program.own_box = module.items.iter().any(|item| match item {
@@ -763,6 +779,10 @@ impl Program {
                 method(name, callback, &["R"], vec![self_ref.clone(), f], Some(r()));
             }
         }
+        for name in ["Mutex", "RwLock"] {
+            let bool = Ty::Path(vec!["bool".to_string()], root);
+            method(name, "is_poisoned", &[], vec![self_ref.clone()], Some(bool));
+        }
         for name in ["Cell", "RefCell", "Mutex", "RwLock"] {
             method(name, "set", &[], vec![self_ref.clone(), t()], None);
             method(name, "replace", &[], vec![self_ref.clone(), t()], Some(t()));
@@ -1203,6 +1223,17 @@ fn check_function(
         consume_block(&function.body, program, &mut state, reporter);
     } else {
         check_block(&function.body, program, &mut state, reporter);
+    }
+}
+
+/// An initializer moves its value into the constant. The bindings of a
+/// `comptime` block in it follow the rules of any other local.
+fn check_constants(constants: &[ast::ConstDecl], program: &Program, reporter: &mut Reporter) {
+    for constant in constants {
+        let copy_names = Rc::new(program.copy_types.clone());
+        let mut state = OwnershipState::new(program.locals.clone(), copy_names, Rc::new(HashMap::new()));
+        state.push_scope(constant.span);
+        consume_expr(&constant.value, program, &mut state, reporter);
     }
 }
 
@@ -1792,14 +1823,16 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
             check_ident_use(expr, state, reporter);
             check_read_while_mutably_borrowed(expr, state, reporter);
         }
-        Expr::Block(block) => check_block(block, program, state, reporter),
-        Expr::Unsafe(block, _) => check_block(block, program, state, reporter),
+        Expr::Block(block) | Expr::Unsafe(block, _) => check_block(block, program, state, reporter),
         Expr::If { condition, then_branch, else_branch, .. } => {
             check_if(condition, then_branch, else_branch.as_deref(), program, state, reporter)
         }
         Expr::Loop { body, span } => check_loop_body(*span, body, None, program, state, reporter),
         Expr::While { condition, body, span } => check_while(condition, body, *span, program, state, reporter),
         Expr::Match { scrutinee, arms, .. } => check_match(scrutinee, arms, program, state, reporter),
+        Expr::Call { callee, args, .. } if program.calls_value(expr) => {
+            check_method_call(callee, ast::CALL_METHOD, args, program, state, reporter)
+        }
         Expr::Call { callee, args, .. } => {
             check_channel_crossing(expr, program, reporter);
             check_call(callee, args, program, state, reporter);
@@ -1822,8 +1855,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
             check_method_call(left, method, std::slice::from_ref(right.as_ref()), program, state, reporter);
         }
         Expr::Binary { left, right, .. } => check_operands(left, right, program, state, reporter),
-        Expr::Unary { expr, .. } => check_expr(expr, program, state, reporter),
-        Expr::Cast { expr, .. } => check_expr(expr, program, state, reporter),
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => check_expr(expr, program, state, reporter),
         Expr::Assign { target, value, op, span } => {
             check_assign(target, value, op.is_some(), *span, program, state, reporter)
         }
@@ -1850,12 +1882,7 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
         Expr::Continue(_) => leave_loop_body(expr, program, state, |exits| &mut exits.continues),
         Expr::Spawn { expr, span } => check_spawn(expr, *span, program, state, reporter),
         Expr::Closure { .. } => check_closure(expr, program, state, reporter),
-        Expr::Comptime { expr, .. } => {
-            check_expr(expr, program, state, reporter);
-        }
-        Expr::Splice(expr, _) => {
-            check_expr(expr, program, state, reporter);
-        }
+        Expr::Comptime { expr, .. } | Expr::Splice(expr, _) => check_expr(expr, program, state, reporter),
         // `quote { .. }`'s own template (`phase-9-comptime` Decision 7) is
         // not ordinary code — only each splice point's own inner
         // expression is a real reference to the enclosing scope, same
@@ -1868,7 +1895,9 @@ fn check_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, report
             check_reborrow_conflict(expr, *mutable, *span, state, reporter);
             check_expr(expr, program, state, reporter);
         }
-        Expr::Select { arms, default, .. } => check_select(arms, default.as_ref(), program, state, reporter),
+        Expr::Select { arms, default, .. } => {
+            check_select(arms, default.as_ref(), check_expr, program, state, reporter)
+        }
         Expr::Yield(expr, _) => consume_expr(expr, program, state, reporter),
         Expr::Try { expr: inner_expr, .. } => {
             consume_expr(inner_expr, program, state, reporter);
@@ -2071,7 +2100,12 @@ fn check_assign(
 
 fn check_spawn(expr: &Expr, span: Span, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
     check_result_crossing(expr, span, program, reporter);
-    if let Expr::Call { callee, args, .. } = expr {
+    let method_call = match expr {
+        Expr::MethodCall { receiver, method, args, .. } => Some((receiver, method.as_str(), args)),
+        Expr::Call { callee, args, .. } if program.calls_value(expr) => Some((callee, ast::CALL_METHOD, args)),
+        _ => None,
+    };
+    if let (Expr::Call { callee, args, .. }, None) = (expr, method_call) {
         // `spawn f(a1, ..., an)` evaluates like an ordinary call: an
         // argument moves only if calling `f` ordinarily would move
         // it, so a local an argument merely reads (`m` borrowed by
@@ -2111,7 +2145,7 @@ fn check_spawn(expr: &Expr, span: Span, program: &Program, state: &mut Ownership
         }
         return;
     }
-    if let Expr::MethodCall { receiver, method, args, .. } = expr {
+    if let Some((receiver, method, args)) = method_call {
         // `spawn recv.m(args)` evaluates `recv` and `args` here, like an
         // ordinary method call, so the `a` of an `a.clone()` argument stays
         // with the spawner. The receiver's value then moves into the task
@@ -2141,20 +2175,112 @@ fn check_spawn(expr: &Expr, span: Span, program: &Program, state: &mut Ownership
     }
 }
 
+/// Checks a `select`: what the arms wait for runs in order, then one arm's
+/// body does (spec §8). `check_tail` is `consume_expr` when the value moves.
 fn check_select(
     arms: &[SelectArm],
     default: Option<&Block>,
+    check_tail: fn(&Expr, &Program, &mut OwnershipState, &mut Reporter),
     program: &Program,
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
+    let held_before = state.temporary_borrows.len();
     for arm in arms {
-        check_expr(&arm.operation, program, state, reporter);
-        check_block(&arm.body, program, state, reporter);
+        check_select_operation(arm, program, state, reporter);
+    }
+    state.temporary_borrows.truncate(held_before);
+
+    let before = state.clone();
+    let mut branches = Vec::new();
+    for arm in arms {
+        let mut arm_state = before.clone();
+        check_select_arm(arm, check_tail, program, &mut arm_state, reporter);
+        branches.push(arm_state);
     }
     if let Some(default) = default {
-        check_block(default, program, state, reporter);
+        let mut default_state = before.clone();
+        check_block_with(default, check_tail, program, &mut default_state, reporter);
+        branches.push(default_state);
     }
+    merge_many_branch_states(&before, &branches, state);
+}
+
+/// Checks what one arm evaluates before the `select` waits. The channel, and a
+/// variable offered to it, stay borrowed until every arm is ready: the runtime
+/// reads them when it picks one.
+fn check_select_operation(arm: &SelectArm, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
+    let channel = match arm.waits_for() {
+        Some(SelectOperation::Send { sender, value }) if offers_variable(value, program, state) => {
+            tasks::check_sent_value(value, program, state, reporter);
+            check_expr(sender, program, state, reporter);
+            check_expr(value, program, state, reporter);
+            hold_until_chosen(value, state, reporter);
+            sender
+        }
+        Some(SelectOperation::Send { sender: channel, .. } | SelectOperation::Recv { receiver: channel }) => {
+            check_expr(&arm.operation, program, state, reporter);
+            channel
+        }
+        Some(SelectOperation::Timeout { limit }) => return check_expr(limit, program, state, reporter),
+        None => return check_expr(&arm.operation, program, state, reporter),
+    };
+    hold_until_chosen(channel, state, reporter);
+}
+
+fn hold_until_chosen(place: &Expr, state: &mut OwnershipState, reporter: &mut Reporter) {
+    if let Some(borrow) = held_place(place, state) {
+        check_borrow_conflict(expr_span(place), &borrow, state, reporter);
+        state.temporary_borrows.push(borrow);
+    }
+}
+
+/// Whether a `select`'s `send` arm offers the variable `value` itself, which
+/// moves only if the arm runs. Any other value is computed, and so moved into
+/// the `select`, before it waits. `lower_select_value` in `paco-mir` draws the
+/// same line.
+fn offers_variable(value: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    let own_scopes = &state.scopes[function_depth(state)..];
+    matches!(value, Expr::Ident(..))
+        && !program.coerced.contains(&std::ptr::from_ref(value))
+        && !program.opens_owned_box(value)
+        && state.id(value).is_some_and(|id| {
+            own_scopes.iter().rev().find_map(|scope| scope.get(&id)).is_some_and(|binding| !binding.copy)
+        })
+}
+
+/// Checks the arm that runs: the value it offered moves, and its `Result` is
+/// bound for its body.
+fn check_select_arm(
+    arm: &SelectArm,
+    check_tail: fn(&Expr, &Program, &mut OwnershipState, &mut Reporter),
+    program: &Program,
+    state: &mut OwnershipState,
+    reporter: &mut Reporter,
+) {
+    if let Some(SelectOperation::Send { value, .. }) = arm.waits_for()
+        && offers_variable(value, program, state)
+        && state.get(value).is_some_and(|binding| binding.moved_at.is_none())
+    {
+        consume_expr(value, program, state, reporter);
+    }
+    state.push_scope(arm.body.span);
+    let mut uses = HashMap::new();
+    collect_block_uses(&arm.body, &program.locals, &mut uses);
+    state.last_uses.push(uses.clone());
+    if let Some(binding) = &arm.binding {
+        let ty = expr_ty(&arm.operation, program, state);
+        let copy = expr_is_copy(&arm.operation, program, state);
+        let borrows = borrow_bindings(Some(&arm.operation), binding, &uses, program, state);
+        define_pattern_for_origin(binding, copy, ty, borrows, program, state);
+        keep_until_drop(binding, Some(&arm.operation), after_span(arm.body.span), program, state);
+    }
+    check_block_with(&arm.body, check_tail, program, state, reporter);
+    if state.reachable {
+        check_scope_end_escapes(arm.body.span, state, reporter);
+    }
+    state.last_uses.pop();
+    state.pop_scope();
 }
 
 /// The owned, droppable (non-`Copy`, not-moved) locals of `scope`, in
@@ -3096,6 +3222,9 @@ fn consume_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, repo
             merge_branch_states(&before, &then_state, &else_state, state);
         }
         Expr::Match { scrutinee, arms, .. } => consume_match(scrutinee, arms, program, state, reporter),
+        Expr::Select { arms, default, .. } => {
+            check_select(arms, default.as_ref(), consume_expr, program, state, reporter)
+        }
         _ => check_expr(expr, program, state, reporter),
     }
 }
@@ -3562,6 +3691,9 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
                     .collect()
             })
             .unwrap_or_default(),
+        Expr::Call { callee, args, .. } if program.calls_value(expr) => {
+            method_call_borrow_origins(expr, callee, ast::CALL_METHOD, args, program, state)
+        }
         Expr::Call { callee, args, .. } => call_borrow_origins(expr, callee, args, program, state),
         Expr::MethodCall { receiver, method, args, .. } => {
             method_call_borrow_origins(expr, receiver, method, args, program, state)
@@ -4346,14 +4478,10 @@ fn collect_select_uses(
 ) {
     for arm in arms {
         collect_expr_uses(&arm.operation, locals, uses);
-        for statement in &arm.body.stmts {
-            collect_statement_uses(statement, locals, uses);
-        }
+        collect_block_uses(&arm.body, locals, uses);
     }
     if let Some(default) = default {
-        for statement in &default.stmts {
-            collect_statement_uses(statement, locals, uses);
-        }
+        collect_block_uses(default, locals, uses);
     }
 }
 
@@ -4377,6 +4505,9 @@ fn expr_is_copy(expr: &Expr, program: &Program, state: &OwnershipState) -> bool 
     match expr {
         Expr::Literal(literal, _) => !matches!(literal, Literal::String(_)),
         Expr::Ident(..) => state.get(expr).is_some_and(|binding| binding.copy),
+        Expr::Call { .. } if program.calls_value(expr) => {
+            expr_ty(expr, program, state).as_ref().is_some_and(|ty| ty_is_copy(ty, &state.copy_names))
+        }
         Expr::Call { callee, .. } => {
             let Expr::Ident(name, _) = callee.as_ref() else {
                 return false;
@@ -4500,7 +4631,7 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
         Expr::Tuple(items, span) if !items.is_empty() => {
             Some(Ty::Tuple(items.iter().map(|item| expr_ty(item, program, state)).collect::<Option<Vec<_>>>()?, *span))
         }
-        Expr::AssociatedCall { ty, function, args, span } => {
+        Expr::AssociatedCall { ty, function, args, span, .. } => {
             associated_call_ty(ty, function, args, *span, program, state)
         }
         Expr::MethodCall { receiver, method, args, .. } => method_call_ty(receiver, method, args, program, state),
@@ -4511,6 +4642,9 @@ fn expr_ty(expr: &Expr, program: &Program, state: &OwnershipState) -> Option<Ty>
             ty: Box::new(expr_ty(expr, program, state)?),
             span: *span,
         }),
+        Expr::Call { callee, args, .. } if program.calls_value(expr) => {
+            method_call_ty(callee, ast::CALL_METHOD, args, program, state)
+        }
         Expr::Call { callee, args, .. } => {
             let Expr::Ident(name, _) = callee.as_ref() else {
                 return typed();

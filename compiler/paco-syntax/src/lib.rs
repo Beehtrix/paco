@@ -8,3 +8,4 @@ pub mod fmt;
 pub mod iteration;
 pub mod lex;
 pub mod parse;
+pub mod self_type;
