@@ -31,7 +31,15 @@ prints it.
   same name: `Linear { w, b }` is `Linear { w: w, b: b }`. `paco fmt` writes the
   shorthand wherever it applies
   ([#256](https://github.com/pacolang/paco/issues/256)).
-
+- An enum variant can name its fields: `Rect { w: i64, h: i64 }` is built with
+  `Shape::Rect { h: 2, w }` and matched with `Shape::Rect { w, .. }`. It used to
+  crash the compiler. `VariantInfo` has a `named` field, and a `quote` template
+  builds and matches such a variant
+  ([#299](https://github.com/pacolang/paco/issues/299)).
+- `#[derive(Display)]` works on an enum and shows the variant and its fields, and
+  `print` accepts any struct or enum that has a `display`. A type without one is
+  `PACO-E0314` instead of a compiler crash
+  ([#299](https://github.com/pacolang/paco/issues/299)).
 - `mem::replace` (`stdlib::mem`) and `Option::take` move a value out of a place
   that cannot be moved from, such as a field reached through `&mut`, without
   cloning it ([#271](https://github.com/pacolang/paco/issues/271)).

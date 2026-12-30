@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use paco_span::Span;
 use paco_syntax::ast::{
-    self, Block, Expr, FnDecl, Item, Literal, MatchArm, MutVisit, Pat, QuoteBody, SPLICED_LIST, SPLICED_NAME, Stmt, Ty,
+    self, Block, Expr, FnDecl, Item, Literal, MatchArm, MutVisit, Pat, QuoteBody, SPLICED_LIST, SPLICED_NAME,
+    SPLICED_VARIANT, Stmt, Ty,
 };
 use paco_syntax::parse::expr_span;
 use paco_types::{FloatWidth, IntWidth, Type};
@@ -121,6 +122,23 @@ impl Splicer<'_> {
             expanded.push((name, value));
         }
         *fields = expanded;
+    }
+
+    /// Moves the variant a literal of a spliced type names from its first field
+    /// to its type: `Shape::Rect { .. }`.
+    fn variant(&mut self, ty: &mut Ty, fields: &mut Vec<(String, Expr)>) {
+        if fields.first().is_none_or(|(name, _)| name != SPLICED_VARIANT) {
+            return;
+        }
+        let name = match fields.remove(0).1 {
+            Expr::Literal(Literal::String(name), _) => Some(name),
+            splice => self.name(&splice),
+        };
+        let Some(name) = name else { return };
+        match ty {
+            Ty::Path(path, _) | Ty::Generic { path, .. } => path.push(name),
+            _ => self.fail(&format!("only an enum has a variant `{name}`")),
+        }
     }
 
     /// One struct-literal field, its name taken from its `#(name)` if it has one.
@@ -325,6 +343,7 @@ impl MutVisit for Splicer<'_> {
             }
             Expr::StructLiteral { ty, fields, .. } => {
                 self.ty(ty);
+                self.variant(ty, fields);
                 self.fields(fields);
                 return;
             }
@@ -415,7 +434,7 @@ pub(crate) fn ident(name: &str) -> Result<QuoteBody, String> {
 }
 
 /// The pattern an expression `Code` spells: a name binds it, `T::V(..)`
-/// matches that variant, and a tuple or a literal matches itself.
+/// and `T::V { .. }` match that variant, and a tuple or a literal matches itself.
 fn expr_to_pat(expr: &Expr) -> Option<Pat> {
     Some(match expr {
         Expr::Ident(name, span) => Pat::Ident(name.clone(), *span),
@@ -425,6 +444,10 @@ fn expr_to_pat(expr: &Expr) -> Option<Pat> {
             let mut path = path.clone();
             path.push(function.clone());
             Pat::Enum { path, fields: args.iter().map(expr_to_pat).collect::<Option<_>>()?, span: *span }
+        }
+        Expr::StructLiteral { ty: Ty::Path(path, _) | Ty::Generic { path, .. }, fields, span } => {
+            let fields = fields.iter().map(|(name, value)| Some((name.clone(), expr_to_pat(value)?)));
+            Pat::Struct { path: path.clone(), fields: fields.collect::<Option<_>>()?, rest: false, span: *span }
         }
         _ => return None,
     })

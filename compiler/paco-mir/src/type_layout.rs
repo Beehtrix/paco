@@ -7,9 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use paco_syntax::ast::{
-    EnumDecl, GenericParam, GenericParamKind, Item, Module, StructDecl, Ty, VariantFields, generic_names,
-};
+use paco_syntax::ast::{EnumDecl, GenericParam, GenericParamKind, Item, Module, StructDecl, Ty, generic_names};
 use paco_types::{
     ConstExpr, Dim, EnumRepr, IntWidth, Type, enum_repr, module_consts, struct_repr, substitute_generics,
 };
@@ -435,15 +433,10 @@ impl<'a> TypeLayouts<'a> {
         let variant_index =
             decl.variants.iter().enumerate().map(|(index, variant)| (variant.name.clone(), index as u64)).collect();
         for variant in &decl.variants {
-            let field_tys: &[Ty] = match &variant.fields {
-                VariantFields::Unit => &[],
-                VariantFields::Tuple(tys) => tys,
-                VariantFields::Struct(_) => {
-                    panic!("struct-style enum variant layout is not implemented yet: `{name}::{}`", variant.name)
-                }
-            };
-            let field_data: Vec<(Type, Layout)> = field_tys
-                .iter()
+            let field_data: Vec<(Type, Layout)> = variant
+                .fields
+                .types()
+                .into_iter()
                 .map(|ty| {
                     let template = self.resolve_ty_template(ty, &generic_names(&decl.generics));
                     let concrete = substitute_generics(&template, &substitutions);

@@ -1,0 +1,29 @@
+enum Shape {
+    Rect { w: i64, h: i64 },
+    Line(i64),
+    Empty,
+}
+
+fn omits(s: Shape) -> i64 {
+    match s {
+        Shape::Rect { w } => w,
+        _ => 0,
+    }
+}
+
+fn wrong_form(s: Shape) -> i64 {
+    match s {
+        Shape::Rect(w, _) => w,
+        Shape::Line { x } => x,
+        Shape::Empty => 0,
+    }
+}
+
+fn unknown(s: Shape) -> i64 {
+    match s {
+        Shape::Rect { d, .. } => d,
+        _ => 0,
+    }
+}
+
+fn main() {}

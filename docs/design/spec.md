@@ -706,24 +706,43 @@ match io::read_file("config.toml") {
 
 Enums carry data (sum types), and `match` is exhaustive.
 
-<!-- compiles after #299 -->
-```paco,fragment
+```paco
 const PI: f64 = 3.141592653589793;
 
 enum Shape {
-    Circle(radius: f64),
-    Rectangle(width: f64, height: f64),
+    Circle(f64),
+    Rectangle { width: f64, height: f64 },
     Point,
 }
 
 fn area(s: Shape) -> f64 {
     match s {
-        Shape::Circle(r)                => PI * r * r,
-        Shape::Rectangle(width, height) => width * height,
-        Shape::Point                    => 0.0,
+        Shape::Circle(r)                    => PI * r * r,
+        Shape::Rectangle { width, height } => width * height,
+        Shape::Point                        => 0.0,
     }
 }
 ```
+
+A variant has positional fields (`V(A, B)`), named fields (`V { a: A, b: B }`) or
+none:
+
+- The names are unique within the variant. They take no `pub`: a variant's fields
+  are as visible as its enum.
+- `Shape::Rectangle { height: 2.0, width }` builds one, with the rules of a struct
+  literal: every field exactly once, in any order, a bare name being shorthand
+  for the variable of that name. The values are evaluated in the order written.
+- `Shape::Rectangle { width, height }` as a pattern binds the fields by name,
+  `{ width: w, height: _ }` renames one and ignores the other, and
+  `{ width, .. }` leaves the rest out. Without `..` a pattern names every field.
+- Only a pattern reads the fields: `shape.width` is an error, since the value may
+  be another variant.
+- The payload is laid out like that of a positional variant with the same types
+  in declaration order.
+
+`#[derive(Display)]` shows a value by its variant: `Rectangle { width: 1, height: 2 }`,
+`Circle(1)` or `Point`. `print(e)` of a struct or an enum prints what its
+`display` returns, and is an error when the type has none.
 
 A variant without a payload may have an integer value when the enum has a
 `#[repr]` (§18). The value is a constant integer expression; a variant without
@@ -962,8 +981,8 @@ same way under `paco run`, `paco build` and `paco build --release`.
 A `comptime` function reads a type through builtins: `type_name(t)`,
 `fields_of(t)` (a struct's fields, each a `FieldInfo { name, ty }`),
 `is_enum(t)`, and `variants_of(t)` (an enum's variants, each a
-`VariantInfo { name, fields }`, a tuple variant's fields named `0`, `1`, ...).
-Struct-like variants (`V { x: i64 }`) are not covered yet.
+`VariantInfo { name, fields, named }`; `named` tells whether the variant names its
+fields, and those of one that doesn't are called `0`, `1`, ...).
 
 It writes code with `quote { .. }`, a `Code` value with `#(e)` splice points.
 What a splice evaluates to depends on where it stands:
@@ -971,9 +990,9 @@ What a splice evaluates to depends on where it stands:
 | Splice | Takes |
 |--------|-------|
 | `#(e)` as an expression | a `Code` expression, or a string, number, `bool` or `char` as a literal |
-| `methods #(t)`, `-> #(t)`, `#(t) { .. }`, `#(t)::name(..)` | a `type` |
-| `fn #(n)`, `base.#(n)`, `T::#(n)(..)`, `#(n): value` in a struct literal | a string, as a name |
-| `#(p)` as a `match` arm's pattern | a `Code` expression spelling a pattern: a name, `T::V(..)`, a tuple or a literal |
+| `methods #(t)`, `-> #(t)`, `#(t) { .. }`, `#(t)::name(..)`, `#(t)::name { .. }` | a `type` |
+| `fn #(n)`, `base.#(n)`, `T::#(n)(..)`, `#(t)::#(n) { .. }`, `#(n): value` in a struct literal | a string, as a name |
+| `#(p)` as a `match` arm's pattern | a `Code` expression spelling a pattern: a name, `T::V(..)`, `T::V { .. }`, a tuple or a literal |
 | `#(list)` among arguments, a struct literal's fields or a `match`'s arms | a `Vec<Code>`, expanded in place |
 
 A template holds an item (`methods T { .. }`), an expression, a match arm

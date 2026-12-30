@@ -1,0 +1,45 @@
+use stdlib::string;
+
+struct Noisy { name: string }
+
+methods Noisy {
+    fn drop(&mut self) {
+        print("drop " + self.name.clone());
+    }
+}
+
+enum Holder {
+    Full { noisy: Noisy, text: string, items: Vec<i64> },
+    Empty,
+}
+
+fn full(name: string) -> Holder {
+    let mut items: Vec<i64> = Vec::new();
+    items.push(7);
+    Holder::Full { items, text: "text", noisy: Noisy { name } }
+}
+
+fn main() {
+    {
+        let whole = full("whole");
+        match &whole {
+            Holder::Full { items, .. } => print(items.len()),
+            Holder::Empty => {}
+        }
+        print("end of block");
+    }
+    match full("moved") {
+        Holder::Full { noisy, text, .. } => {
+            print(text);
+            print("before");
+        }
+        Holder::Empty => {}
+    }
+    match full("left") {
+        Holder::Full { text, .. } => print(text),
+        Holder::Empty => {}
+    }
+    let mut slot = full("replaced");
+    slot = Holder::Empty;
+    print("done");
+}

@@ -10,7 +10,7 @@ use paco_mir::{
     UnOp,
 };
 use paco_span::Span;
-use paco_syntax::ast::{QuoteBody, VariantFields};
+use paco_syntax::ast::QuoteBody;
 use paco_types::{FloatWidth, IntWidth, Type};
 
 use crate::{Bodies, Error, Limits, Program};
@@ -1684,26 +1684,22 @@ impl<'p, 'b> Machine<'p, 'b> {
 
     fn splice_value(&mut self, ty: &Type, value: &[u8]) -> Result<crate::quote::Splice, Error> {
         use crate::quote::Splice;
+        if let Type::Borrow { ty, .. } = ty {
+            let pointer = u64::from_le_bytes(value[..8].try_into().expect("a pointer"));
+            let value = self.memory.read(pointer, self.size_of(ty))?;
+            return self.splice_value(ty, &value);
+        }
         let handle = || u64::from_le_bytes(value[..8].try_into().expect("a handle"));
-        Ok(match strip_borrow(ty) {
+        Ok(match ty {
             Type::TypeValue(_) => Splice::Type(self.type_of_handle(handle())?),
             Type::Code => Splice::Code(Box::new(self.code(handle())?.clone())),
-            Type::String => {
-                let descriptor =
-                    if matches!(ty, Type::Borrow { .. }) { self.memory.read(handle(), 16)? } else { value.to_vec() };
-                Splice::String(String::from_utf8_lossy(&self.descriptor_bytes(&descriptor)?).into_owned())
-            }
+            Type::String => Splice::String(String::from_utf8_lossy(&self.descriptor_bytes(value)?).into_owned()),
             Type::Int(width) => Splice::Int(int_value(value, *width) as i64),
             Type::Float(width) => Splice::Float(float_value(value, *width)),
             Type::Bool => Splice::Bool(value[0] != 0),
             Type::Char => Splice::Char(char::from_u32(int_value(value, IntWidth::U32) as u32).unwrap_or('\u{FFFD}')),
             vec_ty @ Type::Struct(name, args) if name == "Vec" && matches!(args.as_slice(), [Type::Code]) => {
-                let bytes = if matches!(ty, Type::Borrow { .. }) {
-                    self.memory.read(handle(), self.size_of(vec_ty))?
-                } else {
-                    value.to_vec()
-                };
-                Splice::List(self.codes_in(vec_ty, &bytes)?)
+                Splice::List(self.codes_in(vec_ty, value)?)
             }
             other => return self.fail(format!("a {} value cannot be spliced into code", other.name())),
         })
@@ -1740,22 +1736,20 @@ impl<'p, 'b> Machine<'p, 'b> {
         let (fields_ty, _) = self.field_of(&info_ty, "fields");
         let mut infos = Vec::with_capacity(declared.len());
         for (variant, payload) in &declared {
-            let fields: Vec<(String, Type)> = match payload {
-                VariantFields::Unit => Vec::new(),
-                VariantFields::Tuple(tys) => tys
-                    .iter()
-                    .enumerate()
-                    .map(|(index, ty)| (index.to_string(), crate::quote::resolve_ty(ty, &self.program.enums)))
-                    .collect(),
-                VariantFields::Struct(_) => {
-                    return self.fail(format!(
-                        "variants_of does not support the struct-like variant `{enum_name}::{variant}`"
-                    ));
-                }
-            };
+            let names = payload.names();
+            let fields: Vec<(String, Type)> = payload
+                .types()
+                .into_iter()
+                .enumerate()
+                .map(|(index, ty)| {
+                    let name = names.get(index).map_or_else(|| index.to_string(), ToString::to_string);
+                    (name, crate::quote::resolve_ty(ty, &self.program.enums))
+                })
+                .collect();
+            let named = [u8::from(!names.is_empty())];
             let name = self.new_string(variant.as_bytes())?;
             let fields = self.field_infos(&fields_ty, &fields)?;
-            infos.push(self.record(&info_ty, &[("name", &name), ("fields", &fields)]));
+            infos.push(self.record(&info_ty, &[("name", &name), ("fields", &fields), ("named", &named)]));
         }
         let items = self.new_vec(&items_ty, &infos)?;
         Ok(self.record(iter_ty, &[("items", &items), ("pos", &0u64.to_le_bytes())]))
