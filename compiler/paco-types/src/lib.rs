@@ -9,6 +9,7 @@ mod captures;
 mod cells;
 mod dims;
 mod floats;
+mod layout_queries;
 mod named;
 mod repr;
 mod task_safe;
@@ -18,9 +19,10 @@ pub use boxes::{BOX, Coercion, CoercionKind, SeeThrough, dyn_owner};
 pub use captures::{CaptureMode, Captures};
 pub use cells::{cell_holds_borrow, is_mutable_cell, see_through};
 pub use dims::{ConstExpr, Dim, DimOp, Factor, Verdict, dim_type, display_name, fresh_atom, is_atom, is_existential};
+pub use layout_queries::is_layout_query;
 pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::parse::expr_span;
-pub use repr::{Consts, EnumRepr, Repr, enum_repr, module_consts, struct_repr};
+pub use repr::{Consts, EnumRepr, Repr, ReprSpec, enum_repr, enum_repr_spec, module_consts, struct_repr};
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath};
 pub use traits::{
     AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_types, names_autodiff_trait, trait_name,
@@ -2512,6 +2514,8 @@ impl Program {
             }
             Expr::Ident(name, _) => self.consts.contains_key(name),
             Expr::Comptime { .. } => true,
+            Expr::Call { callee, .. } => matches!(callee.as_ref(), Expr::Ident(name, _)
+                if layout_queries::is_layout_query(name) && !self.functions.contains_key(name)),
             _ => false,
         }
     }
@@ -2935,7 +2939,7 @@ impl Program {
             }
             if matches!(ty, Type::RawPointer { .. })
                 && matches!(pointee, Type::Struct(..))
-                && self.reprs.of(pointee) == Repr::Default
+                && self.reprs.of(pointee).repr == Repr::Default
             {
                 let name = pointee.name();
                 reporter.push(
@@ -2968,7 +2972,9 @@ impl Program {
             span,
             format!("`{name}` cannot be passed to C by value; pass `*const {pointee}` or `*mut {pointee}`"),
         );
-        if matches!(ty, Type::Enum(..)) {
+        if matches!(ty, Type::Enum(..)) && self.reprs.of(ty).align.is_some() {
+            diagnostic = diagnostic.with_note("an enum with an `align(N)` has no C type to pass it as");
+        } else if matches!(ty, Type::Enum(..)) {
             diagnostic = diagnostic
                 .with_note("an enum without payloads passes by value once it has `#[repr(C)]` or an integer `#[repr]`");
         }
@@ -2977,30 +2983,50 @@ impl Program {
 
     /// Reports every field C could not read in a `#[repr(C)]` struct.
     fn check_struct_repr(&self, decl: &StructDecl, fields: &[(String, Type, Span)], reporter: &mut Reporter) {
-        match struct_repr(&decl.attrs) {
-            Err(diagnostic) => reporter.push(*diagnostic),
-            Ok(Repr::C) => {
-                for (name, ty, span) in fields {
-                    if !matches!(ty, Type::Error | Type::Unknown) && !self.reprs.readable_in_c(ty) {
-                        reporter.push(
-                            Diagnostic::error(
-                                "PACO-E0375",
-                                *span,
-                                format!(
-                                    "field `{name}` of the `#[repr(C)]` struct `{}` has type `{}`, which C cannot read",
-                                    decl.name,
-                                    ty.name()
-                                ),
-                            )
-                            .with_note(
-                                "a field may be an integer, a float, `bool`, a raw pointer, an `extern \"C\" fn` pointer, \
-                                 another `#[repr(C)]` struct, or an enum with a `#[repr]`",
+        let spec = match struct_repr(&decl.attrs) {
+            Err(diagnostic) => {
+                reporter.push(*diagnostic);
+                return;
+            }
+            Ok(spec) => spec,
+        };
+        if spec.packed {
+            for (name, ty, span) in fields {
+                if let Some(aligned) = self.reprs.aligned_part(ty) {
+                    reporter.push(
+                        Diagnostic::error(
+                            "PACO-E0373",
+                            *span,
+                            format!(
+                                "field `{name}` of the packed struct `{}` holds `{aligned}`, which has an `align(N)`",
+                                decl.name
                             ),
-                        );
-                    }
+                        )
+                        .with_note("`packed` removes the padding that `align(N)` needs; drop one of the two"),
+                    );
                 }
             }
-            Ok(_) => {}
+        }
+        if spec.repr == Repr::C {
+            for (name, ty, span) in fields {
+                if !matches!(ty, Type::Error | Type::Unknown) && !self.reprs.readable_in_c(ty) {
+                    reporter.push(
+                        Diagnostic::error(
+                            "PACO-E0375",
+                            *span,
+                            format!(
+                                "field `{name}` of the `#[repr(C)]` struct `{}` has type `{}`, which C cannot read",
+                                decl.name,
+                                ty.name()
+                            ),
+                        )
+                        .with_note(
+                            "a field may be an integer, a float, `bool`, a raw pointer, an `extern \"C\" fn` pointer, \
+                                 another `#[repr(C)]` struct, or an enum with a `#[repr]`",
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -3127,7 +3153,7 @@ impl Program {
     /// A type with `drop` keeps a hidden liveness byte beside its fields, and
     /// a layout C also uses has no room for one.
     fn check_repr_has_no_drop(&self, name: &str, methods: &[FnDecl], reporter: &mut Reporter) {
-        if self.reprs.named(name) == Repr::Default {
+        if !self.reprs.named(name).fixes_layout() {
             return;
         }
         if let Some(method) = methods.iter().find(|method| method.name == "drop") {
@@ -3135,7 +3161,7 @@ impl Program {
                 Diagnostic::error(
                     "PACO-E0375",
                     method.span,
-                    format!("`{name}` has a `#[repr]` and cannot have a `drop` method"),
+                    format!("`{name}` has a `#[repr]` that fixes its layout and cannot have a `drop` method"),
                 )
                 .with_note(format!(
                     "put `{name}` in a field of a struct without `#[repr]` and give that struct the `drop` method"
@@ -6784,6 +6810,9 @@ fn infer_call(
         return Type::Unit;
     }
 
+    if layout_queries::is_layout_query(name) && !program.functions.contains_key(name) {
+        return layout_queries::infer(call, name, type_args, args, span, program, context, reporter);
+    }
     infer_function_signature_call(call, name, type_args, args, span, program, context, reporter)
 }
 

@@ -12,6 +12,7 @@ mod vtable;
 use std::collections::HashMap;
 
 use paco_borrow::DropPlan;
+use paco_diag::Diagnostic;
 use paco_resolve::LocalId;
 use paco_span::Span;
 use paco_syntax::ast::UnaryOp as AstUnOp;
@@ -578,6 +579,7 @@ pub struct InstantiationRegistry {
     max_instantiations: std::cell::Cell<usize>,
     comptime_values: std::cell::RefCell<HashMap<ComptimeKey, ComptimeValue>>,
     comptime_sites: std::cell::RefCell<Vec<ComptimeSite>>,
+    misaligned: std::cell::RefCell<Vec<Diagnostic>>,
 }
 
 /// A `comptime` block lowering outlined into the body `name`, to be
@@ -650,6 +652,12 @@ impl InstantiationRegistry {
 
     fn record_comptime_site(&self, site: ComptimeSite) {
         self.comptime_sites.borrow_mut().push(site);
+    }
+
+    /// A `PACO-E0374` for each method receiver that lowering found to borrow a
+    /// field of a packed struct, since the last call.
+    pub fn take_misaligned(&self) -> Vec<Diagnostic> {
+        std::mem::take(&mut *self.misaligned.borrow_mut())
     }
 
     pub fn has_comptime_sites(&self) -> bool {
@@ -1098,10 +1106,30 @@ impl<'a> Lowerer<'a> {
 
     fn lower_const(&mut self, name: &str) -> Operand {
         let init = *self.registry.consts.get(name).unwrap_or_else(|| panic!("unresolved local `{name}`"));
-        match fold_const(init, &self.registry.consts, self.typed) {
+        match fold_const(init, &self.registry.consts, self.typed, &|expr| self.layout_query(expr)) {
             Some(constant) => Operand::Constant(constant),
             None => self.lower_operand(init),
         }
+    }
+
+    /// The value of a call of `size_of`, `align_of` or `offset_of`; `None` when
+    /// `expr` is anything else.
+    fn layout_query(&self, expr: &Expr) -> Option<Constant> {
+        let Expr::Call { callee, args, .. } = expr else { return None };
+        let Expr::Ident(name, _) = callee.as_ref() else { return None };
+        if !paco_types::is_layout_query(name) || self.registry.function(name).is_some() {
+            return None;
+        }
+        let ty = paco_types::erase_symbolic(self.own_generic_args(expr).first()?);
+        let value = match (name.as_str(), &ty, args.as_slice()) {
+            ("size_of", ..) => self.layouts.size_of(&ty),
+            ("align_of", ..) => self.layouts.align_of(&ty),
+            (_, Type::Struct(owner, owner_args), [Expr::Literal(Literal::String(field), _)]) => {
+                self.layouts.struct_field(owner, owner_args, field).1
+            }
+            _ => return None,
+        };
+        Some(Constant::Int(i64::try_from(value).ok()?, IntWidth::I64))
     }
 
     /// The address of a bare `extern "C" fn` item's or foreign function's
@@ -1835,7 +1863,10 @@ impl<'a> Lowerer<'a> {
 
         let captures_size = (arg_values.len() as i64) * 8;
         let buffer = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.push(Statement::Assign(Place::Local(buffer), Rvalue::RawAlloc { size: captures_size as u64 }));
+        self.push(Statement::Assign(
+            Place::Local(buffer),
+            Rvalue::RawAlloc { size: captures_size as u64, align: 8, offset: 0 },
+        ));
         for (index, (operand, ty)) in arg_values.into_iter().enumerate() {
             let slot_addr = self.offset_address(buffer, (index as i64) * 8);
             self.push(Statement::Store { address: Operand::Copy(Place::Local(slot_addr)), value: operand, ty });
@@ -1947,7 +1978,7 @@ impl<'a> Lowerer<'a> {
             Some(function) => {
                 !is_comptime_only(function) && !is_builtin_grad(function) && !is_builtin_test_assert(function)
             }
-            None => !matches!(name.as_str(), "hash_of" | "slice_sort_native"),
+            None => !matches!(name.as_str(), "hash_of" | "slice_sort_native") && !paco_types::is_layout_query(name),
         }
     }
 
@@ -1971,7 +2002,10 @@ impl<'a> Lowerer<'a> {
         let slots = captures.len() + args.len();
         let captures_size = ((slots + dims.len()) as i64) * 8;
         let buffer = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.push(Statement::Assign(Place::Local(buffer), Rvalue::RawAlloc { size: captures_size as u64 }));
+        self.push(Statement::Assign(
+            Place::Local(buffer),
+            Rvalue::RawAlloc { size: captures_size as u64, align: 8, offset: 0 },
+        ));
         for (index, (value, ty)) in arg_values.into_iter().enumerate() {
             let slot_addr = self.offset_address(buffer, ((captures.len() + index) as i64) * 8);
             self.push(Statement::Store { address: Operand::Copy(Place::Local(slot_addr)), value, ty });
@@ -2162,6 +2196,17 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A call of a prelude function that lowering expands in place; `None` when
+    /// `name` is no such function.
+    fn lower_builtin(&mut self, name: &str, args: &[Expr], call: &Expr) -> Option<Operand> {
+        match (name, args) {
+            ("ptr_null" | "ptr_null_mut", []) => Some(Operand::Constant(Constant::Int(0, IntWidth::I64))),
+            ("hash_of", [arg]) => Some(self.lower_hash_of(arg)),
+            ("slice_sort_native", [xs, len]) => Some(self.lower_slice_sort_native(xs, len)),
+            _ => self.layout_query(call).map(Operand::Constant),
+        }
+    }
+
     fn lower_call(&mut self, expr: &Expr) -> Operand {
         let Expr::Call { callee, args, .. } = expr else { unreachable!() };
         let Expr::Ident(name, _) = callee.as_ref() else {
@@ -2186,20 +2231,10 @@ impl<'a> Lowerer<'a> {
         if !self.in_comptime && self.registry.function(name).is_some_and(is_comptime_only) {
             return self.lower_comptime(expr, expr);
         }
-        if (name == "ptr_null" || name == "ptr_null_mut") && self.registry.function(name).is_none() && args.is_empty() {
-            return Operand::Constant(Constant::Int(0, IntWidth::I64));
-        }
-        if name == "hash_of"
-            && self.registry.function(name).is_none()
-            && let [arg] = args.as_slice()
+        if self.registry.function(name).is_none()
+            && let Some(value) = self.lower_builtin(name, args, expr)
         {
-            return self.lower_hash_of(arg);
-        }
-        if name == "slice_sort_native"
-            && self.registry.function(name).is_none()
-            && let [xs, len] = args.as_slice()
-        {
-            return self.lower_slice_sort_native(xs, len);
+            return value;
         }
         if name == "panic" && self.registry.function(name).is_none() {
             let message = match args.first() {
@@ -3744,6 +3779,38 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Reports `receiver`, which a method borrows, when it is a field of a
+    /// packed struct. Lowering passes it without an `Rvalue::Ref`, where
+    /// `packed::check_borrows` would find the borrow.
+    fn check_receiver_alignment(&self, receiver: &Expr) {
+        let mut part = receiver;
+        let mut path = Vec::new();
+        while let Expr::Field { base, field, .. } = part {
+            path.insert(0, field.as_str());
+            let mut holder = self.type_of(base);
+            let mut behind_pointer = false;
+            while let Some(inner) = crate::packed::pointee(&holder) {
+                holder = inner.clone();
+                behind_pointer = true;
+            }
+            if let Type::Struct(owner, _) = &holder
+                && self.layouts.is_packed(owner)
+            {
+                let ty = self.type_of(receiver);
+                let align = self.layouts.align_of(&ty);
+                if align > 1 {
+                    let error = crate::packed::misaligned(expr_span(receiver), owner, &path.join("."), &ty, align);
+                    self.instantiations.misaligned.borrow_mut().push(error);
+                }
+                return;
+            }
+            if behind_pointer {
+                return;
+            }
+            part = base;
+        }
+    }
+
     /// Lowers a method call's receiver, then its arguments. A receiver the
     /// method takes by `&mut` is located after the arguments, where its
     /// borrow starts; only its operands run before them.
@@ -3770,6 +3837,9 @@ impl<'a> Lowerer<'a> {
             return std::iter::once((value, scalar)).chain(self.lower_arguments(args, borrow_args)).collect();
         }
         let by_ref = matches!(self_param, Some(Ty::Borrow { .. })) && !matches!(receiver_ty, Type::Borrow { .. });
+        if by_ref {
+            self.check_receiver_alignment(receiver);
+        }
         if effects && by_ref && matches!(self_param, Some(Ty::Borrow { mutable: true, .. })) {
             self.evaluate_place_operands(receiver, true);
             let args = self.lower_arguments(args, borrow_args);
@@ -4830,17 +4900,22 @@ fn lower_literal(literal: &Literal, ty: &Type) -> Constant {
 /// other constants (e.g. a `comptime` block), or when folding it would panic
 /// (a zero divisor, an overflow): it is then lowered in place, and panics or
 /// wraps as the same expression does anywhere else.
-fn fold_const(expr: &Expr, consts: &HashMap<String, &Expr>, typed: &TypedModule<'_>) -> Option<Constant> {
+fn fold_const(
+    expr: &Expr,
+    consts: &HashMap<String, &Expr>,
+    typed: &TypedModule<'_>,
+    query: &dyn Fn(&Expr) -> Option<Constant>,
+) -> Option<Constant> {
+    let fold = |expr: &Expr| fold_const(expr, consts, typed, query);
     Some(match expr {
         Expr::Literal(literal, _) => {
             let ty = typed.type_of(expr).cloned().unwrap_or(Type::Int(IntWidth::I64));
             lower_literal(literal, &ty)
         }
-        Expr::Ident(name, _) => fold_const(consts.get(name.as_str())?, consts, typed)?,
-        Expr::Unary { op, expr, .. } => fold_unary(*op, fold_const(expr, consts, typed)?)?,
-        Expr::Binary { op, left, right, .. } => {
-            fold_binary(*op, fold_const(left, consts, typed)?, fold_const(right, consts, typed)?)?
-        }
+        Expr::Ident(name, _) => fold(consts.get(name.as_str())?)?,
+        Expr::Unary { op, expr, .. } => fold_unary(*op, fold(expr)?)?,
+        Expr::Binary { op, left, right, .. } => fold_binary(*op, fold(left)?, fold(right)?)?,
+        Expr::Call { .. } => query(expr)?,
         _ => return None,
     })
 }

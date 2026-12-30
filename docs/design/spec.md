@@ -2349,6 +2349,7 @@ problem the language creates.
 | Ownership escape hatches | `Box`, `Rc`, `Arc`, `Cell`, `RefCell`, `Mutex`, `RwLock` |
 | Concurrency | `channel`, `Sender`, `Receiver`, `spawn_blocking`, `TaskPanic` |
 | Free functions | `print`, `panic` |
+| Layout of a type (§18) | `size_of`, `align_of`, `offset_of` |
 
 Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`),
 I/O (`stdlib::io`), the file system (`stdlib::fs`), other programs
@@ -2882,16 +2883,54 @@ enum Kind { Key = 1, Mouse }
    other integer type, makes it that integer. Values start at 0 and follow the
    rule in §5. A value outside the integer's range is `PACO-E0329`; two
    variants with the same value are `PACO-E0375`.
-3. A `#[repr]` on an enum with a payload, on an enum without variants, or an
-   integer one on a struct is `PACO-E0375`, and so is a variant's value in an
-   enum without a `#[repr]`.
-4. `as` converts an enum with a `#[repr]` to exactly its integer type. No cast
-   makes an enum from an integer; write a `match` on the integer.
+3. `C` or an integer type on an enum with a payload or without variants, or an
+   integer type on a struct, is `PACO-E0375`, and so is a variant's value in an
+   enum that has neither.
+4. `as` converts an enum with `C` or an integer type to exactly its integer
+   type. No cast makes an enum from an integer; write a `match` on the integer.
+5. `#[repr(align(N))]` on a struct or enum raises its alignment to `N`, a power
+   of two between 1 and 4096 written as a literal. The size is rounded up to a
+   multiple of the alignment. It never lowers the alignment, and a type that
+   holds such a value is aligned at least as much.
+6. `#[repr(packed)]` on a struct removes the padding: the fields follow each
+   other in declaration order, with alignment 1, and so has the struct. It
+   cannot have a `drop` method (`PACO-E0375`).
+7. `C` combines with either: `#[repr(C, align(64))]`, `#[repr(C, packed)]`.
+   `packed` with `align(N)`, a field that holds a type with an `align(N)` in a
+   packed struct, `packed` on an enum, an `N` that rule 5 excludes and any other
+   word are `PACO-E0373`.
+
+```paco
+#[repr(C, align(64))]
+struct Line { bytes: u64 }
+
+#[repr(C, packed)]
+struct Header { tag: u8, len: u32 }
+
+const HEADER_SIZE: i64 = size_of<Header>();   // 5
+```
+
+A field of a packed struct may be at any address. Reading it and assigning it by
+value is allowed. A borrow of one whose type has an alignment above 1 is
+`PACO-E0374`: `&h.len`, `for x in &h.items`, a `match` that binds by borrow, and
+a method that takes `&self` or `&mut self`, as in `h.len.to_be()`. Copy the
+field into a local first.
+
+A value is at a multiple of its type's alignment wherever Paco puts it: in a
+local, a parameter, a `Box`, `Rc`, `Arc`, `Vec` or `[]T`, a cell, or a closure.
+
+`size_of<T>()` and `align_of<T>()` give the size and the alignment of `T` in
+bytes, and `offset_of<T>(field)` where a struct `T` has `field`, which is written
+as a bare name; an unknown one is `PACO-E0311`. All three are prelude functions
+that return `i64` and are known at compile time, so a `const` may use them. For a
+type whose layout is unspecified, the answer can change between compiler
+versions. `size_of` counts what `T` itself takes, not the heap storage it owns.
+No function may be named `offset_of` (`PACO-E0379`).
 
 What crosses to C by value, in an `extern` block, an `extern "C" fn` item or an
 `extern "C" fn` pointer type, is an integer, `f32`, `f64`, `bool`, a raw
-pointer, an `extern "C" fn` pointer, or an enum with a `#[repr]`. Any other type
-is `PACO-E0371`; pass a pointer to it. C must return only values the enum
+pointer, an `extern "C" fn` pointer, or an enum with `C` or an integer type and
+no `align(N)`. Any other type is `PACO-E0371`; pass a pointer to it. C must return only values the enum
 declares, as it must return only 0 or 1 for a `bool`: any other value breaks the
 exhaustiveness `match` relies on. When C may add values, declare the integer
 and `match` on that.

@@ -9,9 +9,9 @@ use crate::{
     ast::{
         AssocTypeDecl, Attribute, AttributeArg, BinaryOp, Block, ClosureParam, ConstDecl, EnumDecl, EnumVariant, Expr,
         ExternBlock, FOR_ITER_METHOD, FieldDecl, FnDecl, FnSignature, GenericParam, GenericParamKind, Item, LetStmt,
-        Literal, MatchArm, MethodsBlock, Module, Param, Pat, QuoteBody, RANGE_INCLUSIVE_TYPE, RANGE_TYPE, SPLICED_LIST,
-        SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl, UsePathKind,
-        VariantFields,
+        Literal, MatchArm, MethodsBlock, Module, OFFSET_OF, Param, Pat, QuoteBody, RANGE_INCLUSIVE_TYPE, RANGE_TYPE,
+        SPLICED_LIST, SPLICED_NAME, SPLICED_VARIANT, SelectArm, Stmt, StructDecl, TraitDecl, Ty, UnaryOp, UseDecl,
+        UsePathKind, VariantFields,
     },
     escape::literal_chars,
     lex::{Token, TokenKind},
@@ -192,24 +192,26 @@ impl Parser<'_, '_> {
         let name = self.consume_identifier("expected attribute name")?;
         let mut args = Vec::new();
         if self.matches(TokenKind::LeftParen) {
-            if !self.check(TokenKind::RightParen) {
-                loop {
-                    args.push(self.parse_attribute_arg()?);
-                    if !self.matches(TokenKind::Comma) {
-                        break;
-                    }
-                    if self.check(TokenKind::RightParen) {
-                        break;
-                    }
-                }
-            }
-            self.consume(TokenKind::RightParen, "expected `)` after attribute arguments")?;
+            args = self.parse_attribute_args()?;
         }
         let right = self.consume(TokenKind::RightBracket, "expected `]` after attribute")?;
         Ok(Attribute { name, args, span: Span::new(right.span.file_id(), start, right.span.end()) })
     }
 
-    /// `AttributeArg = Literal | Path | Identifier | OuterAttribute`. A
+    /// The arguments after an attribute's `(`, up to and including its `)`.
+    fn parse_attribute_args(&mut self) -> ParseResult<Vec<AttributeArg>> {
+        let mut args = Vec::new();
+        while !self.check(TokenKind::RightParen) {
+            args.push(self.parse_attribute_arg()?);
+            if !self.matches(TokenKind::Comma) {
+                break;
+            }
+        }
+        self.consume(TokenKind::RightParen, "expected `)` after attribute arguments")?;
+        Ok(args)
+    }
+
+    /// `AttributeArg = Literal | Path | Identifier [ "(" AttributeArgList ")" ] | OuterAttribute`. A
     /// bare identifier and a single-segment path are the same production
     /// here (`AttributeArg::Path` with one segment) — nothing downstream
     /// needs to distinguish them.
@@ -236,6 +238,11 @@ impl Parser<'_, '_> {
                 }
                 let span = Span::new(self.previous().span.file_id(), start, self.previous().span.end());
                 return Ok(AttributeArg::Assign(key, path, span));
+            }
+            if self.matches(TokenKind::LeftParen) {
+                let args = self.parse_attribute_args()?;
+                let span = Span::new(self.previous().span.file_id(), start, self.previous().span.end());
+                return Ok(AttributeArg::Call(path.remove(0), args, span));
             }
             while self.matches(TokenKind::ColonColon) {
                 path.push(self.consume_identifier("expected identifier after `::`")?);
@@ -1667,7 +1674,14 @@ impl Parser<'_, '_> {
         }
         if let Ty::Generic { path, args: type_args, span: generic_span } = ty {
             if path.len() == 1 && self.matches(TokenKind::LeftParen) {
-                let args = self.argument_list()?;
+                let mut args = self.argument_list()?;
+                // The argument of `offset_of<T>(field)` names a field, not a
+                // variable: it becomes a string, which no later pass resolves.
+                if path[0] == OFFSET_OF
+                    && let [Expr::Ident(field, span)] = args.as_slice()
+                {
+                    args = vec![Expr::Literal(Literal::String(field.clone()), *span)];
+                }
                 let right = self.consume(TokenKind::RightParen, "expected `)` after arguments")?;
                 return Ok(Expr::Call {
                     callee: Box::new(Expr::Ident(path[0].clone(), token.span)),

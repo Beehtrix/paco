@@ -18,8 +18,8 @@ use paco_mir::glue::{
     SLICE_LEN_OFFSET, STATIC_ENV_COUNT, VTABLE_HEADER, boxed, element_size,
 };
 use paco_mir::{
-    BOX_NEW, BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile, Rvalue,
-    Statement, Target, Terminator, TypeLayouts, UnOp,
+    ALLOCATOR_ALIGN, BOX_NEW, BasicBlockId, BinOp, Body, Constant, Local, MathOp, ObjectFile, Operand, Place, Profile,
+    Rvalue, Statement, Target, Terminator, TypeLayouts, UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
 
@@ -36,6 +36,7 @@ const FFI_FUNCTIONS: &[(&str, usize, FfiReturn)] = &[
     ("paco_rt_spawn", 4, FfiReturn::Pointer),
     ("paco_rt_spawn_blocking", 4, FfiReturn::Pointer),
     ("paco_calloc", 2, FfiReturn::Pointer),
+    ("paco_calloc_aligned", 4, FfiReturn::Pointer),
     ("paco_rt_receiver_is_ready", 1, FfiReturn::Status),
     ("paco_rt_generator_new", 3, FfiReturn::Pointer),
     ("paco_rt_generator_yield", 2, FfiReturn::Status),
@@ -1418,7 +1419,13 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let address = self.as_ptr(self.operand(frame, address));
                 self.load(self.llvm_ty(ty).expect("cannot load a unit-typed value"), address, 0)
             }
-            Rvalue::RawAlloc { size } => self.entry_alloca(frame.entry, *size, 8).into(),
+            Rvalue::RawAlloc { size, align, offset } => {
+                // The start of the slot is aligned; the block starts where its
+                // byte `offset` is aligned too.
+                let start = offset.next_multiple_of(*align) - offset;
+                let slot = self.entry_alloca(frame.entry, size + start, *align);
+                self.offset(slot, start as i64).into()
+            }
             Rvalue::Ref { place, .. } => self.place_address(frame, place).0.into(),
             Rvalue::Quote { .. } => panic!("`quote` is evaluated at compile time"),
             Rvalue::DropGlue(ty) => match self.glue.get(ty) {
@@ -2117,9 +2124,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         if name == BOX_NEW {
             let ty = self.operand_ty(frame, &args[0]);
             let size = self.value_size(&ty).max(1) as i64;
-            let address = self
-                .call_runtime("paco_calloc", &[self.int(1).into(), self.int(size).into()], Some(self.i64().into()))
-                .expect("paco_calloc");
+            let align = self.layouts.align_of(&ty);
+            let address = self.zeroed(self.int(1).into(), size, align, 0);
             if ty != Type::Unit {
                 let value = self.owned_operand(frame, &args[0]);
                 self.store_field(value, &ty, self.as_ptr(address), 0);
@@ -2283,9 +2289,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         if op == "new" {
             let ty = self.operand_ty(frame, &args[0]);
             let size = i64::from(CELL_VALUE_OFFSET) + self.value_size(&ty) as i64;
-            let cell = self
-                .call_runtime("paco_calloc", &[self.int(1).into(), self.int(size).into()], Some(self.i64().into()))
-                .expect("paco_calloc");
+            let align = self.layouts.align_of(&ty);
+            let cell = self.zeroed(self.int(1).into(), size, align, i64::from(CELL_VALUE_OFFSET));
             let cell = self.as_ptr(cell);
             self.store(cell, i64::from(CELL_COUNT_OFFSET), self.int(1).into());
             if ty != Type::Unit {
@@ -2372,6 +2377,24 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         }
     }
 
+    /// A zeroed heap block of `count * size` bytes whose byte `offset` is
+    /// aligned for a value of alignment `align`.
+    pub(crate) fn zeroed(
+        &self,
+        count: BasicValueEnum<'ctx>,
+        size: i64,
+        align: u64,
+        offset: i64,
+    ) -> BasicValueEnum<'ctx> {
+        let size = self.int(size).into();
+        let i64_ty = Some(self.i64().into());
+        if align <= ALLOCATOR_ALIGN {
+            return self.call_runtime("paco_calloc", &[count, size], i64_ty).expect("paco_calloc");
+        }
+        let args = [count, size, self.int(align as i64).into(), self.int(offset).into()];
+        self.call_runtime("paco_calloc_aligned", &args, i64_ty).expect("paco_calloc_aligned")
+    }
+
     fn slice_of_zeros(&self, frame: &Frame<'ctx, '_>, args: &[Operand], destination: &Place) {
         let elem_ty = slice_elem_of(&self.place_ty(frame, destination));
         let size = element_size(&elem_ty, self.layouts);
@@ -2380,9 +2403,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
         let negative =
             self.builder.build_int_compare(IntPredicate::SLT, len.into_int_value(), self.int(0), "").expect("icmp");
         self.panic_if(frame.function, negative, "negative slice length");
-        let data = self
-            .call_runtime("paco_calloc", &[len, self.int(size as i64).into()], Some(self.i64().into()))
-            .expect("paco_calloc");
+        let align = self.layouts.align_of(&elem_ty);
+        let data = self.zeroed(len, size as i64, align, 0);
         let descriptor = self.entry_alloca(frame.entry, 16, 8);
         self.store(descriptor, i64::from(SLICE_DATA_OFFSET), self.as_ptr(data).into());
         self.store(descriptor, i64::from(SLICE_LEN_OFFSET), len);

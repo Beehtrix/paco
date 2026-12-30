@@ -6,7 +6,7 @@ use paco_span::Span;
 
 use paco_diag::{Diagnostic, Reporter};
 use paco_syntax::ast::{
-    Block, Expr, FnDecl, GenericParam, Item, LetStmt, Module, Pat, QuoteBody, Stmt, Visit, walk_expr,
+    Block, Expr, FnDecl, GenericParam, Item, LetStmt, Module, OFFSET_OF, Pat, QuoteBody, Stmt, Visit, walk_expr,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +23,9 @@ const PRELUDE_VALUES: &[&str] = &[
     "spawn_blocking",
     "slice_of_zeros",
     "hash_of",
+    "size_of",
+    "align_of",
+    "offset_of",
     "slice_sort_native",
     "slice_take",
     "value_replace",
@@ -163,6 +166,13 @@ fn check_reserved_declarations(module: &Module, reporter: &mut Reporter) {
         match item {
             Item::Fn(function) => {
                 check_reserved_name(&function.name, function.span, reporter);
+                if function.name == OFFSET_OF {
+                    reporter.push(Diagnostic::error(
+                        "PACO-E0379",
+                        function.span,
+                        "`offset_of` is a prelude function whose argument is the name of a field; choose another name",
+                    ));
+                }
             }
             Item::Const(decl) => check_reserved_name(&decl.name, decl.span, reporter),
             Item::Struct(decl) => {

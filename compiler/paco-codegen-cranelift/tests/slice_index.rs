@@ -170,7 +170,7 @@ fn slice_indexing_emits_an_unconditional_bounds_check_panic() {
         ],
         blocks: vec![BasicBlock {
             statements: vec![
-                Statement::Assign(Place::Local(desc), Rvalue::RawAlloc { size: 16 }),
+                Statement::Assign(Place::Local(desc), Rvalue::RawAlloc { size: 16, align: 8, offset: 0 }),
                 Statement::Assign(Place::Local(buf), Rvalue::Use(Operand::Copy(Place::Local(desc)))),
                 Statement::Assign(
                     Place::Local(x),

@@ -10,6 +10,13 @@ prints it.
 
 ### Added
 
+- `size_of<T>()`, `align_of<T>()` and `offset_of<T>(field)` are prelude functions
+  known at compile time. `#[repr(align(N))]` raises the alignment of a struct or
+  enum, on the stack and in `Box`, `Vec`, `Rc` and the like, and
+  `#[repr(packed)]` removes a struct's padding. A bad `align` or `packed` is
+  `PACO-E0373`, as is an unknown word in `#[repr]`, which was `PACO-E0375`; a
+  borrow of a packed field that could be misaligned is `PACO-E0374`
+  ([#279](https://github.com/pacolang/paco/issues/279)).
 - Structs, enums and tuples can be `Map` keys and `Set` elements.
   `#[derive(Hash)]` hashes a type's fields, a tuple satisfies `Eq` and `Hash` when
   its elements do, `hash` can be called on every type that satisfies `Hash`,
