@@ -1,0 +1,25 @@
+use stdlib::fs;
+use stdlib::io;
+
+fn round_trip() -> Result<(), io::IoError> {
+    let mut data = slice_of_zeros<u8>(3);
+    data[0] = 255;
+    data[1] = 254;
+    fs::write(&"bytes.bin", &data)?;
+    let read = fs::read(&"bytes.bin")?;
+    print(read.len());
+    for byte in read {
+        print(byte);
+    }
+    let empty = slice_of_zeros<u8>(0);
+    fs::write(&"bytes.bin", &empty)?;
+    print(fs::read(&"bytes.bin")?.len());
+    fs::remove_file(&"bytes.bin")
+}
+
+fn main() {
+    match round_trip() {
+        Ok(_) => print("done"),
+        Err(e) => print(e.display()),
+    }
+}

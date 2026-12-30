@@ -10,6 +10,10 @@ prints it.
 
 ### Added
 
+- `stdlib::fs` reads and writes files as bytes, lists, creates and removes
+  directories, renames, and tells a file's kind, size and date.
+  `io::ErrorKind` has `NotADirectory` and `DirectoryNotEmpty`, which used to be
+  `Other` ([#384](https://github.com/pacolang/paco/issues/384)).
 - `stdlib::net::connect` opens a TCP connection to an IPv4 or IPv6 literal or
   a DNS name and returns the same `Stream` `Listener::accept` does. Names are
   resolved on the blocking pool, addresses are tried in order, and a closed
