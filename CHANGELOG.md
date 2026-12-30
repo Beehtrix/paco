@@ -359,6 +359,9 @@ prints it.
 
 ### Fixed
 
+- A borrow that a method takes out of a string literal, as in
+  `"ThuFriSat".get(3..6).unwrap_or(&"")`, read freed memory
+  ([#574](https://github.com/pacolang/paco/issues/574)).
 - A value of a type that an imported module declares, such as `string::CharsIter`,
   could outlive what it borrows
   ([#555](https://github.com/pacolang/paco/issues/555)).

@@ -1229,6 +1229,15 @@ impl<'a> Lowerer<'a> {
         (is_const && self.type_of(expr) == Type::String).then(|| self.lower_operand(expr))
     }
 
+    /// A `&string` of `literal`, which `lower_string_const` gave.
+    fn borrow_static(&mut self, literal: Operand) -> (Operand, Type) {
+        let ty = Type::Borrow { mutable: false, ty: Box::new(Type::String) };
+        let view = self.declare_local(None, ty.clone(), false);
+        let place = Place::Deref { address: Box::new(literal), ty: Type::String };
+        self.push(Statement::Assign(Place::Local(view), Rvalue::Ref { mutable: false, place }));
+        (Operand::Copy(Place::Local(view)), ty)
+    }
+
     fn lower_const_path(&mut self, path: &ConstPath, expr: &Expr) -> Operand {
         match path {
             ConstPath::Own(name) => self.lower_const(name),
@@ -4105,6 +4114,13 @@ impl<'a> Lowerer<'a> {
             return std::iter::once((value, scalar)).chain(self.lower_arguments(args, borrow_args)).collect();
         }
         let by_ref = matches!(self_param, Some(Ty::Borrow { .. })) && !matches!(receiver_ty, Type::Borrow { .. });
+        if by_ref
+            && matches!(self_param, Some(Ty::Borrow { mutable: false, .. }))
+            && let Some(literal) = self.lower_string_const(receiver)
+        {
+            let borrow = self.borrow_static(literal);
+            return std::iter::once(borrow).chain(self.lower_arguments(args, borrow_args)).collect();
+        }
         if by_ref {
             self.check_receiver_alignment(receiver);
         }
