@@ -59,6 +59,11 @@ prints it.
 
 ### Fixed
 
+- `paco fmt` keeps attributes, `pub`, explicit type arguments and `comptime`
+  in files without comments, where it used to delete them. A file whose
+  formatted text would not mean the same as its source is left as it is
+  ([#347](https://github.com/pacolang/paco/issues/347),
+  [#348](https://github.com/pacolang/paco/issues/348)).
 - A struct, tuple, string or other aggregate passed to C by value is
   `PACO-E0371`. It used to compile in exported functions and callbacks with an
   ABI C does not share, or to crash the compiler in an `extern` block

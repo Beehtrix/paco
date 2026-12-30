@@ -59,7 +59,7 @@ fn parse_source(source: &str) -> Module {
     let mut reporter = Reporter::new();
     let tokens = lex(sources.source(file).expect("source map should hold the file just added"), file, &mut reporter);
     let module = parse_module(&tokens, &mut reporter).expect("source should parse");
-    assert!(!reporter.has_errors());
+    assert!(!reporter.has_errors(), "{}", reporter.emit_to_string(&sources));
     module
 }
 
@@ -218,4 +218,57 @@ fn a_quoted_field_keeps_its_long_form() {
     let formatted = format_module(&parse_source(source), Some(source));
     assert!(formatted.contains("w: w"), "{formatted}");
     assert_eq!(format_module(&parse_source(&formatted), Some(&formatted)), formatted);
+}
+
+#[test]
+fn declarations_keep_their_attributes_visibility_and_qualifiers() {
+    let source = r#"#[link(name = "m")]
+extern "C" {
+    #[nonblocking]
+    fn cbrt(x: f64) -> f64;
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct P {
+    #[serde(rename = "first")]
+    pub a: u8,
+    b: u64,
+}
+
+#[repr(u8)]
+pub enum Color {
+    #[default]
+    Red = 4,
+    Green,
+}
+
+pub trait Grad {
+    type Tangent;
+
+    fn zero(&self) -> i64;
+}
+
+pub const LIMIT: i64 = 3;
+
+#[test]
+fn checks() {}
+
+pub comptime fn five() -> i64 {
+    5
+}
+
+iter fn numbers() -> i64 {
+    yield 1
+}
+
+#[derivative(of = five)]
+pub unsafe extern "C" fn exported() {}
+
+fn main() {
+    let sizes = size_of<P>();
+}
+"#;
+
+    assert_eq!(format_module(&parse_source(source), Some(source)), source);
 }
