@@ -75,16 +75,31 @@ pub struct Vec<T> {
         self.len == 0
     }
 
-    pub fn get(&self, i: i64) -> Option<T> {
+    /// The element at `i`, or `None` unless `0 <= i < len()`.
+    pub fn get(&self, i: i64) -> Option<&T> {
         if i < 0 || i >= self.len {
             Option::None
         } else {
-            Option::Some(self.data[i])
+            Option::Some(&self.data[i])
         }
     }
 
-    /// A copy of the last element, or `None` when empty.
-    pub fn last(&self) -> Option<T> {
+    /// Like `get`, for changing the element in place.
+    pub fn get_mut(&mut self, i: i64) -> Option<&mut T> {
+        if i < 0 || i >= self.len {
+            Option::None
+        } else {
+            Option::Some(&mut self.data[i])
+        }
+    }
+
+    /// The first element, or `None` when empty.
+    pub fn first(&self) -> Option<&T> {
+        self.get(0)
+    }
+
+    /// The last element, or `None` when empty.
+    pub fn last(&self) -> Option<&T> {
         self.get(self.len - 1)
     }
 
@@ -113,10 +128,21 @@ pub struct Vec<T> {
         self.data[i] = value
     }
 
-    /// Each element in order, read as `v[i]` reads it: what `for x in v`
-    /// walks, leaving `v` usable after the loop.
+    /// A borrow of each element in order: what `for x in &v` walks.
     pub fn iter(&self) -> SliceIter<T> {
-        slice_iter(&self.data, self.len)
+        SliceIter { data: &self.data, pos: 0, len: self.len }
+    }
+
+    /// A `&mut` borrow of each element in order: what `for x in &mut v` walks.
+    pub fn iter_mut(&mut self) -> SliceIterMut<T> {
+        let len = self.len;
+        SliceIterMut { data: &mut self.data, pos: 0, len: len }
+    }
+
+    /// Each element itself, in order: what `for x in v` walks, consuming `v`.
+    pub fn into_iter(self) -> VecIntoIter<T> {
+        let len = self.len;
+        VecIntoIter { data: self.data, pos: 0, len: len }
     }
 
     /// Room for one more element: a full buffer doubles, and its elements
@@ -140,27 +166,50 @@ fn index_out_of_bounds(i: i64, len: i64) {
     panic("index " + i.to_string() + " out of bounds for length " + len.to_string());
 }
 
-/// What a collection's `iter` returns: a copy of its elements, walked in order.
+/// Walks the first `len` elements of a slice, borrowing each one.
 pub struct SliceIter<T> {
-    data: []T,
+    data: &[]T,
     pos: i64,
+    len: i64,
 
-    pub fn next(&mut self) -> Option<T> {
-        if self.pos >= self.data.len() {
+    pub fn next(&mut self) -> Option<&T> {
+        if self.pos >= self.len {
             return Option::None;
         }
         self.pos = self.pos + 1;
-        Option::Some(self.data[self.pos - 1])
+        Option::Some(&self.data[self.pos - 1])
     }
 }
 
-fn slice_iter<T>(xs: &[]T, n: i64) -> SliceIter<T> {
-    // shortcut: copies the n elements once per loop; borrow them instead once a struct field can hold a borrow.
-    let mut data: []T = slice_of_zeros<T>(n);
-    for i in 0..n {
-        data[i] = xs[i];
+/// `SliceIter` with a `&mut` borrow of each element.
+pub struct SliceIterMut<T> {
+    data: &mut []T,
+    pos: i64,
+    len: i64,
+
+    #[builtin(detached)]
+    pub fn next(&mut self) -> Option<&mut T> {
+        if self.pos >= self.len {
+            return Option::None;
+        }
+        self.pos = self.pos + 1;
+        Option::Some(&mut self.data[self.pos - 1])
     }
-    SliceIter { data: data, pos: 0 }
+}
+
+/// Owns the buffer of a consumed `Vec` or `[]T` and moves each element out.
+pub struct VecIntoIter<T> {
+    data: []T,
+    pos: i64,
+    len: i64,
+
+    pub fn next(&mut self) -> Option<T> {
+        if self.pos >= self.len {
+            return Option::None;
+        }
+        self.pos = self.pos + 1;
+        Option::Some(slice_take(&mut self.data, self.pos - 1))
+    }
 }
 
 /// A hash table with open addressing and linear probing. The capacity is a
@@ -193,30 +242,144 @@ pub struct Map<K, V> {
         self.len
     }
 
-    /// Each entry as a `(key, value)` pair, in no particular order: what
-    /// `for (k, v) in m` walks, leaving `m` usable after the loop.
-    pub fn iter(&self) -> SliceIter<(K, V)> {
-        let mut entries: [](K, V) = slice_of_zeros<(K, V)>(self.len);
-        let mut n: i64 = 0;
-        for i in 0..self.used.len() {
-            if self.used[i] {
-                entries[n] = (self.keys[i], self.values[i]);
-                n = n + 1;
-            }
-        }
-        SliceIter { data: entries, pos: 0 }
+    /// A borrow of each key and value, in no particular order: what
+    /// `for (k, v) in &m` walks.
+    pub fn iter(&self) -> MapIter<K, V> {
+        MapIter { keys: &self.keys, values: &self.values, used: &self.used, pos: 0 }
     }
 
-    fn key_iter(&self) -> SliceIter<K> {
-        let mut keys: []K = slice_of_zeros<K>(self.len);
-        let mut n: i64 = 0;
-        for i in 0..self.used.len() {
-            if self.used[i] {
-                keys[n] = self.keys[i];
-                n = n + 1;
-            }
+    /// Like `iter`, with a `&mut` borrow of each value: what
+    /// `for (k, v) in &mut m` walks. A key cannot be changed in place.
+    pub fn iter_mut(&mut self) -> MapIterMut<K, V> {
+        MapIterMut { keys: &self.keys, values: &mut self.values, used: &self.used, pos: 0 }
+    }
+
+    /// Each key and value themselves: what `for (k, v) in m` walks,
+    /// consuming `m`.
+    pub fn into_iter(self) -> MapIntoIter<K, V> {
+        match self {
+            Map { keys, values, used, .. } => MapIntoIter { keys: keys, values: values, used: used, pos: 0 },
         }
-        SliceIter { data: keys, pos: 0 }
+    }
+
+    /// A borrow of each key, in the order of `iter`.
+    pub fn keys(&self) -> MapKeys<K> {
+        MapKeys { keys: &self.keys, used: &self.used, pos: 0 }
+    }
+
+    /// A borrow of each value, in the order of `iter`.
+    pub fn values(&self) -> MapValues<V> {
+        MapValues { values: &self.values, used: &self.used, pos: 0 }
+    }
+
+    /// A `&mut` borrow of each value, in the order of `iter`.
+    pub fn values_mut(&mut self) -> MapValuesMut<V> {
+        MapValuesMut { values: &mut self.values, used: &self.used, pos: 0 }
+    }
+}
+
+/// The first used slot at or after `pos`, or `used.len()` when there is none.
+fn next_used(used: &[]bool, pos: i64) -> i64 {
+    let mut slot = pos;
+    while slot < used.len() && !used[slot] {
+        slot = slot + 1;
+    }
+    slot
+}
+
+pub struct MapIter<K, V> {
+    keys: &[]K,
+    values: &[]V,
+    used: &[]bool,
+    pos: i64,
+
+    pub fn next(&mut self) -> Option<(&K, &V)> {
+        let slot = next_used(self.used, self.pos);
+        self.pos = slot + 1;
+        if slot >= self.used.len() {
+            return Option::None;
+        }
+        Option::Some((&self.keys[slot], &self.values[slot]))
+    }
+}
+
+pub struct MapIterMut<K, V> {
+    keys: &[]K,
+    values: &mut []V,
+    used: &[]bool,
+    pos: i64,
+
+    #[builtin(detached)]
+    pub fn next(&mut self) -> Option<(&K, &mut V)> {
+        let slot = next_used(self.used, self.pos);
+        self.pos = slot + 1;
+        if slot >= self.used.len() {
+            return Option::None;
+        }
+        let keys = self.keys;
+        Option::Some((&keys[slot], &mut self.values[slot]))
+    }
+}
+
+pub struct MapIntoIter<K, V> {
+    keys: []K,
+    values: []V,
+    used: []bool,
+    pos: i64,
+
+    pub fn next(&mut self) -> Option<(K, V)> {
+        let slot = next_used(&self.used, self.pos);
+        self.pos = slot + 1;
+        if slot >= self.used.len() {
+            return Option::None;
+        }
+        Option::Some((slice_take(&mut self.keys, slot), slice_take(&mut self.values, slot)))
+    }
+}
+
+pub struct MapKeys<K> {
+    keys: &[]K,
+    used: &[]bool,
+    pos: i64,
+
+    pub fn next(&mut self) -> Option<&K> {
+        let slot = next_used(self.used, self.pos);
+        self.pos = slot + 1;
+        if slot >= self.used.len() {
+            return Option::None;
+        }
+        Option::Some(&self.keys[slot])
+    }
+}
+
+pub struct MapValues<V> {
+    values: &[]V,
+    used: &[]bool,
+    pos: i64,
+
+    pub fn next(&mut self) -> Option<&V> {
+        let slot = next_used(self.used, self.pos);
+        self.pos = slot + 1;
+        if slot >= self.used.len() {
+            return Option::None;
+        }
+        Option::Some(&self.values[slot])
+    }
+}
+
+pub struct MapValuesMut<V> {
+    values: &mut []V,
+    used: &[]bool,
+    pos: i64,
+
+    #[builtin(detached)]
+    pub fn next(&mut self) -> Option<&mut V> {
+        let slot = next_used(self.used, self.pos);
+        self.pos = slot + 1;
+        if slot >= self.used.len() {
+            return Option::None;
+        }
+        Option::Some(&mut self.values[slot])
     }
 }
 
@@ -261,13 +424,27 @@ pub methods<K: Hash + Eq, V> Map<K, V> {
         &mut self.values[slot]
     }
 
-    pub fn get(&self, key: &K) -> Option<V> {
+    /// The value stored under `key`, or `None` when the key is absent.
+    pub fn get(&self, key: &K) -> Option<&V> {
         if self.len == 0 {
             return Option::None;
         }
         let slot = self.slot_of(key);
         if self.used[slot] {
-            Option::Some(self.values[slot])
+            Option::Some(&self.values[slot])
+        } else {
+            Option::None
+        }
+    }
+
+    /// Like `get`, for changing the value in place.
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if self.len == 0 {
+            return Option::None;
+        }
+        let slot = self.slot_of(key);
+        if self.used[slot] {
+            Option::Some(&mut self.values[slot])
         } else {
             Option::None
         }
@@ -296,7 +473,8 @@ pub methods<K: Hash + Eq, V> Map<K, V> {
         self.deleted[slot] = true;
         self.holes = self.holes + 1;
         self.len = self.len - 1;
-        Option::Some(self.values[slot])
+        let _ = slice_take(&mut self.keys, slot);
+        Option::Some(slice_take(&mut self.values, slot))
     }
 
     fn slot_of(&self, key: &K) -> i64 {
@@ -313,8 +491,8 @@ pub methods<K: Hash + Eq, V> Map<K, V> {
             if self.used[i] {
                 let slot = slot_in(&keys, &used, &deleted, &self.keys[i]);
                 used[slot] = true;
-                keys[slot] = self.keys[i];
-                values[slot] = self.values[i];
+                keys[slot] = slice_take(&mut self.keys, i);
+                values[slot] = slice_take(&mut self.values, i);
             }
         }
         self.keys = keys;
@@ -359,9 +537,27 @@ pub struct Set<T> {
         self.items.len()
     }
 
-    /// Each element, in no particular order (see `Map::iter`).
-    pub fn iter(&self) -> SliceIter<T> {
-        self.items.key_iter()
+    /// A borrow of each element, in no particular order: what `for x in &s`
+    /// walks. There is no `iter_mut`: an element changed in place would stay
+    /// filed under its old hash.
+    pub fn iter(&self) -> MapKeys<T> {
+        self.items.keys()
+    }
+
+    /// Each element itself: what `for x in s` walks, consuming `s`.
+    pub fn into_iter(self) -> SetIntoIter<T> {
+        SetIntoIter { items: self.items.into_iter() }
+    }
+}
+
+pub struct SetIntoIter<T> {
+    items: MapIntoIter<T, bool>,
+
+    pub fn next(&mut self) -> Option<T> {
+        match self.items.next() {
+            Option::Some((value, _)) => Option::Some(value),
+            Option::None => Option::None,
+        }
     }
 }
 
@@ -513,10 +709,50 @@ pub methods<T: Ord> []T {
 }
 
 pub methods<T> []T {
-    /// Each element in order (see `Vec::iter`).
+    /// The element at `i`, or `None` unless `0 <= i < len()`.
+    pub fn get(&self, i: i64) -> Option<&T> {
+        if i < 0 || i >= self.len() {
+            Option::None
+        } else {
+            Option::Some(&self[i])
+        }
+    }
+
+    /// Like `get`, for changing the element in place.
+    pub fn get_mut(&mut self, i: i64) -> Option<&mut T> {
+        if i < 0 || i >= self.len() {
+            Option::None
+        } else {
+            Option::Some(&mut self[i])
+        }
+    }
+
+    /// The first element, or `None` when empty.
+    pub fn first(&self) -> Option<&T> {
+        self.get(0)
+    }
+
+    /// The last element, or `None` when empty.
+    pub fn last(&self) -> Option<&T> {
+        self.get(self.len() - 1)
+    }
+
+    /// A borrow of each element in order (see `Vec::iter`).
     pub fn iter(&self) -> SliceIter<T> {
-        let n = self.len();
-        slice_iter(&self, n)
+        let len = self.len();
+        SliceIter { data: &self, pos: 0, len: len }
+    }
+
+    /// A `&mut` borrow of each element in order (see `Vec::iter_mut`).
+    pub fn iter_mut(&mut self) -> SliceIterMut<T> {
+        let len = self.len();
+        SliceIterMut { data: &mut self, pos: 0, len: len }
+    }
+
+    /// Each element itself, in order (see `Vec::into_iter`).
+    pub fn into_iter(self) -> VecIntoIter<T> {
+        let len = self.len();
+        VecIntoIter { data: self, pos: 0, len: len }
     }
 
     /// Sorts with `compare` (see `Vec::sort_by`). Stable, O(n log n).

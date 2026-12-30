@@ -437,13 +437,23 @@ consistent with the method-placement convention in RFC 0002.
 ### Iterating with `for`
 
 `for PAT in e` walks a range (`0..n`, `0..=n`); an iterator, any value with
-`next(&mut self) -> Option<T>`, which the loop takes over; or a collection with
-`iter(&self)`, which the loop calls first. `Vec<T>` and `[]T` have `iter`: it
-yields each element as `T`, the value `v[i]` reads, so `v` is still usable
-after the loop. `Map<K, V>::iter` yields each entry as a `(K, V)` pair and
-`Set<T>::iter` each element as `T`, both in **unspecified order**: neither
-insertion nor key order is promised, so a program that needs one sorts the
-entries itself.
+`next(&mut self) -> Option<T>`, which the loop takes over; or a collection, in
+one of three forms chosen by the type of `e`:
+
+| Form | Calls | Binds | `c` afterwards |
+|---|---|---|---|
+| `for x in &c` | `c.iter()` | `x: &T` | usable |
+| `for x in &mut c` | `c.iter_mut()` | `x: &mut T` | usable, changed |
+| `for x in c` | `c.into_iter()` | `x: T` | consumed |
+
+`Vec<T>`, `[]T` and `Map<K, V>` have all three, and none allocates or copies an
+element. A map binds a pair: `(&K, &V)`, `(&K, &mut V)` or `(K, V)`. `Set<T>` has
+`iter` and `into_iter` only, since an element or a key changed in place would
+stay filed under its old hash. A map and a set are walked in **unspecified
+order**: neither insertion nor key order is promised, so a program that needs
+one sorts the entries itself. `for x in &mut it` over an iterator drives it
+through the borrow and leaves it usable afterwards. The collection stays
+borrowed for the whole loop, so changing it inside the body is `PACO-E0604`.
 
 A range is a value like any other. `a..b` is a `Range<T>`, each value from `a`
 up to `b` without `b`, and `a..=b` a `RangeInclusive<T>`, `b` included even when
@@ -457,10 +467,10 @@ context expects.
 `PAT` is any irrefutable pattern, as in `let`: a name, a tuple, a struct.
 
 ```paco
-for name in names { print(name) }
-print(names.len());     // `names` was not moved
-for (word, count) in counts { total = total + count }
-for Point { x, y } in points { dot = dot + x * y }
+for name in &names { print(name) }
+print(names.len());     // `names` was only borrowed
+for (word, count) in &mut counts { *count = *count + 1 }
+for Point { x, y } in points { dot = dot + x * y }    // consumes `points`
 ```
 
 ### Struct mutability

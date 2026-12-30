@@ -8,7 +8,7 @@ fn integer_keys(count: i64) -> i64 {
     let mut total: i64 = 0;
     for i in 0..count {
         match m.get(&(i * 1024)) {
-            Some(v) => total = total + v,
+            Some(v) => total = total + *v,
             None => total = total - 1000000,
         }
     }
@@ -23,13 +23,13 @@ fn updates() -> i64 {
     for i in 0..100 {
         let key = (i % 7) as u8;
         let old = match m.get(&key) {
-            Some(v) => v,
+            Some(v) => *v,
             None => 0,
         };
         m.insert(key, old + i);
     }
     let three: u8 = 3;
-    m.len() * 1000000 + match m.get(&three) { Some(v) => v, None => -1 }
+    m.len() * 1000000 + match m.get(&three) { Some(v) => *v, None => -1 }
 }
 
 fn string_keys() -> i64 {
@@ -42,7 +42,7 @@ fn string_keys() -> i64 {
             match string_from_bytes(&bytes, start, i) {
                 Some(word) => {
                     let seen = match m.get(&word) {
-                        Some(n) => n,
+                        Some(n) => *n,
                         None => 0,
                     };
                     let key = match string_from_bytes(&bytes, start, i) {
@@ -56,7 +56,7 @@ fn string_keys() -> i64 {
             start = i + 1;
         }
     }
-    m.len() * 100 + match m.get(&"the") { Some(n) => n, None => 0 }
+    m.len() * 100 + match m.get(&"the") { Some(n) => *n, None => 0 }
 }
 
 fn char_set() -> i64 {
@@ -91,8 +91,8 @@ fn word_lengths() -> i64 {
             start = i + 1;
         }
     }
-    let a = match m.get(&"a") { Some(n) => n, None => 0 };
-    let bb = match m.get(&"bb") { Some(n) => n, None => 0 };
+    let a = match m.get(&"a") { Some(n) => *n, None => 0 };
+    let bb = match m.get(&"bb") { Some(n) => *n, None => 0 };
     m.len() * 100 + a * 10 + bb
 }
 

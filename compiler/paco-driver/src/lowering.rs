@@ -669,9 +669,11 @@ pub(crate) fn comptime_slice(module: &Module, roots: &HashSet<String>) -> Module
                     self.0.insert(name.clone());
                 }
                 Expr::MethodCall { method, .. } => {
-                    // A `for` over a collection calls its `iter`.
-                    let method = if method == FOR_ITER_METHOD { "iter" } else { method };
-                    self.0.insert(method.to_string());
+                    // A `for` over a collection calls one of these.
+                    if method == FOR_ITER_METHOD {
+                        self.0.extend(["iter", "iter_mut", "into_iter"].map(String::from));
+                    }
+                    self.0.insert(method.clone());
                 }
                 Expr::AssociatedCall { function, .. } => {
                     self.0.insert(function.clone());

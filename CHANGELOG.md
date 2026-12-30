@@ -27,6 +27,12 @@ prints it.
 
 ### Changed
 
+- `for` has three forms: `for x in &c` calls `iter` and binds `&T`,
+  `for x in &mut c` calls `iter_mut` and binds `&mut T`, and `for x in c` calls
+  `into_iter`, binds `T` and consumes `c`. It used to copy every element twice.
+  `Vec::get`, `Vec::last` and `Map::get` return a borrow; `first`, `get_mut`,
+  `iter_mut`, `into_iter`, `keys`, `values` and `values_mut` are new
+  ([#271](https://github.com/pacolang/paco/issues/271)).
 - `let b = a;` moves a `&mut` binding; passing it to a call or calling a method
   on it reborrows it. A call that takes a `&mut` to something that can hold a
   borrow keeps the borrows in its other arguments alive with it, so storing a
@@ -54,6 +60,9 @@ prints it.
 
 ### Fixed
 
+- A borrow used inside a loop stays live for the whole loop: changing a `Vec`
+  after reading it through a borrow the next iteration reads again compiled
+  ([#271](https://github.com/pacolang/paco/issues/271)).
 - A method that returns a borrow inside another value (`Option<&T>`, a struct
   with a borrowed field) keeps its receiver borrowed, like one that returns
   `&T`. Changing or dropping the receiver while the result was in use compiled

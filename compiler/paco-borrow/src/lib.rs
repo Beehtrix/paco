@@ -2186,13 +2186,13 @@ fn check_method_call(
         .unwrap_or_else(|| receiver_ty.as_ref().is_some_and(|ty| ty_is_copy(ty, &state.copy_names)));
     let slice_len = method == "len"
         && args.is_empty()
-        && matches!(
+        && (matches!(
             receiver_ty.as_ref().map(|ty| match ty {
                 Ty::Borrow { ty, .. } => ty.as_ref(),
                 other => other,
             }),
             Some(Ty::Slice(..))
-        );
+        ) || matches!(program.expr_types.get(&std::ptr::from_ref(receiver)), Some(paco_types::Type::Slice(_))));
     let receiver_is_borrowed = slice_len
         || signature.and_then(|signature| signature.params.first()).is_some_and(|ty| matches!(ty, Ty::Borrow { .. }));
     let receiver_borrows = signature
@@ -2648,7 +2648,7 @@ fn for_iter_value<'e>(value: &'e Expr, program: &Program, state: &OwnershipState
         Expr::MethodCall { receiver, method, .. }
             if method == ast::FOR_ITER_METHOD
                 && (method_signature(receiver, "next", program, state).is_some()
-                    || method_signature(receiver, "iter", program, state).is_none()) =>
+                    || method_signature(receiver, method, program, state).is_none()) =>
         {
             receiver
         }
@@ -3487,12 +3487,14 @@ fn check_borrow_conflict(span: Span, new_borrow: &BorrowBinding, state: &Ownersh
     if let Some((holder, existing)) =
         active_borrows_of(&new_borrow.owner, state).find(|(_, existing)| new_borrow.mutable || existing.mutable)
     {
+        // The iterator a `for` keeps has no name in the source.
+        let holder = if holder.starts_with('$') { "the `for` loop".to_string() } else { format!("`{holder}`") };
         reporter.push(with_borrow_labels(
             Diagnostic::error(
                 "PACO-E0604",
                 span,
                 format!(
-                    "cannot borrow `{}` as {} because it is already borrowed by `{holder}`",
+                    "cannot borrow `{}` as {} because it is already borrowed by {holder}",
                     new_borrow.owner.name,
                     if new_borrow.mutable { "mutable" } else { "shared" },
                 ),
@@ -3676,7 +3678,9 @@ fn collect_expr_uses(expr: &Expr, locals: &Locals, uses: &mut HashMap<LocalId, S
             }
         }
         Expr::Block(block) | Expr::Unsafe(block, _) => collect_block_uses(block, locals, uses),
-        Expr::Loop { body, .. } => collect_block_uses(body, locals, uses),
+        Expr::Loop { body, span } => {
+            collect_loop_uses(*span, uses, |uses| collect_block_uses(body, locals, uses));
+        }
         Expr::If {
             condition,
             then_branch,
@@ -3690,11 +3694,11 @@ fn collect_expr_uses(expr: &Expr, locals: &Locals, uses: &mut HashMap<LocalId, S
             }
         }
         Expr::While {
-            condition, body, ..
-        } => {
+            condition, body, span
+        } => collect_loop_uses(*span, uses, |uses| {
             collect_expr_uses(condition, locals, uses);
             collect_block_uses(body, locals, uses);
-        }
+        }),
         Expr::Match {
             scrutinee, arms, ..
         } => {
@@ -3768,6 +3772,15 @@ fn collect_expr_uses(expr: &Expr, locals: &Locals, uses: &mut HashMap<LocalId, S
         | Expr::Quote(..)
         | Expr::Splice(..) => {}
     }
+}
+
+/// What one iteration of a loop uses the next one may use again, so it stays
+/// in use up to the loop's end. A local of the body itself is unaffected: the
+/// body's own block records its uses.
+fn collect_loop_uses(span: Span, uses: &mut HashMap<LocalId, Span>, collect: impl FnOnce(&mut HashMap<LocalId, Span>)) {
+    let mut inside = HashMap::new();
+    collect(&mut inside);
+    uses.extend(inside.into_keys().map(|id| (id, end_of_span(span))));
 }
 
 fn collect_block_uses(block: &Block, locals: &Locals, uses: &mut HashMap<LocalId, Span>) {
@@ -4223,7 +4236,7 @@ fn method_signature<'a>(
     state: &OwnershipState,
 ) -> Option<&'a FunctionSignature> {
     // `for_iter_value` has already turned an iterator's `$iter` into the iterator itself.
-    let method = if method == ast::FOR_ITER_METHOD { "iter" } else { method };
+    let method = if method == ast::FOR_ITER_METHOD { for_iter_method(receiver, program, state) } else { method };
     let lookup = |name: String| program.methods.get(&(name, method.to_string()));
     expr_ty(receiver, program, state)
         .as_ref()
@@ -4232,6 +4245,23 @@ fn method_signature<'a>(
         // A local bound from `+`, a builtin, or a generic's `T` has no syntactic type here; the checker knows it.
         .or_else(|| typed_type_name(receiver, program).and_then(lookup))
         .or_else(|| program.intrinsics.get(method))
+}
+
+/// The method a desugared `for` calls on `iterated` (`paco_types::for_iter_method`).
+fn for_iter_method(iterated: &Expr, program: &Program, state: &OwnershipState) -> &'static str {
+    if let Some(ty) = program.expr_types.get(&std::ptr::from_ref(iterated)) {
+        return paco_types::for_iter_method(ty);
+    }
+    match expr_ty(iterated, program, state) {
+        Some(Ty::Borrow { mutable, .. }) => {
+            if mutable {
+                "iter_mut"
+            } else {
+                "iter"
+            }
+        }
+        _ => "into_iter",
+    }
 }
 
 fn typed_type_name(expr: &Expr, program: &Program) -> Option<String> {

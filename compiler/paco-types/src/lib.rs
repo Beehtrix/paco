@@ -5696,15 +5696,11 @@ fn infer_method_call(
     }
     let receiver_ty = infer_expr(receiver, program, context, reporter);
     let method = if method == ast::FOR_ITER_METHOD {
-        match for_iter_method(&receiver_ty, program) {
+        match checked_for_iter_method(&receiver_ty, program) {
             Ok(None) => return receiver_ty,
             Ok(Some(method)) => method,
-            Err(type_name) => {
-                reporter.push(Diagnostic::error(
-                    "PACO-E0314",
-                    span,
-                    format!("method `next` or `iter` not found for `{type_name}`: `for` needs one of them"),
-                ));
+            Err(diagnostic) => {
+                reporter.push(diagnostic(span));
                 return Type::Error;
             }
         }
@@ -5786,10 +5782,23 @@ fn infer_method_call(
     named::open_existentials(result, method, span, program, context)
 }
 
-/// What `for` iterates over a value of type `ty` (see `ast::FOR_ITER_METHOD`):
-/// `Ok(None)` for the value itself, an iterator with `next`; `Ok(Some("iter"))`
-/// for a collection with `iter`; `Err` with the type's name for neither.
-fn for_iter_method(ty: &Type, program: &Program) -> Result<Option<&'static str>, String> {
+/// The method a `for` calls on a collection of type `ty` for its iterator
+/// (spec §3, "Iterating with `for`").
+pub fn for_iter_method(ty: &Type) -> &'static str {
+    match ty {
+        Type::Borrow { mutable: false, .. } => "iter",
+        Type::Borrow { mutable: true, .. } => "iter_mut",
+        _ => "into_iter",
+    }
+}
+
+/// `Ok(None)` when a value of type `ty` is itself an iterator, with `next`;
+/// otherwise the method `for` calls on it, or an error when it has none.
+fn checked_for_iter_method(
+    ty: &Type,
+    program: &Program,
+) -> Result<Option<&'static str>, Box<dyn FnOnce(Span) -> Diagnostic>> {
+    let method = for_iter_method(ty);
     let ty = match ty {
         Type::Borrow { ty, .. } => ty.as_ref(),
         other => other,
@@ -5798,15 +5807,29 @@ fn for_iter_method(ty: &Type, program: &Program) -> Result<Option<&'static str>,
     if matches!(ty, Type::Error | Type::Generic(_)) {
         return Ok(None);
     }
-    let Some(name) = target_type_name(ty) else { return Err(ty.name()) };
-    let has = |method: &str| program.methods.contains_key(&(name.clone(), method.to_string()));
+    let name = target_type_name(ty);
+    let has = |method: &str| {
+        name.as_ref().is_some_and(|name| program.methods.contains_key(&(name.clone(), method.to_string())))
+    };
     if has("next") {
-        Ok(None)
-    } else if has("iter") {
-        Ok(Some("iter"))
-    } else {
-        Err(name)
+        return Ok(None);
     }
+    if has(method) {
+        return Ok(Some(method));
+    }
+    let name = name.clone().unwrap_or_else(|| ty.name());
+    let other_form = [("iter", "&"), ("iter_mut", "&mut "), ("into_iter", "")]
+        .into_iter()
+        .find(|(other, _)| has(other))
+        .map(|(other, form)| format!("it has `{other}`, so write `for x in {form}value`"));
+    Err(Box::new(move |span| {
+        let message = format!("method `next` or `{method}` not found for `{name}`: `for` needs one of them");
+        let diagnostic = Diagnostic::error("PACO-E0314", span, message);
+        match other_form {
+            Some(note) => diagnostic.with_note(note),
+            None => diagnostic,
+        }
+    }))
 }
 
 /// `to_string`, `clone` (a copy), the explicit integer-overflow family, and
@@ -6738,7 +6761,13 @@ fn infer_binary(
                         span,
                         format!("type mismatch: `+` joins two strings, found string and {}", right_ty.name()),
                     )
-                    .with_note("convert the right operand first: `x.to_string()`"),
+                    .with_note(
+                        if matches!(&right_ty, Type::Borrow { ty, .. } if **ty == Type::String) {
+                            "read the right operand through its borrow: `*x`"
+                        } else {
+                            "convert the right operand first: `x.to_string()`"
+                        },
+                    ),
                 );
                 Type::Error
             } else if let Some(result) = {

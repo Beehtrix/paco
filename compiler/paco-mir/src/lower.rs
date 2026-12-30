@@ -4171,10 +4171,11 @@ impl<'a> Lowerer<'a> {
             let has = |method: &str| {
                 type_name_of(&receiver_ty).is_some_and(|name| self.registry.find_method_decl(&name, method).is_some())
             };
-            if has("next") || !has("iter") {
+            let method = paco_types::for_iter_method(&receiver_ty);
+            if has("next") || !has(method) {
                 return self.lower_operand(receiver);
             }
-            return self.lower_method_call_with(receiver, "iter", args, call_expr, borrow_args, result_ty);
+            return self.lower_method_call_with(receiver, method, args, call_expr, borrow_args, result_ty);
         }
         let receiver_ty = self.type_of(receiver);
         if let Type::Float(_) = receiver_ty

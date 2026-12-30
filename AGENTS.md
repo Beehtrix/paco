@@ -125,6 +125,9 @@ doesn't compile or that contradicts the design.
   `contains`/`starts_with`/`ends_with`, `find(&needle)` (a byte offset),
   `to_lower`/`to_upper` (ASCII only), `parse_int()` and `parse_float()` (both
   return `Option`).
+- **Iterating**: `for x in &c` binds `&T`, `for x in &mut c` binds `&mut T`, and
+  `for x in c` binds `T` and consumes `c`. `get`, `first` and `last` return a
+  borrow (`Option<&T>`); read a `Copy` element with `*x`.
 - **Doc comments**: `///` above the declaration; examples in fenced ```paco blocks.
 ## 3. Project commands
  

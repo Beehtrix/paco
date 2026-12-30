@@ -4,7 +4,9 @@ use paco_span::Span;
 
 /// The method a desugared `for x in e` calls on `e` for its iterator: later
 /// passes read `e.$iter()` as `e` itself when `e`'s type has `next`, else as
-/// `e.iter()`. The `$` keeps it out of reach of source code.
+/// `e.iter()` for a `&C`, `e.iter_mut()` for a `&mut C` and `e.into_iter()`
+/// for a `C` (`paco_types::for_iter_method`). The `$` keeps it out of reach
+/// of source code.
 pub const FOR_ITER_METHOD: &str = "$iter";
 
 /// The prelude types `a..b` and `a..=b` build, through their `new`.
