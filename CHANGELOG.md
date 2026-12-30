@@ -281,7 +281,8 @@ prints it.
 - A `pub const` can be read from another module, as `module::NAME` or
   `module::Type::NAME`. An initialiser can call a `comptime fn` directly and name a
   constant declared further down; one that depends on itself is the new
-  `PACO-E0383` ([#502](https://github.com/pacolang/paco/issues/502)).
+  `PACO-E0383`, and one that panics, such as `1 / 0`, stops the build with
+  `PACO-E0350` instead of the program ([#502](https://github.com/pacolang/paco/issues/502)).
 - `Self` works in the body of a method: as a type, in a literal, in a path and in
   a pattern ([#503](https://github.com/pacolang/paco/issues/503)).
 - The `comptime` block that initialises a `const` can declare locals with `let`,

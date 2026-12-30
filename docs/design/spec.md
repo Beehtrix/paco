@@ -2728,7 +2728,8 @@ Rules:
 - **The initialiser must be evaluable at compile time** — a literal, an operation
   over constants, a call of a `comptime fn`, or a `comptime` block (§7). A block may declare
   locals, and they follow the same type, ownership and borrowing rules as those
-  of a function body.
+  of a function body. An initialiser that panics, such as `1 / 0`, is
+  `PACO-E0350` in a program that uses the constant.
 - **A constant has no address and no runtime initialisation.** It is substituted
   at each use site, so using one costs exactly what writing the literal costs.
 - Constants may be declared at module level, or inside a `struct`, `enum`,

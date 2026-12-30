@@ -41,7 +41,6 @@ const GROWN: i64 = comptime {
 };
 
 fn main() {
-    let a = 100;
     print(SIX);
     print(UNUSED);
     print(SQUARES);
@@ -49,5 +48,5 @@ fn main() {
     print(LIMITS.high - LIMITS.low);
     print(NAME);
     print(GROWN);
-    print(a + SIX + SQUARES);
+    print(100 + SIX + SQUARES);
 }
