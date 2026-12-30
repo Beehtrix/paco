@@ -8,6 +8,7 @@ use corosensei::{Coroutine, CoroutineResult, Yielder};
 use crate::join::Finish;
 use crate::locals::Locals;
 use crate::scheduler::SchedulerShared;
+use crate::scope::{Cancelled, Scope};
 use crate::stack::{Stack, StackFrame, new_stack};
 
 // Thread-local accessors stay out of line: a task can resume on another
@@ -23,6 +24,30 @@ pub(crate) fn suspend_current() {
     // the coroutine returns.
     let yielder = unsafe { &*(ptr as *const Yielder<(), ()>) };
     yielder.suspend(());
+}
+
+/// Suspends the running task until `waker` wakes it, or until the task is
+/// cancelled, which one that is unwinding already isn't.
+pub(crate) fn suspend_cancellable(waker: &Waker) -> Result<(), Cancelled> {
+    let Some(scope) = crate::locals::with(|locals| locals.cancellable().cloned()) else {
+        suspend_current();
+        return Ok(());
+    };
+    let mut parked = waker.task.parked();
+    if scope.is_cancelled() {
+        drop(parked);
+        // Taking the wakeup leaves nothing to wake, unless it came first and has
+        // the task in the scheduler's queue.
+        if waker.fired.swap(true, Ordering::AcqRel) {
+            suspend_current();
+        }
+        return Err(Cancelled);
+    }
+    *parked = Some(waker.fired.clone());
+    drop(parked);
+    suspend_current();
+    *waker.task.parked() = None;
+    if scope.is_cancelled() { Err(Cancelled) } else { Ok(()) }
 }
 
 #[inline(never)]
@@ -56,6 +81,22 @@ pub(crate) struct TaskEntry {
     coroutine: std::sync::Mutex<Option<Unfinished>>,
     yielder: Arc<AtomicUsize>,
     stack: StackFrame,
+    /// The wakeup the task waits for, while cancelling it may end the wait.
+    parked: std::sync::Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl TaskEntry {
+    fn parked(&self) -> std::sync::MutexGuard<'_, Option<Arc<AtomicBool>>> {
+        self.parked.lock().expect("the parked lock is never held across a panic")
+    }
+
+    /// Ends the wait of a task whose scope has just been cancelled. One that is
+    /// running sees the cancellation when it next waits.
+    pub(crate) fn wake_cancelled(self: &Arc<Self>, scheduler: &Arc<SchedulerShared>) {
+        if let Some(fired) = self.parked().take() {
+            Waker { task: self.clone(), scheduler: scheduler.clone(), fired }.wake();
+        }
+    }
 }
 
 // SAFETY: the coroutine is the only field that isn't `Send`. Its stack holds what the task owns. An `Rc`, a `Cell` or a
@@ -113,7 +154,7 @@ thread_local! {
     static CURRENT_TASK: std::cell::RefCell<Option<TaskRef>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn spawn_task<F>(body: F, completion: Arc<dyn Finish>) -> TaskRef
+pub(crate) fn spawn_task<F>(body: F, completion: Arc<dyn Finish>, owner: Arc<Scope>) -> TaskRef
 where
     F: FnOnce() + Send + 'static,
 {
@@ -128,9 +169,10 @@ where
         body();
     });
     Arc::new(TaskEntry {
-        coroutine: std::sync::Mutex::new(Some(Unfinished { coroutine, locals: Locals::new(), completion })),
+        coroutine: std::sync::Mutex::new(Some(Unfinished { coroutine, locals: Locals::of_task(owner), completion })),
         yielder,
         stack: frame,
+        parked: std::sync::Mutex::new(None),
     })
 }
 
@@ -196,6 +238,8 @@ mod tests {
                 yield_now();
             },
             completion.clone(),
+            runtime.root_scope().clone(),
+            |_| {},
         );
         runtime.run_until_idle();
         assert!(completion.released.load(Ordering::Acquire));

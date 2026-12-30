@@ -50,7 +50,7 @@ fn a_signal_that_fired_before_the_wait_ends_it_at_once() {
     stop.fire();
 
     assert_eq!(runtime.wait_readable_until(&near, None, Some(&stop)).unwrap(), Wake::Stopped);
-    assert!(runtime.wait_signal(&stop, None));
+    assert_eq!(runtime.wait_signal(&stop, None), Wake::Ready);
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn a_cancelled_deadline_does_not_shorten_a_later_sleep() {
 fn a_signal_wait_times_out() {
     let runtime = Runtime::new(1);
 
-    assert!(!runtime.wait_signal(&Signal::new(), Some(Instant::now() + SHORT)));
+    assert_eq!(runtime.wait_signal(&Signal::new(), Some(Instant::now() + SHORT)), Wake::TimedOut);
 }
 
 /// macOS refuses a poll that long, and the poller then reported nothing.

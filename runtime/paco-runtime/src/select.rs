@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::raw_channel::{Receiver, Sender};
 use crate::scheduler::Runtime;
+use crate::scope::check_cancelled;
 use crate::sync::Notify;
 
 /// One channel arm of a `select`.
@@ -51,12 +52,16 @@ pub enum Limit {
 /// for one within `limit`. Returns its index and whether its channel took or
 /// gave a value (`false` when it is closed), or `None` when no arm could
 /// proceed in time. An arm that is ready when the limit is noticed still wins.
+/// When the task is cancelled no arm runs, and it is unwinding on return.
 ///
 /// # Safety
 /// Each arm's pointer must hold for its channel's element what
 /// [`Receiver::recv`] or [`Sender::send`] asks. A value to send stays the
 /// caller's unless its arm is the one returned.
 pub unsafe fn select(runtime: &Runtime, arms: &[Arm<'_>], limit: Limit) -> Option<(usize, bool)> {
+    if check_cancelled() {
+        return None;
+    }
     let deadline = match limit {
         // A deadline past what the clock can hold never comes.
         Limit::After(limit) => Instant::now().checked_add(limit),
@@ -78,14 +83,16 @@ pub unsafe fn select(runtime: &Runtime, arms: &[Arm<'_>], limit: Limit) -> Optio
         let timer =
             deadline.filter(|_| chosen.is_none()).map(|deadline| runtime.io().add_timer(deadline, notify.clone()));
         let parked = chosen.is_none();
-        if parked {
-            notify.park();
-        }
+        let waited = if parked { notify.park() } else { Ok(()) };
         arms.iter().for_each(|arm| arm.stop_waiting(&notify));
         if let Some(timer) = timer {
             runtime.io().cancel_timer(&timer);
         }
         notify.finish(parked);
+        if let Err(cancelled) = waited {
+            cancelled.unwind();
+            return None;
+        }
         if chosen.is_some() {
             return chosen;
         }

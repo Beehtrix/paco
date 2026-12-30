@@ -7,6 +7,7 @@ use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use crate::blocking::BlockingPool;
 use crate::io::{IoDriver, Signal, Wake};
 use crate::join::{Finish, JoinHandle};
+use crate::scope::Scope;
 use crate::task::{self, TaskPoll, TaskRef};
 
 pub(crate) struct SchedulerShared {
@@ -42,6 +43,7 @@ pub struct Runtime {
     workers: Vec<std::thread::JoinHandle<()>>,
     blocking: BlockingPool,
     io: Arc<IoDriver>,
+    root: Arc<Scope>,
 }
 
 impl Runtime {
@@ -66,15 +68,52 @@ impl Runtime {
             })
             .collect();
 
-        Self { shared, workers: handles, blocking: BlockingPool::new(), io: IoDriver::start() }
+        let io = IoDriver::start();
+        let root = Scope::new(shared.clone(), io.clone(), None);
+        Self { shared, workers: handles, blocking: BlockingPool::new(), io, root }
     }
 
+    /// The scope of the tasks started outside every other one.
+    pub fn root_scope(&self) -> &Arc<Scope> {
+        &self.root
+    }
+
+    /// Opens a scope on the calling task, inside its current one. The same task
+    /// has to [`close`](Scope::close) it, after those it opens later.
+    pub fn open_scope(&self) -> Arc<Scope> {
+        let scope = Scope::new(self.shared.clone(), self.io.clone(), Some(self.current_scope()));
+        crate::locals::with(|locals| locals.scopes.push(scope.clone()));
+        scope
+    }
+
+    /// The scope a task started by the caller belongs to.
+    pub(crate) fn current_scope(&self) -> Arc<Scope> {
+        crate::locals::with(|locals| locals.scopes.last().or(locals.owner()).cloned())
+            .unwrap_or_else(|| self.root.clone())
+    }
+
+    /// The most jobs that run at once; more wait in a queue.
+    pub fn limit_blocking(&mut self, threads: std::num::NonZeroUsize) {
+        self.blocking = BlockingPool::with_threads(threads);
+    }
+
+    /// Runs `f` on the blocking pool, in the caller's current scope.
     pub fn spawn_blocking<T, F>(&self, f: F) -> JoinHandle<T>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        self.blocking.spawn(self, f)
+        self.blocking.spawn(self, &self.current_scope(), f)
+    }
+
+    /// Runs `f` on the blocking pool for the runtime's own purposes: no scope
+    /// waits for it or cancels it.
+    pub fn run_blocking<T, F>(&self, f: F) -> JoinHandle<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        self.blocking.run(self, f)
     }
 
     pub fn wait_readable(&self, source: &impl crate::io::Source) -> std::io::Result<()> {
@@ -107,8 +146,7 @@ impl Runtime {
     }
 
     /// Suspends the caller until `signal` fires, or until `deadline` passes.
-    /// Returns whether it fired.
-    pub fn wait_signal(&self, signal: &Signal, deadline: Option<Instant>) -> bool {
+    pub fn wait_signal(&self, signal: &Signal, deadline: Option<Instant>) -> Wake {
         self.io.wait_signal(signal, deadline, &self.shared)
     }
 
@@ -137,14 +175,20 @@ impl Runtime {
         &self.shared
     }
 
-    pub(crate) fn spawn_raw<F>(&self, body: F, completion: Arc<dyn Finish>) -> TaskRef
-    where
+    /// `created` runs on the new task before any worker can.
+    pub(crate) fn spawn_raw<F>(
+        &self,
+        body: F,
+        completion: Arc<dyn Finish>,
+        owner: Arc<Scope>,
+        created: impl FnOnce(&TaskRef),
+    ) where
         F: FnOnce() + Send + 'static,
     {
         self.shared.active.fetch_add(1, Ordering::AcqRel);
-        let task = task::spawn_task(body, completion);
-        self.shared.enqueue(task.clone());
-        task
+        let task = task::spawn_task(body, completion, owner);
+        created(&task);
+        self.shared.enqueue(task);
     }
 
     /// Blocks the calling (non-task) thread until every spawned task has
