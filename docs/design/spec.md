@@ -119,6 +119,9 @@ Decisions:
 - **The functions and constants of a module share one set of names.** Declaring a
   name twice is `PACO-E0317`, and assigning to one is `PACO-E0307`: only variables
   can be assigned to.
+- **A type parameter can't have the name of a type of its module** (`PACO-E0317`). In
+  another module the same name is free: a program may have a `struct T` and use a
+  library whose functions call their parameter `T`.
 - **Every comma-separated list may end in a comma.** `paco fmt` prints a list on one
   line without it.
 - **Named arguments are optional at the call site.** `f(capacity: 8)` and
@@ -165,7 +168,8 @@ is evaluated: `f(x, bump(&mut x))` passes the value `x` had before `bump` ran.
 7. If evaluation panics, the values already produced are dropped in reverse
    order of creation. A temporary lives until the end of the statement that
    created it; a condition temporary is dropped before the body runs, and a
-   `match` scrutinee temporary lives until the end of the `match`.
+   `match` scrutinee temporary lives until the end of the `match`, and one in
+   the header of a `for` until the end of the loop.
 8. A borrow that stays live while a later operand runs is the ordinary borrow
    conflict (`PACO-E0604`).
 
@@ -800,7 +804,8 @@ owning it:
 - a binding at the end of its scope — on normal exit, `return`, `break`,
   `continue` or `?` — in reverse declaration order;
 - the old value of a place, when an assignment overwrites it;
-- a temporary, at the end of the statement that created it.
+- a temporary, at the end of the statement that created it. What the header of a
+  `for` creates lives until the loop ends, so `for line in read()?.lines()` works.
 
 A borrow of a temporary can't be kept past that statement: `let r = &(a + b)` and
 `fn f() -> &string { &make() }` are `PACO-E0601`. A string literal, and a
@@ -1044,7 +1049,8 @@ let cfg = read_file(path).map_err(|e| ConfigError::Io(e))?;
 ```
 
 Decision: **no implicit panics.** `panic` exists, but only for unrecoverable bugs
-(invariant violations), never for normal control flow.
+(invariant violations), never for normal control flow. It takes at most one
+argument, which must satisfy `Display` and is only read, as by `print`.
 
 ### Automatic error conversion (`From<T>`)
 
@@ -2445,32 +2451,41 @@ Decisions:
   `&s.as_bytes()[0..n]` for raw byte access. A range that cuts a character is a
   value (`None`), not a crash:
 
-<!-- compiles after #311 -->
-```paco,fragment
+```paco,body
+let s = "café";
 // Safe slicing — returns Option, never panics
 match s.get(0..3) {
     Some(sub) => print(sub),    // "caf"
-    None      => handle_error(),
+    None      => print("cuts a character"),
 }
 ```
 
 ```paco,body
 // Raw byte access — no UTF-8 concern, explicit intent
 let s = "café";
-let raw: []u8 = s.as_bytes();
-let slice = &raw[0..3];   // &[]u8, whether or not it cuts a character
+let slice = &s.as_bytes()[0..3];   // &[]u8, whether or not it cuts a character
 ```
 
 - `==` on strings compares by **value** (contents), not by pointer.
 - `<`, `<=`, `>`, `>=` order strings byte by byte: `"Z" < "a"`, and a prefix
   orders before the longer string.
-- `s.as_bytes()` copies the bytes into a new `[]u8` in one operation, and
+- **A `&string` is a view**: the address and the length of some bytes, 16 bytes in
+  all, which may be the whole of a `string`, a part of one or a literal. `get`,
+  `trim`, `split` and `lines` give views and copy nothing. A view is a borrow: it
+  can't outlive the string (`PACO-E0601`, `PACO-E0602`), which can't be moved or
+  assigned while the view is used. `view.clone()` makes a `string` of it, and
+  nothing does so on its own: `let t: string = s.trim();` is `PACO-E0302`. A
+  `&mut string` is the address of the string itself.
+- `+`, `==`, `!=` and the orderings take a `string` or a `&string` on either side,
+  and `+` makes a `string`.
+- `s.as_bytes()` is a `&[]u8` of the same bytes, `s.to_bytes()` copies them into a
+  new `[]u8`, and
   `string_from_bytes(&bytes, start, end)` turns a byte range back into
   `Some(string)` only when it is valid UTF-8. `StringBuf` appends in amortized
   constant time (`push_str`, `push(c)`), and `to_string()` copies the result out.
 - `stdlib::string` reads text without a hand-written scanner: `split(&sep)` and
-  `lines()` return a `Vec<string>`; `trim`, `trim_start` and `trim_end` strip
-  ASCII whitespace; `contains`, `starts_with` and `ends_with` test, and
+  `lines()` iterate over the parts, as `&string`, and `.collect<Vec<&string>>()`
+  keeps them; `trim`, `trim_start` and `trim_end` strip ASCII whitespace; `contains`, `starts_with` and `ends_with` test, and
   `find(&needle)` returns the match's byte offset, always a character boundary;
   `to_lower` and `to_upper` change ASCII letters only; `parse_int()` and
   `parse_float()` return `Option<i64>` and `Option<f64>` for a string that is
@@ -2926,7 +2941,7 @@ not in the standard library or a dependency.
 | `opaque_struct_pointer` | `PACO-L0006` | an `extern` signature with a pointer to a struct that is not `#[repr(C)]` (§18) |
 | `unhandled_result` | `PACO-L0007` | a `Result` that is a statement's value; `let _ = f();` discards it on purpose |
 | `needless_move_self` | `PACO-L0008` | a method that takes `self` and only reads it |
-| `string_byte_boundary` | `PACO-L0009` | `s.get(a, b)` on a constant string with constant bounds, one of them out of range or inside a character |
+| `string_byte_boundary` | `PACO-L0009` | `s.get(a..b)` on a constant string with constant bounds, one of them out of range or inside a character |
 | `needless_unsafe` | `PACO-L0010` | an `unsafe` block with no operation that needs it |
 | `unused_allow` | `PACO-L0011` | a name in an `#[allow]` that silences nothing |
 | `emulated_float` | `PACO-L0012` | the first arithmetic operation on `f16`, and on `bf16`, in each build (§9) |
@@ -3121,7 +3136,9 @@ fn longest<'a>(x: &'a string, y: &'a string) -> &'a string {
 - A struct that holds a borrow rarely needs a lifetime parameter (§3).
 - A borrow returned by a method that takes `&self` or `&mut self` follows `self`
   unless a lifetime says otherwise, whatever other borrows it takes. A receiver
-  can carry a lifetime too: `&'a self`, `&'a mut self`.
+  can carry a lifetime too: `&'a self`, `&'a mut self`. The result then follows
+  every parameter with that lifetime, also when it is a type with no place for one:
+  `fn split<'a>(&'a self, sep: &'a string) -> SplitIter`.
 - The signature is what a caller goes by, so the body is held to it: returning a
   borrow of a parameter that the signature leaves out is `PACO-E0603`. So is a
   method of `methods T: Trait` whose result borrows a parameter that the trait's

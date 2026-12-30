@@ -10,14 +10,19 @@ use super::{
 /// For each parameter, whether the result may hold a borrow it was given.
 ///
 /// A lifetime in the return type names the parameters that carry it. Without
-/// one, what a method that borrows `self` returns follows `self`, and any other
-/// result follows every parameter.
+/// one, what a method that borrows `self` returns follows `self` and the
+/// parameters that carry the lifetime of `self`, and any other result follows
+/// every parameter.
 pub(super) fn lenders(params: &[Ty], return_ty: &Ty, is_method: bool, program: &Program) -> Vec<bool> {
     let mut names = Vec::new();
     if written_lifetimes(return_ty, program, &mut names) && !names.is_empty() {
         return params.iter().map(|param| mentions(param, &names)).collect();
     }
     let follows_self = is_method && matches!(params.first(), Some(Ty::Borrow { .. }));
+    let self_lifetime: Vec<&str> = match params.first() {
+        Some(Ty::Borrow { lifetime: Some(lifetime), .. }) if is_method => vec![lifetime],
+        _ => Vec::new(),
+    };
     let is_borrow = matches!(return_ty, Ty::Borrow { .. });
     params
         .iter()
@@ -30,7 +35,7 @@ pub(super) fn lenders(params: &[Ty], return_ty: &Ty, is_method: bool, program: &
             {
                 false
             }
-            _ if !follows_self || index == 0 => true,
+            _ if !follows_self || index == 0 || mentions(param, &self_lifetime) => true,
             // `fn or(&self, other: &T) -> T` returns what a `T` holds.
             Ty::Borrow { ty, .. } => !is_borrow && owned_parameter(return_ty, ty, program),
             _ => !is_borrow,
@@ -53,6 +58,17 @@ fn written_lifetimes<'t>(ty: &'t Ty, program: &Program, names: &mut Vec<&'t str>
         Ty::Tuple(items, _) => items.iter().all(|item| written_lifetimes(item, program, names)),
         Ty::Slice(item, _) => written_lifetimes(item, program, names),
         _ => !ty_may_hold_borrow_or_generic(ty, program),
+    }
+}
+
+/// Whether `ty` spells a borrow, which can take a lifetime.
+fn spells_borrow(ty: &Ty) -> bool {
+    match ty {
+        Ty::Borrow { .. } => true,
+        Ty::Generic { args, .. } => args.iter().any(spells_borrow),
+        Ty::Tuple(items, _) | Ty::Array(items, _) => items.iter().any(spells_borrow),
+        Ty::Slice(item, _) => spells_borrow(item),
+        _ => false,
     }
 }
 
@@ -98,6 +114,9 @@ pub(super) struct Withheld {
     params: Vec<(LocalId, String)>,
     /// What the signature says the result borrows, for the diagnostic.
     lends: String,
+    /// The result is a type such as `SplitIter`, which holds a borrow and has
+    /// no place for a lifetime.
+    unnamed: bool,
 }
 
 impl Withheld {
@@ -122,7 +141,7 @@ impl Withheld {
                 params.push((id, name));
             }
         }
-        Self { params, lends: lends.join(" and ") }
+        Self { params, lends: lends.join(" and "), unnamed: !spells_borrow(return_ty) }
     }
 
     fn holds(&self, id: LocalId) -> bool {
@@ -214,6 +233,10 @@ pub(super) fn check_returned(
             expr_span(value),
             format!("this returns a borrow of `{name}`, and the signature says the result borrows {lends}"),
         )
-        .with_note(format!("write the same lifetime, such as `'a`, on the type of `{name}` and on the return type")),
+        .with_note(if withheld.unnamed && name != "self" {
+            format!("write the same lifetime, such as `'a`, on the type of `{name}` and on `self`")
+        } else {
+            format!("write the same lifetime, such as `'a`, on the type of `{name}` and on the return type")
+        }),
     );
 }

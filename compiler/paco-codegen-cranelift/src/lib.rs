@@ -626,7 +626,7 @@ fn is_real_aggregate(ty: &Type, layouts: &TypeLayouts<'_>) -> bool {
         // today, eventually `slice_of_zeros`'s own codegen — returns an
         // address, matching `Rvalue::Aggregate`'s convention for structs).
         || matches!(ty, Type::Slice(_) | Type::String)
-        || paco_mir::is_slice_view(ty)
+        || paco_mir::is_view(ty)
 }
 
 pub fn compile_function<M: Module>(
@@ -670,7 +670,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 77] = [
+const RUNTIME_INTRINSICS: [&str; 78] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -694,6 +694,7 @@ const RUNTIME_INTRINSICS: [&str; 77] = [
     "char_to_string",
     "arg_count",
     "arg_at",
+    "string_as_bytes",
     "string_to_bytes",
     "string_from_bytes",
     "bytes_write_string",
@@ -1994,7 +1995,7 @@ fn read_place(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
                 // field's own address, not a scalar load through it.
                 Type::Struct(ref name, _) if cx.layouts.has_struct(name) => addr,
                 Type::Enum(_, _) | Type::Tuple(_) | Type::Array(_) | Type::Slice(_) | Type::String => addr,
-                ref ty if paco_mir::is_slice_view(ty) => addr,
+                ref ty if paco_mir::is_view(ty) => addr,
                 _ => {
                     let clif_ty = clif_type(&ty).unwrap_or_else(|| panic!("cannot load a unit-typed field: {ty:?}"));
                     builder.ins().load(clif_ty, MEMORY, addr, 0)

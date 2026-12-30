@@ -1446,13 +1446,7 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_binary(&mut self, op: &BinaryOp, left: &Expr, right: &Expr) {
-        let dummy_expr = Expr::Binary {
-            op: *op,
-            left: Box::new(left.clone()),
-            right: Box::new(right.clone()),
-            span: paco_span::Span::new(paco_span::FileId::new(0), 0, 0),
-        };
-        let prec = expr_precedence(&dummy_expr);
+        let prec = binary_precedence(op);
         self.format_expr_with_precedence(left, prec);
         self.write(" ");
         self.write(bin_op_str(op));
@@ -1612,20 +1606,24 @@ impl<'a> Formatter<'a> {
 fn expr_precedence(expr: &Expr) -> u8 {
     match expr {
         Expr::Assign { .. } => 1,
-        Expr::Binary { op, .. } => match op {
-            BinaryOp::Or => 2,
-            BinaryOp::And => 3,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => 4,
-            BinaryOp::BitOr => 5,
-            BinaryOp::BitXor => 6,
-            BinaryOp::BitAnd => 7,
-            BinaryOp::Shl | BinaryOp::Shr => 8,
-            BinaryOp::Add | BinaryOp::Sub => 9,
-            BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 10,
-        },
+        Expr::Binary { op, .. } => binary_precedence(op),
         Expr::Unary { .. } | Expr::Borrow { .. } => 11,
         Expr::Cast { .. } => 10,
         _ => 12,
+    }
+}
+
+fn binary_precedence(op: &BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Or => 2,
+        BinaryOp::And => 3,
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => 4,
+        BinaryOp::BitOr => 5,
+        BinaryOp::BitXor => 6,
+        BinaryOp::BitAnd => 7,
+        BinaryOp::Shl | BinaryOp::Shr => 8,
+        BinaryOp::Add | BinaryOp::Sub => 9,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 10,
     }
 }
 

@@ -15,10 +15,13 @@ pub struct Layout {
     pub fields: Vec<FieldLayout>,
 }
 
-/// Whether `ty` is `&[]T` or `&mut []T`, held as its own data pointer and
-/// length like a `[]T`.
-pub fn is_slice_view(ty: &Type) -> bool {
-    matches!(ty, Type::Borrow { ty, .. } if matches!(ty.as_ref(), Type::Slice(_)))
+/// Whether `ty` is `&[]T`, `&mut []T` or `&string`, held as its own data
+/// pointer and length like what it borrows.
+pub fn is_view(ty: &Type) -> bool {
+    match ty {
+        Type::Borrow { mutable, ty } => matches!(ty.as_ref(), Type::Slice(_)) || !mutable && **ty == Type::String,
+        _ => false,
+    }
 }
 
 pub fn scalar_layout(ty: &Type) -> Option<Layout> {
@@ -32,13 +35,8 @@ pub fn scalar_layout(ty: &Type) -> Option<Layout> {
         Type::String => leaf(16, 8),
         Type::Slice(_) => leaf(16, 8),
         Type::RawPointer { .. } | Type::Fn(..) => leaf(8, 8),
-        Type::Borrow { ty, .. } => {
-            if matches!(ty.as_ref(), Type::Slice(_) | Type::Dyn(_)) {
-                leaf(16, 8)
-            } else {
-                leaf(8, 8)
-            }
-        }
+        Type::Borrow { ty: referent, .. } if is_view(ty) || matches!(referent.as_ref(), Type::Dyn(_)) => leaf(16, 8),
+        Type::Borrow { .. } => leaf(8, 8),
         // `type` (`phase-9-comptime` Decision 5): never actually read or
         // written by compiled code (see `type_layout.rs::builtin_ty`'s own
         // comment) — an 8-byte placeholder, matching `RawPointer`'s own

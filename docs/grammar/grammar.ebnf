@@ -537,6 +537,9 @@ ControlFlowExpr = IfExpr
                 | UnsafeExpr ;
 
 (* if cond { }   if cond { } else { }   if let pat = expr { } *)
+(* At most 256 brackets, blocks, prefix operators, types and patterns are open
+   inside one another, and a chain of operators, calls or `else if` has at most
+   1024 links (PACO-E0117). *)
 (* In the header of an IfExpr, MatchExpr, WhileExpr or ForExpr, a StructLiteral
    appears only inside `(`, `[` or `{`; elsewhere its `{` opens the body. *)
 IfExpr = "if" [ "let" Pattern "=" ] Expr BlockExpr

@@ -64,6 +64,7 @@ const PRELUDE_VALUES: &[&str] = &[
     "string_next_char_boundary",
     "string_byte_at",
     "string_slice_utf8",
+    "string_as_bytes",
     "string_to_bytes",
     "string_from_bytes",
     "bytes_write_string",

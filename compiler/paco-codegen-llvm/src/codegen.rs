@@ -241,7 +241,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 77] = [
+const RUNTIME_INTRINSICS: [&str; 78] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -265,6 +265,7 @@ const RUNTIME_INTRINSICS: [&str; 77] = [
     "char_to_string",
     "arg_count",
     "arg_at",
+    "string_as_bytes",
     "string_to_bytes",
     "string_from_bytes",
     "bytes_write_string",
@@ -678,7 +679,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
     pub(crate) fn is_real_aggregate(&self, ty: &Type) -> bool {
         matches!(ty, Type::Struct(name, _) if self.layouts.has_struct(name))
             || matches!(ty, Type::Enum(..) | Type::Tuple(_) | Type::Array(_) | Type::Slice(_) | Type::String)
-            || paco_mir::is_slice_view(ty)
+            || paco_mir::is_view(ty)
     }
 
     fn size_align(&self, ty: &Type) -> (u64, u64) {
