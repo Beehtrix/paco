@@ -7817,6 +7817,7 @@ fn infer_method_call(
     }
     if let Some(ty) =
         infer_object_call(receiver, &receiver_ty, receiver_borrow, method, args, span, program, context, reporter)
+            .or_else(|| scopes::check_spawn(&receiver_ty, method, args, span, program, context, reporter))
     {
         return ty;
     }
@@ -7824,13 +7825,8 @@ fn infer_method_call(
         return infer_pointer_method(&receiver_ty, *mutable, pointee, method, args, span, program, context, reporter);
     }
     if receiver_ty == Type::Error {
-        for arg in args {
-            infer_expr(arg, program, context, reporter);
-        }
+        args.iter().for_each(|arg| drop(infer_expr(arg, program, context, reporter)));
         return Type::Error;
-    }
-    if let Some(ty) = scopes::check_spawn(&receiver_ty, method, args, span, program, context, reporter) {
-        return ty;
     }
     let Some(type_name) = target_type_name(&receiver_ty) else {
         if let Type::Generic(name) = &receiver_ty {

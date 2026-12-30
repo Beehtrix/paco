@@ -1649,6 +1649,11 @@ impl<'a> Lowerer<'a> {
         Operand::Move(Place::Local(result_local))
     }
 
+    fn lower_task_panic_is_cancelled(&mut self, receiver: &Expr) -> Operand {
+        let base = Box::new(self.lower_place_through_borrows(receiver));
+        Operand::Copy(Place::Field { base, field: "cancelled".to_string() })
+    }
+
     /// Lowers `panic.message()`: the panic's own string, copied because a
     /// `&self` method cannot move it to the caller. `string_concat` with an
     /// empty string is the copy `string::clone` builds.
@@ -4831,10 +4836,7 @@ impl<'a> Lowerer<'a> {
             ("JoinHandle", "join") => return self.lower_join_handle_join(receiver, call_expr),
             ("Generator" | "LendingGenerator", "next") => return self.lower_generator_next(receiver, call_expr),
             ("TaskPanic", "message") => return self.lower_task_panic_message(receiver),
-            ("TaskPanic", "is_cancelled") => {
-                let base = Box::new(self.lower_place_through_borrows(receiver));
-                return Operand::Copy(Place::Field { base, field: "cancelled".to_string() });
-            }
+            ("TaskPanic", "is_cancelled") => return self.lower_task_panic_is_cancelled(receiver),
             _ => {}
         }
 

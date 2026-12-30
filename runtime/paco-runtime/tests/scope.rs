@@ -78,7 +78,8 @@ fn every_wait_ends_when_the_scope_is_cancelled() {
     let (reader, _writer) = std::net::UdpSocket::bind("127.0.0.1:0").map(|socket| (socket, ())).expect("a socket");
 
     let mut tasks = Vec::new();
-    let mut start = |wait: Box<dyn FnOnce(&Arc<Runtime>) + Send>| {
+    type Wait = Box<dyn FnOnce(&Arc<Runtime>) + Send>;
+    let mut start = |wait: Wait| {
         let inner = runtime.clone();
         tasks.push(spawn(&runtime, move || wait(&inner)));
     };
