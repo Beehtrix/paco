@@ -574,7 +574,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 38] = [
+const RUNTIME_INTRINSICS: [&str; 49] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -611,6 +611,17 @@ const RUNTIME_INTRINSICS: [&str; 38] = [
     "rt_tcp_read",
     "rt_tcp_read_string",
     "rt_tcp_write",
+    "rt_fs_read",
+    "rt_fs_write",
+    "rt_fs_list",
+    "rt_fs_create_dir",
+    "rt_fs_create_new_dir",
+    "rt_fs_remove_file",
+    "rt_fs_remove_dir_all",
+    "rt_fs_rename",
+    "rt_fs_metadata",
+    "rt_fs_canonical",
+    "rt_fs_set_executable",
     "rt_os_error_kind",
     "rt_os_error_message",
 ];
@@ -2497,6 +2508,9 @@ fn compile_builtin_call<M: Module>(
         "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
         | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
         | "rt_tcp_write" => {
+            compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
+        }
+        _ if name.starts_with("rt_fs_") => {
             compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
         }
         "stderr_write" | "slice_sort" | "rt_sleep_ns" | "rt_exit" => call_void(module, builder, &runtime_name, &values),

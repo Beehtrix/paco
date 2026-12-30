@@ -2150,7 +2150,7 @@ problem the language creates.
 | Free functions | `print`, `panic` |
 
 Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`),
-I/O (`stdlib::io`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
+I/O (`stdlib::io`), the file system (`stdlib::fs`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
 (`stdlib::autodiff`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
@@ -2160,6 +2160,24 @@ unprivileged, and a prelude entry is a privilege; see `docs/ecosystem.md` for
 the admission criteria and the target organization. The one marker trait the
 compiler satisfies natively for them, `Numeric`, is in the prelude with the
 other traits it resolves.
+
+`stdlib::io` reads and writes text, and `stdlib::fs` works on bytes and on the
+file system itself. A path is a `string`. Every function returns an
+`io::IoError` with the path when it fails, and runs on the calling thread: wrap
+it in `spawn_blocking` when the file system may be slow.
+
+| Function of `stdlib::fs` | What it does |
+|---|---|
+| `read(&path) -> Result<[]u8, IoError>`, `write(&path, &data)` | A whole file, as bytes. `write` creates the file or replaces what it held. |
+| `list(&path) -> Result<Vec<string>, IoError>` | The names in a directory, without `.` and `..`, in byte order. A name that isn't UTF-8 is `InvalidData`. |
+| `create_dir(&path)` | Creates the directory and the parents it lacks. One that exists is not an error. |
+| `create_new_dir(&path)` | Creates one directory; one that exists is `AlreadyExists`. |
+| `remove_file(&path)`, `remove_dir_all(&path)` | The second removes everything in the directory and doesn't follow symbolic links. |
+| `rename(&from, &to)` | Replaces `to` when it is a file, atomically. It fails across file systems. The error's path is `from` when nothing is there, and `to` otherwise. |
+| `metadata(&path) -> Result<Metadata, IoError>` | `is_file`, `is_dir`, `len` and `modified` (a `time::SystemTime`), following symbolic links. |
+| `exists(&path) -> bool` | Whether `metadata` succeeds. |
+| `canonical(&path) -> Result<string, IoError>` | The absolute path with symbolic links resolved. On Windows it has no `\\?\` prefix when the path is valid without one. |
+| `set_executable(&path)` | Lets everyone who can read the file run it. On Windows it only checks that the file exists. |
 
 `Bencher` is not imported either; the `#[bench]` attribute brings it into scope
 the way a parameter would.

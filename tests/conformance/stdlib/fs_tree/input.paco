@@ -1,0 +1,59 @@
+use stdlib::fs;
+use stdlib::io;
+use stdlib::string;
+use stdlib::time;
+
+fn show(path: &string) -> Result<(), io::IoError> {
+    for name in fs::list(path)? {
+        let at = path.clone() + "/" + name;
+        let found = fs::metadata(&at)?;
+        if found.is_dir {
+            print(name + " is a directory")
+        } else {
+            print(name + " " + int_to_string(found.len))
+        }
+    }
+    Ok(())
+}
+
+fn build() -> Result<(), io::IoError> {
+    fs::create_dir(&"tree/b/c")?;
+    fs::create_dir(&"tree/b/c")?;
+    fs::create_new_dir(&"tree/a")?;
+    io::write_file(&"tree/new.txt", &"new contents")?;
+    io::write_file(&"tree/old.txt", &"old")?;
+    io::write_file(&"tree/b/c/deep.txt", &"")?;
+    io::write_file(&"tree/Z", &"z")?;
+    show(&"tree")?;
+
+    let changed = fs::metadata(&"tree/new.txt")?.modified;
+    let age = time::SystemTime::now().seconds() - changed.seconds();
+    print(age > -5 && age < 600);
+
+    fs::rename(&"tree/new.txt", &"tree/old.txt")?;
+    print(io::read_file(&"tree/old.txt")?);
+    print(fs::exists(&"tree/new.txt"));
+    fs::rename(&"tree/b", &"tree/a/moved")?;
+    show(&"tree")?;
+    show(&"tree/a/moved")?;
+
+    let direct = fs::canonical(&"tree/a/moved/c")?;
+    print(direct == fs::canonical(&"tree/a/../a/./moved/c")?);
+    print(direct.starts_with(&fs::canonical(&".")?));
+
+    fs::set_executable(&"tree/old.txt")?;
+    fs::remove_file(&"tree/Z")?;
+    show(&"tree")?;
+    fs::remove_dir_all(&"tree")?;
+    print(fs::exists(&"tree"));
+    fs::create_new_dir(&"empty")?;
+    print(fs::list(&"empty")?.len());
+    fs::remove_dir_all(&"empty")
+}
+
+fn main() {
+    match build() {
+        Ok(_) => print("done"),
+        Err(e) => print(e.display()),
+    }
+}

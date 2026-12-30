@@ -1,0 +1,52 @@
+use stdlib::fs;
+
+use stdlib::io;
+
+fn kind(e: &io::IoError) -> string {
+    let name = match e.kind {
+        io::ErrorKind::NotFound => "not found",
+        io::ErrorKind::AlreadyExists => "already exists",
+        io::ErrorKind::IsADirectory => "is a directory",
+        io::ErrorKind::NotADirectory => "not a directory",
+        io::ErrorKind::DirectoryNotEmpty => "directory not empty",
+        io::ErrorKind::InvalidInput => "invalid input",
+        io::ErrorKind::InvalidData => "invalid data",
+        _ => "other",
+    };
+    match &e.path {
+        Some(path) => path.clone() + ": " + name,
+        None => name,
+    }
+}
+
+fn show<T>(result: Result<T, io::IoError>) {
+    match result {
+        Ok(_) => print("ok"),
+        Err(e) => print(kind(&e)),
+    }
+}
+
+fn main() {
+    let with_nul = "a" + char_to_string((0 as u8) as char);
+    show(fs::read(&"missing"));
+    show(fs::write(&"missing/file", &slice_of_zeros<u8>(1)));
+    show(fs::list(&"missing"));
+    show(fs::metadata(&"missing"));
+    show(fs::canonical(&"missing"));
+    show(fs::remove_file(&"missing"));
+    show(fs::remove_dir_all(&"missing"));
+    show(fs::set_executable(&"missing"));
+    show(fs::create_new_dir(&"missing/child"));
+    show(fs::create_dir(&""));
+    show(fs::read(&with_nul));
+    show(io::write_file(&"file", &"text"));
+    show(fs::list(&"file"));
+    show(fs::create_dir(&"file"));
+    show(fs::create_new_dir(&"dir"));
+    show(fs::create_new_dir(&"dir"));
+    show(fs::rename(&"missing", &"other"));
+    show(fs::rename(&"file", &"missing/file"));
+    show(fs::rename(&"file", &with_nul));
+    show(fs::remove_file(&"file"));
+    show(fs::remove_dir_all(&"dir"));
+}

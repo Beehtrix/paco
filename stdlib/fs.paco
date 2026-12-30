@@ -1,0 +1,109 @@
+module fs;
+
+use stdlib::io;
+use stdlib::time;
+
+/// What `metadata` says about a file or a directory.
+#[derive(Copy)]
+pub struct Metadata {
+    pub is_file: bool,
+    pub is_dir: bool,
+    /// The size in bytes. For a directory it depends on the file system.
+    pub len: i64,
+    /// When the contents last changed.
+    pub modified: time::SystemTime,
+}
+
+fn on<T>(path: &string, result: Result<T, i64>) -> Result<T, io::IoError> {
+    match result {
+        Ok(value) => Result::Ok(value),
+        Err(code) => Result::Err(io::os_error(code, Option::Some(path.clone()))),
+    }
+}
+
+/// The bytes of the file at `path`. `io::read_file` reads one as text.
+pub fn read(path: &string) -> Result<[]u8, io::IoError> {
+    on(path, rt_fs_read(path))
+}
+
+/// Writes `data` to the file at `path`, creating it or replacing what it
+/// held.
+pub fn write(path: &string, data: &[]u8) -> Result<(), io::IoError> {
+    on(path, rt_fs_write(path, data))
+}
+
+/// The names of the files and directories in the directory at `path`,
+/// without `.` and `..`, in byte order. A name that is not UTF-8 is an
+/// `InvalidData` error.
+pub fn list(path: &string) -> Result<Vec<string>, io::IoError> {
+    let mut out: Vec<string> = Vec::new();
+    for name in on(path, rt_fs_list(path))? {
+        out.push(name);
+    }
+    Result::Ok(out)
+}
+
+/// Creates the directory at `path` and the parents it lacks. A directory
+/// that already exists is not an error.
+pub fn create_dir(path: &string) -> Result<(), io::IoError> {
+    on(path, rt_fs_create_dir(path))
+}
+
+/// Creates the directory at `path`. It is an `AlreadyExists` error when
+/// something is there, and `NotFound` when its parent is not.
+pub fn create_new_dir(path: &string) -> Result<(), io::IoError> {
+    on(path, rt_fs_create_new_dir(path))
+}
+
+/// Removes the file or the symbolic link at `path`.
+pub fn remove_file(path: &string) -> Result<(), io::IoError> {
+    on(path, rt_fs_remove_file(path))
+}
+
+/// Removes the directory at `path` and everything in it. A symbolic link is
+/// removed, and what it points to stays.
+pub fn remove_dir_all(path: &string) -> Result<(), io::IoError> {
+    on(path, rt_fs_remove_dir_all(path))
+}
+
+/// Moves `from` to `to`, replacing `to` when it is a file. Another program
+/// sees the old file at `to` or the new one, never part of one. It fails
+/// when the two are on different file systems. The error's path is `from`
+/// when nothing is there, and `to` otherwise.
+pub fn rename(from: &string, to: &string) -> Result<(), io::IoError> {
+    match rt_fs_rename(from, to) {
+        Ok(_) => Result::Ok(()),
+        Err(code) => {
+            let at = if exists(from) { to } else { from };
+            Result::Err(io::os_error(code, Option::Some(at.clone())))
+        }
+    }
+}
+
+/// The kind, size and date of what is at `path`, following symbolic links.
+pub fn metadata(path: &string) -> Result<Metadata, io::IoError> {
+    let (kind, len, modified) = on(path, rt_fs_metadata(path))?;
+    Result::Ok(Metadata {
+        is_file: kind == 1,
+        is_dir: kind == 2,
+        len: len,
+        modified: time::SystemTime::from_unix_nanos(modified)
+    })
+}
+
+/// Whether `metadata` can read what is at `path`.
+pub fn exists(path: &string) -> bool {
+    metadata(path).is_ok()
+}
+
+/// The absolute path of `path`, with every symbolic link, `.` and `..`
+/// resolved.
+pub fn canonical(path: &string) -> Result<string, io::IoError> {
+    on(path, rt_fs_canonical(path))
+}
+
+/// Lets everyone who can read the file at `path` run it. Windows has no such
+/// permission, so there it only checks that the file exists.
+pub fn set_executable(path: &string) -> Result<(), io::IoError> {
+    on(path, rt_fs_set_executable(path))
+}
