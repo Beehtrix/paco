@@ -233,6 +233,11 @@ prints it.
   borrowed value there compiled and read freed memory. A `&mut self` method can
   no longer store a borrow of one of its fields in another (`PACO-E0602`)
   ([#387](https://github.com/pacolang/paco/issues/387)).
+- `paco test` compiles a test with its whole module instead of one file. A
+  `main_test.paco` next to a `main.paco` works, a test sees what the other files
+  of its directory declare, and a test in a subdirectory can use the project's
+  other modules and its dependencies
+  ([#432](https://github.com/pacolang/paco/issues/432)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran

@@ -13,6 +13,21 @@ use super::{
     ModuleContext, function_is_generic, in_generic_block, module_owns_method, qualified_module_functions, resolve_key,
 };
 
+/// The entry `paco test` generates. It isn't `main`, so the program's own
+/// `main` stays in the module as an ordinary function.
+pub(crate) const TEST_ENTRY: &str = "paco_test_main";
+
+/// The function of the root module that a binary starts at.
+pub(crate) fn entry_function(module: &Module) -> Option<&FnDecl> {
+    let function = |name: &str| {
+        module.items.iter().find_map(|item| match item {
+            Item::Fn(function) if function.name == name => Some(function),
+            _ => None,
+        })
+    };
+    function(TEST_ENTRY).or_else(|| function("main"))
+}
+
 /// Lowers a checked program's functions to MIR, eagerly for what the
 /// program runs and on demand for what compile-time evaluation calls.
 pub(crate) struct Session<'s, 'm> {
@@ -119,7 +134,9 @@ impl<'s, 'm> Session<'s, 'm> {
                     continue;
                 }
                 let (body, outlined) = self.lower(function, context, &empty, &[]);
-                let name = if context.qualifier.is_empty() && function.name == "main" {
+                let name = if context.qualifier.is_empty()
+                    && entry_function(context.module).is_some_and(|entry| std::ptr::eq(entry, function))
+                {
                     paco_mir::ENTRY_SYMBOL.to_string()
                 } else {
                     qualified_name
