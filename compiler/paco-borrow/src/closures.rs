@@ -399,8 +399,9 @@ pub(super) fn check_value_call(
     let held: Vec<_> = held.into_iter().filter(|_| reporter.diagnostics().len() == errors).collect();
     let count = held.len();
     let mut temporaries = check_argument_temporary_borrow_conflicts_with(args, held, program, state, reporter);
+    let called = state.called.len();
     if exclusive {
-        temporaries.drain(..count);
+        state.called.extend(temporaries.drain(..count));
     }
     let params: Vec<Ty> = match ty {
         Some(Type::Fn(params, ..)) => {
@@ -411,6 +412,7 @@ pub(super) fn check_value_call(
     for (index, arg) in args.iter().enumerate() {
         check_argument(arg, params.get(index), &temporaries, program, state, reporter);
     }
+    state.called.truncate(called);
     store_argument_borrows(args, &params, program, state, reporter);
 }
 

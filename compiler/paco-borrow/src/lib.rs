@@ -840,6 +840,9 @@ struct OwnershipState {
     current_statement: usize,
     last_uses: Vec<HashMap<LocalId, Span>>,
     temporary_borrows: Vec<BorrowBinding>,
+    /// The function values being called, while their arguments run. One may be
+    /// called again there, but not moved or assigned.
+    called: Vec<BorrowBinding>,
     /// Scope-stack depth (`scopes.len()`) at each enclosing loop's entry, so
     /// `break`/`continue` only drop locals declared inside that loop body.
     loop_boundaries: Vec<usize>,
@@ -870,6 +873,7 @@ impl OwnershipState {
             current_statement: 0,
             last_uses: Vec::new(),
             temporary_borrows: Vec::new(),
+            called: Vec::new(),
             loop_boundaries: Vec::new(),
             loop_exits: Vec::new(),
             return_body: None,
@@ -2934,7 +2938,8 @@ fn consume_local(id: LocalId, span: Span, state: &mut OwnershipState, reporter: 
     };
     check_local_use(binding, span, reporter);
     let owner = Owner { id: Some(id), name: binding.name.clone() };
-    if let Some((_, existing)) = active_borrows_of(&owner, state).next() {
+    let called = || state.called.iter().find(|called| called.owner == owner);
+    if let Some(existing) = active_borrows_of(&owner, state).map(|(_, borrow)| borrow).next().or_else(called) {
         reporter.push(with_borrow_labels(
             Diagnostic::error("PACO-E0606", span, format!("cannot move `{}` while it is borrowed", owner.name)),
             existing,
@@ -3707,7 +3712,8 @@ fn with_borrow_labels(diagnostic: Diagnostic, borrow: &BorrowBinding) -> Diagnos
 
 fn check_assignment_while_borrowed(place: &Expr, span: Span, state: &OwnershipState, reporter: &mut Reporter) {
     let owner = state.owner(place);
-    if let Some((_, existing)) = active_borrows_of(&owner, state).next() {
+    let called = || state.called.iter().find(|called| called.owner == owner);
+    if let Some(existing) = active_borrows_of(&owner, state).map(|(_, borrow)| borrow).next().or_else(called) {
         reporter.push(with_borrow_labels(
             Diagnostic::error("PACO-E0607", span, format!("cannot assign to `{}` while it is borrowed", owner.name)),
             existing,
