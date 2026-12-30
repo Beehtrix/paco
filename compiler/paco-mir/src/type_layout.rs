@@ -581,7 +581,7 @@ impl<'a> TypeLayouts<'a> {
             Ty::Path(path, _) if path.len() == 1 && generics.contains(&path[0]) => Type::Generic(path[0].clone()),
             Ty::Const(expr, _) => match expr.as_ref() {
                 paco_syntax::ast::Expr::Literal(paco_syntax::ast::Literal::Int(value), _) => {
-                    Type::Dim(Dim::Const(ConstExpr::lit(*value)))
+                    Type::Dim(Dim::Const(ConstExpr::lit(*value as i64)))
                 }
                 _ => Type::Dim(Dim::Dyn),
             },

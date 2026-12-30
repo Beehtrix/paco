@@ -548,7 +548,9 @@ pub struct SelectArm {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Literal {
-    Int(i64),
+    /// Wide enough for every `u64` and for the magnitude of `i64::MIN`; the
+    /// type checker decides whether the value fits the type it gets.
+    Int(i128),
     Float(f64),
     Bool(bool),
     String(String),

@@ -1319,7 +1319,7 @@ lint = false
 message_template = "integer literal `{value}` does not fit in `{type_name}`"
 severity = "error"
 explanation = """
-An integer literal must be representable in the type it is given; the compiler never truncates a literal silently. The same holds for the value of an enum variant under `#[repr(C)]` (an `i32`) or an integer `#[repr]`."""
+An integer literal must be representable in the type it is given; the compiler never truncates a literal silently. A literal past `u64::MAX` fits no integer type. The same holds for the value of an enum variant under `#[repr(C)]` (an `i32`) or an integer `#[repr]`."""
 cause = "The literal, or the variant's value, is outside the range of its integer type."
 fix = "Use a value within range, or a wider type."
 spec_ref = "docs/design/spec.md#9-ergonomics--performance"

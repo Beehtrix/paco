@@ -421,7 +421,7 @@ impl<'a> TypeRegistry<'a> {
                 let dimension = |arg: &Ty| match arg {
                     Ty::Const(expr, _) => match expr.as_ref() {
                         Expr::Literal(Literal::Int(value), _) => {
-                            Type::Dim(paco_types::Dim::Const(paco_types::ConstExpr::lit(*value)))
+                            Type::Dim(paco_types::Dim::Const(paco_types::ConstExpr::lit(*value as i64)))
                         }
                         _ => Type::Dim(paco_types::Dim::Dyn),
                     },
@@ -2977,7 +2977,7 @@ impl<'a> Lowerer<'a> {
         let mut otherwise = None;
         for (arm, &arm_id) in arms.iter().zip(&arm_ids) {
             match &arm.pattern {
-                Pat::Literal(Literal::Int(value), _) => targets.push((*value as i128, arm_id)),
+                Pat::Literal(Literal::Int(value), _) => targets.push((*value, arm_id)),
                 Pat::Literal(Literal::Bool(value), _) => targets.push((if *value { 1 } else { 0 }, arm_id)),
                 Pat::Enum { path, .. } => {
                     let variant_name = path.last().expect("enum pattern path is never empty");
@@ -3976,7 +3976,7 @@ impl<'a> Lowerer<'a> {
                 if let (Expr::Literal(Literal::Int(value), _), Type::Int(width)) =
                     (inner.as_ref(), self.type_of(expr)) =>
             {
-                Rvalue::Use(Operand::Constant(Constant::Int(width.wrap(-i128::from(*value)), width)))
+                Rvalue::Use(Operand::Constant(Constant::Int(width.wrap(-*value), width)))
             }
             Expr::Unary { op, expr, .. } => {
                 let operand = self.lower_operand(expr);
@@ -4827,7 +4827,10 @@ fn pattern_binds(pattern: &Pat) -> bool {
 
 fn lower_literal(literal: &Literal, ty: &Type) -> Constant {
     match literal {
-        Literal::Int(value) => Constant::Int(*value, int_width_of(ty)),
+        Literal::Int(value) => {
+            let width = int_width_of(ty);
+            Constant::Int(width.wrap(*value), width)
+        }
         Literal::Float(value) => {
             let width = match ty {
                 Type::Float(width) => *width,

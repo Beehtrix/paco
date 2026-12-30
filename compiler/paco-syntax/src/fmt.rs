@@ -823,11 +823,11 @@ impl<'a> Formatter<'a> {
     /// re-parse to `n` (a mismatch that should never happen, but a
     /// formatter must never silently emit a different value than the one
     /// it read).
-    fn int_literal_source(&self, n: i64, span: Span) -> String {
+    fn int_literal_source(&self, n: i128, span: Span) -> String {
         if let Some(src) = self.source
             && span.end() <= src.len()
             && let Some(text) = src.get(span.start()..span.end())
-            && crate::parse::parse_int_literal(text) == n
+            && crate::parse::parse_int_literal(text) == Ok(n)
         {
             return text.to_string();
         }

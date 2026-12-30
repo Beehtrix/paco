@@ -125,6 +125,10 @@ prints it.
 
 ### Fixed
 
+- An integer literal above `i64::MAX`, or `-9223372036854775808`, no longer
+  becomes `0`: `u64` literals work up to `18446744073709551615`, and a literal
+  that does not fit its type is `PACO-E0329` with no annotation and in patterns
+  too ([#349](https://github.com/pacolang/paco/issues/349)).
 - Casting a float to an 8- or 16-bit integer, `%` between floats, and a `const`
   whose value divides by zero or overflows no longer crash the compiler
   ([#301](https://github.com/pacolang/paco/issues/301)).

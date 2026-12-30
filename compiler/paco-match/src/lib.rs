@@ -260,7 +260,7 @@ fn covers(row_head: &Pt, pattern: &Pt) -> bool {
     match (row_head, pattern) {
         (Pt::Wild, _) => true,
         (Pt::Value(covering), Pt::Value(covered)) => covering == covered,
-        (Pt::Range(range), Pt::Value(value)) => value.parse::<i64>().is_ok_and(|value| range.contains(value)),
+        (Pt::Range(range), Pt::Value(value)) => value.parse::<i128>().is_ok_and(|value| range.contains(value)),
         (Pt::Range(range), Pt::Range(other)) => range.contains_range(other),
         _ => false,
     }
@@ -382,13 +382,13 @@ fn short_name(name: &str) -> &str {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct IntRange {
-    start: i64,
-    end: i64,
+    start: i128,
+    end: i128,
     inclusive: bool,
 }
 
 impl IntRange {
-    fn contains(self, value: i64) -> bool {
+    fn contains(self, value: i128) -> bool {
         let Some(end) = self.inclusive_end() else {
             return false;
         };
@@ -405,7 +405,7 @@ impl IntRange {
         self.start <= other.start && other_end <= self_end
     }
 
-    fn inclusive_end(self) -> Option<i64> {
+    fn inclusive_end(self) -> Option<i128> {
         if self.inclusive { Some(self.end) } else { self.end.checked_sub(1) }
     }
 
@@ -418,7 +418,7 @@ fn int_range(start: &Pat, end: &Pat, inclusive: bool) -> Option<IntRange> {
     Some(IntRange { start: int_literal(start)?, end: int_literal(end)?, inclusive })
 }
 
-fn int_literal(pattern: &Pat) -> Option<i64> {
+fn int_literal(pattern: &Pat) -> Option<i128> {
     match pattern {
         Pat::Literal(Literal::Int(value), _) => Some(*value),
         _ => None,

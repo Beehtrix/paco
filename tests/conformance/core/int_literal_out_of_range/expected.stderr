@@ -1,0 +1,10 @@
+error[PACO-E0329] input.paco:5:20: integer literal `9223372036854775808` does not fit in `i64` (range -9223372036854775808..=9223372036854775807)
+error[PACO-E0329] input.paco:9:9: integer literal `9223372036854775808` does not fit in `i64` (range -9223372036854775808..=9223372036854775807)
+error[PACO-E0329] input.paco:10:13: integer literal `18446744073709551615` does not fit in `i64` (range -9223372036854775808..=9223372036854775807)
+error[PACO-E0329] input.paco:16:23: integer literal `9223372036854775808` does not fit in `i64` (range -9223372036854775808..=9223372036854775807)
+error[PACO-E0329] input.paco:17:20: integer literal `-9223372036854775809` does not fit in `i64` (range -9223372036854775808..=9223372036854775807)
+error[PACO-E0329] input.paco:18:22: integer literal `-9223372036854775809` does not fit in `i64` (range -9223372036854775808..=9223372036854775807)
+error[PACO-E0329] input.paco:19:23: integer literal `18446744073709551615` does not fit in `u32` (range 0..=4294967295)
+error[PACO-E0329] input.paco:20:11: integer literal `18446744073709551615` does not fit in `i64` (range -9223372036854775808..=9223372036854775807)
+error[PACO-E0329] input.paco:21:20: integer literal `9223372036854775808` does not fit in `i64` (range -9223372036854775808..=9223372036854775807)
+
