@@ -423,7 +423,9 @@ severity = "error"
 explanation = """
 A type parameter's trait bound is checked where the item is used. Primitives \
 satisfy the operator traits natively (FP8 has none); other types satisfy a \
-trait by having all of its methods."""
+trait by having all of its methods. Two cases need more: `Eq` and `Ord` need \
+`other: &Self` on a type that is not `Copy`, and an iterator whose items borrow \
+the iterator itself never satisfies `Iter`."""
 cause = "A generic item was used with a type argument that lacks a bound its parameter requires."
 fix = "Use a type that satisfies the bound, or convert the value first."
 spec_ref = "docs/design/spec.md"
@@ -1342,9 +1344,10 @@ lint = false
 message_template = "invalid slice index"
 severity = "error"
 explanation = """
-A `[]T` is indexed with exactly one `i64` index."""
-cause = "A slice was indexed with several indices, or with a non-`i64` index."
-fix = "Index with a single `i64`, converting with `as` if needed."
+A `[]T` is indexed with exactly one `i64`, or borrowed over a `Range<i64>`:
+`&buf[a..b]` is a `&[]T`."""
+cause = "A slice was indexed with several indices or with an index of another type, or a range of it was used without `&` or borrowed with `&mut`."
+fix = "Index with a single `i64`, converting with `as` if needed, and write `&` before a range."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "phase-6"
 status = "active"
@@ -1435,6 +1438,18 @@ cause = "The closure body writes to a variable captured from the enclosing funct
 fix = "Share it through a `Cell` (or a `Mutex` across tasks), or return the value from the closure."
 spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
 introduced_in = "first-beta"
+status = "active"
+lint = false
+
+[E0382]
+message_template = "`#[builtin(detached)]` is reserved for the standard library"
+severity = "error"
+explanation = """
+The attribute says that an iterator's `next` hands out each element once, and the compiler takes its word: an item then stays usable after the next `next`. The standard library's `iter_mut` and `values_mut` need it, and a wrong claim would let a program read freed memory."""
+cause = "A method outside the standard library is marked `#[builtin(detached)]`."
+fix = "Remove the attribute. The compiler works out by itself which iterators lend their items."
+spec_ref = "docs/design/spec.md#3-ownership-borrowing-and-lifetimes"
+introduced_in = "1.0.0"
 status = "active"
 lint = false
 

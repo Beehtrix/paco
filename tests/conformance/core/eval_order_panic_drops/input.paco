@@ -1,0 +1,18 @@
+struct Loud {
+    n: i64,
+
+    fn drop(&mut self) {
+        print("drop " + self.n.to_string());
+    }
+}
+
+fn make(n: i64) -> Loud {
+    if n == 3 {
+        panic("third operand");
+    }
+    Loud { n: n }
+}
+
+fn main() {
+    let t = (make(1), make(2), make(3));
+}

@@ -1,0 +1,18 @@
+struct Holder<T> {
+    value: T,
+}
+
+methods<T: Copy> Holder<T> {
+    fn twice(&self) -> (T, T) {
+        (self.value, self.value)
+    }
+}
+
+// `T: Copy` holds in the block above, not here.
+methods<T> Holder<T> {
+    fn taken(&self) -> T {
+        self.value
+    }
+}
+
+fn main() {}

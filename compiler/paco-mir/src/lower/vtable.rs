@@ -63,6 +63,9 @@ impl Lowerer<'_> {
             operand = Operand::Copy(Place::Deref { address: Box::new(operand), ty: pointee });
             ty = *inner;
         }
+        if args.iter().any(has_effects) {
+            operand = self.freeze(operand, &paco_types::dyn_pair());
+        }
         let pair = match operand {
             Operand::Copy(place) | Operand::Move(place) => place,
             constant @ Operand::Constant(_) => {
@@ -75,7 +78,7 @@ impl Lowerer<'_> {
         let vtable = Operand::Copy(field(pair.clone(), 1));
         let callee = Operand::Copy(field(Place::Deref { address: Box::new(vtable), ty: table_ty }, index));
         let mut call_args = vec![Operand::Copy(field(pair, 0))];
-        call_args.extend(args.iter().map(|arg| self.lower_operand(arg)));
+        call_args.extend(self.lower_operand_values(args));
         let ty = self.type_of(call_expr);
         let destination = if matches!(ty, Type::Unit) {
             None

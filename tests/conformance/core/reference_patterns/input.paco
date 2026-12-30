@@ -13,7 +13,7 @@ fn sum(pair: &(i64, i64)) -> i64 {
 fn apply(c: &Cmd, total: i64) -> i64 {
     match c {
         &Cmd::Add(n) => total + n,
-        &Cmd::Say(text) => {
+        Cmd::Say(text) => {
             print(text);
             total
         },
@@ -45,7 +45,7 @@ fn main() {
     let r = &p;
     let &(a, b) = r;
     print(a * b);
-    let name = "owned";
+    let name = 'n';
     let &copy = &name;
     print(copy);
     print(name);

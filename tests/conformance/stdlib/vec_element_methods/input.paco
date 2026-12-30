@@ -34,7 +34,7 @@ fn main() {
     v.insert(end, word("end", 9));
     show("after insert", &v);
     match v.last() {
-        Some(s) => print("last " + s),
+        Some(s) => print("last " + *s),
         None => print("last none"),
     }
     print(v.contains(&word("mid", 2)));
@@ -53,7 +53,7 @@ fn main() {
         None => print("pop none"),
     }
     match v.last() {
-        Some(s) => print("last " + s),
+        Some(s) => print("last " + *s),
         None => print("last none"),
     }
     v.push(word("again", 1));

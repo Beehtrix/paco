@@ -18,7 +18,7 @@ struct Held {
 fn sum(xs: &[]i64) -> i64 {
     let mut total = 0;
     for x in xs {
-        total += x;
+        total += *x;
     }
     total
 }
@@ -59,7 +59,7 @@ fn main() {
         pairs.push(&buf[i..i + 2]);
     }
     for pair in &pairs {
-        print(sum(pair));
+        print(sum(*pair));
     }
     let mut rest = &buf[0..6];
     while rest.len() > 0 {
@@ -80,7 +80,7 @@ fn main() {
     let mut by_key: Map<i64, &[]i64> = Map::new();
     by_key.insert(1, &buf[4..6]);
     match by_key.get(&1) {
-        Option::Some(found) => print(found.len()),
+        Option::Some(found) => print(sum(*found)),
         Option::None => print(0),
     }
     print(sum(whole(view)));

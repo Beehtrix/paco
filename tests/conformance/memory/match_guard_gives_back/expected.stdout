@@ -1,0 +1,19 @@
+drop a!
+big a!
+drop b!
+mid b!
+drop c!
+mid c!
+drop d!
+small d!1
+drop e!
+c e!
+d
+-- nest
+drop n!
+one n!
+drop q!
+two q!
+drop r!
+rest big r!
+none

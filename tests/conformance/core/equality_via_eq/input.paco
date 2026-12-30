@@ -32,7 +32,7 @@ enum Shape {
             },
             Shape::Line(a) => match *other {
                 Shape::Dot => false,
-                Shape::Line(b) => a == b,
+                Shape::Line(b) => *a == b,
             },
         }
     }

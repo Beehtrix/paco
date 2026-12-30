@@ -1,0 +1,3 @@
+error[PACO-E0314] input.paco:4:5: method `next` or `iter_mut` not found for `Set`: `for` needs one of them
+  note: it has `iter`, so write `for x in &value`
+

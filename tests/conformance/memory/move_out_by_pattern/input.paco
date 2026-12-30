@@ -1,0 +1,11 @@
+fn main() {
+    let text = "a" + "b";
+    match &text {
+        &inner => print(inner),
+    }
+    let maybe = Some("c" + "d");
+    match maybe {
+        whole @ Some(part) => print(part),
+        None => {}
+    }
+}

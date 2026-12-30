@@ -5,7 +5,7 @@ enum Token {
 
 fn describe(t: &Token) -> string {
     match t {
-        Token::Word(w) => w,
+        Token::Word(w) => w.clone(),
     }
 }
 

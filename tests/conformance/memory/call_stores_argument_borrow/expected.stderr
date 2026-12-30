@@ -1,0 +1,7 @@
+error[PACO-E0602] input.paco:21:5: borrow of local `n` is stored in `refs`, which outlives it; `n` is dropped at the end of this scope
+  note at input.paco:24:5: `n` is dropped here
+error[PACO-E0602] input.paco:25:5: borrow of local `m` is stored in `handlers`, which outlives it; `m` is dropped at the end of this scope
+  note at input.paco:29:5: `m` is dropped here
+error[PACO-E0602] input.paco:30:5: borrow of local `k` is stored in `bag`, which outlives it; `k` is dropped at the end of this scope
+  note at input.paco:33:5: `k` is dropped here
+

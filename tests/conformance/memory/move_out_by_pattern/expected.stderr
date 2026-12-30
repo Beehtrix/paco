@@ -1,0 +1,3 @@
+error[PACO-E0504] input.paco:4:10: cannot move out of `inner`: it is behind a borrow; borrow it or `clone()` it
+error[PACO-E0504] input.paco:8:22: cannot move out of `part`: `whole` already holds the whole value; borrow it or `clone()` it
+

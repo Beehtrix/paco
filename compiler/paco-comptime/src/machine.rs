@@ -578,7 +578,8 @@ impl<'p, 'b> Machine<'p, 'b> {
     }
 
     /// A moved local gives up ownership, a moved field or payload of one is
-    /// taken out of it (as in codegen), anything else is cloned.
+    /// taken out of it (as in codegen). The borrow checker rejects a move out
+    /// of anything else.
     fn owned_operand(&mut self, operand: &Operand) -> Result<Vec<u8>, Error> {
         let ty = self.operand_ty(operand);
         let value = self.operand(operand)?;
@@ -595,7 +596,9 @@ impl<'p, 'b> Machine<'p, 'b> {
                 self.memory.write(address, &vec![0; value.len()])?;
                 Ok(value)
             }
-            _ => self.clone_value(&ty, value),
+            // An owned string made from a literal.
+            Operand::Constant(_) => self.clone_value(&ty, value),
+            _ => unreachable!("`{operand:?}` moves a `{}` out of a place its reader does not own", ty.name()),
         }
     }
 
@@ -615,17 +618,6 @@ impl<'p, 'b> Machine<'p, 'b> {
                 Place::Local(local) => !self.frame().body.is_load_alias(*local),
                 base => self.owned_projection(base),
             }
-    }
-
-    fn owned_as(&mut self, operand: &Operand, expected: &Type) -> Result<Vec<u8>, Error> {
-        if let Type::Borrow { ty: inner, .. } = self.operand_ty(operand)
-            && *inner == *expected
-        {
-            let pointer = self.pointer(operand)?;
-            let value = self.memory.read(pointer, self.size_of(expected))?;
-            return self.clone_value(expected, value);
-        }
-        self.owned_operand(operand)
     }
 
     fn write_place(&mut self, place: &Place, value: &[u8]) -> Result<(), Error> {
@@ -863,10 +855,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                     return Ok(());
                 }
                 let value = match rvalue {
-                    Rvalue::Use(operand) => {
-                        let expected = self.place_ty(place);
-                        self.owned_as(operand, &expected)?
-                    }
+                    Rvalue::Use(operand) => self.owned_operand(operand)?,
                     _ => self.rvalue(rvalue)?,
                 };
                 if matches!(rvalue, Rvalue::Load { .. }) {
@@ -908,6 +897,11 @@ impl<'p, 'b> Machine<'p, 'b> {
     fn rvalue(&mut self, rvalue: &Rvalue) -> Result<Vec<u8>, Error> {
         match rvalue {
             Rvalue::Use(operand) => self.owned_operand(operand),
+            Rvalue::Clone(place) => {
+                let ty = self.place_ty(place);
+                let value = self.operand(&Operand::Copy(place.clone()))?;
+                self.clone_value(&ty, value)
+            }
             Rvalue::UnaryOp(op, operand) => {
                 let ty = self.operand_ty(operand);
                 let value = self.operand(operand)?;
@@ -1056,11 +1050,11 @@ impl<'p, 'b> Machine<'p, 'b> {
         let mut bytes = vec![0u8; self.size_of(ty)];
         match (ty, variant) {
             (Type::Struct(name, args), None) => {
-                for ((declared, offset), field) in self.layouts.struct_fields(name, args).into_iter().zip(fields) {
+                for ((_, offset), field) in self.layouts.struct_fields(name, args).into_iter().zip(fields) {
                     if self.operand_ty(field) == Type::Unit {
                         continue;
                     }
-                    let value = self.owned_as(field, &declared)?;
+                    let value = self.owned_operand(field)?;
                     bytes[offset as usize..offset as usize + value.len()].copy_from_slice(&value);
                 }
             }
@@ -1297,7 +1291,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                 if matches!(operand, Operand::Constant(Constant::Unit)) {
                     return self.fail("reached code with no value to return");
                 }
-                let value = self.owned_as(operand, &return_ty)?;
+                let value = self.owned_operand(operand)?;
                 self.drop_all_owned()?;
                 Ok(Flow::Return(value))
             }
@@ -1322,7 +1316,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             let auto_ref =
                 matches!(param, Some(Type::Borrow { .. })) && !matches!(self.operand_ty(arg), Type::Borrow { .. });
             values.push(match param {
-                Some(param) if !auto_ref => self.owned_as(arg, &param)?,
+                Some(_) if !auto_ref => self.owned_operand(arg)?,
                 Some(_) => self.operand_address(arg)?.to_le_bytes().to_vec(),
                 None => self.operand(arg)?,
             });
@@ -1400,6 +1394,13 @@ impl<'p, 'b> Machine<'p, 'b> {
             "bytes_write_string" => self.bytes_write_string(args)?,
             "slice_sort" => self.slice_sort(args)?,
             "slice_take" => self.slice_take(args)?,
+            "value_replace" => {
+                let address = u64::from_le_bytes(self.operand(&args[0])?[..8].try_into().expect("a pointer"));
+                let value = self.owned_operand(&args[1])?;
+                let old = self.memory.read(address, value.len())?;
+                self.memory.write(address, &value)?;
+                Some(old)
+            }
             "string_hash" => self.string_hash(args)?,
             "uint_to_string" => {
                 let value = self.int_operand(&args[0], &Type::Int(IntWidth::U64))? as u64;

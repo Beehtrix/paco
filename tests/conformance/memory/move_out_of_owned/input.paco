@@ -1,7 +1,6 @@
 // Binding or moving a field or payload out of a value this function owns
-// moves it, so each value is dropped exactly once (spec §3, "Drop"). What
-// is read through a borrow, an element, a closure capture or a type with its
-// own `Drop`, and what an arm with a guard binds, is still a copy.
+// moves it, so each value is dropped exactly once (spec §3, "Drop"). An arm
+// whose guard rejects it gives back what it bound.
 use stdlib::string;
 
 struct Noisy {
@@ -28,10 +27,11 @@ enum Two {
 
 struct Counted {
     key: i64,
-    drops: Cell<i64>,
+    drops: Rc<Cell<i64>>,
 
     fn drop(&mut self) {
-        self.drops.set(self.drops.get() + 1);
+        let count = self.drops.get();
+        count.set(count.get() + 1);
     }
 }
 
@@ -51,8 +51,8 @@ fn both(i: i64) -> Two {
     Two::Both(noisy("x", i), noisy("y", i))
 }
 
-fn counted(key: i64, drops: &Cell<i64>) -> Counted {
-    Counted { key: key, drops: *drops }
+fn counted(key: i64, drops: &Rc<Cell<i64>>) -> Counted {
+    Counted { key: key, drops: drops.clone() }
 }
 
 fn passthrough(r: Result<Noisy, string>) -> Result<Noisy, string> {
@@ -62,7 +62,7 @@ fn passthrough(r: Result<Noisy, string>) -> Result<Noisy, string> {
 }
 
 /// Sorts `n` values and reports how many were dropped during the sort.
-fn sort_drops(n: i64, drops: &Cell<i64>) {
+fn sort_drops(n: i64, drops: &Rc<Cell<i64>>) {
     let mut v: Vec<Counted> = Vec::new();
     for i in 0..n {
         v.push(counted((i * 7) % n, drops));
@@ -74,7 +74,7 @@ fn sort_drops(n: i64, drops: &Cell<i64>) {
             in_order = false;
         }
     }
-    print("sorted " + n.to_string() + " in order: " + in_order.to_string() + ", dropped while sorting: " + drops.get().to_string());
+    print("sorted " + n.to_string() + " in order: " + in_order.to_string() + ", dropped while sorting: " + drops.get().get().to_string());
 }
 
 fn main() {
@@ -98,7 +98,7 @@ fn main() {
         Two::Both(x, _) => print("got " + x.name),
         Two::Nothing => print("nothing"),
     }
-    print("-- a guard binds a copy, the arm it selects moves");
+    print("-- a rejected guard gives the payload back");
     match some(5) {
         Some(n) if n.name == "nope" => print("guard " + n.name),
         Some(n) => print("got " + n.name),
@@ -129,12 +129,12 @@ fn main() {
     m = pair(13);
     print("got " + a12.name + " " + m.a.name);
     print("-- sort moves elements");
-    let drops = Cell::new(0);
+    let drops = Rc::new(Cell::new(0));
     sort_drops(20, &drops);
-    print("dropped after: " + drops.get().to_string());
-    drops.set(0);
+    print("dropped after: " + drops.get().get().to_string());
+    drops.get().set(0);
     sort_drops(40, &drops);
-    print("dropped after: " + drops.get().to_string());
+    print("dropped after: " + drops.get().get().to_string());
     print("-- comptime moves too");
     let joined = comptime {
         let t = ("comp" + "time", "!");

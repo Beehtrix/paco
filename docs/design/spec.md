@@ -106,18 +106,18 @@ Decisions:
 
 ### Evaluation order
 
-Evaluation is strictly left to right. In a binary operator, an operand's
-value is fixed when it is evaluated.
+Evaluation is strictly left to right, and an operand's value is fixed when it
+is evaluated: `f(x, bump(&mut x))` passes the value `x` had before `bump` ran.
 
 1. A binary operator evaluates its left operand, then its right; the left
    value is the one from before the right ran. `&&` and `||` evaluate the
-   right operand only when needed.
+   right operand only when needed. `+` and the comparisons on strings borrow
+   both operands, so the right one cannot change the left (rule 8).
 2. A call evaluates the callee, then the receiver, then the arguments left to
    right. A `&mut self` receiver's place is evaluated first, but its borrow
    starts at the call, so `v.push(v.len())` is accepted.
-3. `place = value` evaluates the place's sub-expressions and the value before
-   storing. The index of an indexed place runs before the value; a field or
-   local target's value runs first. `place op= value` evaluates the place's
+3. `place = value` evaluates the place's sub-expressions (the index in
+   `v[i]`), then `value`, then stores. `place op= value` evaluates the place's
    sub-expressions once, then `value`, then reads the place, applies the
    operator and stores.
 4. A struct, enum or union literal evaluates its field expressions in the
@@ -125,9 +125,11 @@ value is fixed when it is evaluated.
    left to right; `[value; N]` evaluates `value` once.
 5. `a[i]` evaluates `a`, then `i`, then checks bounds. `a..b` evaluates `a`,
    then `b`.
-6. The address of a place is computed at the read, store or call, after
-   everything rules 1–5 put before it: in `v[i] = grow(&mut v)`, `grow` runs
-   first and `v[i]` is located in the buffer as it is afterwards.
+6. The address of a place is computed, and its bounds checked, at the read,
+   store or call, after everything rules 1–5 put before it: in
+   `v[i] = grow(&mut v)`, `grow` runs first and `v[i]` is located in the
+   buffer as it is afterwards. `v[0].push(grow(&mut v))` and
+   `v[i] += grow(&mut v)` behave the same way.
 7. If evaluation panics, the values already produced are dropped in reverse
    order of creation. A temporary lives until the end of the statement that
    created it; a condition temporary is dropped before the body runs, and a
@@ -193,8 +195,42 @@ first non-`Copy` field.
 Whether a binding copies depends only on its type, never on how its initializer is
 written: `let k = if x < 0 { -x } else { x };` and `let p = &v[i];` copy exactly as
 their annotated spellings do. Inside a generic item, a parameter bounded by `Copy`
-copies; one without the bound moves. `T: Copy` is satisfied only by `Copy` types, so
+copies; one without the bound moves. A `Numeric` or `Float` bound counts as `Copy`,
+since only primitives satisfy them. `T: Copy` is satisfied only by `Copy` types, so
 a struct without the derive, a `string` or a `[]T` is rejected where it is required.
+
+Only a value the code owns can be moved: a local, a field of one, or a temporary.
+Reading a non-`Copy` value as an owned one out of `*r`, `r.field`, `v[i]`, a
+borrowed `self` or a closure's capture is `PACO-E0504`, and the compiler never
+inserts a clone to make it work:
+
+```paco
+fn first(names: &Vec<string>) -> string {
+    names[0]              // ERROR PACO-E0504: an element is not ours to move
+}
+
+fn first_copy(names: &Vec<string>) -> string {
+    names[0].clone()      // the allocation is visible
+}
+
+fn first_view(names: &Vec<string>) -> &string {
+    &names[0]             // or borrow it
+}
+```
+
+The same holds where a pattern would take a part that isn't free to go: `&x`
+against a borrow, a name inside `whole @ Some(part)`, and a guard that moves a name
+its own pattern bound, since the guard may still reject the arm. `print`, the
+`assert` macros, `==` and the other comparisons only read their operands.
+
+`let b = a;` moves a `&mut T` binding. Passing one as an argument or using it as
+a receiver reborrows it for the call, so it stays usable afterwards: with
+`v: &mut Vec<i64>`, `g(v); g(v);` is accepted.
+
+To take a value out of a place that cannot be moved from, such as a field
+reached through `&mut`, put another one in: `mem::replace(&mut self.name, name)`
+(`stdlib::mem`) returns the old value, and `self.next.take()` moves an `Option`
+out and leaves `None`.
 
 A value moved inside a loop is valid on the next iteration when every path through
 the body gives it a new value first (`s = relay(s);`). A move that some path leaves
@@ -272,9 +308,14 @@ A closure may run more than once, so its body cannot move a captured value
 out of it — the second run would move a value it no longer owns. That is
 `PACO-E0504`, with a note to `clone()` the value or to pass it as an argument.
 Assigning to a captured variable is `PACO-E0381` for the same reason: the
-closure holds a copy, so the caller would never see the assignment. Mutate
+closure holds its own value, so the caller would never see the assignment. Mutate
 shared state through a `Cell` (or a `Mutex` across tasks) instead.
 
+
+A call can store one argument in another. When it passes a `&mut H` and `H` can
+hold a borrow, every borrow in the other arguments counts as held by the `H`
+afterwards, so `register(&mut handlers, || *r + 1)` keeps what `r` points at
+borrowed for as long as `handlers` is used (`PACO-E0602`).
 
 ### Lifetime inference
 
@@ -295,7 +336,13 @@ A struct field, enum variant, tuple, `Option`, collection element or closure
 capture may hold a borrow, again with no annotation. Such a value is inferred
 to borrow from everything it was built from, and a function whose result may
 hold a borrow borrows from its reference arguments (from `self` for a
-method). The compiler rejects every way such a value could outlive the owner
+method). The items an iterator's `next` returns are the exception: when each
+borrow in them comes from a shared borrow the iterator holds, they borrow what
+it borrows and may outlive it (*detached*). Any other item borrows the iterator
+and must be dead before the next `next` (*lending*, `PACO-E0604`). A lending
+iterator is driven by `for` and by calling `next`, and nothing else: generic code
+over `Iter` may keep an item across a `next`, so the type does not satisfy that
+bound, by value or as `&mut I` (`PACO-E0340`). The compiler rejects every way such a value could outlive the owner
 it borrows from:
 
 - returning it from the function that owns the borrowed local — as a tail
@@ -332,6 +379,10 @@ let node = Rc::new(Node { value: 1 });
 let another_ref = node.clone();   // bumps the counter, doesn't copy the data
 ```
 
+`clone()` is how one value gets two owners, on an `Rc` as on anything else. Nothing
+is shared or duplicated without it, so every allocation and every counter bump a
+program makes for ownership's sake is written in its source.
+
 Dropping the last `Rc`/`Arc` (or `Cell`, `RefCell`, `Mutex`, `RwLock`) handle
 drops the shared value.
 
@@ -349,10 +400,9 @@ A moved-out binding is not dropped, including when the move happened on only
 some paths. Moving a field or a payload out of a binding the function owns
 (`let x = p.a`, `match opt { Some(v) => .. }`, `let (a, b) = t`) moves that
 part and leaves the binding unusable; its other parts are still dropped with
-it. Reading a non-`Copy` value through a borrow, out of an element, out of a
-closure's capture or out of a type with its own `Drop` yields a copy, which is
-dropped on its own, and so does a binding in a `match` arm with a guard or in
-an or-pattern. A panic runs the drops of every frame it unwinds (§8).
+it. The parts of a type with its own `Drop` can't be moved out one by one
+(`PACO-E0503`). An arm whose guard is false gives back what its pattern bound,
+so the next arm still finds the whole value. A panic runs the drops of every frame it unwinds (§8).
 
 A type opts into custom cleanup with the prelude trait `Drop`:
 
@@ -405,13 +455,23 @@ consistent with the method-placement convention in
 ### Iterating with `for`
 
 `for PAT in e` walks a range (`0..n`, `0..=n`); an iterator, any value with
-`next(&mut self) -> Option<T>`, which the loop takes over; or a collection with
-`iter(&self)`, which the loop calls first. `Vec<T>` and `[]T` have `iter`: it
-yields each element as `T`, the value `v[i]` reads, so `v` is still usable
-after the loop. `Map<K, V>::iter` yields each entry as a `(K, V)` pair and
-`Set<T>::iter` each element as `T`, both in **unspecified order**: neither
-insertion nor key order is promised, so a program that needs one sorts the
-entries itself.
+`next(&mut self) -> Option<T>`, which the loop takes over; or a collection, in
+one of three forms chosen by the type of `e`:
+
+| Form | Calls | Binds | `c` afterwards |
+|---|---|---|---|
+| `for x in &c` | `c.iter()` | `x: &T` | usable |
+| `for x in &mut c` | `c.iter_mut()` | `x: &mut T` | usable, changed |
+| `for x in c` | `c.into_iter()` | `x: T` | consumed |
+
+`Vec<T>`, `[]T` and `Map<K, V>` have all three, and none allocates or copies an
+element. A map binds a pair: `(&K, &V)`, `(&K, &mut V)` or `(K, V)`. `Set<T>` has
+`iter` and `into_iter` only, since an element or a key changed in place would
+stay filed under its old hash. A map and a set are walked in **unspecified
+order**: neither insertion nor key order is promised, so a program that needs
+one sorts the entries itself. `for x in &mut it` over an iterator drives it
+through the borrow and leaves it usable afterwards. The collection stays
+borrowed for the whole loop, so changing it inside the body is `PACO-E0604`.
 
 A range is a value like any other. `a..b` is a `Range<T>`, each value from `a`
 up to `b` without `b`, and `a..=b` a `RangeInclusive<T>`, `b` included even when
@@ -425,10 +485,10 @@ context expects.
 `PAT` is any irrefutable pattern, as in `let`: a name, a tuple, a struct.
 
 ```paco
-for name in names { print(name) }
-print(names.len());     // `names` was not moved
-for (word, count) in counts { total = total + count }
-for Point { x, y } in points { dot = dot + x * y }
+for name in &names { print(name) }
+print(names.len());     // `names` was only borrowed
+for (word, count) in &mut counts { *count = *count + 1 }
+for Point { x, y } in points { dot = dot + x * y }    // consumes `points`
 ```
 
 ### Struct mutability
@@ -661,9 +721,30 @@ let inc = |&x: &i64| x + 1;
 
 A `match` on a borrow (`&E` or `&mut E`, a parameter or `&value`) whose arms
 look inside it — a variant, struct, tuple, literal or range pattern — matches
-the referent, as `match *e` would: the arms use `E`'s patterns, the payload is
-bound by value, and the borrow is not moved. A `match` whose arms are only
-names, `_` and reference patterns matches the borrow itself.
+the referent: the arms use `E`'s patterns, each name is bound to a borrow of its
+part, `&P` through `&E` and `&mut P` through `&mut E`, and the borrow is not
+moved. Nested patterns see through every borrow on the way. The names keep the
+matched value borrowed while they are used. A `match` whose arms are only names,
+`_` and reference patterns matches the borrow itself.
+
+A `match` on a place its value can't be moved out of (`self.field` in a method
+taking `&self` or `&mut self`, `v[i]`, a captured local) borrows the place in the
+same way unless its type is `Copy`: `&mut` when the place can be changed, `&`
+otherwise. A `match` on an owned local or a temporary moves the parts it binds.
+
+```paco
+enum Shape {
+    Circle(f64),
+    Named(string, i64),
+}
+
+fn grow(shape: &mut Shape) {
+    match shape {
+        Shape::Circle(radius) => *radius = *radius * 2.0, // `radius: &mut f64`
+        Shape::Named(_, size) => *size += 1,
+    }
+}
+```
 
 ---
 
@@ -779,11 +860,14 @@ operands are only read, so neither is moved.
 An overloaded binary operator `a op b` is the call `a.method(b)`, and its operands
 follow the method's parameters: the left operand is borrowed for a `&self`
 receiver, the right operand is moved when the parameter is `Self` by value and the
-type is not `Copy`, and borrowed when the parameter is `&Self` (the form above). The
-ordering operators `<`, `<=`, `>`, `>=` on a type with `fn cmp(&self, other) -> i64`
+type is not `Copy`, and borrowed when the parameter is `&Self` (the form above).
+Comparing must not consume, so a non-`Copy` type satisfies `Eq` or `Ord` only when
+its `eq` or `cmp` takes `other: &Self`. The
+ordering operators `<`, `<=`, `>`, `>=` on a type with `fn cmp(&self, other: &Self) -> i64`
 evaluate `a.cmp(b)` against `0`, as `Ord` requires; a type without `cmp` cannot be
 ordered. On a struct or enum, `a == b` is `a.eq(b)` and `a != b` is `!a.eq(b)`, as
-`Eq` requires; a struct or enum without `eq` cannot be compared. Of the primitives,
+`Eq` requires; a struct or enum without `eq` cannot be compared. `==` and `!=` on
+two borrows of a primitive compare the values. Of the primitives,
 the integers, the floats except FP8, `char`, `bool` (`false < true`) and `string`
 (byte by byte) satisfy `Ord`.
 
@@ -1644,8 +1728,8 @@ problem the language creates.
 | Free functions | `print`, `panic` |
 
 Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`),
-I/O (`stdlib::io`), TCP sockets (`stdlib::net`), maths (`stdlib::math`) and gradients
-(`stdlib::autodiff`). `stdlib::net` provides `listen`, `Listener::accept` and
+I/O (`stdlib::io`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
+(`stdlib::autodiff`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
 `stdlib` today, but are marked for extraction to official libraries outside `stdlib`
@@ -1673,8 +1757,8 @@ have `sort()` for `T: Ord` and `sort_by(compare)`, both stable and O(n log n);
 `sort()` orders floats by the IEEE total order.
 
 `Vec<T>` also has `pop() -> Option<T>`, `remove(i) -> T`, `insert(i, value)`,
-`truncate(len)`, `clear()`, `is_empty()`, `last() -> Option<T>` (a copy, like
-`get`), `clone() -> Vec<T>` for `T: Clone`, `eq(&self, other: Vec<T>) -> bool`
+`truncate(len)`, `clear()`, `is_empty()`, `last() -> Option<&T>` (a borrow, like
+`get`), `clone() -> Vec<T>` for `T: Clone`, `eq(&self, other: &Vec<T>) -> bool`
 for `T: Eq` (which `==` uses), and, for `T: Eq`, `contains(&value)`. `pop` and
 `remove` move the element
 out to the caller, and `truncate` and `clear` drop what they remove, so each

@@ -1,0 +1,19 @@
+module main;
+
+struct Bag {
+    items: Vec<string>,
+
+    fn get(&self, i: i64) -> Option<&string> {
+        Option::Some(&self.items[i])
+    }
+}
+
+fn first() -> Option<&string> {
+    let mut bag = Bag { items: Vec::new() };
+    bag.items.push("a" + "b");
+    bag.get(0)
+}
+
+fn main() {
+    print(first().is_some());
+}
