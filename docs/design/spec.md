@@ -337,11 +337,29 @@ struct Lexer {
 - A borrow made through a `&mut` variable or parameter borrows that variable,
   also when a call makes it: after `let part = &mut buf[0..2]` and
   `let r = first(part)`, neither `part` nor `buf` can be changed while `r` is
-  used. Once `r` is no longer used, `part` can be used again.
+  used. Once `r` is no longer used, `part` can be used again. The same holds when
+  the call stores the borrow in another argument, as `all.push(part)` does.
 - A closure captures whole variables, and moving a field out of a variable moves
   the variable (`PACO-E0606`).
 - A borrow that one iteration of a loop leaves in a variable from outside the
   loop is still live when the next iteration starts.
+- A borrow that a call of a closure leaves in a variable the closure captures is
+  still live when the closure is called again (`PACO-E0604`).
+- A `drop` method uses the borrows its value holds. When dropping a value runs
+  one that can reach a borrow, in the value or in a value inside it, the borrow
+  is live until the drop: to the end of the scope, or until the value is moved on
+  every path. Locals are dropped last declared first, so such a value can't
+  borrow a local declared after it (`PACO-E0602`):
+
+  ```paco
+  fn read() -> i64 {
+      let mut n = 1;
+      let guard = Guard { p: &mut n };  // `Guard` has a `drop` that writes `*p`
+      n                                 // error: `guard` is dropped after this
+  }
+  ```
+
+  A value whose drop runs no such method keeps its borrows only while it is used.
 
 A function used as a value has one of two types, `fn(A) -> R` and
 `move fn(A) -> R`: see "Closures" below.
@@ -1187,7 +1205,9 @@ decides which method runs. On a concrete type, `value.method(args)` and
 blocks. When the candidates come from several instantiations of one generic trait,
 the argument types choose. If none or more than one remains, the call is
 `PACO-E0369`, and it names the trait: `Trait<Args>::method(value, args)`. There is no
-other overloading: two inherent methods with one name are `PACO-E0314`.
+other overloading: two inherent methods with one name are `PACO-E0314`. A method that
+two imported modules each add to one type of a third is `PACO-E0369` where it is
+called: the order of the imports never chooses.
 
 **Bounds.** A bound keeps its trait arguments, so `T: From<X>` and `T: From<Y>` are
 different bounds. A bound may fix an associated type: `I: Iter<Item = i64>` accepts an
@@ -2335,6 +2355,10 @@ import. Call sites stay qualified — `io::read_file(path)`, never a bare
 `read_file`. Two modules may export the same name without conflict, and every
 call site states where its callee came from, which removes an entire class of
 ambiguity when reading a fragment of code out of context.
+
+A file binds each name to one module: two imports that would bind the same name,
+such as `use a::util` and `use b::util`, are an error (`PACO-E1006`), and `as`
+gives one of them another name.
 
 ### The prelude
 

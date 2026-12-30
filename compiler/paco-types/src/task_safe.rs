@@ -36,6 +36,8 @@ struct Decl {
     unsafe_member: Option<UnsafePath>,
     holds_borrow: bool,
     holds_fn: bool,
+    /// It declares a `drop` method of its own.
+    has_drop: bool,
     /// The declarations its fields name, by index.
     fields: Vec<usize>,
 }
@@ -174,7 +176,7 @@ impl TaskTypes {
                     _ => continue,
                 };
                 own.insert(name, declared.len());
-                declared.push((home, item));
+                declared.push((home, name, item));
             }
             let mut uses = HashMap::new();
             if home == 0 {
@@ -194,8 +196,8 @@ impl TaskTypes {
         }
         let prelude = imports.iter().position(|(name, _)| name.is_empty()).map(|index| index + 1);
         let mut builder = Builder { scopes, prelude, decls: Vec::new() };
-        for (home, item) in &declared {
-            let mut decl = Decl::default();
+        for (home, name, item) in &declared {
+            let mut decl = Decl { has_drop: declares_drop(modules[*home], name, item), ..Decl::default() };
             let (members, vouched) = match item {
                 Item::Struct(item) => (read_fields(&item.fields), is_marked(&item.attrs)),
                 Item::Enum(item) => {
@@ -316,6 +318,18 @@ impl TaskTypes {
         }
     }
 
+    /// Whether dropping a value of the struct or enum `name` runs a `drop`
+    /// method that can reach a borrow in the value: one its fields declare, or
+    /// one of its type arguments when `borrowed_args`.
+    pub fn drop_reaches_borrow(&self, name: &str, borrowed_args: bool) -> bool {
+        self.names.get(name).is_some_and(|index| {
+            self.reachable(*index).any(|decl| {
+                self.decls[decl].has_drop
+                    && (borrowed_args || self.reachable(decl).any(|held| self.decls[held].holds_borrow))
+            })
+        })
+    }
+
     /// `root` and every declaration its fields lead to.
     fn reachable(&self, root: usize) -> impl Iterator<Item = usize> + '_ {
         let mut seen = HashSet::from([root]);
@@ -326,6 +340,27 @@ impl TaskTypes {
             Some(next)
         })
     }
+}
+
+/// Whether the struct or enum `name`, declared by `item` in `module`, has a
+/// `drop` method, there or in a `methods` block.
+fn declares_drop(module: &Module, name: &str, item: &Item) -> bool {
+    let has_drop = |methods: &[ast::FnDecl]| methods.iter().any(|method| method.name == "drop");
+    let declared = match item {
+        Item::Struct(decl) => has_drop(&decl.methods),
+        Item::Enum(decl) => has_drop(&decl.methods),
+        _ => false,
+    };
+    declared
+        || module.items.iter().any(|item| match item {
+            Item::Methods(block) => match &block.target {
+                Ty::Path(path, _) | Ty::Generic { path, .. } => {
+                    path.last().is_some_and(|last| last == name) && has_drop(&block.methods)
+                }
+                _ => false,
+            },
+            _ => false,
+        })
 }
 
 pub(crate) fn is_marked(attrs: &[ast::Attribute]) -> bool {

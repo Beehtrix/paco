@@ -27,7 +27,7 @@ use crate::body::{
     Profile, QuoteTemplate, Rvalue, Statement, Terminator, UnOp,
 };
 use crate::comptime::{ComptimeKey, ComptimeValue, splice_sites};
-use crate::impls::{ImplTable, block_owner};
+use crate::impls::{ImplTable, block_owner, is_qualified, method_symbol};
 use crate::layout::scalar_layout;
 use crate::type_layout::TypeLayouts;
 use closure::Captured;
@@ -96,6 +96,9 @@ pub struct TypeRegistry<'a> {
     /// Bare names the prelude (or another import written without a qualifier)
     /// puts in scope, mapped to the module-qualified symbol that defines them.
     imported_symbols: HashMap<String, String>,
+    /// `Type::method` of each method an imported module adds to a type it does
+    /// not declare, mapped to the symbol in the module that holds the block.
+    added_methods: HashMap<String, String>,
     /// Symbols of the entry module, for a generic body lowered in another
     /// module: its own `Type::method` is not local there, and the bare type
     /// name it sees names the entry module's type.
@@ -129,6 +132,7 @@ impl<'a> TypeRegistry<'a> {
             own_symbols: std::collections::HashSet::new(),
             exported_symbols: std::collections::HashSet::new(),
             imported_symbols: HashMap::new(),
+            added_methods: HashMap::new(),
             global_symbols: HashMap::new(),
             slice_generics: &[],
             impls: None,
@@ -137,6 +141,9 @@ impl<'a> TypeRegistry<'a> {
         registry.collect_module(module, "");
         for (qualifier, imported_module) in imports {
             registry.collect_pub_items(imported_module, qualifier);
+            if !qualifier.is_empty() {
+                registry.collect_added_methods(imported_module, qualifier);
+            }
             if qualifier.is_empty() {
                 let prefix = imported_module.name.as_ref().map_or("core", |decl| decl.name.as_str());
                 registry.collect_imported_symbols(imported_module, prefix);
@@ -177,6 +184,30 @@ impl<'a> TypeRegistry<'a> {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Records the methods `module` adds to types it does not declare
+    /// (`methods shapes::Sq { .. }`, `methods<T> Option<T> { .. }`).
+    fn collect_added_methods(&mut self, module: &'a Module, qualifier: &str) {
+        let declares = |owner: &str| {
+            module.items.iter().any(|item| match item {
+                Item::Struct(decl) => decl.name == owner,
+                Item::Enum(decl) => decl.name == owner,
+                _ => false,
+            })
+        };
+        for item in &module.items {
+            let Item::Methods(block) = item else { continue };
+            let Some(owner) = block_owner(&block.target) else { continue };
+            if is_primitive_type_name(&owner) || declares(&owner) {
+                continue;
+            }
+            for method in block.methods.iter().filter(|method| !is_qualified(method)) {
+                let Some(symbol) = method_symbol(qualifier, block, method) else { continue };
+                self.extensions.entry((owner.clone(), method.name.clone())).or_insert(method);
+                self.added_methods.entry(format!("{owner}::{}", method.name)).or_insert(symbol);
             }
         }
     }
@@ -248,6 +279,16 @@ impl<'a> TypeRegistry<'a> {
         paco_types::is_copy(ty, &self.copy_types)
     }
 
+    /// Whether `ty` is a user type that derives `Copy`, which `is_copy` leaves out.
+    fn derives_copy(&self, ty: &Type) -> bool {
+        let attrs = match ty {
+            Type::Struct(name, _) => self.structs.get(name).map(|decl| &decl.attrs),
+            Type::Enum(name, _) => self.enums.get(name).map(|decl| &decl.attrs),
+            _ => None,
+        };
+        attrs.is_some_and(|attrs| paco_syntax::ast::has_derive(attrs, "Copy"))
+    }
+
     pub fn with_own_qualifier(mut self, qualifier: &str) -> Self {
         self.own_qualifier = qualifier.to_string();
         self
@@ -273,7 +314,7 @@ impl<'a> TypeRegistry<'a> {
         if !self.own_qualifier.is_empty() && self.own_symbols.contains(name) {
             return format!("{}::{name}", self.own_qualifier);
         }
-        if let Some(mapped) = self.imported_symbols.get(name) {
+        if let Some(mapped) = self.imported_symbols.get(name).or_else(|| self.added_methods.get(name)) {
             return mapped.clone();
         }
         if let Some(mapped) = self.global_symbols.get(name) {
@@ -3923,7 +3964,7 @@ impl<'a> Lowerer<'a> {
                     self.push(Statement::Assign(Place::Local(temp), borrow));
                     return Operand::Copy(Place::Local(temp));
                 }
-                if self.is_copy(&ty) && self.borrowed_self(expr).is_some() {
+                if self.borrowed_self(expr).is_some() && (self.is_copy(&ty) || self.registry.derives_copy(&ty)) {
                     return Operand::Copy(Place::Deref { address: Box::new(Operand::Copy(local.place)), ty });
                 }
                 if self.is_copy(&ty) { Operand::Copy(local.place) } else { Operand::Move(local.place) }

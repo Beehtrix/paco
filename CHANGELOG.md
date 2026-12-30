@@ -279,6 +279,29 @@ prints it.
   ([#406](https://github.com/pacolang/paco/issues/406)).
 - A `match` whose first arm takes any value builds in release for every type
   ([#493](https://github.com/pacolang/paco/issues/493)).
+- A value whose `drop` method can reach what it borrows keeps the borrow until it
+  is dropped. A local could be read, changed or moved before that, and the `drop`
+  then changed the value that had been read or read one that was gone. It is
+  `PACO-E0604`, `PACO-E0606` or `PACO-E0607`, and `PACO-E0602` when the borrowed
+  local is dropped first
+  ([#403](https://github.com/pacolang/paco/issues/403)).
+- A closure can't change what an earlier call of it left borrowed: the next call
+  read freed memory. It is `PACO-E0604`
+  ([#402](https://github.com/pacolang/paco/issues/402)).
+- `self` of a `#[derive(Copy)]` type, put in a tuple, a variant or a `Box` by a
+  method that takes `&self`, is the value and not its address
+  ([#390](https://github.com/pacolang/paco/issues/390)).
+- A module bound to another name (`use n as q`) works everywhere its own name
+  does: a call through it crashed the compiler. Two modules with the same name in
+  different directories are different modules, where the second one used to be
+  taken for the first, and binding one name to two modules is `PACO-E1006`
+  ([#370](https://github.com/pacolang/paco/issues/370),
+  [#419](https://github.com/pacolang/paco/issues/419)).
+- A method that a module adds to another module's type (`methods shapes::Sq { .. }`)
+  or to one of the prelude's can be called from a third module. The call used to
+  crash the compiler ([#461](https://github.com/pacolang/paco/issues/461)). When
+  two imported modules add the same method to one type, calling it is
+  `PACO-E0369` ([#466](https://github.com/pacolang/paco/issues/466)).
 - A file in a subdirectory of a project, such as `src/main.paco`, can import the
   dependencies that `paco.mod` declares. `paco check`, `run` and `build` only
   looked for `paco.mod` next to the file
@@ -330,6 +353,11 @@ prints it.
   variable used after that borrow ends: with `let part = &mut buf`,
   `set(&mut part[0]); print(part[0]);` was rejected with `PACO-E0604`
   ([#369](https://github.com/pacolang/paco/issues/369)).
+- A `&mut` variable that a call keeps, in its result or in another argument, can't
+  be used until that is no longer used: with `r: &mut Vec<string>`, both
+  `let held = hold(r)` and `all.push(r)` let `r.push(x)` change the `Vec` that
+  `held` and `all` still pointed to. It is `PACO-E0604`
+  ([#459](https://github.com/pacolang/paco/issues/459)).
 - `paco test` compiles a test with its whole module instead of one file. A
   `main_test.paco` next to a `main.paco` works, a test sees what the other files
   of its directory declare, and a test in a subdirectory can use the project's
