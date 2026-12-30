@@ -11,6 +11,7 @@ mod boxes;
 mod c_values;
 mod captures;
 mod cells;
+mod channels;
 mod deprecated;
 mod dims;
 mod floats;
@@ -18,6 +19,7 @@ mod layout_queries;
 mod lints;
 mod named;
 mod repr;
+mod scopes;
 mod task_safe;
 mod traits;
 mod unions;
@@ -32,6 +34,7 @@ pub use named::{AtomInfo, AtomSource, ShapeRow, record_shapes};
 use paco_syntax::generators::{GENERATOR, LENDING_GENERATOR, Lending, lending_generators};
 use paco_syntax::parse::expr_span;
 pub use repr::{Consts, EnumRepr, Repr, ReprSpec, enum_repr, enum_repr_spec, module_consts, struct_repr};
+pub use scopes::ScopeRole;
 pub use task_safe::{Callee, GenericCall, TaskTypes, UnsafeKind, UnsafePath, is_generator};
 pub use traits::{
     AssocEntry, ImplBlock, Projection, TraitCall, TraitId, match_types, names_autodiff_trait, trait_name,
@@ -287,6 +290,7 @@ pub struct TypedModule<'a> {
     seen_through: HashMap<*const Expr, usize>,
     union_bases: HashSet<*const Expr>,
     captures: HashMap<*const Expr, Captures>,
+    scope_roles: HashMap<*const Expr, ScopeRole>,
     locals: paco_resolve::Locals,
     atoms: HashMap<String, AtomInfo>,
     atoms_by_local: HashMap<LocalId, Vec<String>>,
@@ -429,6 +433,11 @@ impl<'a> TypedModule<'a> {
     /// How each closure captures the outer locals its body names.
     pub fn captures(&self) -> &HashMap<*const Expr, Captures> {
         &self.captures
+    }
+
+    /// Each closure written in a call of `scope` or `Scope::spawn`.
+    pub fn scope_roles(&self) -> &HashMap<*const Expr, ScopeRole> {
+        &self.scope_roles
     }
 
     /// Each method receiver and field base that is used through the `Rc`s and
@@ -635,6 +644,7 @@ pub fn infer_module_with_imports<'a>(
             seen_through: program.seen_through.into_inner(),
             union_bases: program.union_bases.into_inner(),
             captures: program.captures.into_inner(),
+            scope_roles: program.scope_roles.into_inner(),
             locals: program.locals,
             task_types: program.task_types,
             generic_calls,
@@ -679,6 +689,7 @@ fn run_checks_with_imports(module: &Module, imports: &[(String, &Module)], repor
         }
     }
     check_derivatives(module, &program, reporter);
+    channels::check_capacities(module, &program, reporter);
     check_instantiation_limits(&program, reporter);
     for ty in program.types.borrow_mut().values_mut() {
         if has_unbound_variant_param(ty) {
@@ -1099,6 +1110,9 @@ struct Program {
     /// The bases of the fields that an assignment writes.
     union_writes: RefCell<HashSet<*const Expr>>,
     captures: RefCell<HashMap<*const Expr, Captures>>,
+    scope_roles: RefCell<HashMap<*const Expr, ScopeRole>>,
+    /// The functions the module being checked declares.
+    own_functions: HashSet<String>,
     /// Receivers whose method borrows the place itself, and whether by `&mut`.
     receivers: RefCell<HashMap<*const Expr, bool>>,
     /// The parameter names of the function each argument list goes to, by its
@@ -2282,11 +2296,19 @@ impl Program {
         let bytes_ref = Type::Borrow { mutable: false, ty: Box::new(bytes) };
         let u64_ty = Type::Int(IntWidth::U64);
         let i32_ty = Type::Int(IntWidth::I32);
+        let scope = Type::Borrow { mutable: false, ty: Box::new(Type::Struct("Scope".to_string(), Vec::new())) };
         let safe_builtins = [
             ("stderr_write", vec![Type::String], Type::Unit),
             ("rt_sleep_ns", vec![u64_ty.clone()], Type::Unit),
             ("rt_monotonic_ns", Vec::new(), u64_ty.clone()),
-            ("rt_wall_ns", Vec::new(), u64_ty),
+            ("rt_wall_ns", Vec::new(), u64_ty.clone()),
+            ("rt_scope_open", Vec::new(), u64_ty.clone()),
+            ("rt_scope_select", vec![scope.clone()], Type::Unit),
+            ("rt_scope_limit", vec![scope.clone(), u64_ty.clone()], Type::Unit),
+            ("rt_scope_deadline", vec![scope.clone(), u64_ty.clone()], Type::Unit),
+            ("rt_scope_cancel", vec![scope.clone()], Type::Unit),
+            ("rt_scope_wait", vec![scope], Type::Enum("Option".to_string(), vec![Type::String])),
+            ("rt_cancelled", Vec::new(), Type::Bool),
             ("rt_exit", vec![i32_ty.clone()], Type::Unit),
             ("fs_read_to_string", vec![string_ref.clone(), string_mut.clone()], i32_ty.clone()),
             ("fs_write_string", vec![string_ref.clone(), string_ref.clone()], i32_ty.clone()),
@@ -2313,20 +2335,28 @@ impl Program {
                 },
             );
         }
-        self.functions.insert(
-            "rt_wait_fd".to_string(),
-            FunctionSig {
-                param_names: Rc::from([]),
-                generics: Vec::new(),
-                params: vec![Type::Int(IntWidth::I32), Type::Int(IntWidth::I32)],
-                body_params: vec![Type::Int(IntWidth::I32), Type::Int(IntWidth::I32)],
-                return_ty: Type::Int(IntWidth::I32),
-                receiver: None,
-                requires_unsafe: true,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
+        let i32_ty = Type::Int(IntWidth::I32);
+        // The caller vouches for the descriptor, and for the scope's address.
+        let unsafe_builtins = [
+            ("rt_wait_fd", vec![i32_ty.clone(), i32_ty.clone()], i32_ty),
+            ("rt_scope_close", vec![u64_ty], Type::Unit),
+        ];
+        for (name, params, return_ty) in unsafe_builtins {
+            self.functions.insert(
+                name.to_string(),
+                FunctionSig {
+                    param_names: Rc::from([]),
+                    generics: Vec::new(),
+                    params: params.clone(),
+                    body_params: params,
+                    return_ty,
+                    receiver: None,
+                    requires_unsafe: true,
+                    requires_comptime: false,
+                    extern_abi: None,
+                },
+            );
+        }
     }
 
     fn register_prelude_pointer_builtins(&mut self) {
@@ -2592,7 +2622,7 @@ impl Program {
                     "Result".to_string(),
                     vec![Type::Generic("T".to_string()), Type::Struct("TaskPanic".to_string(), Vec::new())],
                 ),
-                receiver: Some(Receiver { mutable: false, by_value: false }),
+                receiver: Some(Receiver { mutable: false, by_value: true }),
                 requires_unsafe: false,
                 requires_comptime: false,
                 extern_abi: None,
@@ -2616,22 +2646,24 @@ impl Program {
         }
     }
 
-    /// A `TaskPanic` is read through this method, never through its field.
+    /// A `TaskPanic` is read through these methods, never through its fields.
     fn register_prelude_task_panic_methods(&mut self) {
-        self.methods.insert(
-            ("TaskPanic".to_string(), "message".to_string()),
-            FunctionSig {
-                param_names: Rc::from([]),
-                generics: Vec::new(),
-                params: Vec::new(),
-                body_params: vec![Type::Struct("TaskPanic".to_string(), Vec::new())],
-                return_ty: Type::String,
-                receiver: Some(Receiver { mutable: false, by_value: false }),
-                requires_unsafe: false,
-                requires_comptime: false,
-                extern_abi: None,
-            },
-        );
+        for (name, return_ty) in [("message", Type::String), ("is_cancelled", Type::Bool)] {
+            self.methods.insert(
+                ("TaskPanic".to_string(), name.to_string()),
+                FunctionSig {
+                    param_names: Rc::from([]),
+                    generics: Vec::new(),
+                    params: Vec::new(),
+                    body_params: vec![Type::Struct("TaskPanic".to_string(), Vec::new())],
+                    return_ty,
+                    receiver: Some(Receiver { mutable: false, by_value: false }),
+                    requires_unsafe: false,
+                    requires_comptime: false,
+                    extern_abi: None,
+                },
+            );
+        }
     }
 
     /// `Box<T>`; the rest of its methods are written in `stdlib::core`.
@@ -3203,6 +3235,7 @@ impl Program {
                     let bounds = self.record_bounds(function.name.clone(), &[], function, None, &[]);
                     let signature = self.function_sig(function, None, &[], &bounds, &[], reporter);
                     self.functions.insert(function.name.clone(), signature);
+                    self.own_functions.insert(function.name.clone());
                     self.register_function_attrs(function.name.clone(), function);
                     if let Some(limit) = instantiation_limit(function) {
                         self.instantiation_limits.insert(function.name.clone(), limit);
@@ -7160,7 +7193,7 @@ fn infer_closure(
     context.closure_params = inner.closure_params;
     context.unresolved_closure_params = inner.unresolved_closure_params;
     context.open_lets = inner.open_lets;
-    Type::Fn(param_types, Box::new(ret), None, false, is_move)
+    Type::Fn(param_types, Box::new(ret), None, false, is_move || program.is_scoped_task(expr))
 }
 
 /// Calls `visit` with each `return` and each `?` that leaves the closure with
@@ -7642,6 +7675,7 @@ fn infer_function_signature_call(
     if program.builtin_test_asserts.contains(name) {
         return infer_test_assert_call(call, name, args, span, program, context, reporter);
     }
+    program.note_scope_body(name, args);
     if signature.requires_unsafe {
         require_unsafe(program, reporter, span, context.in_unsafe, &format!("calling `{name}`"));
     }
@@ -7692,7 +7726,7 @@ fn check_lending_callbacks(
 ) {
     for (param, arg) in signature.params.iter().zip(args) {
         let Type::Fn(lent, ret, None, ..) = param else { continue };
-        if !lent.iter().any(|ty| matches!(ty, Type::Borrow { .. })) {
+        if program.is_scope_body(arg) || !lent.iter().any(|ty| matches!(ty, Type::Borrow { .. })) {
             continue;
         }
         let may_borrow = signature.generics.iter().any(|name| {
@@ -7881,6 +7915,7 @@ fn infer_method_call(
     }
     if let Some(ty) =
         infer_object_call(receiver, &receiver_ty, receiver_borrow, method, args, span, program, context, reporter)
+            .or_else(|| scopes::check_spawn(&receiver_ty, method, args, span, program, context, reporter))
     {
         return ty;
     }
@@ -7888,9 +7923,7 @@ fn infer_method_call(
         return infer_pointer_method(&receiver_ty, *mutable, pointee, method, args, span, program, context, reporter);
     }
     if receiver_ty == Type::Error {
-        for arg in args {
-            infer_expr(arg, program, context, reporter);
-        }
+        args.iter().for_each(|arg| drop(infer_expr(arg, program, context, reporter)));
         return Type::Error;
     }
     let Some(type_name) = target_type_name(&receiver_ty) else {

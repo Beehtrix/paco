@@ -5,8 +5,11 @@
 //! uses the thread's.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::join::TaskPanic;
+use crate::scope::Scope;
 use crate::stack::StackFrame;
 
 /// Frees a value [`start_recording`] was given.
@@ -22,15 +25,54 @@ pub(crate) struct Locals {
     pub(crate) stack: *const StackFrame,
     /// The autodiff tapes recording, innermost last.
     recording: Vec<(*mut (), Release)>,
-    /// The message of the panic the task is unwinding.
-    unwinding: Option<String>,
+    /// The panic the task is unwinding, or its cancellation.
+    unwinding: Option<TaskPanic>,
     /// How many frames are running the drops they owe on the way out.
     cleaning: u32,
+    /// The scope the task or job belongs to; none for a thread that runs neither.
+    owner: Option<Arc<Scope>>,
+    is_job: bool,
+    /// The scopes open on the task, innermost last.
+    pub(crate) scopes: Vec<Arc<Scope>>,
+    /// The scope the next task goes into, when it isn't the current one.
+    pub(crate) selected: Option<Arc<Scope>>,
 }
 
 impl Locals {
     pub(crate) const fn new() -> Self {
-        Self { stack: std::ptr::null(), recording: Vec::new(), unwinding: None, cleaning: 0 }
+        Self {
+            stack: std::ptr::null(),
+            recording: Vec::new(),
+            unwinding: None,
+            cleaning: 0,
+            owner: None,
+            is_job: false,
+            scopes: Vec::new(),
+            selected: None,
+        }
+    }
+
+    pub(crate) fn of_task(owner: Arc<Scope>) -> Self {
+        let mut locals = Self::new();
+        locals.owner = Some(owner);
+        locals
+    }
+
+    pub(crate) fn of_job(owner: Option<Arc<Scope>>) -> Self {
+        let mut locals = Self::new();
+        locals.owner = owner;
+        locals.is_job = true;
+        locals
+    }
+
+    pub(crate) fn owner(&self) -> Option<&Arc<Scope>> {
+        self.owner.as_ref()
+    }
+
+    /// The scope whose cancellation ends the running task's waits: none in a job,
+    /// or in the drops of a task that is unwinding.
+    pub(crate) fn cancellable(&self) -> Option<&Arc<Scope>> {
+        self.owner.as_ref().filter(|_| !self.is_job && self.unwinding.is_none())
     }
 }
 
@@ -107,11 +149,20 @@ pub(crate) fn release_recording() {
 /// starting nothing, when the task is already unwinding one: the new panic came
 /// from a drop run on the way out.
 pub fn start_unwinding(message: String) -> bool {
+    unwind(TaskPanic { message, cancelled: false })
+}
+
+/// [`start_unwinding`], for a task whose scope was cancelled.
+pub(crate) fn cancel_current() {
+    unwind(TaskPanic::cancelled());
+}
+
+fn unwind(panic: TaskPanic) -> bool {
     with(|locals| {
         if locals.unwinding.is_some() {
             return false;
         }
-        locals.unwinding = Some(message);
+        locals.unwinding = Some(panic);
         paco_rt_unwinding_count.fetch_add(1, Ordering::Relaxed);
         true
     })
@@ -132,14 +183,14 @@ pub fn leave_cleanup() {
     with(|locals| locals.cleaning -= 1);
 }
 
-/// Ends the running task's unwinding, returning the panic's message.
-pub fn take_unwinding() -> Option<String> {
+/// Ends the running task's unwinding, returning its panic.
+pub fn take_unwinding() -> Option<TaskPanic> {
     with(|locals| {
-        let message = locals.unwinding.take();
-        if message.is_some() {
+        let panic = locals.unwinding.take();
+        if panic.is_some() {
             paco_rt_unwinding_count.fetch_sub(1, Ordering::Relaxed);
         }
-        message
+        panic
     })
 }
 
@@ -184,9 +235,9 @@ mod tests {
             let while_cleaning = super::unwinding();
             let second = super::start_unwinding("second".to_string());
             super::leave_cleanup();
-            (first, while_cleaning, second, super::unwinding(), super::take_unwinding())
+            (first, while_cleaning, second, super::unwinding(), super::take_unwinding().expect("it unwinds").message)
         });
         let observed = task.join().expect("the task ends its own unwinding");
-        assert_eq!(observed, (true, false, false, true, Some("first".to_string())));
+        assert_eq!(observed, (true, false, false, true, "first".to_string()));
     }
 }

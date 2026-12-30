@@ -1,7 +1,8 @@
 //! What a closure borrows, and what may leave it (spec §3, "Closures").
 
-use paco_types::{CaptureMode, Type};
+use paco_types::{CaptureMode, ScopeRole, Type};
 
+use super::scopes::{captured_origins, check_task, scope_escapes};
 use super::tasks::check_move_captures;
 use super::*;
 
@@ -13,16 +14,18 @@ const CLOSURE_ENV: &str = "<closure>";
 #[derive(Debug)]
 pub(super) struct ClosureFrame {
     /// The state where the closure is written.
-    outer: OwnershipState,
+    pub(super) outer: OwnershipState,
     /// What each parameter that holds a borrow borrows: something that lives
     /// only for the call.
-    params: Vec<LocalId>,
-    is_move: bool,
+    pub(super) params: Vec<LocalId>,
+    /// What a `move` closure owns.
+    owned: Vec<LocalId>,
+    pub(super) role: Option<ScopeRole>,
     /// What the closure can change, which its result may not borrow.
     exclusive: Vec<Owner>,
-    span: Span,
+    pub(super) span: Span,
     /// Borrows the body stores in outer locals.
-    stored: RefCell<Vec<(LocalId, BorrowBinding)>>,
+    pub(super) stored: RefCell<Vec<(LocalId, BorrowBinding)>>,
 }
 
 impl ClosureFrame {
@@ -39,7 +42,7 @@ impl Owner {
 }
 
 impl Program {
-    fn hidden_local(&self) -> LocalId {
+    pub(super) fn hidden_local(&self) -> LocalId {
         let hidden = self.hidden_locals.get() + 1;
         self.hidden_locals.set(hidden);
         LocalId(u32::MAX - hidden)
@@ -113,7 +116,8 @@ pub(super) fn declare_envs(expr: &Expr, program: &Program, state: &mut Ownership
 
 /// What the value of a closure expression borrows: its environment, and each
 /// local it captured by reference with what that local borrows. A `move`
-/// closure borrows nothing.
+/// closure borrows nothing, unless it is a task of a `scope`. What a scope runs
+/// is run once and never kept, so its environment lends nothing.
 pub(super) fn closure_origins(
     closure: &Expr,
     is_move: bool,
@@ -121,25 +125,23 @@ pub(super) fn closure_origins(
     program: &Program,
     state: &OwnershipState,
 ) -> Vec<BorrowOrigin> {
-    if is_move {
+    let role = program.scope_role(closure);
+    if is_move && role != Some(ScopeRole::Task) {
         return Vec::new();
     }
     let created_at = expr_span(closure);
-    let origin = |owner, mutable| BorrowOrigin { owner, mutable, created_at, local_escape: false, field_path: None };
-    let mut origins = vec![origin(program.env_owner(closure), false)];
-    for (id, mode) in program.captures_of(closure, body, state) {
-        let Some(binding) = state.binding_by_id(Some(id)) else { continue };
-        if matches!(mode, CaptureMode::Ref | CaptureMode::RefMut) {
-            let owner = Owner::local(Some(id), binding.name.clone());
-            origins.push(origin(owner, mode == CaptureMode::RefMut));
-        }
-        origins.extend(binding.borrows.iter().map(|borrow| BorrowOrigin {
-            owner: borrow.owner.clone(),
-            mutable: borrow.mutable && mode != CaptureMode::Ref,
-            created_at: borrow.created_at,
-            local_escape: borrow.local_escape,
-            field_path: None,
-        }));
+    let env = BorrowOrigin {
+        owner: program.env_owner(closure),
+        mutable: false,
+        created_at,
+        local_escape: false,
+        field_path: None,
+    };
+    let mut origins: Vec<_> = role.is_none().then_some(env).into_iter().collect();
+    origins.extend(captured_origins(&program.captures_of(closure, body, state), created_at, state));
+    if role == Some(ScopeRole::Task) {
+        // The scope holds all of it; the handle holds what the result can.
+        origins.retain(|origin| !origin.mutable);
     }
     origins
 }
@@ -149,16 +151,19 @@ pub(super) fn check_closure(closure: &Expr, program: &Program, state: &mut Owner
     let span = *span;
     let captures = program.captures_of(closure, body, state);
     let errors = reporter.diagnostics().len();
+    let role = program.scope_role(closure);
+    let tasks = (role == Some(ScopeRole::Body)).then(|| state.declare_scope_tasks(program));
 
     let mut entry = state.clone();
-    let (mut inner, stored) = check_call_of(closure, &captures, &entry, program, reporter);
-    let mut carried = carry_stored(&mut entry, &stored, span);
+    let (mut inner, stored) = check_call_of(closure, &captures, tasks, &entry, program, reporter);
+    // What a scope runs, it runs once.
+    let mut carried = carry_stored(&mut entry, &stored, span) && role.is_none();
     let mut kept = stored;
     // A borrow that one call leaves in a captured local is live when the next
     // one starts, so the body is checked again until no call leaves a new one.
     while carried {
         let (again, stored) =
-            check_again(program, reporter, |again| check_call_of(closure, &captures, &entry, program, again));
+            check_again(program, reporter, |again| check_call_of(closure, &captures, None, &entry, program, again));
         inner = again;
         carried = carry_stored(&mut entry, &stored, span);
         kept.extend(stored);
@@ -166,12 +171,16 @@ pub(super) fn check_closure(closure: &Expr, program: &Program, state: &mut Owner
     report_captures_moved_by_the_closure(&captures, state, &inner, reporter);
 
     if *is_move {
-        check_move_captures(closure, body, span, program, state, reporter);
-        for (id, _) in captures {
+        if role == Some(ScopeRole::Task) {
+            check_task(closure, &captures, program, state, reporter);
+        } else {
+            check_move_captures(closure, body, span, program, state, reporter);
+        }
+        for &(id, _) in &captures {
             consume_local(id, span, state, reporter);
         }
     } else if reporter.diagnostics().len() == errors {
-        for (id, mode) in captures {
+        for &(id, mode) in &captures {
             let Some(binding) = state.binding_by_id(Some(id)) else { continue };
             if matches!(mode, CaptureMode::Ref | CaptureMode::RefMut) {
                 let borrow = BorrowBinding {
@@ -186,18 +195,28 @@ pub(super) fn check_closure(closure: &Expr, program: &Program, state: &mut Owner
             }
         }
     }
+    if role == Some(ScopeRole::Task) && !is_move {
+        check_task(closure, &captures, program, state, reporter);
+    }
+    if let Some(tasks) = tasks {
+        state.end_scope_tasks(tasks);
+    }
     for (id, borrow) in kept {
-        if let Some(binding) = state.binding_by_id_mut(Some(id)) {
+        if state.holds_scope_tasks(id) {
+            state.lend_to_tasks(id, borrow);
+        } else if let Some(binding) = state.binding_by_id_mut(Some(id)) {
             binding.borrows.push(borrow);
         }
     }
 }
 
 /// Checks one call of `closure`, started in the state `entry`. Returns the state
-/// at its end and the borrows it stored in outer locals.
+/// at its end and the borrows it stored in outer locals. `tasks` is what the
+/// tasks of the `scope` that calls it borrow.
 fn check_call_of(
     closure: &Expr,
     captures: &[(LocalId, CaptureMode)],
+    tasks: Option<LocalId>,
     entry: &OwnershipState,
     program: &Program,
     reporter: &mut Reporter,
@@ -223,12 +242,16 @@ fn check_call_of(
     let frame = Rc::new(ClosureFrame {
         outer: entry.clone(),
         params: param_owners,
-        is_move: *is_move,
+        owned: captures.iter().filter(|_| *is_move).map(|(id, _)| *id).collect(),
+        role: program.scope_role(closure),
         exclusive,
         span,
         stored: RefCell::default(),
     });
     inner.closure = Some(frame.clone());
+    if let Some(tasks) = tasks {
+        inner.open_scope(&frame.params, tasks, frame.clone());
+    }
     declare_envs(body, program, &mut inner);
     consume_expr(body, program, &mut inner, reporter);
     if inner.reachable {
@@ -311,6 +334,10 @@ pub(super) fn check_closure_result(
     }
     for origin in borrow_origins_from_expr(value, program, state) {
         let owner = &origin.owner;
+        if let Some(diagnostic) = scope_escapes(frame, owner, expr_span(value), state) {
+            reporter.push(diagnostic);
+            return;
+        }
         if owner.id.is_some_and(|id| frame.params.contains(&id)) {
             continue;
         }
@@ -319,7 +346,7 @@ pub(super) fn check_closure_result(
         let (message, note) = if !outer {
             reporter.push(escaped_origin(&origin, expr_span(value), None));
             return;
-        } else if frame.is_move {
+        } else if owner.id.is_some_and(|id| frame.owned.contains(&id)) {
             (
                 format!("a `move` closure cannot return a borrow of `{}`, which it owns", owner.name),
                 "the borrow would dangle once the closure is dropped; return an owned value",
@@ -360,7 +387,8 @@ pub(super) fn check_closure_stores(frame: &ClosureFrame, state: &OwnershipState,
     }
     let mut outer: Vec<_> = state.scopes[..frame.depth()].iter().flat_map(|scope| scope.values()).collect();
     outer.sort_by_key(|binding| binding.id);
-    for binding in outer {
+    // `lend_to_tasks` has recorded what tasks borrow.
+    for binding in outer.into_iter().filter(|binding| !state.holds_scope_tasks(binding.id)) {
         let before = frame.outer.binding_by_id(Some(binding.id)).map_or(&[][..], |before| &before.borrows);
         for borrow in &binding.borrows {
             if before.iter().any(|before| same_borrow(before, borrow) && before.created_at == borrow.created_at) {

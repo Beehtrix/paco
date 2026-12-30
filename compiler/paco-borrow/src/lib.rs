@@ -19,6 +19,7 @@ mod closures;
 mod imports;
 mod lenders;
 mod places;
+mod scopes;
 mod tasks;
 
 use closures::{
@@ -149,6 +150,7 @@ fn run_checks(
         program.trait_paths = Rc::new(calls.trait_paths);
         program.string_consts = Rc::new(calls.string_consts);
         program.captures = Rc::new(typed.captures().clone());
+        program.scope_roles = Rc::new(typed.scope_roles().clone());
         program.opened = Rc::new(typed.opened().clone());
         program.tasks = RefCell::new(TaskSummary::new(module, typed));
     }
@@ -288,6 +290,11 @@ struct Program {
     union_bases: Rc<HashSet<*const Expr>>,
     /// How each closure captures the outer locals it names.
     captures: Rc<HashMap<*const Expr, paco_types::Captures>>,
+    /// Each closure written in a call of `scope` or `Scope::spawn`.
+    scope_roles: Rc<HashMap<*const Expr, paco_types::ScopeRole>>,
+    /// The scopes each task closure may belong to, once its call is reached;
+    /// `None` when one isn't known.
+    task_scopes: RefCell<HashMap<*const Expr, Option<Vec<Rc<scopes::OpenScope>>>>>,
     /// The hidden local that holds each closure's environment.
     envs: RefCell<HashMap<*const Expr, LocalId>>,
     hidden_locals: Cell<u32>,
@@ -775,7 +782,7 @@ impl Program {
             ("JoinHandle".to_string(), "join".to_string()),
             FunctionSignature {
                 generics: Vec::new(),
-                params: vec![self_ref.clone()],
+                params: vec![Ty::Path(vec!["Self".to_string()], root)],
                 return_ty: Some(result_of(t(), "TaskPanic")),
             },
         );
@@ -890,8 +897,16 @@ impl Program {
             ("TaskPanic".to_string(), "message".to_string()),
             FunctionSignature {
                 generics: Vec::new(),
-                params: vec![self_ref],
+                params: vec![self_ref.clone()],
                 return_ty: Some(Ty::Path(vec!["string".to_string()], root)),
+            },
+        );
+        self.methods.insert(
+            ("TaskPanic".to_string(), "is_cancelled".to_string()),
+            FunctionSignature {
+                generics: Vec::new(),
+                params: vec![self_ref],
+                return_ty: Some(Ty::Path(vec!["bool".to_string()], root)),
             },
         );
     }
@@ -1146,6 +1161,8 @@ struct OwnershipState {
     bounds: Rc<HashMap<String, Vec<String>>>,
     /// The closure whose body this is, if any.
     closure: Option<Rc<ClosureFrame>>,
+    /// The `scope` calls whose closures this code is in, outermost first.
+    open_scopes: Vec<Rc<scopes::OpenScope>>,
     withheld: Rc<lenders::Withheld>,
 }
 
@@ -1169,6 +1186,7 @@ impl OwnershipState {
             return_body: None,
             yields_detached: false,
             closure: None,
+            open_scopes: Vec::new(),
             withheld: Rc::default(),
         }
     }
@@ -2730,6 +2748,7 @@ fn check_method_call(
 ) {
     let receiver_ty = used_ty(receiver, program, state);
     let shared = shared_value(receiver, program);
+    scopes::note_spawn(receiver, args, program, state);
     if method == "send"
         && receiver_ty.as_ref().and_then(type_name).as_deref() == Some("Sender")
         && let Some(value) = args.first()
@@ -4055,7 +4074,11 @@ fn method_call_borrow_origins(
             Vec::new()
         };
     };
-    signature_borrow_origins(expr, Some((receiver, method)), signature, args, program, state)
+    let mut origins = signature_borrow_origins(expr, Some((receiver, method)), signature, args, program, state);
+    if method == "join" {
+        scopes::leave_scopes(&mut origins, state);
+    }
+    origins
 }
 
 /// What the result of `call` borrows, by the signature of what it calls.
@@ -4479,8 +4502,7 @@ fn check_borrow_conflict(span: Span, new_borrow: &BorrowBinding, state: &Ownersh
     if let Some((holder, existing)) = active_borrows_of(&new_borrow.owner, state).find(|(_, existing)| {
         (new_borrow.mutable || existing.mutable) && !lenders.iter().any(|lender| std::ptr::eq(*lender, *existing))
     }) {
-        // The iterator a `for` keeps has no name in the source.
-        let holder = if holder.starts_with('$') { "the `for` loop".to_string() } else { format!("`{holder}`") };
+        let holder = scopes::holder_name(holder);
         reporter.push(with_borrow_labels(
             Diagnostic::error(
                 "PACO-E0604",

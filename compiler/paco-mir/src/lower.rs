@@ -1678,6 +1678,11 @@ impl<'a> Lowerer<'a> {
         Operand::Move(Place::Local(result_local))
     }
 
+    fn lower_task_panic_is_cancelled(&mut self, receiver: &Expr) -> Operand {
+        let base = Box::new(self.lower_place_through_borrows(receiver));
+        Operand::Copy(Place::Field { base, field: "cancelled".to_string() })
+    }
+
     /// Lowers `panic.message()`: the panic's own string, copied because a
     /// `&self` method cannot move it to the caller. `string_concat` with an
     /// empty string is the copy `string::clone` builds.
@@ -1814,6 +1819,7 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_join_handle_join(&mut self, receiver: &Expr, call_expr: &Expr) -> Operand {
+        // The runtime only reads the handle, which is dropped with its owner.
         let handle_operand = self.lower_handle_receiver(receiver);
 
         let result_ty = self.type_of(call_expr);
@@ -1880,10 +1886,17 @@ impl<'a> Lowerer<'a> {
 
         self.switch_to(panic_block);
         let task_panic_ty = Type::Struct("TaskPanic".to_string(), Vec::new());
+        let cancelled = self.declare_local(None, Type::Bool, false);
+        let is_cancelled = Operand::Constant(Constant::Int(2, IntWidth::I32));
+        self.push(Statement::Assign(
+            Place::Local(cancelled),
+            Rvalue::BinaryOp(BinOp::Eq, Operand::Copy(Place::Local(status_local)), is_cancelled),
+        ));
         let task_panic = self.declare_local(None, task_panic_ty.clone(), false);
+        let fields = vec![Operand::Move(Place::Local(message)), Operand::Copy(Place::Local(cancelled))];
         self.push(Statement::Assign(
             Place::Local(task_panic),
-            Rvalue::Aggregate { ty: task_panic_ty, variant: None, fields: vec![Operand::Move(Place::Local(message))] },
+            Rvalue::Aggregate { ty: task_panic_ty, variant: None, fields },
         ));
         self.push(Statement::Assign(
             Place::Local(result_local),
@@ -1930,6 +1943,7 @@ impl<'a> Lowerer<'a> {
         };
 
         let capacity = self.lower_operand(&args[0]);
+        let capacity = self.checked_capacity(capacity);
         let Type::Struct(_, sender_args) = &sender_ty else {
             panic!("`channel<T>` should type-check to a tuple of `Sender<T>` and `Receiver<T>`, found {sender_ty:?}")
         };
@@ -1981,6 +1995,29 @@ impl<'a> Lowerer<'a> {
 
         self.bind(self.binding_id(tx), sender_local);
         self.bind(self.binding_id(rx), receiver_local);
+    }
+
+    /// Panics unless a channel of this `capacity` can hold a value.
+    fn checked_capacity(&mut self, capacity: Operand) -> Operand {
+        if matches!(capacity, Operand::Constant(Constant::Int(1.., _))) {
+            return capacity;
+        }
+        let value = self.declare_local(None, Type::Int(IntWidth::I64), false);
+        self.push(Statement::Assign(Place::Local(value), Rvalue::Use(capacity)));
+        let empty = self.declare_local(None, Type::Bool, false);
+        let one = Operand::Constant(Constant::Int(1, IntWidth::I64));
+        let compare = Rvalue::BinaryOp(BinOp::Lt, Operand::Copy(Place::Local(value)), one);
+        self.push(Statement::Assign(Place::Local(empty), compare));
+        let (valid, invalid) = (self.reserve_block(), self.reserve_block());
+        self.finish_current(Terminator::SwitchInt {
+            discriminant: Operand::Copy(Place::Local(empty)),
+            targets: vec![(0, valid)],
+            otherwise: invalid,
+        });
+        self.switch_to(invalid);
+        self.lower_panic(Operand::Constant(Constant::Str("channel capacity must be at least 1".to_string())));
+        self.switch_to(valid);
+        Operand::Copy(Place::Local(value))
     }
 
     /// The free variables of `expr` — every identifier it references that
@@ -2194,6 +2231,8 @@ impl<'a> Lowerer<'a> {
             thunk.evaluated_places.insert(std::ptr::from_ref(*arg), Place::Local(value_local));
         }
 
+        // A task that is cancelled already ends here, dropping what it was given.
+        thunk.emit_call(CallTarget("paco_rt_start_task".to_string()), Vec::new(), Type::Unit);
         let result_operand = match args {
             [work] if std::ptr::eq(*work, operand) => {
                 let (Operand::Copy(work) | Operand::Move(work)) = thunk.lower_operand(operand) else {
@@ -4848,6 +4887,7 @@ impl<'a> Lowerer<'a> {
             ("JoinHandle", "join") => return self.lower_join_handle_join(receiver, call_expr),
             ("Generator" | "LendingGenerator", "next") => return self.lower_generator_next(receiver, call_expr),
             ("TaskPanic", "message") => return self.lower_task_panic_message(receiver),
+            ("TaskPanic", "is_cancelled") => return self.lower_task_panic_is_cancelled(receiver),
             _ => {}
         }
 

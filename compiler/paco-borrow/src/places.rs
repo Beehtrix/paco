@@ -20,6 +20,18 @@ fn is_reference(expr: &Expr, program: &Program, state: &OwnershipState) -> bool 
         || matches!(expr_ty(expr, program, state), Some(Ty::Borrow { .. }))
 }
 
+/// Whether the last pointer the place `expr` goes through is a raw one. What it
+/// points to isn't the local that holds it, and the `unsafe` code that reads it
+/// answers for how long that lives.
+fn is_behind_raw_pointer(expr: &Expr, program: &Program, state: &OwnershipState) -> bool {
+    let is_raw = |expr: &Expr| {
+        matches!(program.expr_types.get(&std::ptr::from_ref(expr)), Some(paco_types::Type::RawPointer { .. }))
+    };
+    std::iter::successors(place_base(expr), |expr| place_base(expr))
+        .find(|expr| is_raw(expr) || is_reference(expr, program, state))
+        .is_some_and(is_raw)
+}
+
 /// The origins of `&expr` or `&mut expr`.
 ///
 /// A place reached through a borrow belongs to what the borrow is of, and not
@@ -32,6 +44,9 @@ pub(super) fn place_borrow_origins(
     program: &Program,
     state: &OwnershipState,
 ) -> Vec<BorrowOrigin> {
+    if is_behind_raw_pointer(expr, program, state) {
+        return Vec::new();
+    }
     origins_behind(place_base(expr), program, state).unwrap_or_else(|| {
         borrow_owners_or_temporary(expr, mutable, program, state)
             .into_iter()

@@ -684,8 +684,9 @@ summarizes them for cross-reference only.
 Identifier = (* [A-Za-z_][A-Za-z0-9_]*  — not a keyword *) ;
 
 (* A function, method or field name. `iter` starts a generator only before
-   `fn`, so after `fn` or `.` it is a name: `b.iter(|| work())` (spec §12). *)
-Name       = Identifier | "iter" ;
+   `fn`, and `spawn` a task only where an expression starts, so after `fn` or
+   `.` each is a name: `b.iter(|| work())` (spec §12), `s.spawn(|| work())`. *)
+Name       = Identifier | "iter" | "spawn" ;
 
 Lifetime   = (* "'" Identifier  — e.g. 'a  'static *) ;
 

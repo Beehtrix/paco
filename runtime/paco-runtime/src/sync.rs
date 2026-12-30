@@ -3,6 +3,7 @@ use std::thread::Thread;
 use std::time::Duration;
 
 use crate::scheduler::SchedulerShared;
+use crate::scope::Cancelled;
 use crate::task::{self, Waker};
 
 #[derive(Clone)]
@@ -26,7 +27,23 @@ impl Notify {
         }
     }
 
-    pub(crate) fn park(&self) {
+    /// Waits for `notify`, or for the running task to be cancelled, after which
+    /// a `notify` that comes late does nothing.
+    pub(crate) fn park(&self) -> Result<(), Cancelled> {
+        match self {
+            Notify::Task(waker) => {
+                crate::stdout::flush_before_wait();
+                task::suspend_cancellable(waker)
+            }
+            Notify::Thread(_) => {
+                self.park_through();
+                Ok(())
+            }
+        }
+    }
+
+    /// Waits for `notify`, even in a task that is cancelled.
+    pub(crate) fn park_through(&self) {
         crate::stdout::flush_before_wait();
         match self {
             Notify::Task(_) => task::suspend_current(),

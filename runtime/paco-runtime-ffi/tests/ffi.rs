@@ -214,7 +214,7 @@ fn run_child(test: &str) -> std::process::Output {
 /// unwinding: with 101, if the panic was recorded with `message`.
 fn exit_unwinding(message: &str) -> ! {
     let recorded = paco_runtime::take_unwinding();
-    std::process::exit(if recorded.as_deref() == Some(message) { 101 } else { 1 })
+    std::process::exit(if recorded.is_some_and(|panic| panic.message == message) { 101 } else { 1 })
 }
 
 #[test]

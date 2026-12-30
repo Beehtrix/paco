@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use polling::{Event, Events, Poller};
 
 use crate::scheduler::SchedulerShared;
+use crate::scope::{Cancelled, Scope, check_cancelled};
 use crate::sync::Notify;
 
 /// A timer's place in the driver's queue: the deadline, then the order of
@@ -19,6 +20,13 @@ pub enum Wake {
     Ready,
     TimedOut,
     Stopped,
+    /// The task was cancelled, and is unwinding now.
+    Cancelled,
+}
+
+enum Timer {
+    Wake(Notify),
+    Cancel(Weak<Scope>),
 }
 
 /// Something that happens once, and wakes every task waiting for it.
@@ -94,7 +102,7 @@ pub enum Interest {
 pub(crate) struct IoDriver {
     poller: Poller,
     waiters: Mutex<HashMap<usize, Notify>>,
-    timers: Mutex<BTreeMap<TimerKey, Notify>>,
+    timers: Mutex<BTreeMap<TimerKey, Timer>>,
     next_key: AtomicUsize,
     shutdown: AtomicBool,
 }
@@ -163,7 +171,9 @@ impl IoDriver {
         let wake = added.map(|()| {
             let timer = deadline.map(|at| self.add_timer(at, notify.clone()));
             let wake = loop {
-                notify.park();
+                if let Err(Cancelled) = notify.park() {
+                    break Wake::Cancelled;
+                }
                 // The poll loop takes the waiter out when it reports an event.
                 if !self.waiters().contains_key(&key) {
                     break Wake::Ready;
@@ -186,6 +196,9 @@ impl IoDriver {
         if let Some(stop) = stop {
             stop.remove(key);
         }
+        if let Ok(Wake::Cancelled) = wake {
+            Cancelled.unwind();
+        }
         wake
     }
 
@@ -196,35 +209,46 @@ impl IoDriver {
         signal: &Signal,
         deadline: Option<Instant>,
         scheduler: &Arc<SchedulerShared>,
-    ) -> bool {
+    ) -> Wake {
         let key = self.next_key();
         let notify = Notify::current(scheduler);
         if !signal.add(key, notify.clone()) {
-            return true;
+            return Wake::Ready;
         }
         let timer = deadline.map(|at| self.add_timer(at, notify.clone()));
-        let fired = loop {
-            notify.park();
+        let wake = loop {
+            if let Err(Cancelled) = notify.park() {
+                break Wake::Cancelled;
+            }
             if signal.fired() {
-                break true;
+                break Wake::Ready;
             }
             if deadline.is_some_and(|at| at <= Instant::now()) {
-                break false;
+                break Wake::TimedOut;
             }
         };
         if let Some(timer) = timer {
             self.cancel_timer(&timer);
         }
         signal.remove(key);
-        fired
+        if wake == Wake::Cancelled {
+            Cancelled.unwind();
+        }
+        wake
     }
 
     /// Suspends the caller until `deadline`, without blocking its worker.
     pub(crate) fn sleep_until(&self, deadline: Instant, scheduler: &Arc<SchedulerShared>) {
+        if check_cancelled() {
+            return;
+        }
         let notify = Notify::current(scheduler);
         let key = self.add_timer(deadline, notify.clone());
         loop {
-            notify.park();
+            if let Err(cancelled) = notify.park() {
+                self.cancel_timer(&key);
+                return cancelled.unwind();
+            }
             // A thread can be unparked by an earlier wait's late wakeup.
             if !self.timers().contains_key(&key) {
                 return;
@@ -240,17 +264,25 @@ impl IoDriver {
         self.waiters.lock().expect("I/O waiter lock is never held across a panic")
     }
 
-    fn timers(&self) -> std::sync::MutexGuard<'_, BTreeMap<TimerKey, Notify>> {
+    fn timers(&self) -> std::sync::MutexGuard<'_, BTreeMap<TimerKey, Timer>> {
         self.timers.lock().expect("timer lock is never held across a panic")
     }
 
     /// Notifies `notify` once `deadline` has passed, unless the timer is
     /// cancelled first.
     pub(crate) fn add_timer(&self, deadline: Instant, notify: Notify) -> TimerKey {
+        self.schedule(deadline, Timer::Wake(notify))
+    }
+
+    pub(crate) fn add_cancellation(&self, deadline: Instant, scope: Weak<Scope>) -> TimerKey {
+        self.schedule(deadline, Timer::Cancel(scope))
+    }
+
+    fn schedule(&self, deadline: Instant, timer: Timer) -> TimerKey {
         let key = (deadline, self.next_key());
         let is_first = {
             let mut timers = self.timers();
-            timers.insert(key, notify);
+            timers.insert(key, timer);
             timers.first_key_value().is_some_and(|(first, _)| *first == key)
         };
         // The poll loop may already be waiting on a later deadline (or
@@ -271,9 +303,16 @@ impl IoDriver {
     fn fire_expired_timers(&self) {
         let now = Instant::now();
         let mut timers = self.timers();
+        // Cancelling takes locks under which others add timers.
+        let mut cancelled = Vec::new();
         while let Some(timer) = timers.first_entry().filter(|timer| timer.key().0 <= now) {
-            timer.remove().notify();
+            match timer.remove() {
+                Timer::Wake(notify) => notify.notify(),
+                Timer::Cancel(scope) => cancelled.extend(scope.upgrade()),
+            }
         }
+        drop(timers);
+        cancelled.iter().for_each(|scope| scope.cancel());
     }
 
     /// The next timer's deadline, if any, for the poll loop's timeout.

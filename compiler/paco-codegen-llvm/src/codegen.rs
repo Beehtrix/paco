@@ -40,6 +40,7 @@ const FFI_FUNCTIONS: &[(&str, usize, FfiReturn)] = &[
     ("paco_rt_join", 4, FfiReturn::Status),
     ("paco_rt_spawn", 4, FfiReturn::Pointer),
     ("paco_rt_spawn_blocking", 4, FfiReturn::Pointer),
+    ("paco_rt_start_task", 0, FfiReturn::None),
     ("paco_calloc", 2, FfiReturn::Pointer),
     ("paco_rt_select", 3, FfiReturn::Pointer),
     ("paco_calloc_aligned", 4, FfiReturn::Pointer),
@@ -240,7 +241,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 70] = [
+const RUNTIME_INTRINSICS: [&str; 78] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -274,6 +275,14 @@ const RUNTIME_INTRINSICS: [&str; 70] = [
     "rt_sleep_ns",
     "rt_monotonic_ns",
     "rt_wall_ns",
+    "rt_scope_open",
+    "rt_scope_select",
+    "rt_scope_limit",
+    "rt_scope_deadline",
+    "rt_scope_cancel",
+    "rt_scope_wait",
+    "rt_scope_close",
+    "rt_cancelled",
     "rt_wait_fd",
     "rt_exit",
     "rt_tcp_listen",
@@ -2322,13 +2331,14 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             | "string_hash"
             | "rt_monotonic_ns"
             | "rt_wall_ns"
+            | "rt_scope_open"
             | "rt_tcp_port"
             | "rt_os_error_kind"
             | "rt_process_replace" => {
                 let next = self.call_runtime(&runtime_name, &values, Some(self.i64().into())).expect("i64");
                 self.write_place(frame, destination(), next);
             }
-            "bytes_write_string" | "rt_path_is_absolute" => {
+            "bytes_write_string" | "rt_path_is_absolute" | "rt_cancelled" => {
                 let written = self.call_runtime(&runtime_name, &values, Some(self.i8().into())).expect("i8");
                 self.write_place(frame, destination(), written);
             }
@@ -2348,7 +2358,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
             | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
             | "rt_tcp_write" | "rt_tls_start" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir"
-            | "rt_env_current_exe" | "rt_path_part" => {
+            | "rt_env_current_exe" | "rt_path_part" | "rt_scope_wait" => {
                 self.enum_builtin(frame, &runtime_name, values, destination());
             }
             _ if name.starts_with("rt_fs_") => {
@@ -2357,6 +2367,11 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             "stderr_write"
             | "slice_sort"
             | "rt_sleep_ns"
+            | "rt_scope_select"
+            | "rt_scope_limit"
+            | "rt_scope_deadline"
+            | "rt_scope_cancel"
+            | "rt_scope_close"
             | "rt_exit"
             | "rt_tcp_stop_listening"
             | "rt_tcp_set_deadline"

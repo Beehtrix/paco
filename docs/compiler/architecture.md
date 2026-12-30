@@ -894,10 +894,10 @@ Debian headers fetched by `scripts/fetch-sysroot.sh`).
 **Runtime.** The runtime is Rust only (`runtime/paco-runtime-ffi`); no C
 source is compiled when a program is built. Besides the concurrency
 entry points (`paco_rt_spawn`, `paco_rt_join`, `paco_rt_channel`,
-`paco_rt_send`, `paco_rt_recv` and handle retain/release), it
+`paco_rt_send`, `paco_rt_recv`, `paco_rt_scope_*` and handle retain/release), it
 exports the print, string, float-conversion and file helpers and the
-process entry: `paco_rt_main` starts the scheduler, calls `__paco_entry`
-and returns its result as the exit code when the `__paco_entry_returns_value`
+process entry: `paco_rt_main` starts the scheduler, calls `__paco_entry`,
+waits for the tasks still running and returns its result as the exit code when the `__paco_entry_returns_value`
 byte the code generators emit is 1. stdout goes through one buffered writer
 flushed at exit and before every stderr write. Float printing and
 `float_to_string` take the value widened to `f64` plus a format code (0–3 the

@@ -626,7 +626,8 @@ Calls:
 Tasks:
 
 15. A `fn` value never crosses into a task: as a `spawn` argument, through
-    `Sender::send`, or captured by something that does, it is `PACO-E0505`.
+    `Sender::send`, or captured by something that does, it is `PACO-E0505`. A closure
+    written in a `Scope::spawn` call isn't one: the task owns its environment (§8).
 16. `spawn_blocking` takes `move fn() -> T`. A `spawn { ... }` block captures by
     value under rules 2 and 5, and, because a block runs exactly once, owns what it
     captured: it may move out of a capture and mutate one. Rules 3 and 4 do not
@@ -773,7 +774,9 @@ implement and no annotation, except for raw pointers (rule 2).
    `Rc<i64>` or a borrow is reported at that call.
 4. These values pass into a task: the arguments of `spawn f(args)`, what a
    `spawn { }` block or a `move` closure captures, and the element
-   type of a channel, checked where `channel<T>` is written.
+   type of a channel, checked where `channel<T>` is written. A closure written in
+   `Scope::spawn` may also pass borrows of task-safe values declared outside the
+   `scope` (§8).
 5. These pass out of one: the result of `spawn` and `spawn_blocking`, which
    `join` returns, and the element type of a channel.
 6. Borrows have their own rule ("Borrows held inside values"): being task-safe
@@ -1758,6 +1761,74 @@ Notes:
   an exported `extern "C" fn`) that panics, which returns zero to its C caller.
   Paco frames above that C caller unwind once it returns to them.
 
+### Scopes, limits and cancellation
+
+A `scope` owns the tasks started in it and doesn't return before they end, so they
+can borrow what is declared outside it.
+
+```paco
+let words = load();
+let mut total = 0;
+scope(|s| {
+    s.limit(8);
+    let a = s.spawn(|| count(&words, 0));      // borrows `words`
+    let b = s.spawn(|| count(&words, 1));
+    total = a.join().unwrap_or(0) + b.join().unwrap_or(0);
+});
+```
+
+1. `scope<R>(f: fn(&Scope) -> R) -> R` calls `f`, waits for every task of the scope and
+   returns `f`'s result. Its methods:
+
+   | Method | Meaning |
+   |---|---|
+   | `s.spawn(f) -> ScopedHandle<T>` | starts a task. `f` is a closure written in the call, or a `move fn() -> T` value |
+   | `s.limit(n)` | at most `n` limited tasks exist at once; `n < 1` panics |
+   | `s.deadline(d)` | cancels the scope's tasks once `d` has passed; needs `use stdlib::time`. The earliest of several holds |
+   | `s.cancel()` | cancels the scope's tasks now |
+
+2. `limit` counts the tasks that the code of the closure given to `scope` starts, with
+   `s.spawn` or a bare `spawn`, each from its start to its end. With all places taken,
+   the next spawn there waits for one. What those tasks start in turn isn't
+   counted, so no task waits for a place while it holds one: a task that fans out opens
+   a `scope` of its own.
+3. A closure written in `s.spawn(..)` may capture borrows of what is declared outside the
+   `scope` call: `&T`, or `&mut T` when it is the only borrow, with `T` task-safe (§3).
+   They last until `scope` returns. A `move` closure there may capture a `&T` of that kind
+   as well. The closure's environment belongs to the task.
+   - A borrow of something declared inside the closure given to `scope`, captured directly
+     or through a copy, is `PACO-E0602`: that closure returns before its tasks end.
+     Declare it before the `scope`, or write `move`.
+   - A capture or a result that isn't task-safe is `PACO-E0505`, and so is any other `fn`
+     value than a `move fn`. A function that receives a `&Scope` has only that second form:
+     its own locals don't outlive the scope.
+   - A task may capture `s` and spawn on it, borrowing only what is declared outside the
+     `scope`. To lend its own locals it opens a `scope` of its own.
+   - A `ScopedHandle` borrows the scope, and leaving it is `PACO-E0602`.
+4. When a task of `s.spawn` panicked and nobody joined it, `scope` panics with its message
+   once every task has ended; with several, the one that started first. A panic in `f`
+   cancels the tasks, waits for them and goes on.
+5. Cancelling is cooperative. A cancelled task unwinds, running its drops, at the next
+   point where it would wait: `recv`, `send`, `select`, `sleep`, `join`, I/O, a contended
+   lock or a full `limit`. One that never waits isn't interrupted; it can ask
+   `task::cancelled()` (`stdlib::task`). Its `join` returns an `Err(p)` with
+   `p.is_cancelled()` true and `p.message()` equal to `cancelled`, and it isn't a panic
+   for rule 4.
+6. A `spawn_blocking` call can't be cancelled, and the scope waits for it. Cancelling a
+   scope cancels those opened by its tasks.
+7. A bare `spawn` belongs to the innermost `scope` around it at run time, else to that of
+   its task, else to the program's. The scope waits for it and cancels it, but it still
+   can't borrow, and its panic stays isolated.
+8. Spawning on a cancelled scope starts nothing: the closure or the arguments are dropped,
+   and `join` returns the cancelled error.
+9. When `main` returns, the program waits for all its tasks and then exits. A panic in
+   `main` cancels them, waits, and exits with status 101. `env::exit` doesn't wait. A
+   program with a task that never ends puts it in a scope and cancels that:
+   `scope(|s| { spawn metrics_loop(); serve(); s.cancel(); })`.
+10. `join` takes the handle, so a second `join` is `PACO-E0501`.
+11. The blocking pool has at most `PACO_BLOCKING_THREADS` threads, 512 by default, and
+    further `spawn_blocking` calls wait their turn.
+
 ### Channels (communication between tasks)
 
 ```paco
@@ -1805,6 +1876,9 @@ to the values still queued:
 | The sending side closes: `tx.close()`, or the last `Sender` is dropped | stay, and are received in order | `Err(SendError)`; the value given to `send` is dropped | `Ok(v)` until the queue is empty, then `Err(RecvError)` |
 | The receiving side goes away: the last `Receiver` is dropped | dropped at that moment | `Err(SendError)`; the value is dropped | cannot happen |
 | Both sides are gone | whatever is left is dropped, once | | |
+
+A channel holds at least one value. A constant `capacity` below 1 is `PACO-E0372`, and
+any other panics with `channel capacity must be at least 1`.
 
 A value still queued when the channel ends is dropped exactly once, by the
 channel, with the element type's own drop glue. A task parked in `send` when
@@ -2616,7 +2690,7 @@ problem the language creates.
 | Traits the compiler resolves | `From`, `Into`, `Display`, `Clone`, `Copy`, `Drop`, `Eq`, `Ord`, `Hash`, `Default`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `IndexMut`, `Iter`, `FromIter`, `Call`, `Numeric` |
 | Collections | `Vec`, `Map`, `Set`, `StringBuf` |
 | Ownership escape hatches | `Box`, `Rc`, `Arc`, `Cell`, `RefCell`, `Mutex`, `RwLock` |
-| Concurrency | `channel`, `Sender`, `Receiver`, `spawn_blocking`, `TaskPanic` |
+| Concurrency | `channel`, `Sender`, `Receiver`, `scope`, `Scope`, `ScopedHandle`, `spawn_blocking`, `TaskPanic` |
 | Free functions | `print`, `panic` |
 | Layout of a type (§18) | `size_of`, `align_of`, `offset_of` |
 
@@ -2624,7 +2698,7 @@ Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`)
 I/O (`stdlib::io`), the file system (`stdlib::fs`), other programs
 (`stdlib::process`), the program's own environment (`stdlib::env`), paths
 (`stdlib::path`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
-(`stdlib::autodiff`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
+(`stdlib::autodiff`), `task::cancelled` (`stdlib::task`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
 `stdlib` today, but are marked for extraction to official libraries outside `stdlib`

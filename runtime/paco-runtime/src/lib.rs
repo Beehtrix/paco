@@ -10,6 +10,7 @@ mod locals;
 mod overflow;
 pub mod raw_channel;
 mod scheduler;
+mod scope;
 pub mod select;
 mod sigpipe;
 pub mod sort;
@@ -27,12 +28,13 @@ pub use float::{
 #[cfg(unix)]
 pub use io::Interest;
 pub use io::{Signal, Source, Wake};
-pub use join::{JoinHandle, TaskPanic, spawn};
+pub use join::{JoinHandle, TaskPanic, spawn, spawn_in, spawn_selected};
 pub use locals::{
     Release, enter_cleanup, innermost_recording, leave_cleanup, paco_rt_unwinding_count, start_recording,
     start_unwinding, stop_recording, take_unwinding, unwinding,
 };
 pub use scheduler::Runtime;
+pub use scope::{Scope, cancelled, check_cancelled, start_task};
 pub use sigpipe::without_sigpipe;
 pub use stack::{InvalidStackSize, set_stack_size};
 pub use stdout::{flush_stdout, try_flush_stdout, write_line, write_stdout};
