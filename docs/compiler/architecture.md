@@ -1172,8 +1172,31 @@ The compiler ships four test bucket kinds, all run by `cargo test`:
    compares the `comptime` evaluator (§14) with compiled code over the
    comptime subset (`tests/conformance/comptime/`).
 
-Property and fuzz testing are not set up yet. The intended parser invariant is
-"no input crashes the compiler"; the intended borrow checker invariant is "if
+The compiler is fuzzed with `cargo-fuzz`, under one invariant: for any input it
+succeeds or reports diagnostics, and never panics, hangs (more than 10 seconds),
+takes more than 2 GiB or overflows its stack. `compiler/fuzz` has three targets:
+`lex_parse` sends any bytes through the lexer, the parser and the formatter, whose
+output has to format to itself; `check` runs everything `paco check` does; `lower`
+adds the lowering to MIR and the evaluation of constants. The inputs of the last
+two come from a mutator that edits a program into another that still parses. They
+start from the conformance cases and the standard library:
+
+```
+cd compiler/fuzz
+./seed.sh
+cargo +nightly fuzz run -s none check
+python3 triage.py target/x86_64-unknown-linux-gnu/release/check artifacts/check
+```
+
+`.github/workflows/fuzz.yml` runs each target every night and opens an issue for
+each new failure. The fix of one adds its program under `tests/conformance/fuzz/`.
+
+Recursion is bounded in the parser: 256 levels of nesting and 1024 links in a chain
+(`MAX_NESTING` and `MAX_CHAIN`, `PACO-E0117`). The driver runs the passes on a
+thread whose stack holds the tallest tree that allows, so no pass needs a limit of
+its own.
+
+The compiler has no property tests yet. The intended borrow checker invariant is "if
 the program compiles, it is memory-safe", checked against a reference checker
 on small programs.
 
