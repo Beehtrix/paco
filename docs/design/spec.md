@@ -1971,7 +1971,8 @@ problem the language creates.
 
 Not in the prelude, and imported like anything else: `Duration` (`stdlib::time`),
 I/O (`stdlib::io`), the file system (`stdlib::fs`), other programs
-(`stdlib::process`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
+(`stdlib::process`), the program's own environment (`stdlib::env`), paths
+(`stdlib::path`), TCP sockets (`stdlib::net`), maths (`stdlib::math`), gradients
 (`stdlib::autodiff`) and `mem::replace` (`stdlib::mem`). `stdlib::net` provides `listen`, `Listener::accept` and
 `connect` over the same `Stream`; `connect` accepts an IPv4 or IPv6 literal or a
 DNS name. `Tensor` (`stdlib::numerics`), `Matrix` and `DataFrame` (`stdlib::math`) still ship inside
@@ -2026,6 +2027,21 @@ if !output.status.success() { ... }     // git ran and failed
 `ExitStatus` has `success()`, `code() -> Option<i32>` and
 `signal() -> Option<i32>`: a program ended by a signal has no code. A NUL byte
 in an argument, and a variable name that is empty or has `=`, are `InvalidInput`.
+
+`stdlib::env` tells a program about itself, and `stdlib::path` joins paths and
+takes them apart. `path` looks only at the text, by the rules of the system the
+program was compiled for.
+
+| Function | What it does |
+|---|---|
+| `env::args()`, `env::exit(code)` | The program as it was called and its arguments; ends the process. |
+| `env::var(&name) -> Option<string>` | `None` when it isn't set or isn't UTF-8. Nothing sets one: a child gets its own through `Command::env`. |
+| `env::current_dir()`, `env::current_exe()` | `Result<string, IoError>`. `current_exe` has symbolic links resolved. |
+| `env::os()`, `env::arch()` | The target: `linux`, `macos` or `windows`, and `x86_64` or `aarch64`. |
+| `path::join(&a, &b) -> string` | `b` inside `a`. When `b` is absolute the result is `b`, and when one is empty it is the other. |
+| `path::is_absolute(&path) -> bool` | |
+| `path::parent`, `file_name`, `stem`, `extension` | `Option<string>`, all `None` for `/`, `.`, `..` and the empty path. The parent of a name alone is `.`; `.bashrc` has no extension. |
+| `path::split_list(&value) -> Vec<string>` | The paths in a variable such as `PATH`. An empty value has none. |
 
 `Bencher` is not imported either; the `#[bench]` attribute brings it into scope
 the way a parameter would.

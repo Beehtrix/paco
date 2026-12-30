@@ -10,6 +10,10 @@ prints it.
 
 ### Added
 
+- `stdlib::env` reads environment variables, the current directory, the path of
+  the running program and the target's system and processor. `stdlib::path`
+  joins paths and takes them apart by the target's rules
+  ([#385](https://github.com/pacolang/paco/issues/385)).
 - `stdlib::process` runs another program with `Command`, which passes its
   arguments as written, feeds its stdin, and captures its output or leaves it on
   the terminal ([#383](https://github.com/pacolang/paco/issues/383)).

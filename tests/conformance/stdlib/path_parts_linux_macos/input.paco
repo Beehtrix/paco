@@ -1,0 +1,45 @@
+use stdlib::path;
+
+fn show(value: &string) {
+    let parts = "[" + path::parent(value).unwrap_or("-") + "] [" + path::file_name(value).unwrap_or("-") + "] [";
+    let rest = path::stem(value).unwrap_or("-") + "] [" + path::extension(value).unwrap_or("-") + "] ";
+    print(*value + ": " + parts + rest + path::is_absolute(value).to_string());
+}
+
+fn split(value: &string) {
+    let mut out = "";
+    for entry in path::split_list(value) {
+        out = out + "[" + entry + "]";
+    }
+    print("split " + *value + ": " + out);
+}
+
+fn main() {
+    print(path::join(&"src", &"main.paco"));
+    print(path::join(&"src/", &"main.paco"));
+    print(path::join(&"/", &"etc"));
+    print(path::join(&"src", &"/etc/hosts"));
+    print(path::join(&"src", &""));
+    print(path::join(&"", &"main.paco"));
+    print(path::join(&"src", &"../lib"));
+
+    show(&"src/main.paco");
+    show(&"main.paco");
+    show(&"/main");
+    show(&"/a/b/archive.tar.gz");
+    show(&"dir/");
+    show(&"home/.bashrc");
+    show(&"name.");
+    show(&"olá/ação.txt");
+    show(&"back\\slash.txt");
+    show(&"/");
+    show(&".");
+    show(&"..");
+    show(&"a/..");
+    show(&"");
+
+    split(&"/usr/bin:/bin");
+    split(&"/bin::x y");
+    split(&"/a;b");
+    split(&"");
+}

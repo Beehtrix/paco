@@ -206,7 +206,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 51] = [
+const RUNTIME_INTRINSICS: [&str; 60] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -256,6 +256,15 @@ const RUNTIME_INTRINSICS: [&str; 51] = [
     "rt_fs_set_executable",
     "rt_process_run",
     "rt_process_replace",
+    "rt_env_var",
+    "rt_env_current_dir",
+    "rt_env_current_exe",
+    "rt_env_os",
+    "rt_env_arch",
+    "rt_path_join",
+    "rt_path_is_absolute",
+    "rt_path_part",
+    "rt_path_split_list",
     "rt_os_error_kind",
     "rt_os_error_message",
 ];
@@ -2061,7 +2070,7 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
                 let next = self.call_runtime(&runtime_name, &values, Some(self.i64().into())).expect("i64");
                 self.write_place(frame, destination(), next);
             }
-            "bytes_write_string" => {
+            "bytes_write_string" | "rt_path_is_absolute" => {
                 let written = self.call_runtime(&runtime_name, &values, Some(self.i8().into())).expect("i8");
                 self.write_place(frame, destination(), written);
             }
@@ -2072,7 +2081,8 @@ impl<'ctx, 'm, 'a> Generator<'ctx, 'm, 'a> {
             }
             "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
             | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
-            | "rt_tcp_write" | "rt_process_run" => {
+            | "rt_tcp_write" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir" | "rt_env_current_exe"
+            | "rt_path_part" => {
                 self.enum_builtin(frame, &runtime_name, values, destination());
             }
             _ if name.starts_with("rt_fs_") => {

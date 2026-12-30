@@ -1361,6 +1361,8 @@ impl<'p, 'b> Machine<'p, 'b> {
             "print" => self.print(args)?,
             "stderr_write" => self.stderr_write(args)?,
             "fs_read_to_string" | "fs_write_string" => return Err(not_allowed("file I/O")),
+            _ if name.starts_with("rt_env_") => return Err(not_allowed("reading the environment")),
+            _ if name.starts_with("rt_path_") => return Err(not_allowed("taking a path of the target apart")),
             _ if name.starts_with("rt_process_") => return Err(not_allowed("running a program")),
             _ if name.starts_with("rt_fs_") => return Err(not_allowed("file I/O")),
             "stdin_read_to_string" | "stdin_read_line" => return Err(not_allowed("reading stdin")),

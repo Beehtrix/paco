@@ -1386,7 +1386,7 @@ impl Program {
         self.register_prelude_runtime_builtins();
         self.register_prelude_pointer_builtins();
         self.register_prelude_tcp();
-        self.register_prelude_fs_and_process();
+        self.register_prelude_system();
         self.register_prelude_handle_methods();
         self.register_prelude_task_panic_methods();
         self.register_shared_cell("Rc", "get", None, true);
@@ -2036,15 +2036,28 @@ impl Program {
         }
     }
 
-    /// The intrinsics `stdlib::fs` and `stdlib::process` wrap. A fallible one
+    /// The intrinsics that `stdlib::fs`, `stdlib::process`, `stdlib::env` and
+    /// `stdlib::path` wrap. A fallible one
     /// returns `Result<T, i64>`, with the error codes of the TCP ones.
-    fn register_prelude_fs_and_process(&mut self) {
+    fn register_prelude_system(&mut self) {
         let borrow = |ty: &Type| Type::Borrow { mutable: false, ty: Box::new(ty.clone()) };
         let or_code = |ok: Type| Type::Enum("Result".to_string(), vec![ok, Type::Int(IntWidth::I64)]);
         let path = borrow(&Type::String);
         let strings = Type::Slice(Box::new(Type::String));
         let bytes = Type::Slice(Box::new(Type::Int(IntWidth::U8)));
         let (i64_ty, u64_ty) = (Type::Int(IntWidth::I64), Type::Int(IntWidth::U64));
+        let maybe_text = Type::Enum("Option".to_string(), vec![Type::String]);
+        let environment = [
+            ("rt_env_var", vec![path.clone()], maybe_text.clone()),
+            ("rt_env_current_dir", Vec::new(), or_code(Type::String)),
+            ("rt_env_current_exe", Vec::new(), or_code(Type::String)),
+            ("rt_env_os", Vec::new(), Type::String),
+            ("rt_env_arch", Vec::new(), Type::String),
+            ("rt_path_join", vec![path.clone(), path.clone()], Type::String),
+            ("rt_path_is_absolute", vec![path.clone()], Type::Bool),
+            ("rt_path_part", vec![path.clone(), i64_ty.clone()], maybe_text),
+            ("rt_path_split_list", vec![path.clone()], strings.clone()),
+        ];
         let builtins = [
             ("rt_fs_read", vec![path.clone()], bytes.clone()),
             ("rt_fs_write", vec![path.clone(), borrow(&bytes)], Type::Unit),
@@ -2070,7 +2083,7 @@ impl Program {
             ("rt_process_replace", with(std::slice::from_ref(&i64_ty)), i64_ty),
         ];
         let builtins = builtins.map(|(name, params, ok)| (name, params, or_code(ok)));
-        for (name, params, return_ty) in builtins.into_iter().chain(process) {
+        for (name, params, return_ty) in builtins.into_iter().chain(process).chain(environment) {
             self.functions.insert(
                 name.to_string(),
                 FunctionSig {

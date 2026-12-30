@@ -573,7 +573,7 @@ const PANIC_MESSAGES: [&str; 10] = [
 ];
 
 /// The builtins a call to which becomes a call to the runtime's `paco_<name>`.
-const RUNTIME_INTRINSICS: [&str; 51] = [
+const RUNTIME_INTRINSICS: [&str; 60] = [
     "string_len_bytes",
     "string_next_char_boundary",
     "string_char_at",
@@ -623,6 +623,15 @@ const RUNTIME_INTRINSICS: [&str; 51] = [
     "rt_fs_set_executable",
     "rt_process_run",
     "rt_process_replace",
+    "rt_env_var",
+    "rt_env_current_dir",
+    "rt_env_current_exe",
+    "rt_env_os",
+    "rt_env_arch",
+    "rt_path_join",
+    "rt_path_is_absolute",
+    "rt_path_part",
+    "rt_path_split_list",
     "rt_os_error_kind",
     "rt_os_error_message",
 ];
@@ -2469,7 +2478,7 @@ fn compile_builtin_call<M: Module>(
             let next = call_returning(module, builder, &runtime_name, types::I64, &values);
             write_place(builder, destination.expect("returns a value"), next, cx);
         }
-        "bytes_write_string" => {
+        "bytes_write_string" | "rt_path_is_absolute" => {
             let written = call_returning(module, builder, &runtime_name, types::I8, &values);
             write_place(builder, destination.expect("returns a value"), written, cx);
         }
@@ -2479,7 +2488,8 @@ fn compile_builtin_call<M: Module>(
         }
         "string_char_at" | "string_byte_at" | "string_slice_utf8" | "string_from_bytes" | "string_parse_float"
         | "rt_tcp_listen" | "rt_tcp_connect" | "rt_tcp_accept" | "rt_tcp_read" | "rt_tcp_read_string"
-        | "rt_tcp_write" | "rt_process_run" => {
+        | "rt_tcp_write" | "rt_process_run" | "rt_env_var" | "rt_env_current_dir" | "rt_env_current_exe"
+        | "rt_path_part" => {
             compile_enum_builtin(module, builder, &runtime_name, values, destination.expect("returns a value"), cx);
         }
         _ if name.starts_with("rt_fs_") => {
