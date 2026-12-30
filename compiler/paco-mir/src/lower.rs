@@ -1,6 +1,7 @@
 //! AST → MIR lowering.
 
 mod callee;
+mod closure;
 mod hash;
 mod named;
 mod overflow;
@@ -27,6 +28,7 @@ use crate::comptime::{ComptimeKey, ComptimeValue, splice_sites};
 use crate::impls::{ImplTable, block_owner};
 use crate::layout::scalar_layout;
 use crate::type_layout::TypeLayouts;
+use closure::Captured;
 
 /// The runtime entry an explicit `panic(message)` calls; codegen appends the
 /// call's source location.
@@ -423,28 +425,15 @@ impl<'a> TypeRegistry<'a> {
                     }
                     return Type::Unknown;
                 }
-                let dimension = |arg: &Ty| match arg {
-                    Ty::Const(expr, _) => match expr.as_ref() {
-                        Expr::Literal(Literal::Int(value), _) => {
-                            Type::Dim(paco_types::Dim::Const(paco_types::ConstExpr::lit(*value)))
-                        }
-                        _ => Type::Dim(paco_types::Dim::Dyn),
-                    },
-                    Ty::Path(path, _) if path.len() == 1 && generics.contains(&path[0]) => {
-                        Type::Generic(path[0].clone())
-                    }
-                    Ty::Expand(name, _) if generics.contains(name) => Type::Generic(name.clone()),
-                    _ => Type::Dim(paco_types::Dim::Dyn),
-                };
                 let mut out = Vec::new();
                 for (index, param) in params.iter().enumerate() {
                     out.push(match param.kind {
                         GenericParamKind::ConstPack(_) => match args.get(index..).unwrap_or(&[]) {
                             [Ty::Expand(name, _)] if generics.contains(name) => Type::Generic(name.clone()),
-                            rest => Type::Pack(rest.iter().map(dimension).collect()),
+                            rest => Type::Pack(rest.iter().map(|arg| dimension_identity(arg, generics)).collect()),
                         },
                         GenericParamKind::Const(_) | GenericParamKind::Dim => {
-                            args.get(index).map_or(Type::Unknown, dimension)
+                            args.get(index).map_or(Type::Unknown, |arg| dimension_identity(arg, generics))
                         }
                         _ => args
                             .get(index)
@@ -453,6 +442,15 @@ impl<'a> TypeRegistry<'a> {
                 }
                 if self.structs.contains_key(&key) { Type::Struct(key, out) } else { Type::Enum(key, out) }
             }
+            Ty::Fn { params, return_ty, extern_abi, is_unsafe, is_move, .. } => Type::Fn(
+                params.iter().map(|param| self.resolve_ty_identity_with_generics(param, generics)).collect(),
+                Box::new(
+                    return_ty.as_ref().map_or(Type::Unit, |ret| self.resolve_ty_identity_with_generics(ret, generics)),
+                ),
+                extern_abi.clone(),
+                *is_unsafe,
+                *is_move,
+            ),
             _ => Type::Unknown,
         }
     }
@@ -826,6 +824,8 @@ struct Lowerer<'a> {
     spans: Vec<BlockSpans>,
     statement_spans: Vec<Span>,
     scopes: Vec<HashMap<LocalId, Local>>,
+    /// The enclosing function's locals, in the closure body being lowered.
+    captured: HashMap<LocalId, Captured>,
     /// Locals bound in each entry of `scopes`, in binding order.
     scope_locals: Vec<Vec<Local>>,
     loops: Vec<LoopTargets>,
@@ -900,6 +900,7 @@ impl<'a> Lowerer<'a> {
             spans: vec![BlockSpans::default()],
             statement_spans: Vec::new(),
             scopes: vec![HashMap::new()],
+            captured: HashMap::new(),
             scope_locals: vec![Vec::new()],
             loops: Vec::new(),
             outlined: Vec::new(),
@@ -912,6 +913,21 @@ impl<'a> Lowerer<'a> {
             or_choices: HashMap::new(),
             give_backs: None,
         }
+    }
+
+    /// A lowerer for a body outlined from this one, which returns `ret`.
+    fn outlined_lowerer(&self, ret: Type) -> Self {
+        Self::new(
+            self.typed,
+            self.registry,
+            self.drops,
+            ret,
+            self.profile,
+            self.substitutions,
+            self.instantiations,
+            self.layouts,
+            self.source_text,
+        )
     }
 
     fn push_scope(&mut self) {
@@ -995,12 +1011,19 @@ impl<'a> Lowerer<'a> {
         self.typed.locals().pat(pattern).unwrap_or_else(|| panic!("pattern binds no local: {pattern:?}"))
     }
 
-    fn resolve_id(&self, id: LocalId) -> Option<Local> {
-        self.scopes.iter().rev().find_map(|scope| scope.get(&id).copied())
+    fn resolve(&self, id: LocalId) -> Option<Captured> {
+        let local = self.scopes.iter().rev().find_map(|scope| scope.get(&id).copied());
+        match local {
+            Some(local) => {
+                let LocalDecl { name, ty, .. } = self.locals[local.0 as usize].clone();
+                Some(Captured { place: Place::Local(local), ty, name })
+            }
+            None => self.captured.get(&id).cloned(),
+        }
     }
 
-    fn try_resolve(&self, expr: &Expr) -> Option<Local> {
-        self.resolve_id(self.typed.locals().expr(expr)?)
+    fn try_resolve(&self, expr: &Expr) -> Option<Captured> {
+        self.resolve(self.typed.locals().expr(expr)?)
     }
 
     fn lower_const_generic(&mut self, name: &str) -> Option<Operand> {
@@ -1751,7 +1774,7 @@ impl<'a> Lowerer<'a> {
     /// (a function name, an enum/struct constructor path segment) is
     /// simply not a local and is silently excluded — not every identifier
     /// `Expr::Ident` ever appears as names a captured variable.
-    fn free_variables(&self, expr: &Expr) -> Vec<(LocalId, Local)> {
+    fn free_variables(&self, expr: &Expr) -> Vec<(LocalId, Captured)> {
         let mut seen = std::collections::HashSet::new();
         let mut captures = Vec::new();
         for (name, span) in collect_referenced_idents(expr) {
@@ -1759,7 +1782,7 @@ impl<'a> Lowerer<'a> {
                 continue;
             };
             if seen.insert(id)
-                && let Some(local) = self.resolve_id(id)
+                && let Some(local) = self.resolve(id)
             {
                 captures.push((id, local));
             }
@@ -1916,7 +1939,11 @@ impl<'a> Lowerer<'a> {
         let arg_values = self.lower_operands(args.iter().copied());
         let captures = captured.map(|captured| self.free_variables(captured)).unwrap_or_default();
         let dims = self.dimension_captures();
-        let result_ty = self.type_of(operand);
+        let result_ty = match self.type_of(operand) {
+            // `spawn_blocking(f)`: the task calls the function value it is given.
+            Type::Fn(_, ret, None, ..) if entry == "paco_rt_spawn_blocking" && !args.is_empty() => *ret,
+            ty => ty,
+        };
 
         let thunk_name = fresh_thunk_name("spawn");
         let thunk_body = self.outline_thunk(operand, &captures, args, &dims, &result_ty);
@@ -1930,14 +1957,11 @@ impl<'a> Lowerer<'a> {
             let slot_addr = self.offset_address(buffer, ((captures.len() + index) as i64) * 8);
             self.push(Statement::Store { address: Operand::Copy(Place::Local(slot_addr)), value, ty });
         }
-        for (index, (_, local)) in captures.iter().enumerate() {
-            let capture_ty = self.locals[local.0 as usize].ty.clone();
+        for (index, (_, captured)) in captures.iter().enumerate() {
+            let capture_ty = captured.ty.clone();
             let slot_addr = self.offset_address(buffer, (index as i64) * 8);
-            let value = if self.is_copy(&capture_ty) {
-                Operand::Copy(Place::Local(*local))
-            } else {
-                Operand::Move(Place::Local(*local))
-            };
+            let place = captured.place.clone();
+            let value = if self.is_copy(&capture_ty) { Operand::Copy(place) } else { Operand::Move(place) };
             self.push(Statement::Store { address: Operand::Copy(Place::Local(slot_addr)), value, ty: capture_ty });
         }
         self.store_dimension_captures(buffer, (slots as i64) * 8, &dims);
@@ -2009,30 +2033,19 @@ impl<'a> Lowerer<'a> {
     fn outline_thunk(
         &mut self,
         operand: &Expr,
-        captures: &[(LocalId, Local)],
+        captures: &[(LocalId, Captured)],
         args: &[&Expr],
         dims: &[(String, Operand)],
         result_ty: &Type,
     ) -> Body {
-        let mut thunk = Lowerer::new(
-            self.typed,
-            self.registry,
-            self.drops,
-            result_ty.clone(),
-            self.profile,
-            self.substitutions,
-            self.instantiations,
-            self.layouts,
-            self.source_text,
-        );
+        let mut thunk = self.outlined_lowerer(result_ty.clone());
 
         thunk.span = expr_span(operand);
         let captures_param = thunk.declare_local(Some("__captures".to_string()), Type::Int(IntWidth::I64), false);
         let result_param = thunk.declare_local(Some("__result_out".to_string()), Type::Int(IntWidth::I64), false);
         thunk.load_dimension_captures(captures_param, ((captures.len() + args.len()) as i64) * 8, dims);
 
-        for (index, (id, outer_local)) in captures.iter().enumerate() {
-            let outer = &self.locals[outer_local.0 as usize];
+        for (index, (id, outer)) in captures.iter().enumerate() {
             let slot_addr = thunk.offset_address(captures_param, (index as i64) * 8);
             let value_local = thunk.load_owned(outer.name.clone(), slot_addr, outer.ty.clone());
             thunk.bind(*id, value_local);
@@ -2045,7 +2058,15 @@ impl<'a> Lowerer<'a> {
             thunk.evaluated_places.insert(std::ptr::from_ref(*arg), Place::Local(value_local));
         }
 
-        let result_operand = thunk.lower_operand(operand);
+        let result_operand = match args {
+            [work] if std::ptr::eq(*work, operand) => {
+                let (Operand::Copy(work) | Operand::Move(work)) = thunk.lower_operand(operand) else {
+                    unreachable!("a function value is never a constant")
+                };
+                thunk.call_closure(work, Vec::new(), result_ty.clone())
+            }
+            _ => thunk.lower_operand(operand),
+        };
         if !matches!(result_ty, Type::Unit | Type::Never) {
             thunk.push(Statement::Store {
                 address: Operand::Copy(Place::Local(result_param)),
@@ -2057,164 +2078,6 @@ impl<'a> Lowerer<'a> {
 
         self.outlined.append(&mut thunk.outlined);
         thunk.into_body(self.profile, 2, Type::Unit, expr_span(operand)).0
-    }
-
-    fn lower_closure(&mut self, expr: &Expr, params: &[ClosureParam], body: &Expr) -> Operand {
-        let closure_ty = self.type_of(expr);
-        let Type::Fn(param_tys, ret, ..) = &closure_ty else {
-            panic!("closure should type-check to a function type, found {closure_ty:?}")
-        };
-        let captures = self.free_variables(body);
-        let dims = self.dimension_captures();
-        let thunk_name = fresh_thunk_name("closure");
-        let thunk = self.outline_closure(params, param_tys, ret, body, &captures, &dims);
-        self.outlined.push((thunk_name.clone(), thunk));
-
-        let header = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        let resume = self.reserve_block();
-        self.finish_current(Terminator::Call {
-            target: CallTarget("paco_calloc".to_string()),
-            args: vec![
-                Operand::Constant(Constant::Int(1, IntWidth::I64)),
-                Operand::Constant(Constant::Int(
-                    8 + CLOSURE_CAPTURES_OFFSET + ((captures.len() + dims.len()) as i64) * 8,
-                    IntWidth::I64,
-                )),
-            ],
-            destination: Some(Place::Local(header)),
-            resume,
-        });
-        self.switch_to(resume);
-        self.push(Statement::Store {
-            address: Operand::Copy(Place::Local(header)),
-            value: Operand::Constant(Constant::Int(1, IntWidth::I64)),
-            ty: Type::Int(IntWidth::I64),
-        });
-        let env = self.offset_address(header, 8);
-
-        let thunk_addr = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.push(Statement::Assign(Place::Local(thunk_addr), Rvalue::FuncAddr(thunk_name)));
-        self.push(Statement::Store {
-            address: Operand::Copy(Place::Local(env)),
-            value: Operand::Copy(Place::Local(thunk_addr)),
-            ty: Type::Int(IntWidth::I64),
-        });
-        let capture_tys: Vec<Type> =
-            captures.iter().map(|(_, local)| self.locals[local.0 as usize].ty.clone()).collect();
-        if capture_tys.iter().any(|ty| !self.is_copy(ty)) {
-            let drop_name = fresh_thunk_name("drop");
-            let drop_body = outline_env_drop(&capture_tys, &self.registry.copy_types, self.profile, self.span);
-            self.outlined.push((drop_name.clone(), drop_body));
-            let drop_addr = self.declare_local(None, Type::Int(IntWidth::I64), false);
-            self.push(Statement::Assign(Place::Local(drop_addr), Rvalue::FuncAddr(drop_name)));
-            let drop_slot = self.offset_address(env, 8);
-            self.push(Statement::Store {
-                address: Operand::Copy(Place::Local(drop_slot)),
-                value: Operand::Copy(Place::Local(drop_addr)),
-                ty: Type::Int(IntWidth::I64),
-            });
-        }
-        for (index, (_, local)) in captures.iter().enumerate() {
-            let capture_ty = self.locals[local.0 as usize].ty.clone();
-            let slot_addr = self.offset_address(env, CLOSURE_CAPTURES_OFFSET + (index as i64) * 8);
-            let value = if self.is_copy(&capture_ty) {
-                Operand::Copy(Place::Local(*local))
-            } else {
-                Operand::Move(Place::Local(*local))
-            };
-            self.push(Statement::Store { address: Operand::Copy(Place::Local(slot_addr)), value, ty: capture_ty });
-        }
-        self.store_dimension_captures(env, CLOSURE_CAPTURES_OFFSET + (captures.len() as i64) * 8, &dims);
-        let closure = self.declare_local(None, closure_ty.clone(), false);
-        self.push(Statement::Assign(Place::Local(closure), Rvalue::Use(Operand::Copy(Place::Local(env)))));
-        Operand::Move(Place::Local(closure))
-    }
-
-    fn outline_closure(
-        &mut self,
-        params: &[ClosureParam],
-        param_tys: &[Type],
-        ret: &Type,
-        body: &Expr,
-        captures: &[(LocalId, Local)],
-        dims: &[(String, Operand)],
-    ) -> Body {
-        let mut thunk = Lowerer::new(
-            self.typed,
-            self.registry,
-            self.drops,
-            ret.clone(),
-            self.profile,
-            self.substitutions,
-            self.instantiations,
-            self.layouts,
-            self.source_text,
-        );
-        thunk.span = expr_span(body);
-        let env = thunk.declare_local(Some("__env".to_string()), Type::Int(IntWidth::I64), false);
-        let mut param_locals = Vec::with_capacity(params.len());
-        for (param, ty) in params.iter().zip(param_tys) {
-            let name = if let Pat::Ident(name, _) = &param.pattern { Some(name.clone()) } else { None };
-            param_locals.push((&param.pattern, thunk.declare_local(name, ty.clone(), false), ty));
-        }
-        thunk.load_dimension_captures(env, CLOSURE_CAPTURES_OFFSET + (captures.len() as i64) * 8, dims);
-        for (index, (id, outer_local)) in captures.iter().enumerate() {
-            let outer = &self.locals[outer_local.0 as usize];
-            let capture_ty = outer.ty.clone();
-            let slot_addr = thunk.offset_address(env, CLOSURE_CAPTURES_OFFSET + (index as i64) * 8);
-            let value_local = thunk.declare_local(outer.name.clone(), capture_ty.clone(), false);
-            thunk.push(Statement::Assign(
-                Place::Local(value_local),
-                Rvalue::Load { address: Operand::Copy(Place::Local(slot_addr)), ty: capture_ty },
-            ));
-            thunk.bind(*id, value_local);
-        }
-        for (pattern, local, ty) in param_locals {
-            match pattern {
-                Pat::Ident(..) => thunk.bind(self.binding_id(pattern), local),
-                // A destructuring parameter arrives whole in its argument slot and is taken apart there.
-                _ => thunk.bind_pattern_at(pattern, Place::Local(local), ty.clone(), false, None),
-            }
-        }
-        let result = thunk.lower_operand(body);
-        thunk.finish_current(Terminator::Return(result));
-
-        self.outlined.append(&mut thunk.outlined);
-        thunk.into_body(self.profile, 1 + params.len(), ret.clone(), expr_span(body)).0
-    }
-
-    fn lower_closure_call(&mut self, closure: Place, args: &[Expr], expr: &Expr) -> Operand {
-        let args = self.lower_operand_values(args);
-        let ty = self.type_of(expr);
-        self.call_closure(closure, args, ty)
-    }
-
-    fn call_closure(&mut self, closure: Place, args: Vec<Operand>, ty: Type) -> Operand {
-        let callee = self.declare_local(None, Type::Int(IntWidth::I64), false);
-        self.push(Statement::Assign(
-            Place::Local(callee),
-            Rvalue::Load { address: Operand::Copy(closure.clone()), ty: Type::Int(IntWidth::I64) },
-        ));
-        let mut lowered = vec![Operand::Copy(closure)];
-        lowered.extend(args);
-        let destination = if matches!(ty, Type::Unit) {
-            None
-        } else {
-            Some(Place::Local(self.declare_local(None, ty.clone(), false)))
-        };
-        let resume = self.reserve_block();
-        self.finish_current(Terminator::CallIndirect {
-            callee: Operand::Copy(Place::Local(callee)),
-            args: lowered,
-            destination: destination.clone(),
-            resume,
-        });
-        self.switch_to(resume);
-        match destination {
-            Some(place) if self.is_copy(&ty) => Operand::Copy(place),
-            Some(place) => Operand::Move(place),
-            None => Operand::Constant(Constant::Unit),
-        }
     }
 
     /// The integer an enum with a `#[repr]` is stored as; any other operand
@@ -2284,15 +2147,17 @@ impl<'a> Lowerer<'a> {
         let Expr::Call { callee, args, .. } = expr else { unreachable!() };
         let Expr::Ident(name, _) = callee.as_ref() else {
             let place = self.lower_place(callee);
-            return match self.type_of(callee) {
-                Type::Fn(_, _, Some(_), _) => self.lower_c_fn_pointer_call(place, args, expr),
+            let (place, ty) = self.function_place(place, self.type_of(callee));
+            return match ty {
+                Type::Fn(_, _, Some(_), ..) => self.lower_c_fn_pointer_call(place, args, expr),
                 _ => self.lower_closure_call(place, args, expr),
             };
         };
-        if let Some(local) = self.try_resolve(callee) {
-            match &self.locals[local.0 as usize].ty {
-                Type::Fn(_, _, Some(_), _) => return self.lower_c_fn_pointer_call(Place::Local(local), args, expr),
-                Type::Fn(..) => return self.lower_closure_call(Place::Local(local), args, expr),
+        if let Some(Captured { place, ty, .. }) = self.try_resolve(callee) {
+            let (place, ty) = self.function_place(place, ty);
+            match ty {
+                Type::Fn(_, _, Some(_), ..) => return self.lower_c_fn_pointer_call(place, args, expr),
+                Type::Fn(..) => return self.lower_closure_call(place, args, expr),
                 _ => {}
             }
         }
@@ -2333,10 +2198,15 @@ impl<'a> Lowerer<'a> {
             return self.emit_call(CallTarget("print".to_string()), vec![text], Type::Unit);
         }
         if name == "spawn_blocking"
-            && let [Expr::Closure { params, body, .. }] = args.as_slice()
-            && params.is_empty()
+            && self.registry.function(name).is_none()
+            && let [work] = args.as_slice()
         {
-            return self.lower_spawn_via(body, Some(body), &[], "paco_rt_spawn_blocking");
+            return match work {
+                Expr::Closure { params, body, .. } if params.is_empty() => {
+                    self.lower_spawn_via(body, Some(body), &[], "paco_rt_spawn_blocking")
+                }
+                _ => self.lower_spawn_via(work, None, &[work], "paco_rt_spawn_blocking"),
+            };
         }
         if self.registry.function(name).is_none() && self.registry.find_enum_by_variant(name).is_some() {
             return self.lower_enum_variant_construction(name, args, expr);
@@ -2681,24 +2551,11 @@ impl<'a> Lowerer<'a> {
             return self.materialize(&value);
         }
         let name = fresh_thunk_name("comptime");
-        let mut body = Lowerer::new(
-            self.typed,
-            self.registry,
-            self.drops,
-            ty.clone(),
-            self.profile,
-            self.substitutions,
-            self.instantiations,
-            self.layouts,
-            self.source_text,
-        );
+        let mut body = self.outlined_lowerer(ty.clone());
         body.in_comptime = true;
         body.span = expr_span(inner);
-        let captured: Vec<String> = self
-            .free_variables(inner)
-            .iter()
-            .filter_map(|(_, local)| self.locals[local.0 as usize].name.clone())
-            .collect();
+        let captured: Vec<String> =
+            self.free_variables(inner).iter().filter_map(|(_, local)| local.name.clone()).collect();
         if let Some(variable) = captured.first() {
             let message = format!("a `comptime` block cannot use the runtime variable `{variable}`");
             body.lower_panic(Operand::Constant(Constant::Str(message)));
@@ -2940,11 +2797,12 @@ impl<'a> Lowerer<'a> {
         let mut scrutinee_place = self.lower_place(scrutinee);
         let mut borrowed = self.typed.borrowed_matches().get(&std::ptr::from_ref(scrutinee)).copied();
         let on_self = self.borrowed_self(scrutinee);
-        if let Some(local) = on_self {
-            scrutinee_place = Place::Local(local);
-            scrutinee_ty = self.locals[local.0 as usize].ty.clone();
+        let is_self = on_self.is_some();
+        if let Some(held) = on_self {
+            scrutinee_place = held.place;
+            scrutinee_ty = held.ty;
         }
-        if on_self.is_some()
+        if is_self
             || self.typed.referent_matches().contains(&std::ptr::from_ref(scrutinee))
                 && arms.iter().all(|arm| self.inspects(&arm.pattern, &scrutinee_ty) || !pattern_binds(&arm.pattern))
         {
@@ -3627,7 +3485,7 @@ impl<'a> Lowerer<'a> {
         }
         match expr {
             Expr::Ident(name, _) => match self.try_resolve(expr) {
-                Some(local) => Place::Local(local),
+                Some(local) => local.place,
                 None if self.substitutions.contains_key(name) => match self.lower_const_generic(name) {
                     Some(Operand::Copy(place) | Operand::Move(place)) => place,
                     other => {
@@ -3641,7 +3499,10 @@ impl<'a> Lowerer<'a> {
                 None => {
                     let operand = match self.type_of(expr) {
                         Type::TypeValue(ty) => Operand::Constant(Constant::Type(*ty)),
-                        ty @ Type::Fn(_, _, Some(_), _) => self.lower_c_fn_pointer_address(name, ty),
+                        ty @ Type::Fn(_, _, Some(_), ..) => self.lower_c_fn_pointer_address(name, ty),
+                        ty @ Type::Fn(..) if !self.registry.consts.contains_key(name.as_str()) => {
+                            self.lower_fn_item_value(name, ty)
+                        }
                         _ => self.lower_const(name),
                     };
                     let ty = self.type_of(expr);
@@ -3753,7 +3614,7 @@ impl<'a> Lowerer<'a> {
     /// Lowers the receiver of a method that takes it by borrow.
     fn lower_receiver(&mut self, receiver: &Expr) -> Operand {
         match self.borrowed_self(receiver) {
-            Some(local) => Operand::Copy(Place::Local(local)),
+            Some(held) => Operand::Copy(held.place),
             None => self.lower_operand(receiver),
         }
     }
@@ -3833,7 +3694,7 @@ impl<'a> Lowerer<'a> {
             }
             Expr::Call { .. } => self.lower_call(expr),
             Expr::Spawn { expr: operand, .. } => self.lower_spawn(operand),
-            Expr::Closure { params, body, .. } => self.lower_closure(expr, params, body),
+            Expr::Closure { params, body, is_move, .. } => self.lower_closure(expr, params, body, *is_move),
             Expr::Yield(value, _) => self.lower_yield(value),
             Expr::Block(block) | Expr::Unsafe(block, _) => self.lower_block(block),
             Expr::If { condition, then_branch, else_branch, .. } => {
@@ -3909,11 +3770,10 @@ impl<'a> Lowerer<'a> {
     /// The local of a `self` the method takes by borrow, when `expr` names it.
     /// The checker gives such a `self` its referent's type; the local holds
     /// the borrow.
-    fn borrowed_self(&self, expr: &Expr) -> Option<Local> {
+    fn borrowed_self(&self, expr: &Expr) -> Option<Captured> {
         let Expr::Ident(name, _) = expr else { return None };
         let local = self.try_resolve(expr).filter(|_| name == "self")?;
-        let held = &self.locals[local.0 as usize].ty;
-        (matches!(held, Type::Borrow { .. }) && !matches!(self.type_of(expr), Type::Borrow { .. })).then_some(local)
+        (matches!(local.ty, Type::Borrow { .. }) && !matches!(self.type_of(expr), Type::Borrow { .. })).then_some(local)
     }
 
     fn lower_ident(&mut self, name: &str, expr: &Expr) -> Operand {
@@ -3921,9 +3781,9 @@ impl<'a> Lowerer<'a> {
             Some(local) => {
                 let ty = self.type_of(expr);
                 if self.is_copy(&ty) && self.borrowed_self(expr).is_some() {
-                    return Operand::Copy(Place::Deref { address: Box::new(Operand::Copy(Place::Local(local))), ty });
+                    return Operand::Copy(Place::Deref { address: Box::new(Operand::Copy(local.place)), ty });
                 }
-                if self.is_copy(&ty) { Operand::Copy(Place::Local(local)) } else { Operand::Move(Place::Local(local)) }
+                if self.is_copy(&ty) { Operand::Copy(local.place) } else { Operand::Move(local.place) }
             }
             None if self.registry.find_enum_by_variant(name).is_some() => {
                 self.lower_enum_variant_construction(name, &[], expr)
@@ -3932,7 +3792,8 @@ impl<'a> Lowerer<'a> {
                 Some(operand) => operand,
                 None => match self.type_of(expr) {
                     Type::TypeValue(ty) => Operand::Constant(Constant::Type(*ty)),
-                    ty @ Type::Fn(_, _, Some(_), _) => self.lower_c_fn_pointer_address(name, ty),
+                    ty @ Type::Fn(_, _, Some(_), ..) => self.lower_c_fn_pointer_address(name, ty),
+                    ty @ Type::Fn(..) if !self.registry.consts.contains_key(name) => self.lower_fn_item_value(name, ty),
                     _ => self.lower_const(name),
                 },
             },
@@ -4257,6 +4118,14 @@ impl<'a> Lowerer<'a> {
     fn lower_method_call(&mut self, receiver: &Expr, method: &str, args: &[Expr], call_expr: &Expr) -> Operand {
         if let Some(trait_name) = vtable::dyn_trait_of(&self.symbolic_type_of(receiver)).map(str::to_string) {
             return self.lower_dyn_method_call(receiver, &trait_name, method, args, call_expr);
+        }
+        let receiver_ty = self.type_of(receiver);
+        if method == "clone" && matches!(strip_borrow(&receiver_ty), Type::Fn(..)) {
+            let place = self.lower_place(receiver);
+            let (place, ty) = self.function_place(place, receiver_ty);
+            let clone = self.declare_local(None, ty, false);
+            self.push(Statement::Assign(Place::Local(clone), Rvalue::Clone(place)));
+            return Operand::Move(Place::Local(clone));
         }
         self.lower_method_call_with(receiver, method, args, call_expr, false, None)
     }
@@ -5159,56 +5028,6 @@ pub fn is_comptime_only(function: &FnDecl) -> bool {
         || function.return_ty.as_ref().is_some_and(compile_time)
 }
 
-/// A closure environment is `[thunk, drop_fn, captures...]`, preceded by
-/// its reference count; `drop_fn` (null when nothing needs it) drops the
-/// captures the environment owns.
-const CLOSURE_CAPTURES_OFFSET: i64 = 16;
-
-fn outline_env_drop(
-    capture_tys: &[Type],
-    copy_types: &std::collections::HashSet<String>,
-    profile: Profile,
-    span: Span,
-) -> Body {
-    let mut locals = vec![LocalDecl { name: Some("__env".to_string()), ty: Type::Int(IntWidth::I64), mutable: false }];
-    let mut statements = Vec::new();
-    let mut declare = |ty: Type| {
-        locals.push(LocalDecl { name: None, ty, mutable: false });
-        Local(locals.len() as u32 - 1)
-    };
-    for (index, ty) in capture_tys.iter().enumerate().filter(|(_, ty)| !paco_types::is_copy(ty, copy_types)) {
-        let slot = declare(Type::Int(IntWidth::I64));
-        let loaded = declare(ty.clone());
-        let owner = declare(ty.clone());
-        statements.extend([
-            Statement::Assign(
-                Place::Local(slot),
-                Rvalue::BinaryOp(
-                    BinOp::Add,
-                    Operand::Copy(Place::Local(Local(0))),
-                    Operand::Constant(Constant::Int(CLOSURE_CAPTURES_OFFSET + (index as i64) * 8, IntWidth::I64)),
-                ),
-            ),
-            Statement::Assign(
-                Place::Local(loaded),
-                Rvalue::Load { address: Operand::Copy(Place::Local(slot)), ty: ty.clone() },
-            ),
-            Statement::Assign(Place::Local(owner), Rvalue::Use(Operand::Move(Place::Local(loaded)))),
-            Statement::FreeBox { address: Operand::Copy(Place::Local(slot)), ty: ty.clone() },
-        ]);
-    }
-    Body {
-        locals,
-        blocks: vec![BasicBlock { statements, terminator: Terminator::Return(Operand::Constant(Constant::Unit)) }],
-        profile,
-        param_count: 1,
-        extern_c: false,
-        return_ty: Type::Unit,
-        span,
-        spans: Vec::new(),
-    }
-}
-
 /// Outlines an `iter fn`'s own body into its "yield thunk" — a top-level
 /// function under the `iter fn`'s own declared name, taking exactly one
 /// `captures: i64` parameter (no `result_out`: an `iter fn` never returns
@@ -5281,6 +5100,21 @@ pub fn lower_iter_fn_with_substitutions(
     lowerer.finish_current(Terminator::Return(Operand::Constant(Constant::Unit)));
 
     lowerer.into_body(profile, 2, Type::Unit, function.span)
+}
+
+/// The dimension a generic argument in a declaration's own fields stands for.
+fn dimension_identity(arg: &Ty, generics: &[String]) -> Type {
+    match arg {
+        Ty::Const(expr, _) => match expr.as_ref() {
+            Expr::Literal(Literal::Int(value), _) => {
+                Type::Dim(paco_types::Dim::Const(paco_types::ConstExpr::lit(*value)))
+            }
+            _ => Type::Dim(paco_types::Dim::Dyn),
+        },
+        Ty::Path(path, _) if path.len() == 1 && generics.contains(&path[0]) => Type::Generic(path[0].clone()),
+        Ty::Expand(name, _) if generics.contains(name) => Type::Generic(name.clone()),
+        _ => Type::Dim(paco_types::Dim::Dyn),
+    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,2 @@
+error[PACO-E0608] input.paco:2:5: cannot call `f` through a shared borrow: a `fn` value may change what it captured
+  note: reach it through `&mut`, or declare its type `move fn`, which any borrow can call

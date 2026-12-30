@@ -146,8 +146,8 @@ impl<'a> Lowerer<'a> {
         }
         match self.typed.atom(name).map(|info| info.source.clone()) {
             Some(AtomSource::Value(id)) => {
-                if let Some(local) = self.resolve_id(id) {
-                    return Operand::Copy(Place::Local(local));
+                if let Some(local) = self.resolve(id) {
+                    return Operand::Copy(local.place);
                 }
             }
             Some(AtomSource::Param(param)) if param != name => return self.name_value(&param),
@@ -363,13 +363,15 @@ impl<'a> Lowerer<'a> {
             .filter(|(_, value)| matches!(value, Operand::Copy(Place::Local(_))))
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        for scope in &self.scopes {
-            for (id, local) in scope {
+        let locals = self.scopes.iter().flatten().map(|(id, local)| (id, Place::Local(*local)));
+        let captured = self.captured.iter().map(|(id, captured)| (id, captured.place.clone()));
+        for (id, place) in locals.chain(captured) {
+            {
                 for atom in self.typed.atoms_of(*id) {
                     if matches!(self.typed.atom(atom).map(|info| &info.source), Some(AtomSource::Value(source)) if source == id)
                         && !out.iter().any(|(name, _)| name == atom)
                     {
-                        out.push((atom.clone(), Operand::Copy(Place::Local(*local))));
+                        out.push((atom.clone(), Operand::Copy(place.clone())));
                     }
                 }
             }

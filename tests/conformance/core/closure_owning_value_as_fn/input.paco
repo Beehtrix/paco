@@ -1,0 +1,27 @@
+fn double(x: i64) -> i64 {
+    x * 2
+}
+
+fn pick(a: bool) -> fn(i64) -> i64 {
+    if a { double } else { move |x| x + 1 }
+}
+
+fn table(n: i64) -> fn(i64) -> i64 {
+    match n {
+        0 => double,
+        1 => move |x| x + n,
+        _ => move |x| x * n,
+    }
+}
+
+fn main() {
+    let p = pick(true);
+    let q = pick(false);
+    print(p(20));
+    print(q(20));
+    print(table(0)(5) + table(1)(5) + table(3)(5));
+    let mut handlers: Vec<fn(i64) -> i64> = Vec::new();
+    handlers.push(double);
+    handlers.push(pick(false));
+    print(handlers[0](handlers[1](1)));
+}

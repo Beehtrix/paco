@@ -1,0 +1,2 @@
+error[PACO-E0505] input.paco:3:13: `rc` cannot cross into another task: it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`
+  note at input.paco:3:21: the `move` closure captures `rc` here, and any task may run it

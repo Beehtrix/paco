@@ -245,8 +245,10 @@ pub fn match_types(template: &Type, ty: &Type, bound: &mut HashMap<String, Type>
         | (Type::RawPointer { mutable: a, ty: a_ty }, Type::RawPointer { mutable: b, ty: b_ty }) => {
             a == b && match_types(a_ty, b_ty, bound, names)
         }
-        (Type::Fn(a, a_ret, a_abi, a_unsafe), Type::Fn(b, b_ret, b_abi, b_unsafe)) => {
-            a_abi == b_abi && a_unsafe == b_unsafe && all(a, b, bound) && match_types(a_ret, b_ret, bound, names)
+        (Type::Fn(a, a_ret, a_abi, a_unsafe, a_move), Type::Fn(b, b_ret, b_abi, b_unsafe, b_move)) => {
+            (a_abi, a_unsafe, a_move) == (b_abi, b_unsafe, b_move)
+                && all(a, b, bound)
+                && match_types(a_ret, b_ret, bound, names)
         }
         (Type::Dim(Dim::Const(_)), Type::Dim(Dim::Const(_))) => {
             equal_types(&substitute_generics(template, bound), ty, names)
@@ -268,8 +270,8 @@ fn equal_types(a: &Type, b: &Type, names: SameName<'_>) -> bool {
         | (Type::RawPointer { mutable: a, ty: a_ty }, Type::RawPointer { mutable: b, ty: b_ty }) => {
             a == b && equal_types(a_ty, b_ty, names)
         }
-        (Type::Fn(a, a_ret, a_abi, a_unsafe), Type::Fn(b, b_ret, b_abi, b_unsafe)) => {
-            a_abi == b_abi && a_unsafe == b_unsafe && all(a, b) && equal_types(a_ret, b_ret, names)
+        (Type::Fn(a, a_ret, a_abi, a_unsafe, a_move), Type::Fn(b, b_ret, b_abi, b_unsafe, b_move)) => {
+            (a_abi, a_unsafe, a_move) == (b_abi, b_unsafe, b_move) && all(a, b) && equal_types(a_ret, b_ret, names)
         }
         _ => a == b,
     }
@@ -357,7 +359,9 @@ fn overlap(left: &[&Type], right: &[&Type], program: &Program) -> bool {
             | (Type::RawPointer { mutable: m, ty: x }, Type::RawPointer { mutable: n, ty: y }) => {
                 m == n && unify(x, y, bound, program)
             }
-            (Type::Fn(xs, x, ..), Type::Fn(ys, y, ..)) => all(xs, ys, bound) && unify(x, y, bound, program),
+            (Type::Fn(xs, x, x_abi, _, x_move), Type::Fn(ys, y, y_abi, _, y_move)) => {
+                (x_abi, x_move) == (y_abi, y_move) && all(xs, ys, bound) && unify(x, y, bound, program)
+            }
             (Type::Dim(Dim::Const(x)), Type::Dim(Dim::Const(y))) => {
                 x == y || x.as_lit().is_none() || y.as_lit().is_none()
             }
@@ -1472,7 +1476,8 @@ fn native_satisfies(id: &str, ty: &Type) -> bool {
         "Sub" | "Mul" | "Div" | "Rem" => arithmetic,
         "Neg" => arithmetic && !matches!(ty, Type::Int(width) if !width.is_signed()),
         "Hash" => matches!(ty, Type::Int(_)) || text,
-        "Eq" | "Ord" | "Display" | "Clone" => arithmetic || text,
+        "Clone" => arithmetic || text || matches!(ty, Type::Fn(_, _, None, _, true)),
+        "Eq" | "Ord" | "Display" => arithmetic || text,
         id if is_differentiable(id) => arithmetic && matches!(ty, Type::Float(_)),
         _ => false,
     }

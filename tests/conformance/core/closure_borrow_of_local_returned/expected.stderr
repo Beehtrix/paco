@@ -1,0 +1,3 @@
+error[PACO-E0602] input.paco:4:5: a closure written without `move` cannot outlive the block it is written in
+  note at input.paco:3:13: this closure
+  note: it borrows what it captures; write `move` on it, so that it owns its captures

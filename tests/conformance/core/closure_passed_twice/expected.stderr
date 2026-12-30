@@ -1,0 +1,2 @@
+error[PACO-E0501] input.paco:10:15: use of moved value `f`
+  note at input.paco:9:15: value moved here

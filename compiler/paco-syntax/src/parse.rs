@@ -954,7 +954,10 @@ impl Parser<'_, '_> {
                 Ty::Tuple(items, span)
             });
         }
-        if self.check(TokenKind::Unsafe) || self.check(TokenKind::Extern) || self.check(TokenKind::Fn) {
+        if [TokenKind::Unsafe, TokenKind::Extern, TokenKind::Fn, TokenKind::Move]
+            .into_iter()
+            .any(|kind| self.check(kind))
+        {
             return self.fn_ty(start);
         }
         if self.matches(TokenKind::Ampersand) {
@@ -1011,8 +1014,9 @@ impl Parser<'_, '_> {
     }
 
     fn fn_ty(&mut self, start: usize) -> ParseResult<Ty> {
-        let is_unsafe = self.matches(TokenKind::Unsafe);
-        let extern_abi = if self.matches(TokenKind::Extern) {
+        let is_move = self.matches(TokenKind::Move);
+        let is_unsafe = !is_move && self.matches(TokenKind::Unsafe);
+        let extern_abi = if !is_move && self.matches(TokenKind::Extern) {
             self.consume(TokenKind::String, "expected an ABI string literal after `extern`")?;
             Some(decode_string(&self.previous().lexeme))
         } else {
@@ -1038,7 +1042,7 @@ impl Parser<'_, '_> {
         } else {
             None
         };
-        Ok(Ty::Fn { params, return_ty, extern_abi, is_unsafe, span: Span::new(fn_span.file_id(), start, end) })
+        Ok(Ty::Fn { params, return_ty, extern_abi, is_unsafe, is_move, span: Span::new(fn_span.file_id(), start, end) })
     }
 
     fn path(&mut self) -> ParseResult<Vec<String>> {
@@ -1392,7 +1396,7 @@ impl Parser<'_, '_> {
     }
 
     fn primary(&mut self) -> ParseResult<Expr> {
-        if self.check(TokenKind::Pipe) || self.check(TokenKind::OrOr) {
+        if [TokenKind::Pipe, TokenKind::OrOr, TokenKind::Move].into_iter().any(|kind| self.check(kind)) {
             return self.closure();
         }
         if self.matches(TokenKind::Integer) {
@@ -1848,6 +1852,7 @@ impl Parser<'_, '_> {
 
     fn closure(&mut self) -> ParseResult<Expr> {
         let start = self.peek().span;
+        let is_move = self.matches(TokenKind::Move);
         let mut params = Vec::new();
         if !self.matches(TokenKind::OrOr) {
             self.consume(TokenKind::Pipe, "expected `|` to open closure parameters")?;
@@ -1864,7 +1869,7 @@ impl Parser<'_, '_> {
         }
         let body = if self.check(TokenKind::LeftBrace) { Expr::Block(Box::new(self.block()?)) } else { self.expr()? };
         let span = Span::new(start.file_id(), start.start(), expr_span(&body).end());
-        Ok(Expr::Closure { params, body: Box::new(body), span })
+        Ok(Expr::Closure { is_move, params, body: Box::new(body), span })
     }
 
     fn pattern(&mut self) -> ParseResult<Pat> {

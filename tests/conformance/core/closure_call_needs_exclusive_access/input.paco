@@ -1,0 +1,18 @@
+fn twice(f: &mut fn()) {
+    f();
+    f()
+}
+
+fn shared(f: &move fn()) {
+    f()
+}
+
+fn main() {
+    let mut n = 0;
+    let mut bump = || n += 1;
+    twice(&mut bump);
+    print(n);
+    let hello = move || print("hello");
+    shared(&hello);
+    shared(&hello);
+}

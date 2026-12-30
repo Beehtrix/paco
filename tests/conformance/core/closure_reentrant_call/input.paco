@@ -1,0 +1,11 @@
+fn main() {
+    let mut v: Vec<i64> = Vec::new();
+    let p = |cb: fn()| {
+        v.push(1);
+        let r = &v[0];
+        cb();
+        print(*r)
+    };
+    let q = || p(|| {});
+    p(q);
+}

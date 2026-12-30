@@ -72,6 +72,14 @@ prints it.
   one as `PACO-E0324`. `v[i] = x` calls `index_mut`, where it used to call
   `index`. New codes: `PACO-E0367`, `PACO-E0368` and `PACO-E0369`
   ([#274](https://github.com/pacolang/paco/issues/274)).
+- A closure borrows what it captures instead of copying it, so it can change a
+  captured variable and never allocates. `move |x| ..` captures by value and has
+  the new type `move fn(..) -> ..`, which can be returned, stored past its block,
+  cloned and handed to a task; `fn(..) -> ..` cannot (`PACO-E0602`,
+  `PACO-E0505`). A closure that is returned or passed to `spawn_blocking` needs
+  `move`, a function value is moved when it is passed or assigned, and calling a
+  `fn` value through `&` is `PACO-E0608`. `move` is a keyword. `PACO-E0381` is
+  retired ([#273](https://github.com/pacolang/paco/issues/273)).
 - `MIN / -1` yields `MIN` in release builds, like every other overflow; it still
   panics in debug. Integer to float rounds once, so `i64 as f32` is the nearest
   `f32`. Only a `u8` converts to `char` with `as`; another number is
@@ -142,6 +150,12 @@ prints it.
 
 ### Fixed
 
+- A borrow that a method stores in a struct which already holds one is tracked,
+  so the struct can no longer be used after the borrowed value is gone
+  ([#273](https://github.com/pacolang/paco/issues/273)).
+- A function value in a variant of an enum can be bound by a pattern and called
+  instead of crashing the compiler
+  ([#273](https://github.com/pacolang/paco/issues/273)).
 - Casting a float to an 8- or 16-bit integer, `%` between floats, and a `const`
   whose value divides by zero or overflows no longer crash the compiler
   ([#301](https://github.com/pacolang/paco/issues/301)).

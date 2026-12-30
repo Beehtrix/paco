@@ -1,0 +1,37 @@
+use stdlib::string;
+struct Button { label: string, on: move fn(i64) -> i64 }
+enum Act { Go(move fn() -> string), Stop }
+fn counter() -> move fn() -> i64 {
+    let m = Mutex::new(0);
+    move || { m.update(|v| { *v += 1; }); m.lock() }
+}
+fn run(f: fn() -> i64) -> i64 { f() + f() }
+fn nest(k: i64) -> move fn(i64) -> move fn(i64) -> i64 { move |a| move |b| a * b + k }
+fn main() {
+    let c = counter();
+    let d = c.clone();
+    print(c()); print(d()); print(c());
+    print(run(c.clone()));
+    print(run(d));
+    let b = Button { label: "x" + "y", on: move |n| n + 1 };
+    print((b.on)(1));
+    let s = "q" + "w";
+    let a = Act::Go(move || s.clone());
+    match a { Act::Go(f) => print(f()), Act::Stop => print(0) }
+    print(nest(1)(2)(3));
+    let mut n = 0;
+    let outer = || { let inner = || n += 1; inner(); inner(); };
+    outer(); outer();
+    print(n);
+    let mut words: Vec<string> = Vec::new();
+    let add = |w: string| words.push(w);
+    add("one" + "!"); add("two" + "!");
+    print(words.len()); print(words[1]);
+    let mut o = Some(move || 5);
+    match o { Some(f) => print(f()), None => print(0) }
+    let mut st = "a" + "b";
+    let set = || st = "new" + "s";
+    set(); set();
+    print(st);
+    for i in 0..3 { let g = || i * 2; print(g()); }
+}

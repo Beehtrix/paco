@@ -1,0 +1,2 @@
+error[PACO-E0602] input.paco:9:19: borrow of `x` is stored in `keep`, which outlives the call of this closure
+  note at input.paco:9:20: borrowed here

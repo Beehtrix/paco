@@ -22,7 +22,7 @@ enum Need {
 /// A module's part in [`check_task_needs`].
 #[derive(Clone, Debug, Default)]
 pub struct TaskSummary {
-    types: TaskTypes,
+    pub(super) types: TaskTypes,
     calls: Vec<GenericCall>,
     /// Each function and `Type::method` declared here, with a method's `Self`.
     items: HashMap<String, Option<Type>>,
@@ -78,8 +78,8 @@ fn cannot_cross(name: &str, path: &UnsafePath, span: Span) -> Diagnostic {
     let (reason, note) = match path.kind {
         UnsafeKind::SharedCell => ("it holds an `Rc`, `Cell` or `RefCell`; use `Arc` and `Mutex`", None),
         UnsafeKind::Function => (
-            "it holds a function value, which does not say what it captured",
-            Some("write the closure in the `spawn` itself, or pass the data and call a named function in the task"),
+            "it holds a `fn` value, which may borrow what it captured",
+            Some("write `move` on the closure and `move fn(..)` as its type, so that it owns what it captures"),
         ),
         UnsafeKind::Dyn => ("it holds a `dyn Trait` borrow, which hides the type behind it", None),
         UnsafeKind::Generator => (
@@ -144,7 +144,13 @@ pub(super) fn check_value_crossing(
     state: &OwnershipState,
     reporter: &mut Reporter,
 ) {
-    if let Expr::Closure { body, .. } = expr {
+    if let Expr::Closure { body, is_move, .. } = expr {
+        program.crossed.borrow_mut().insert(expr);
+        if !is_move {
+            let path = UnsafePath { kind: UnsafeKind::Function, member: None };
+            reporter.push(cannot_cross(&paco_syntax::fmt::format_expr(expr), &path, expr_span(expr)));
+            return;
+        }
         check_captures_crossing(body, span, program, state, reporter);
         return;
     }
@@ -226,6 +232,41 @@ pub(super) fn check_captures_crossing(
         } else if let Some(ty) = capture.ty {
             require_owned(&ty, capture.used_at, program);
             let why = (capture.used_at, format!("the task captures `{name}` here"));
+            check_type_crossing(&ty, &name, span, Some(why), program, reporter);
+        }
+    }
+}
+
+/// Checks what a `move` closure captures: it owns all of it, and any task may
+/// run it.
+pub(super) fn check_move_captures(
+    closure: &Expr,
+    body: &Expr,
+    span: Span,
+    program: &Program,
+    state: &OwnershipState,
+    reporter: &mut Reporter,
+) {
+    if program.crossed.borrow().contains(&std::ptr::from_ref(closure)) {
+        return;
+    }
+    for (name, capture) in captures(body, program, state) {
+        let direct = capture.borrow.or(capture.borrowed_self.then_some(true));
+        let holds_fn = capture.ty.as_ref().is_some_and(|ty| program.tasks.borrow().types.holds_borrow_or_fn(ty));
+        if direct.is_some() || holds_fn {
+            let (reason, note) = match direct {
+                Some(true) => ("it is a borrow", "capture an owned value, such as a `clone()` or an `Arc`"),
+                Some(false) => ("it holds a borrow", "capture an owned value, such as a `clone()` or an `Arc`"),
+                None => ("it may be a closure that borrows", "declare its type `move fn(..)`"),
+            };
+            reporter.push(
+                Diagnostic::error("PACO-E0602", span, format!("a `move` closure cannot capture `{name}`: {reason}"))
+                    .with_secondary(capture.used_at, format!("the closure captures `{name}` here"))
+                    .with_note(note),
+            );
+        } else if let Some(ty) = capture.ty {
+            require_owned(&ty, capture.used_at, program);
+            let why = (capture.used_at, format!("the `move` closure captures `{name}` here, and any task may run it"));
             check_type_crossing(&ty, &name, span, Some(why), program, reporter);
         }
     }

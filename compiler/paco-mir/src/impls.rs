@@ -67,8 +67,8 @@ fn rename(ty: &Type, name: &dyn Fn(&str) -> String) -> Type {
         Type::Slice(ty) => Type::Slice(Box::new(rename(ty, name))),
         Type::Borrow { mutable, ty } => Type::Borrow { mutable: *mutable, ty: Box::new(rename(ty, name)) },
         Type::RawPointer { mutable, ty } => Type::RawPointer { mutable: *mutable, ty: Box::new(rename(ty, name)) },
-        Type::Fn(params, ret, abi, is_unsafe) => {
-            Type::Fn(all(params), Box::new(rename(ret, name)), abi.clone(), *is_unsafe)
+        Type::Fn(params, ret, abi, is_unsafe, is_move) => {
+            Type::Fn(all(params), Box::new(rename(ret, name)), abi.clone(), *is_unsafe, *is_move)
         }
         other => other.clone(),
     }

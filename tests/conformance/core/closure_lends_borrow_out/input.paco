@@ -1,0 +1,13 @@
+fn lend<R>(f: fn(&i64) -> R) -> R {
+    let own = 5;
+    f(&own)
+}
+
+fn same(x: &i64) -> &i64 {
+    x
+}
+
+fn main() {
+    let r = lend(same);
+    print(*r);
+}
