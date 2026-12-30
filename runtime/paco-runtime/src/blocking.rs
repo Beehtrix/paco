@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::join::{self, JoinHandle};
+use crate::join::{self, Finish, JoinHandle};
 use crate::scheduler::Runtime;
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,7 +47,8 @@ impl BlockingPool {
         let body_slot = slot.clone();
         self.submit(Box::new(move || {
             let result = crate::locals::run_with(&mut crate::locals::Locals::new(), || join::run_body(f));
-            join::complete(&body_slot, result);
+            join::store(&body_slot, result);
+            body_slot.finish();
         }));
         JoinHandle::from_parts(slot, runtime.shared().clone())
     }

@@ -5,7 +5,7 @@ use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 
 use crate::blocking::BlockingPool;
 use crate::io::IoDriver;
-use crate::join::JoinHandle;
+use crate::join::{Finish, JoinHandle};
 use crate::task::{self, TaskPoll, TaskRef};
 
 pub(crate) struct SchedulerShared {
@@ -109,12 +109,12 @@ impl Runtime {
         &self.shared
     }
 
-    pub(crate) fn spawn_raw<F>(&self, body: F) -> TaskRef
+    pub(crate) fn spawn_raw<F>(&self, body: F, completion: Arc<dyn Finish>) -> TaskRef
     where
         F: FnOnce() + Send + 'static,
     {
         self.shared.active.fetch_add(1, Ordering::AcqRel);
-        let task = task::spawn_task(body);
+        let task = task::spawn_task(body, completion);
         self.shared.enqueue(task.clone());
         task
     }
