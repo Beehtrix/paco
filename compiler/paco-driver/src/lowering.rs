@@ -455,9 +455,19 @@ fn finish(
     externs: &[(String, Vec<Type>, Type)],
     reporter: &mut Reporter,
 ) -> Result<Lowered, ()> {
-    let replacements = paco_mir::views::check_replacements(&lowered.bodies, layouts);
-    if !replacements.is_empty() {
-        for error in replacements {
+    let mut errors = paco_mir::views::check_replacements(&lowered.bodies, layouts);
+    for error in session
+        .instantiations
+        .take_misaligned()
+        .into_iter()
+        .chain(paco_mir::packed::check_borrows(&lowered.bodies, layouts))
+    {
+        if !errors.iter().any(|seen| seen.primary().span == error.primary().span && seen.code() == error.code()) {
+            errors.push(error);
+        }
+    }
+    if !errors.is_empty() {
+        for error in errors {
             reporter.push(error);
         }
         return Err(());
@@ -627,6 +637,14 @@ pub(crate) fn may_replace_view(modules: &[&Module]) -> bool {
         module.items.iter().for_each(|item| finder.visit_item(item));
         finder.0
     })
+}
+
+/// Whether any of `modules` declares a packed struct, whose borrows only the
+/// lowered program shows.
+pub(crate) fn has_packed(modules: &[&Module]) -> bool {
+    modules.iter().flat_map(|module| &module.items).any(
+        |item| matches!(item, Item::Struct(decl) if paco_types::struct_repr(&decl.attrs).is_ok_and(|spec| spec.packed)),
+    )
 }
 
 /// Whether any of `modules` runs code at compile time: a `comptime { .. }`

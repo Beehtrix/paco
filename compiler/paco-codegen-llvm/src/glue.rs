@@ -8,11 +8,11 @@ use inkwell::IntPredicate;
 use inkwell::module::Linkage;
 use inkwell::values::{FunctionValue, IntValue, PointerValue};
 
-use paco_mir::Body;
 use paco_mir::glue::{
     CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, OBJECT_VTABLE_OFFSET,
     STATIC_ENV_COUNT, boxed, dyn_owner, element_size, glue_fields, handle_fns, is_cell, owning_types, user_drop_fns,
 };
+use paco_mir::{ALLOCATOR_ALIGN, Body};
 use paco_types::Type;
 
 use crate::codegen::Generator;
@@ -354,8 +354,16 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
                     _ => 1,
                 };
                 let bytes = g.builder.build_int_mul(len, g.int(elem_size as i64), "").expect("mul");
-                let copy =
-                    g.as_ptr(g.call_runtime("paco_alloc", &[bytes.into()], Some(g.ptr().into())).expect("paco_alloc"));
+                let align = match ty {
+                    Type::Slice(elem) => g.layouts.align_of(elem),
+                    _ => 1,
+                };
+                let copy = if align > ALLOCATOR_ALIGN {
+                    g.zeroed(len.into(), elem_size as i64, align, 0)
+                } else {
+                    g.call_runtime("paco_alloc", &[bytes.into()], Some(g.ptr().into())).expect("paco_alloc")
+                };
+                let copy = g.as_ptr(copy);
                 g.builder.build_memcpy(copy, 1, data, 1, bytes).expect("memcpy");
                 g.store(address, 0, copy.into());
                 if let Type::Slice(elem) = ty
@@ -366,8 +374,8 @@ impl<'ctx> Emitter<'_, 'ctx, '_, '_> {
             }
             _ if let Some(inner) = boxed(ty, g.layouts) => self.if_live(address, |pointer| {
                 let size = element_size(inner, g.layouts);
-                let copy = g.call_runtime("paco_alloc", &[g.int(size.max(1) as i64).into()], Some(g.ptr().into()));
-                let copy = g.as_ptr(copy.expect("paco_alloc"));
+                let align = g.layouts.align_of(inner);
+                let copy = g.as_ptr(g.zeroed(g.int(1).into(), size.max(1) as i64, align, 0));
                 g.memcpy(copy, pointer, size);
                 g.store(address, 0, copy.into());
                 if let Some(inner_clone) = self.glue_fn(inner, false) {

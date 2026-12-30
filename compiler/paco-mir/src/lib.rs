@@ -11,6 +11,7 @@ pub mod glue;
 pub mod impls;
 pub mod layout;
 pub mod lower;
+pub mod packed;
 pub mod type_layout;
 pub mod views;
 
@@ -25,7 +26,7 @@ pub use c_abi::lower_c_abi;
 pub use comptime::{ComptimeKey, ComptimeValue, splice_sites};
 pub use exits::share_exits;
 pub use impls::ImplTable;
-pub use layout::{FieldLayout, Layout, Repr, is_slice_view, scalar_layout, struct_layout};
+pub use layout::{ALLOCATOR_ALIGN, FieldLayout, Layout, is_slice_view, scalar_layout, struct_layout};
 pub use lower::{
     BOX_NEW, ComptimeSite, GRAD_PREFIX, InstantiationRegistry, PANIC_SYMBOL, TypeRegistry, collect_symbols,
     is_comptime_only, is_primitive_type_name, lower_function, lower_function_with_substitutions, lower_instance,

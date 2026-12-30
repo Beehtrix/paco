@@ -62,11 +62,15 @@ doesn't compile or that contradicts the design.
   enums shared with C need `#[repr(C)]` (or an integer `#[repr]` on an enum
   without payloads, whose variants may then have values: `Red = 4`); structs
   cross by pointer, never by value. Export with `pub extern "C" fn`.
+  `#[repr(align(N))]` raises an alignment and `#[repr(packed)]` removes a
+  struct's padding; both combine with `C`. `size_of<T>()`, `align_of<T>()` and
+  `offset_of<T>(field)` are `i64` constants: never hard-code a size.
 - **Prelude**: `Option`/`Result` and their variants, `Range`/`RangeInclusive`,
   the operator traits (`Add`, `Display`, `Iter`, `FromIter`, `Index`, `From`...),
   `Vec`/`Map`/`Set`/`StringBuf`,
   `Box`/`Rc`/`Arc`/`Cell`/`RefCell`/`Mutex`/`RwLock`, `channel`/`Sender`/`Receiver`/
-  `spawn_blocking`/`TaskPanic`, and `print`/`panic` are in scope without import.
+  `spawn_blocking`/`TaskPanic`, `print`/`panic` and `size_of`/`align_of`/`offset_of`
+  are in scope without import.
   Everything else is imported — including `Duration` (`stdlib::time`), `stdlib::io`
   (text), `stdlib::fs` (bytes, directories, metadata), `stdlib::process`
   (run a program: `process::Command`), `stdlib::env` (arguments, variables),
@@ -285,6 +289,10 @@ Type, pattern and module errors:
 - `PACO-E0339` — arithmetic or ordering on `f8e4m3`/`f8e5m2`; widen first.
 - `PACO-E0371` — a struct or another type C has no register for, passed to C by
   value; pass a pointer.
+- `PACO-E0373` — an unknown word in `#[repr]`, a bad `align(N)`, or `packed` where
+  it cannot be.
+- `PACO-E0374` — a borrow of a packed struct's field, also by a `&self` method;
+  copy the field into a local first.
 - `PACO-E0375` — a `#[repr]` the type cannot have.
 - `PACO-E0401` — a `match` that does not cover every case.
 - `PACO-E1005` — the `module` declaration does not match the directory name;

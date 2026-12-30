@@ -52,6 +52,16 @@ unsafe extern "C" {
     fn raw_realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
     #[link_name = "mi_free"]
     fn raw_free(ptr: *mut c_void);
+    fn mi_zalloc_aligned_at(size: usize, align: usize, offset: usize) -> *mut c_void;
+}
+
+/// A zeroed block of `size` bytes whose byte `offset` is at a multiple of
+/// `align`, or null.
+#[cfg(not(feature = "system-alloc"))]
+fn raw_calloc_aligned(size: usize, align: usize, offset: usize) -> *mut c_void {
+    // SAFETY: `mi_zalloc_aligned_at` takes any arguments and returns null or
+    // a fresh, zeroed block that `mi_free` releases.
+    unsafe { mi_zalloc_aligned_at(size, align, offset) }
 }
 
 #[cfg(feature = "system-alloc")]
@@ -63,7 +73,46 @@ unsafe extern "C" {
     #[link_name = "realloc"]
     fn raw_realloc(ptr: *mut c_void, size: usize) -> *mut c_void;
     #[link_name = "free"]
-    fn raw_free(ptr: *mut c_void);
+    fn libc_free(ptr: *mut c_void);
+}
+
+/// The start of the `calloc` block behind each live address that
+/// `raw_calloc_aligned` returned. The start is kept inverted, so that a leak
+/// checker doesn't take this table for a reference to the block.
+#[cfg(feature = "system-alloc")]
+static ALIGNED_BLOCKS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A zeroed block of `size` bytes whose byte `offset` is at a multiple of
+/// `align`, or null.
+#[cfg(feature = "system-alloc")]
+fn raw_calloc_aligned(size: usize, align: usize, offset: usize) -> *mut c_void {
+    let Some(padded) = size.checked_add(align) else { return std::ptr::null_mut() };
+    // SAFETY: `calloc` takes any sizes and returns null or a fresh block.
+    let start = unsafe { raw_calloc(1, padded) };
+    if start.is_null() {
+        return start;
+    }
+    let padding = (start as usize + offset).wrapping_neg() & (align - 1);
+    // SAFETY: `padding < align`, so the address is inside the `size + align`
+    // bytes just allocated.
+    let block = unsafe { start.byte_add(padding) };
+    ALIGNED_BLOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(block as usize, !(start as usize));
+    block
+}
+
+/// # Safety
+/// `ptr` must be null or a live block from this module's allocator.
+#[cfg(feature = "system-alloc")]
+unsafe fn raw_free(ptr: *mut c_void) {
+    let start = ALIGNED_BLOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(ptr as usize))
+        .map_or(ptr, |inverted| !inverted as *mut c_void);
+    // SAFETY: `start` is `ptr` itself, or the `calloc` block it lies in,
+    // which nothing else frees.
+    unsafe { libc_free(start) }
 }
 
 /// A fresh block of `size` bytes, never null: the process aborts when the
@@ -82,6 +131,15 @@ pub extern "C" fn paco_calloc(count: usize, size: usize) -> *mut c_void {
     // SAFETY: `calloc` takes any sizes and returns null or a fresh, zeroed
     // block (null when `count * size` overflows).
     or_abort(unsafe { raw_calloc(count, size) }, count.saturating_mul(size))
+}
+
+/// A fresh, zeroed block of `count * size` bytes whose byte `offset` is at a
+/// multiple of `align`, a power of two; `paco_free` releases it. Aborts as
+/// `paco_calloc` does.
+#[unsafe(no_mangle)]
+pub extern "C" fn paco_calloc_aligned(count: usize, size: usize, align: usize, offset: usize) -> *mut c_void {
+    let block = count.checked_mul(size).map_or(std::ptr::null_mut(), |bytes| raw_calloc_aligned(bytes, align, offset));
+    or_abort(block, count.saturating_mul(size))
 }
 
 /// `ptr`'s block resized to `size` bytes, never null: the process aborts

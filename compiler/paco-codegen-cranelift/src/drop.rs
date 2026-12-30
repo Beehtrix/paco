@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, AtomicRmwOp, InstBuilder, MemFlagsData, Signature, UserFuncName, Value, types};
+use cranelift_codegen::ir::{AbiParam, AtomicRmwOp, InstBuilder, Signature, UserFuncName, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{FuncId, Linkage, Module};
 
@@ -13,8 +13,10 @@ use paco_mir::glue::{
     CELL_LOCK_OFFSET, CELL_VALUE_OFFSET, CLOSURE_DROP_FN, CLOSURE_HEADER, CellGuard, OBJECT_VTABLE_OFFSET,
     STATIC_ENV_COUNT, boxed, dyn_owner, glue_fields, handle_fns, is_cell, owning_types,
 };
-use paco_mir::{Body, TypeLayouts};
+use paco_mir::{ALLOCATOR_ALIGN, Body, TypeLayouts};
 use paco_types::Type;
+
+use crate::MEMORY;
 
 #[derive(Default)]
 pub struct Glue {
@@ -103,7 +105,7 @@ pub fn build_glue<M: Module>(
                     if let Some(user) = user_drops.get(&layouts.canonical(ty)) {
                         match layouts.live_offset(ty) {
                             Some(offset) => {
-                                let live = builder.ins().load(types::I8, MemFlagsData::trusted(), addr, offset as i32);
+                                let live = builder.ins().load(types::I8, MEMORY, addr, offset as i32);
                                 let call = builder.create_block();
                                 let contents = builder.create_block();
                                 builder.ins().brif(live, call, &[], contents, &[]);
@@ -199,7 +201,7 @@ impl<M: Module> Emitter<'_, '_, M> {
     fn each_variant(&mut self, builder: &mut FunctionBuilder, ty: &Type, addr: Value, is_drop: bool) {
         let Type::Enum(name, args) = ty else { return };
         let variants = self.layouts.enum_variants(name, args);
-        let tag = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+        let tag = builder.ins().load(types::I64, MEMORY, addr, 0);
         let exit = builder.create_block();
         for (index, fields) in variants {
             if !fields.iter().any(|(field_ty, _)| self.glue.needs_drop(field_ty)) {
@@ -259,7 +261,7 @@ impl<M: Module> Emitter<'_, '_, M> {
         addr: Value,
         release: impl FnOnce(&mut Self, &mut FunctionBuilder, Value),
     ) {
-        let pointer = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+        let pointer = builder.ins().load(types::I64, MEMORY, addr, 0);
         let live = builder.create_block();
         let exit = builder.create_block();
         builder.ins().brif(pointer, live, &[], exit, &[]);
@@ -272,8 +274,8 @@ impl<M: Module> Emitter<'_, '_, M> {
     /// Drops the value at `value` with the glue in the vtable of the trait
     /// object at `addr`.
     fn drop_object_value(&mut self, builder: &mut FunctionBuilder, addr: Value, value: Value) {
-        let vtable = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, OBJECT_VTABLE_OFFSET);
-        let drop_fn = builder.ins().load(types::I64, MemFlagsData::trusted(), vtable, 0);
+        let vtable = builder.ins().load(types::I64, MEMORY, addr, OBJECT_VTABLE_OFFSET);
+        let drop_fn = builder.ins().load(types::I64, MEMORY, vtable, 0);
         let owns = builder.create_block();
         let done = builder.create_block();
         builder.ins().brif(drop_fn, owns, &[], done, &[]);
@@ -287,7 +289,7 @@ impl<M: Module> Emitter<'_, '_, M> {
 
     fn drop_contents(&mut self, builder: &mut FunctionBuilder, ty: &Type, addr: Value) {
         if let Some(&(_, release)) = self.handles.get(ty) {
-            let handle = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+            let handle = builder.ins().load(types::I64, MEMORY, addr, 0);
             self.call(builder, release, &[handle]);
             return;
         }
@@ -297,7 +299,7 @@ impl<M: Module> Emitter<'_, '_, M> {
         }
         match ty {
             Type::Fn(..) => {
-                let env = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let env = builder.ins().load(types::I64, MEMORY, addr, 0);
                 let live = builder.create_block();
                 let release = builder.create_block();
                 let exit = builder.create_block();
@@ -305,18 +307,17 @@ impl<M: Module> Emitter<'_, '_, M> {
                 builder.switch_to_block(live);
                 let header = builder.ins().iadd_imm_s(env, -CLOSURE_HEADER);
                 // A stack slot or a static, which no reference count frees.
-                let count = builder.ins().load(types::I64, MemFlagsData::trusted(), header, 0);
+                let count = builder.ins().load(types::I64, MEMORY, header, 0);
                 let is_static = builder.ins().icmp_imm_s(IntCC::Equal, count, STATIC_ENV_COUNT);
                 let counted = builder.create_block();
                 builder.ins().brif(is_static, exit, &[], counted, &[]);
                 builder.switch_to_block(counted);
                 let one = builder.ins().iconst(types::I64, 1);
-                let previous =
-                    builder.ins().atomic_rmw(types::I64, MemFlagsData::trusted(), AtomicRmwOp::Sub, header, one);
+                let previous = builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Sub, header, one);
                 let last = builder.ins().icmp_imm_s(IntCC::Equal, previous, 1);
                 builder.ins().brif(last, release, &[], exit, &[]);
                 builder.switch_to_block(release);
-                let drop_fn = builder.ins().load(types::I64, MemFlagsData::trusted(), env, CLOSURE_DROP_FN);
+                let drop_fn = builder.ins().load(types::I64, MEMORY, env, CLOSURE_DROP_FN);
                 let drop_captures = builder.create_block();
                 let free_env = builder.create_block();
                 builder.ins().brif(drop_fn, drop_captures, &[], free_env, &[]);
@@ -331,11 +332,11 @@ impl<M: Module> Emitter<'_, '_, M> {
                 builder.switch_to_block(exit);
             }
             Type::String | Type::Slice(_) => {
-                let data = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let data = builder.ins().load(types::I64, MEMORY, addr, 0);
                 if let Type::Slice(elem) = ty
                     && let Some(&(elem_drop, _)) = self.glue.fns.get(elem.as_ref())
                 {
-                    let len = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 8);
+                    let len = builder.ins().load(types::I64, MEMORY, addr, 8);
                     let size = self.element_size(elem);
                     self.each_element(builder, data, len, size, elem_drop);
                 }
@@ -355,15 +356,14 @@ impl<M: Module> Emitter<'_, '_, M> {
                 glue.call(builder, glue.free, &[pointer]);
             }),
             _ if is_cell(ty, self.layouts) || dyn_owner(ty).is_some() => {
-                let cell = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let cell = builder.ins().load(types::I64, MEMORY, addr, 0);
                 let live = builder.create_block();
                 let release = builder.create_block();
                 let exit = builder.create_block();
                 builder.ins().brif(cell, live, &[], exit, &[]);
                 builder.switch_to_block(live);
                 let one = builder.ins().iconst(types::I64, 1);
-                let previous =
-                    builder.ins().atomic_rmw(types::I64, MemFlagsData::trusted(), AtomicRmwOp::Sub, cell, one);
+                let previous = builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Sub, cell, one);
                 let last = builder.ins().icmp_imm_s(IntCC::Equal, previous, 1);
                 builder.ins().brif(last, release, &[], exit, &[]);
                 builder.switch_to_block(release);
@@ -390,41 +390,49 @@ impl<M: Module> Emitter<'_, '_, M> {
 
     fn clone_contents(&mut self, builder: &mut FunctionBuilder, ty: &Type, addr: Value) {
         if let Some(&(retain, _)) = self.handles.get(ty) {
-            let handle = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+            let handle = builder.ins().load(types::I64, MEMORY, addr, 0);
             self.call(builder, retain, &[handle]);
             return;
         }
         match ty {
             Type::Fn(..) => {
-                let env = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let env = builder.ins().load(types::I64, MEMORY, addr, 0);
                 let live = builder.create_block();
                 let exit = builder.create_block();
                 builder.ins().brif(env, live, &[], exit, &[]);
                 builder.switch_to_block(live);
                 let header = builder.ins().iadd_imm_s(env, -CLOSURE_HEADER);
                 // A stack slot or a static, which no reference count frees.
-                let count = builder.ins().load(types::I64, MemFlagsData::trusted(), header, 0);
+                let count = builder.ins().load(types::I64, MEMORY, header, 0);
                 let is_static = builder.ins().icmp_imm_s(IntCC::Equal, count, STATIC_ENV_COUNT);
                 let counted = builder.create_block();
                 builder.ins().brif(is_static, exit, &[], counted, &[]);
                 builder.switch_to_block(counted);
                 let one = builder.ins().iconst(types::I64, 1);
-                builder.ins().atomic_rmw(types::I64, MemFlagsData::trusted(), AtomicRmwOp::Add, header, one);
+                builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Add, header, one);
                 builder.ins().jump(exit, &[]);
                 builder.switch_to_block(exit);
             }
             Type::String | Type::Slice(_) => {
-                let data = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
-                let len = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 8);
+                let data = builder.ins().load(types::I64, MEMORY, addr, 0);
+                let len = builder.ins().load(types::I64, MEMORY, addr, 8);
                 let elem_size = match ty {
                     Type::Slice(elem) => self.element_size(elem),
                     _ => 1,
                 };
                 let bytes = builder.ins().imul_imm_s(len, elem_size as i64);
-                let copy = self.call(builder, self.malloc, &[bytes]).expect("malloc returns a pointer");
+                let align = match ty {
+                    Type::Slice(elem) => self.layouts.align_of(elem),
+                    _ => 1,
+                };
+                let copy = if align > ALLOCATOR_ALIGN {
+                    crate::zeroed_block(self.module, builder, len, elem_size, align, 0)
+                } else {
+                    self.call(builder, self.malloc, &[bytes]).expect("malloc returns a pointer")
+                };
                 let config = self.module.target_config();
                 builder.call_memcpy(config, copy, data, bytes);
-                builder.ins().store(MemFlagsData::trusted(), copy, addr, 0);
+                builder.ins().store(MEMORY, copy, addr, 0);
                 if let Type::Slice(elem) = ty
                     && let Some(&(_, elem_clone)) = self.glue.fns.get(elem.as_ref())
                 {
@@ -433,14 +441,15 @@ impl<M: Module> Emitter<'_, '_, M> {
             }
             _ if let Some(inner) = boxed(ty, self.layouts) => {
                 let size = self.element_size(inner);
+                let align = self.layouts.align_of(inner);
                 let inner_clone = self.glue.fns.get(inner).map(|&(_, clone)| clone);
                 self.if_live(builder, addr, |glue, builder, pointer| {
-                    let bytes = builder.ins().iconst(types::I64, size.max(1) as i64);
-                    let copy = glue.call(builder, glue.malloc, &[bytes]).expect("malloc returns a pointer");
+                    let one = builder.ins().iconst(types::I64, 1);
+                    let copy = crate::zeroed_block(glue.module, builder, one, size.max(1), align, 0);
                     let config = glue.module.target_config();
                     let bytes = builder.ins().iconst(types::I64, size as i64);
                     builder.call_memcpy(config, copy, pointer, bytes);
-                    builder.ins().store(MemFlagsData::trusted(), copy, addr, 0);
+                    builder.ins().store(MEMORY, copy, addr, 0);
                     if let Some(inner_clone) = inner_clone {
                         glue.call(builder, inner_clone, &[copy]);
                     }
@@ -450,16 +459,16 @@ impl<M: Module> Emitter<'_, '_, M> {
             // pointer owns nothing.
             _ if dyn_owner(ty) == Some(paco_types::BOX) => {
                 let null = builder.ins().iconst(types::I64, 0);
-                builder.ins().store(MemFlagsData::trusted(), null, addr, 0);
+                builder.ins().store(MEMORY, null, addr, 0);
             }
             _ if is_cell(ty, self.layouts) || dyn_owner(ty).is_some() => {
-                let cell = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let cell = builder.ins().load(types::I64, MEMORY, addr, 0);
                 let live = builder.create_block();
                 let exit = builder.create_block();
                 builder.ins().brif(cell, live, &[], exit, &[]);
                 builder.switch_to_block(live);
                 let one = builder.ins().iconst(types::I64, 1);
-                builder.ins().atomic_rmw(types::I64, MemFlagsData::trusted(), AtomicRmwOp::Add, cell, one);
+                builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Add, cell, one);
                 builder.ins().jump(exit, &[]);
                 builder.switch_to_block(exit);
             }
@@ -474,14 +483,14 @@ impl<M: Module> Emitter<'_, '_, M> {
 
 /// Gives back the access that the guard at `addr` holds.
 fn release_cell(builder: &mut FunctionBuilder, guard: CellGuard, addr: Value) {
-    let cell = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+    let cell = builder.ins().load(types::I64, MEMORY, addr, 0);
     let left = match guard {
         CellGuard::Reader => {
-            let readers = builder.ins().load(types::I64, MemFlagsData::trusted(), cell, CELL_LOCK_OFFSET);
+            let readers = builder.ins().load(types::I64, MEMORY, cell, CELL_LOCK_OFFSET);
             builder.ins().iadd_imm_s(readers, -1)
         }
         CellGuard::Writer => builder.ins().iconst(types::I64, 0),
         CellGuard::Lock => return crate::unlock_cell(builder, cell),
     };
-    builder.ins().store(MemFlagsData::trusted(), left, cell, CELL_LOCK_OFFSET);
+    builder.ins().store(MEMORY, left, cell, CELL_LOCK_OFFSET);
 }

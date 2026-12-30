@@ -1499,12 +1499,36 @@ introduced_in = "1.0.0"
 status = "active"
 lint = false
 
+[E0373]
+message_template = "unknown representation `{name}`; use `C`, `packed`, `align(N)`, or an integer type on an enum"
+severity = "error"
+explanation = """
+`#[repr(align(N))]` raises the alignment of a struct or enum to `N`, a power of two between 1 and 4096 written as a literal. `#[repr(packed)]` removes a struct's padding by giving every field alignment 1, so it contradicts `align(N)`, both on the struct and on a type one of its fields holds. An enum has no fields to pack."""
+cause = "A `#[repr]` has an unknown word, an `align` whose argument is not a power of two in range, or a `packed` on an enum, beside an `align(N)` or around a field that has one."
+fix = "Write `C`, an integer type, `packed` or `align(N)` with a power of two up to 4096, and keep only one of `packed` and `align(N)`."
+spec_ref = "docs/design/spec.md#18-foreign-function-interface"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
+[E0374]
+message_template = "this borrows `{field}` of the packed struct `{type}`, and a borrowed `{field_type}` must be at a multiple of {align}"
+severity = "error"
+explanation = """
+A borrow promises an address that is a multiple of the type's alignment, and code that receives it, in Paco or in C, may rely on that. A field of a `#[repr(packed)]` struct can be at any address. Reading or assigning the field by value is fine, because the compiler knows the access is unaligned; a borrow forgets it. A method that takes `&self`, `for x in &h.items` and a `match` that binds by borrow all borrow the field."""
+cause = "A field of a packed struct whose type has an alignment above 1 is borrowed."
+fix = "Copy the field into a local first and borrow the local: `let len = h.len; len.to_be()`. Assign the local back if it changed."
+spec_ref = "docs/design/spec.md#18-foreign-function-interface"
+introduced_in = "1.0.0"
+status = "active"
+lint = false
+
 [E0375]
 message_template = "invalid `#[repr]` on `{type}`"
 severity = "error"
 explanation = """
-A `#[repr]` promises C a layout it can read. A `#[repr(C)]` struct may hold only fields C can read and has no `drop` method, because a droppable value carries a hidden byte C does not know about. An enum with a `#[repr]` has variants without payloads and with distinct values, and only such an enum may give its variants values."""
-cause = "The type cannot have the requested representation, or the representation is unknown."
+A `#[repr]` promises C a layout it can read. A `#[repr(C)]` struct may hold only fields C can read, and neither it nor a packed struct has a `drop` method, because a droppable value carries a hidden byte. An enum with a `#[repr]` has variants without payloads and with distinct values, and only such an enum may give its variants values."""
+cause = "The type cannot have the requested representation."
 fix = "Use pointers and `#[repr]` types for the fields, move the `drop` method to an ordinary struct that wraps this one, give each variant its own value, or remove the `#[repr]`."
 spec_ref = "docs/design/spec.md#18-foreign-function-interface"
 introduced_in = "1.0.0"
@@ -1515,8 +1539,8 @@ lint = false
 message_template = "`{name}` is a prelude name used in patterns and by `?`; choose another name"
 severity = "error"
 explanation = """
-`Ok`, `Err`, `Some` and `None` appear in patterns and behind `?`, where a reader cannot be expected to look for a local redefinition. A declaration that would shadow one of them — an item, enum variant, type parameter or local binding — is rejected. The names stay free after a dot or a path (a field, a method, a module name)."""
-cause = "An item, enum variant, type parameter or binding used one of the four prelude names."
+`Ok`, `Err`, `Some` and `None` appear in patterns and behind `?`, where a reader cannot be expected to look for a local redefinition. A declaration that would shadow one of them — an item, enum variant, type parameter or local binding — is rejected. The names stay free after a dot or a path (a field, a method, a module name). A function cannot be named `offset_of` either, because its argument, in `offset_of<T>(field)`, is the name of a field and not an expression."""
+cause = "An item, enum variant, type parameter or binding used one of the four prelude names, or a function is named `offset_of`."
 fix = "Choose a different name for the declaration."
 spec_ref = "docs/design/spec.md#13-modules-visibility-and-tooling"
 introduced_in = "phase-13"

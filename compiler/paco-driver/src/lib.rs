@@ -2137,6 +2137,7 @@ fn check_file(file: PathBuf) -> Result<DriverOutput, String> {
     if !reporter.has_errors()
         && (lowering::has_comptime(&modules)
             || lowering::may_replace_view(&modules)
+            || lowering::has_packed(&modules)
             || modules.iter().any(|module| find_grad_call(module).is_some()))
     {
         let mut imports = visible_imports(&module, &discovered);

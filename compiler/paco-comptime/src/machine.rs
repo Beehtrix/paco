@@ -1052,7 +1052,7 @@ impl<'p, 'b> Machine<'p, 'b> {
                 let address = self.pointer(address)?;
                 self.memory.read(address, self.size_of(ty))
             }
-            Rvalue::RawAlloc { size } => Ok(self.scratch(*size as usize).to_le_bytes().to_vec()),
+            Rvalue::RawAlloc { size, .. } => Ok(self.scratch(*size as usize).to_le_bytes().to_vec()),
             Rvalue::Ref { place, .. } => Ok(self.place_address(place)?.0.to_le_bytes().to_vec()),
             Rvalue::FuncAddr(name) => Ok(self.function_pointer(name).to_le_bytes().to_vec()),
             Rvalue::DropGlue(_) => Ok(0u64.to_le_bytes().to_vec()),
@@ -1455,7 +1455,7 @@ impl<'p, 'b> Machine<'p, 'b> {
             "paco_rt_generator_new" | "paco_rt_generator_next" | "paco_rt_generator_yield" => {
                 return Err(not_allowed("running a generator (`iter fn`)"));
             }
-            "paco_calloc" | "paco_alloc" => self.paco_alloc(name, args)?,
+            "paco_calloc" | "paco_calloc_aligned" | "paco_alloc" => self.paco_alloc(name, args)?,
             "paco_free" => {
                 let pointer = self.pointer(&args[0])?;
                 self.memory.free(pointer)?;
@@ -1592,7 +1592,8 @@ impl<'p, 'b> Machine<'p, 'b> {
 
     fn paco_alloc(&mut self, name: &str, args: &[Operand]) -> Result<Option<Vec<u8>>, Error> {
         let size = match args {
-            [count, size] => {
+            // Every allocation starts at an address aligned for any type.
+            [count, size] | [count, size, _, _] => {
                 (self.int_operand(count, &Type::Int(IntWidth::I64))?
                     * self.int_operand(size, &Type::Int(IntWidth::I64))?) as usize
             }

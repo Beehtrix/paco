@@ -94,6 +94,8 @@ pub enum AttributeArg {
     Assign(String, Vec<String>, Span),
     /// `key = literal`, as in `#[link(name = "m")]`.
     AssignLiteral(String, Literal, Span),
+    /// `name(args)`, as in `#[repr(align(64))]`.
+    Call(String, Vec<AttributeArg>, Span),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +184,9 @@ impl PartialEq<&str> for GenericParam {
         self.kind == GenericParamKind::Type && self.name == *other
     }
 }
+
+/// The prelude function whose argument is the bare name of a field.
+pub const OFFSET_OF: &str = "offset_of";
 
 pub fn has_derive(attrs: &[Attribute], name: &str) -> bool {
     attrs

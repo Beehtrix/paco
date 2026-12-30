@@ -51,14 +51,14 @@ Item = FunctionDecl
      | TypeAliasDecl
      | ExternBlock ;
 
-(* #[test]  #[derive(Display, Clone)]  #[allow(lint_code)]  #[repr(C)]
+(* #[test]  #[derive(Display, Clone)]  #[allow(lint_code)]  #[repr(C, align(64))]
    `@` is not an attribute sigil; it means pattern binding only (`n @ 1..=9`).
    See RFC 0016, compile-time execution. *)
 OuterAttribute = "#" "[" Identifier [ "(" [ AttributeArgList ] ")" ] "]" ;
 
 AttributeArgList = AttributeArg { "," AttributeArg } [ "," ] ;
 
-AttributeArg = Literal | Path | Identifier | OuterAttribute ;
+AttributeArg = Literal | Path | Identifier [ "(" [ AttributeArgList ] ")" ] | OuterAttribute ;
 
 (* use std::io
    use example.com/team/json

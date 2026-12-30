@@ -23,8 +23,8 @@ use paco_mir::glue::{
 };
 
 use paco_mir::{
-    BOX_NEW, BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, Statement, Terminator, TypeLayouts,
-    UnOp,
+    ALLOCATOR_ALIGN, BOX_NEW, BasicBlockId, BinOp, Body, MathOp, Operand, Place, Profile, Rvalue, Statement,
+    Terminator, TypeLayouts, UnOp,
 };
 use paco_types::{FloatWidth, IntWidth, Type};
 
@@ -158,6 +158,7 @@ fn declare_ffi_functions<M: Module>(module: &mut M) -> HashMap<String, FuncId> {
     declare(module, "paco_calloc", 2, FfiReturn::Pointer);
     // (arms, count, timeout_ns) -> i64 (the arm's index, or count)
     declare(module, "paco_rt_select", 3, FfiReturn::Pointer);
+    declare(module, "paco_calloc_aligned", 4, FfiReturn::Pointer);
     // (thunk, captures, captures_len) -> *mut GeneratorOpaque
     declare(module, "paco_rt_generator_new", 3, FfiReturn::Pointer);
     // (elem, elem_len) -> i32 (1 when the generator is being dropped)
@@ -468,7 +469,8 @@ enum LocalStorage {
     Unit,
     Register(Variable),
     Stack(cranelift_codegen::ir::StackSlot, types::Type),
-    Aggregate(cranelift_codegen::ir::StackSlot, u64),
+    /// The slot, the value's size and its alignment.
+    Aggregate(cranelift_codegen::ir::StackSlot, u64, u64),
 }
 
 /// Bundles the read-only, per-function context every codegen helper needs,
@@ -517,7 +519,7 @@ impl Flag {
             Flag::Variable(variable) => builder.def_var(variable, value),
             Flag::Slot(slot) => {
                 let address = builder.ins().stack_addr(types::I64, slot, 0);
-                builder.ins().store(MemFlagsData::trusted(), value, address, 0);
+                builder.ins().store(MEMORY, value, address, 0);
             }
         }
     }
@@ -527,7 +529,7 @@ impl Flag {
             Flag::Variable(variable) => builder.use_var(variable),
             Flag::Slot(slot) => {
                 let address = builder.ins().stack_addr(types::I64, slot, 0);
-                builder.ins().load(types::I8, MemFlagsData::trusted(), address, 0)
+                builder.ins().load(types::I8, MEMORY, address, 0)
             }
         }
     }
@@ -828,7 +830,7 @@ impl Unwinding {
         let ask = builder.create_block();
         builder.set_cold_block(ask);
         let address = builder.ins().symbol_value(types::I64, self.count);
-        let count = builder.ins().load(types::I32, MemFlagsData::trusted(), address, 0);
+        let count = builder.ins().load(types::I32, MEMORY, address, 0);
         builder.ins().brif(count, ask, &[], otherwise, &[]);
         builder.switch_to_block(ask);
         let call = builder.ins().call(self.unwinding, &[]);
@@ -1021,10 +1023,10 @@ fn compile_function_with<M: Module>(
                     LocalStorage::Register(var) => builder.def_var(var, value),
                     LocalStorage::Stack(slot, _) => {
                         let addr = builder.ins().stack_addr(types::I64, slot, 0);
-                        builder.ins().store(MemFlagsData::trusted(), value, addr, 0);
+                        builder.ins().store(MEMORY, value, addr, 0);
                     }
-                    LocalStorage::Aggregate(slot, size) => {
-                        let addr = builder.ins().stack_addr(types::I64, slot, 0);
+                    LocalStorage::Aggregate(slot, size, align) => {
+                        let addr = stack_slot_address(&mut builder, slot, align);
                         copy_words(&mut builder, value, addr, size);
                     }
                     LocalStorage::Unit => {}
@@ -1113,12 +1115,7 @@ fn local_storage(builder: &mut FunctionBuilder, body: &Body, layouts: &TypeLayou
             None => LocalStorage::Unit,
             Some(_) if is_real_aggregate(&local.ty, layouts) => {
                 let (size, align) = layout_size_align(&local.ty, layouts);
-                let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    size.max(1) as u32,
-                    align.trailing_zeros() as u8,
-                ));
-                LocalStorage::Aggregate(slot, size)
+                LocalStorage::Aggregate(stack_slot(builder, size.max(1), align), size, align)
             }
             Some(ty) if borrowed.contains(&(i as u32)) => {
                 let size = ty.bytes();
@@ -1170,12 +1167,12 @@ fn compile_statement<M: Module>(
                 copy_words(builder, val, boxed, size);
                 val = boxed;
             }
-            builder.ins().store(MemFlagsData::trusted(), val, addr, 0);
+            builder.ins().store(MEMORY, val, addr, 0);
         }
         Statement::FreeBox { address, ty } => {
             if is_real_aggregate(ty, cx.layouts) {
                 let addr = compile_operand(builder, address, cx);
-                let boxed = builder.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let boxed = builder.ins().load(types::I64, MEMORY, addr, 0);
                 call_void(module, builder, "paco_free", &[boxed]);
             }
         }
@@ -1198,7 +1195,7 @@ fn compile_discriminant(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) 
     let (addr, ty) = place_address(builder, place, cx);
     let width = cx.layouts.enum_tag_width(strip_borrow(&ty));
     let tag_ty = clif_type(&Type::Int(width)).expect("an integer has a type");
-    let tag = builder.ins().load(tag_ty, MemFlagsData::trusted(), addr, 0);
+    let tag = builder.ins().load(tag_ty, MEMORY, addr, 0);
     match (tag_ty, width.is_signed()) {
         (types::I64, _) => tag,
         (_, true) => builder.ins().sextend(types::I64, tag),
@@ -1296,16 +1293,22 @@ fn compile_rvalue<M: Module>(
         Rvalue::Aggregate { ty, variant, fields } => compile_aggregate(builder, ty, variant.as_deref(), fields, cx),
         Rvalue::SliceLen(place) => {
             let descriptor = read_place(builder, place, cx);
-            builder.ins().load(types::I64, MemFlagsData::trusted(), descriptor, SLICE_LEN_OFFSET)
+            builder.ins().load(types::I64, MEMORY, descriptor, SLICE_LEN_OFFSET)
         }
         Rvalue::Subslice { place, start, end } => compile_subslice(builder, place, start, end, cx),
         Rvalue::Discriminant(place) => compile_discriminant(builder, place, cx),
         Rvalue::Load { address, ty } => {
             let addr = compile_operand(builder, address, cx);
             let clif_ty = clif_type(ty).unwrap_or_else(|| panic!("cannot load a unit-typed value"));
-            builder.ins().load(clif_ty, MemFlagsData::trusted(), addr, 0)
+            builder.ins().load(clif_ty, MEMORY, addr, 0)
         }
-        Rvalue::RawAlloc { size } => allocate_stack_slot(builder, *size, 8),
+        Rvalue::RawAlloc { size, align, offset } => {
+            // The start of the slot is aligned; the block starts where its
+            // byte `offset` is aligned too.
+            let start = offset.next_multiple_of(*align) - offset;
+            let slot = allocate_stack_slot(builder, size + start, *align);
+            builder.ins().iadd_imm_s(slot, start as i64)
+        }
         Rvalue::Ref { place, .. } => place_address(builder, place, cx).0,
         Rvalue::Quote { .. } => panic!("`quote` is evaluated at compile time"),
         Rvalue::DropGlue(ty) => match cx.glue.drop_fn(ty) {
@@ -1404,7 +1407,7 @@ fn compile_aggregate(
             let tag_ty = clif_type(&Type::Int(cx.layouts.enum_tag_width(ty))).expect("an integer has a type");
             let tag = builder.ins().iconst(types::I64, discriminant as i64);
             let tag = if tag_ty == types::I64 { tag } else { builder.ins().ireduce(tag_ty, tag) };
-            builder.ins().store(MemFlagsData::trusted(), tag, addr, 0);
+            builder.ins().store(MEMORY, tag, addr, 0);
             for (index, field) in fields.iter().enumerate() {
                 let (_, offset) = cx.layouts.enum_variant_field(name, args, variant_name, index);
                 let field_ty = operand_ty(field, cx);
@@ -1438,7 +1441,7 @@ fn compile_aggregate(
 fn mark_live(builder: &mut FunctionBuilder, ty: &Type, addr: Value, cx: &Ctx) {
     if let Some(offset) = cx.layouts.live_offset(ty) {
         let live = builder.ins().iconst(types::I8, 1);
-        builder.ins().store(MemFlagsData::trusted(), live, addr, offset as i32);
+        builder.ins().store(MEMORY, live, addr, offset as i32);
     }
 }
 
@@ -1464,7 +1467,7 @@ fn store_field(
         Type::Slice(_) | Type::String => copy_bytes(builder, value, dest_addr, offset, 16),
         ty if paco_mir::is_slice_view(ty) => copy_bytes(builder, value, dest_addr, offset, 16),
         _ => {
-            builder.ins().store(MemFlagsData::trusted(), value, dest_addr, offset);
+            builder.ins().store(MEMORY, value, dest_addr, offset);
         }
     }
 }
@@ -1472,20 +1475,20 @@ fn store_field(
 fn copy_bytes(builder: &mut FunctionBuilder, src_addr: Value, dest_addr: Value, dest_offset: i32, size: u64) {
     let dest = if dest_offset == 0 { dest_addr } else { builder.ins().iadd_imm_s(dest_addr, i64::from(dest_offset)) };
     for i in 0..size {
-        let byte = builder.ins().load(types::I8, MemFlagsData::trusted(), src_addr, i as i32);
-        builder.ins().store(MemFlagsData::trusted(), byte, dest, i as i32);
+        let byte = builder.ins().load(types::I8, MEMORY, src_addr, i as i32);
+        builder.ins().store(MEMORY, byte, dest, i as i32);
     }
 }
 
 fn copy_words(builder: &mut FunctionBuilder, src: Value, dest: Value, size: u64) {
     let words = size / 8;
     for i in 0..words {
-        let word = builder.ins().load(types::I64, MemFlagsData::trusted(), src, (i * 8) as i32);
-        builder.ins().store(MemFlagsData::trusted(), word, dest, (i * 8) as i32);
+        let word = builder.ins().load(types::I64, MEMORY, src, (i * 8) as i32);
+        builder.ins().store(MEMORY, word, dest, (i * 8) as i32);
     }
     for i in words * 8..size {
-        let byte = builder.ins().load(types::I8, MemFlagsData::trusted(), src, i as i32);
-        builder.ins().store(MemFlagsData::trusted(), byte, dest, i as i32);
+        let byte = builder.ins().load(types::I8, MEMORY, src, i as i32);
+        builder.ins().store(MEMORY, byte, dest, i as i32);
     }
 }
 
@@ -1515,7 +1518,7 @@ fn value_address(builder: &mut FunctionBuilder, ty: &Type, value: Value, cx: &Ct
         return value;
     }
     let slot = allocate_stack_slot(builder, 8, 8);
-    builder.ins().store(MemFlagsData::trusted(), value, slot, 0);
+    builder.ins().store(MEMORY, value, slot, 0);
     slot
 }
 
@@ -1604,15 +1607,15 @@ fn take_at(builder: &mut FunctionBuilder, addr: Value, ty: &Type, cx: &Ctx) -> O
         copy_words(builder, addr, copy, size);
         copy
     } else {
-        builder.ins().load(clif_type(ty)?, MemFlagsData::trusted(), addr, 0)
+        builder.ins().load(clif_type(ty)?, MEMORY, addr, 0)
     };
     let zero = builder.ins().iconst(types::I64, 0);
     let zero_byte = builder.ins().iconst(types::I8, 0);
     for offset in (0..size / 8).map(|word| word * 8) {
-        builder.ins().store(MemFlagsData::trusted(), zero, addr, offset as i32);
+        builder.ins().store(MEMORY, zero, addr, offset as i32);
     }
     for offset in size / 8 * 8..size {
-        builder.ins().store(MemFlagsData::trusted(), zero_byte, addr, offset as i32);
+        builder.ins().store(MEMORY, zero_byte, addr, offset as i32);
     }
     Some(value)
 }
@@ -1638,13 +1641,56 @@ fn drop_local_if_owned(builder: &mut FunctionBuilder, local: paco_mir::Local, cx
 }
 
 fn allocate_stack_slot(builder: &mut FunctionBuilder, size: u64, align: u64) -> Value {
-    let align_shift = align.trailing_zeros();
-    let slot = builder.create_sized_stack_slot(StackSlotData::new(
+    let slot = stack_slot(builder, size, align);
+    stack_slot_address(builder, slot, align)
+}
+
+/// The flags of every load and store of a Paco value. They don't promise an
+/// alignment, because a field of a packed struct has none.
+pub(crate) const MEMORY: MemFlagsData = MemFlagsData::new().with_notrap();
+
+/// The alignment Cranelift gives a frame, and so the highest one a stack slot
+/// can ask for.
+const FRAME_ALIGN: u64 = 16;
+
+/// Storage for a value of `size` bytes at a multiple of `align`, which
+/// `stack_slot_address` finds inside it.
+fn stack_slot(builder: &mut FunctionBuilder, size: u64, align: u64) -> StackSlot {
+    let padding = align.saturating_sub(FRAME_ALIGN);
+    builder.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
-        size as u32,
-        align_shift as u8,
-    ));
-    builder.ins().stack_addr(types::I64, slot, 0)
+        (size + padding) as u32,
+        align.min(FRAME_ALIGN).trailing_zeros() as u8,
+    ))
+}
+
+fn stack_slot_address(builder: &mut FunctionBuilder, slot: StackSlot, align: u64) -> Value {
+    let address = builder.ins().stack_addr(types::I64, slot, 0);
+    if align <= FRAME_ALIGN {
+        return address;
+    }
+    let past = builder.ins().iadd_imm_s(address, align as i64 - 1);
+    builder.ins().band_imm_s(past, -(align as i64))
+}
+
+/// A zeroed heap block of `count * size` bytes whose byte `offset` is aligned
+/// for a value of alignment `align`.
+pub(crate) fn zeroed_block<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder,
+    count: Value,
+    size: u64,
+    align: u64,
+    offset: u64,
+) -> Value {
+    let size = builder.ins().iconst(types::I64, size as i64);
+    if align <= ALLOCATOR_ALIGN {
+        return call_runtime(module, builder, "paco_calloc", &[types::I64; 2], types::I64, &[count, size]);
+    }
+    let align = builder.ins().iconst(types::I64, align as i64);
+    let offset = builder.ins().iconst(types::I64, offset as i64);
+    let args = [count, size, align, offset];
+    call_runtime(module, builder, "paco_calloc_aligned", &[types::I64; 4], types::I64, &args)
 }
 
 fn place_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Value, Type) {
@@ -1654,9 +1700,8 @@ fn place_address(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> (Val
             let addr = match cx.locals[local.0 as usize] {
                 // A struct/enum's `Variable` already holds its own address.
                 LocalStorage::Register(var) => builder.use_var(var),
-                LocalStorage::Stack(slot, _) | LocalStorage::Aggregate(slot, _) => {
-                    builder.ins().stack_addr(types::I64, slot, 0)
-                }
+                LocalStorage::Stack(slot, _) => builder.ins().stack_addr(types::I64, slot, 0),
+                LocalStorage::Aggregate(slot, _, align) => stack_slot_address(builder, slot, align),
                 // No bytes are read or written through it; it is only not null.
                 LocalStorage::Unit => builder.ins().iconst(types::I64, 1),
             };
@@ -1697,8 +1742,8 @@ fn compile_slice_element_address(
     cx: &Ctx,
 ) -> Value {
     let elem_size = element_size(elem_ty, cx);
-    let data_ptr = builder.ins().load(types::I64, MemFlagsData::trusted(), base_addr, SLICE_DATA_OFFSET);
-    let len = builder.ins().load(types::I64, MemFlagsData::trusted(), base_addr, SLICE_LEN_OFFSET);
+    let data_ptr = builder.ins().load(types::I64, MEMORY, base_addr, SLICE_DATA_OFFSET);
+    let len = builder.ins().load(types::I64, MEMORY, base_addr, SLICE_LEN_OFFSET);
     let index_value = compile_operand(builder, index, cx);
     let out_of_bounds = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, index_value, len);
     cx.panics.check_with(builder, out_of_bounds, |sites, builder| {
@@ -1712,8 +1757,8 @@ fn compile_slice_element_address(
 fn compile_subslice(builder: &mut FunctionBuilder, place: &Place, start: &Operand, end: &Operand, cx: &Ctx) -> Value {
     let descriptor = read_place(builder, place, cx);
     let elem_size = element_size(&slice_elem_of(&place_ty(place, cx)), cx);
-    let data_ptr = builder.ins().load(types::I64, MemFlagsData::trusted(), descriptor, SLICE_DATA_OFFSET);
-    let len = builder.ins().load(types::I64, MemFlagsData::trusted(), descriptor, SLICE_LEN_OFFSET);
+    let data_ptr = builder.ins().load(types::I64, MEMORY, descriptor, SLICE_DATA_OFFSET);
+    let len = builder.ins().load(types::I64, MEMORY, descriptor, SLICE_LEN_OFFSET);
     let start = compile_operand(builder, start, cx);
     let end = compile_operand(builder, end, cx);
     // Unsigned, so that a negative bound is out of range too.
@@ -1727,8 +1772,8 @@ fn compile_subslice(builder: &mut FunctionBuilder, place: &Place, start: &Operan
     let view_data = builder.ins().iadd(data_ptr, byte_offset);
     let view_len = builder.ins().isub(end, start);
     let view = allocate_stack_slot(builder, 16, 8);
-    builder.ins().store(MemFlagsData::trusted(), view_data, view, SLICE_DATA_OFFSET);
-    builder.ins().store(MemFlagsData::trusted(), view_len, view, SLICE_LEN_OFFSET);
+    builder.ins().store(MEMORY, view_data, view, SLICE_DATA_OFFSET);
+    builder.ins().store(MEMORY, view_len, view, SLICE_LEN_OFFSET);
     view
 }
 
@@ -1800,9 +1845,9 @@ fn read_place(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
             LocalStorage::Register(var) => builder.use_var(var),
             LocalStorage::Stack(slot, clif_ty) => {
                 let addr = builder.ins().stack_addr(types::I64, slot, 0);
-                builder.ins().load(clif_ty, MemFlagsData::trusted(), addr, 0)
+                builder.ins().load(clif_ty, MEMORY, addr, 0)
             }
-            LocalStorage::Aggregate(slot, _) => builder.ins().stack_addr(types::I64, slot, 0),
+            LocalStorage::Aggregate(slot, _, align) => stack_slot_address(builder, slot, align),
             LocalStorage::Unit => panic!("operand has no value (unit-typed local {local:?})"),
         },
         Place::Field { .. } | Place::VariantField { .. } | Place::Index { .. } | Place::Deref { .. } => {
@@ -1817,7 +1862,7 @@ fn read_place(builder: &mut FunctionBuilder, place: &Place, cx: &Ctx) -> Value {
                 ref ty if paco_mir::is_slice_view(ty) => addr,
                 _ => {
                     let clif_ty = clif_type(&ty).unwrap_or_else(|| panic!("cannot load a unit-typed field: {ty:?}"));
-                    builder.ins().load(clif_ty, MemFlagsData::trusted(), addr, 0)
+                    builder.ins().load(clif_ty, MEMORY, addr, 0)
                 }
             }
         }
@@ -1858,7 +1903,7 @@ fn drop_at(builder: &mut FunctionBuilder, addr: Value, ty: &Type, cx: &Ctx) {
         addr
     } else {
         let clif_ty = clif_type(ty).expect("owning types are never unit");
-        builder.ins().load(clif_ty, MemFlagsData::trusted(), addr, 0)
+        builder.ins().load(clif_ty, MEMORY, addr, 0)
     };
     drop_value(builder, ty, value, cx);
 }
@@ -1870,10 +1915,10 @@ fn write_place_unowned(builder: &mut FunctionBuilder, place: &Place, value: Valu
             LocalStorage::Register(var) => builder.def_var(var, value),
             LocalStorage::Stack(slot, _) => {
                 let addr = builder.ins().stack_addr(types::I64, slot, 0);
-                builder.ins().store(MemFlagsData::trusted(), value, addr, 0);
+                builder.ins().store(MEMORY, value, addr, 0);
             }
-            LocalStorage::Aggregate(slot, size) => {
-                let addr = builder.ins().stack_addr(types::I64, slot, 0);
+            LocalStorage::Aggregate(slot, size, align) => {
+                let addr = stack_slot_address(builder, slot, align);
                 copy_words(builder, value, addr, size);
             }
             LocalStorage::Unit => {}
@@ -1940,8 +1985,8 @@ fn compile_operand(builder: &mut FunctionBuilder, operand: &Operand, cx: &Ctx) -
                 let data = builder.ins().symbol_value(types::I64, cx.strings[text]);
                 let len = builder.ins().iconst(types::I64, text.len() as i64);
                 let descriptor = allocate_stack_slot(builder, 16, 8);
-                builder.ins().store(MemFlagsData::trusted(), data, descriptor, SLICE_DATA_OFFSET);
-                builder.ins().store(MemFlagsData::trusted(), len, descriptor, SLICE_LEN_OFFSET);
+                builder.ins().store(MEMORY, data, descriptor, SLICE_DATA_OFFSET);
+                builder.ins().store(MEMORY, len, descriptor, SLICE_LEN_OFFSET);
                 descriptor
             }
             paco_mir::Constant::Unit => panic!("a unit value has no runtime representation"),
@@ -2374,7 +2419,7 @@ fn compile_terminator<M: Module>(
                     align as u8,
                     align as u8,
                     true,
-                    MemFlagsData::trusted(),
+                    MEMORY,
                 );
                 drop_all_owned(builder, cx);
                 builder.ins().return_(&[sret_addr]);
@@ -2478,7 +2523,7 @@ fn compile_print_call<M: Module>(module: &mut M, builder: &mut FunctionBuilder, 
     let inner = strip_borrow(&ty).clone();
     if matches!(ty, Type::Borrow { .. }) && !is_real_aggregate(&inner, cx.layouts) {
         let clif_ty = clif_type(&inner).expect("printed values are never unit-typed");
-        value = builder.ins().load(clif_ty, MemFlagsData::trusted(), value, 0);
+        value = builder.ins().load(clif_ty, MEMORY, value, 0);
     }
     let mut code = None;
     let name = match inner {
@@ -2554,9 +2599,8 @@ fn compile_builtin_call<M: Module>(
     if name == BOX_NEW {
         let ty = operand_ty(&args[0], cx);
         let count = builder.ins().iconst(types::I64, 1);
-        let size = builder.ins().iconst(types::I64, value_size(&ty, cx).max(1) as i64);
-        let address =
-            call_runtime(module, builder, "paco_calloc", &[types::I64, types::I64], types::I64, &[count, size]);
+        let align = cx.layouts.align_of(&ty);
+        let address = zeroed_block(module, builder, count, value_size(&ty, cx).max(1), align, 0);
         if ty != Type::Unit {
             let value = compile_owned_operand(builder, &args[0], cx);
             store_field(builder, value, &ty, address, 0, cx.layouts);
@@ -2580,7 +2624,7 @@ fn compile_builtin_call<M: Module>(
     }
     match name {
         "string_len_bytes" => {
-            let len = builder.ins().load(types::I64, MemFlagsData::trusted(), values[0], SLICE_LEN_OFFSET);
+            let len = builder.ins().load(types::I64, MEMORY, values[0], SLICE_LEN_OFFSET);
             write_place(builder, destination.expect("returns a value"), len, cx);
         }
         "string_next_char_boundary"
@@ -2654,7 +2698,7 @@ fn compile_enum_builtin<M: Module>(
     let missing_tag =
         builder.ins().iconst(types::I64, cx.layouts.enum_variant_index(&enum_name, &type_args, missing) as i64);
     let tag = builder.ins().select(status, found_tag, missing_tag);
-    builder.ins().store(MemFlagsData::trusted(), tag, addr, 0);
+    builder.ins().store(MEMORY, tag, addr, 0);
     write_place(builder, destination, addr, cx);
 }
 
@@ -2670,7 +2714,7 @@ fn value_size(ty: &Type, cx: &Ctx) -> u64 {
 fn cell_pointer(builder: &mut FunctionBuilder, operand: &Operand, cx: &Ctx) -> Value {
     let value = compile_operand(builder, operand, cx);
     if matches!(operand_ty(operand, cx), Type::Borrow { .. }) {
-        builder.ins().load(types::I64, MemFlagsData::trusted(), value, 0)
+        builder.ins().load(types::I64, MEMORY, value, 0)
     } else {
         value
     }
@@ -2684,7 +2728,7 @@ fn lock_cell(builder: &mut FunctionBuilder, cell: Value) {
     builder.switch_to_block(spin);
     let unlocked = builder.ins().iconst(types::I64, 0);
     let locked = builder.ins().iconst(types::I64, 1);
-    let previous = builder.ins().atomic_cas(MemFlagsData::trusted(), lock, unlocked, locked);
+    let previous = builder.ins().atomic_cas(MEMORY, lock, unlocked, locked);
     builder.ins().brif(previous, spin, &[], acquired, &[]);
     builder.switch_to_block(acquired);
 }
@@ -2692,7 +2736,7 @@ fn lock_cell(builder: &mut FunctionBuilder, cell: Value) {
 fn unlock_cell(builder: &mut FunctionBuilder, cell: Value) {
     let lock = builder.ins().iadd_imm_s(cell, i64::from(CELL_LOCK_OFFSET));
     let unlocked = builder.ins().iconst(types::I64, 0);
-    builder.ins().atomic_store(MemFlagsData::trusted(), unlocked, lock);
+    builder.ins().atomic_store(MEMORY, unlocked, lock);
 }
 
 fn compile_cell_call<M: Module>(
@@ -2706,9 +2750,10 @@ fn compile_cell_call<M: Module>(
     if op == "new" {
         let ty = operand_ty(&args[0], cx);
         let count = builder.ins().iconst(types::I64, 1);
-        let size = builder.ins().iconst(types::I64, i64::from(CELL_VALUE_OFFSET) + value_size(&ty, cx) as i64);
-        let cell = call_runtime(module, builder, "paco_calloc", &[types::I64, types::I64], types::I64, &[count, size]);
-        builder.ins().store(MemFlagsData::trusted(), count, cell, CELL_COUNT_OFFSET);
+        let header = CELL_VALUE_OFFSET as u64;
+        let align = cx.layouts.align_of(&ty);
+        let cell = zeroed_block(module, builder, count, header + value_size(&ty, cx), align, header);
+        builder.ins().store(MEMORY, count, cell, CELL_COUNT_OFFSET);
         if ty != Type::Unit {
             let value = compile_owned_operand(builder, &args[0], cx);
             store_field(builder, value, &ty, cell, CELL_VALUE_OFFSET, cx.layouts);
@@ -2735,11 +2780,11 @@ fn compile_cell_call<M: Module>(
         }
         "clone" => {
             let one = builder.ins().iconst(types::I64, 1);
-            builder.ins().atomic_rmw(types::I64, MemFlagsData::trusted(), AtomicRmwOp::Add, cell, one);
+            builder.ins().atomic_rmw(types::I64, MEMORY, AtomicRmwOp::Add, cell, one);
             write_place(builder, destination.expect("`clone` returns a value"), cell, cx);
         }
         "strong_count" => {
-            let count = builder.ins().atomic_load(types::I64, MemFlagsData::trusted(), cell);
+            let count = builder.ins().atomic_load(types::I64, MEMORY, cell);
             write_place(builder, destination.expect("`strong_count` returns a value"), count, cx);
         }
         other => panic!("unknown shared-cell operation `{other}`"),
@@ -2750,7 +2795,7 @@ fn compile_cell_call<M: Module>(
 fn copy_cell_value(builder: &mut FunctionBuilder, cell: Value, ty: &Type, cx: &Ctx) -> Value {
     if !is_real_aggregate(ty, cx.layouts) {
         let clif_ty = clif_type(ty).expect("non-unit values have a clif type");
-        return builder.ins().load(clif_ty, MemFlagsData::trusted(), cell, CELL_VALUE_OFFSET);
+        return builder.ins().load(clif_ty, MEMORY, cell, CELL_VALUE_OFFSET);
     }
     let (size, align) = aggregate_layout_size_align(ty, cx);
     let copy = allocate_stack_slot(builder, size, align);
@@ -2905,29 +2950,18 @@ fn compile_slice_of_zeros_call<M: Module>(
     // `paco_calloc` would read a negative length as a huge unsigned count.
     let negative = builder.ins().icmp_imm_s(IntCC::SignedLessThan, len, 0);
     cx.panics.check(builder, negative, "negative slice length");
-    let elem_size_value = builder.ins().iconst(types::I64, elem_size as i64);
-
-    let mut sig = module.make_signature();
-    sig.params.push(AbiParam::new(types::I64));
-    sig.params.push(AbiParam::new(types::I64));
-    sig.returns.push(AbiParam::new(types::I64));
-    let func_id = module
-        .declare_function("paco_calloc", Linkage::Import, &sig)
-        .unwrap_or_else(|error| panic!("failed to declare `paco_calloc`: {error}"));
-    let func_ref = module.declare_func_in_func(func_id, builder.func);
-    let call = builder.ins().call(func_ref, &[len, elem_size_value]);
-    let data_ptr = builder.inst_results(call)[0];
+    let data_ptr = zeroed_block(module, builder, len, elem_size, cx.layouts.align_of(&elem_ty), 0);
 
     let descriptor_addr = allocate_stack_slot(builder, 16, 8);
-    builder.ins().store(MemFlagsData::trusted(), data_ptr, descriptor_addr, SLICE_DATA_OFFSET);
-    builder.ins().store(MemFlagsData::trusted(), len, descriptor_addr, SLICE_LEN_OFFSET);
+    builder.ins().store(MEMORY, data_ptr, descriptor_addr, SLICE_DATA_OFFSET);
+    builder.ins().store(MEMORY, len, descriptor_addr, SLICE_LEN_OFFSET);
 
     write_place(builder, destination, descriptor_addr, cx);
 }
 
 fn compile_slice_as_ptr_call(builder: &mut FunctionBuilder, args: &[Operand], destination: &Place, cx: &Ctx) {
     let base_addr = compile_operand(builder, &args[0], cx);
-    let data_ptr = builder.ins().load(types::I64, MemFlagsData::trusted(), base_addr, SLICE_DATA_OFFSET);
+    let data_ptr = builder.ins().load(types::I64, MEMORY, base_addr, SLICE_DATA_OFFSET);
     write_place(builder, destination, data_ptr, cx);
 }
 

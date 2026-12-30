@@ -12,12 +12,12 @@ use paco_syntax::ast::{
     EnumDecl, GenericParam, GenericParamKind, Item, MethodsBlock, Module, StructDecl, Ty, generic_names,
 };
 use paco_types::{
-    ConstExpr, Dim, EnumRepr, IntWidth, Type, enum_repr, module_consts, names_autodiff_trait, struct_repr,
-    substitute_generics,
+    ConstExpr, Dim, EnumRepr, IntWidth, ReprSpec, Type, enum_repr, enum_repr_spec, module_consts, names_autodiff_trait,
+    struct_repr, substitute_generics,
 };
 
 use crate::impls::{ImplTable, has_projection};
-use crate::layout::{Layout, Repr, align_up, scalar_layout, struct_layout};
+use crate::layout::{Layout, align_up, scalar_layout, struct_layout};
 
 const DISCRIMINANT_SIZE: u64 = 8;
 
@@ -256,7 +256,7 @@ impl<'a> TypeLayouts<'a> {
     pub fn tuple_layout(&self, items: &[Type]) -> Layout {
         let fields: Vec<(String, Layout)> =
             items.iter().enumerate().map(|(index, item)| (index.to_string(), self.layout_of(item))).collect();
-        struct_layout(&fields, Repr::C)
+        struct_layout(&fields, ReprSpec::C)
     }
 
     pub fn tuple_field(&self, items: &[Type], index: usize) -> (Type, u64) {
@@ -421,6 +421,11 @@ impl<'a> TypeLayouts<'a> {
         })
     }
 
+    /// Whether the struct `name` is `#[repr(packed)]`.
+    pub fn is_packed(&self, name: &str) -> bool {
+        self.struct_decls.get(name).is_some_and(|decl| struct_repr(&decl.attrs).is_ok_and(|spec| spec.packed))
+    }
+
     pub fn struct_has_method(&self, name: &str, method: &str) -> bool {
         self.struct_decls.get(name).is_some_and(|decl| decl.methods.iter().any(|function| function.name == method))
     }
@@ -491,11 +496,7 @@ impl<'a> TypeLayouts<'a> {
         if has_drop {
             layout_input.push((LIVE_FIELD.to_string(), scalar_layout(&Type::Bool).expect("bool has a layout")));
         }
-        let repr = match struct_repr(&decl.attrs) {
-            Ok(paco_types::Repr::C) => Repr::C,
-            _ => Repr::Default,
-        };
-        let layout = struct_layout(&layout_input, repr);
+        let layout = struct_layout(&layout_input, struct_repr(&decl.attrs).unwrap_or_default());
         let live_offset = layout.fields.iter().find(|field| field.name == LIVE_FIELD).map(|field| field.offset);
         let fields = layout
             .fields
@@ -528,11 +529,12 @@ impl<'a> TypeLayouts<'a> {
         self.check_instantiation_cap(name, type_args, "enum", &self.enum_cache);
 
         let decl = *self.enum_decls.get(name).unwrap_or_else(|| panic!("unknown enum `{name}` in layout table"));
+        let declared_align = enum_repr_spec(&decl.attrs).ok().and_then(|spec| spec.align).unwrap_or(1);
         if let Some(repr) = self.enum_repr(name) {
             let names = || decl.variants.iter().map(|variant| variant.name.clone());
-            let size = repr.width.bytes();
+            let align = declared_align.max(repr.width.bytes());
             let info = EnumInfo {
-                layout: Layout { size, align: size, fields: Vec::new() },
+                layout: Layout { size: align, align, fields: Vec::new() },
                 variants: names().map(|name| (name, Vec::new())).collect(),
                 variant_index: names().zip(repr.values.iter().map(|value| *value as u64)).collect(),
                 live_offset: None,
@@ -546,7 +548,7 @@ impl<'a> TypeLayouts<'a> {
 
         let mut max_payload_size = 0u64;
         let mut max_payload_align = 1u64;
-        let mut variants = HashMap::new();
+        let mut variants: HashMap<String, Vec<(Type, u64)>> = HashMap::new();
         let variant_index =
             decl.variants.iter().enumerate().map(|(index, variant)| (variant.name.clone(), index as u64)).collect();
         for variant in &decl.variants {
@@ -563,7 +565,7 @@ impl<'a> TypeLayouts<'a> {
                 .collect();
             let named: Vec<(String, Layout)> =
                 field_data.iter().enumerate().map(|(index, (_, layout))| (index.to_string(), layout.clone())).collect();
-            let payload = struct_layout(&named, Repr::C);
+            let payload = struct_layout(&named, ReprSpec::C);
             max_payload_size = max_payload_size.max(payload.size);
             max_payload_align = max_payload_align.max(payload.align);
             let fields = payload
@@ -571,14 +573,19 @@ impl<'a> TypeLayouts<'a> {
                 .iter()
                 .map(|field_layout| {
                     let index: usize = field_layout.name.parse().expect("positional field name");
-                    (field_data[index].0.clone(), field_layout.offset + DISCRIMINANT_SIZE)
+                    (field_data[index].0.clone(), field_layout.offset)
                 })
                 .collect();
             variants.insert(variant.name.clone(), fields);
         }
-        let align = max_payload_align.max(DISCRIMINANT_SIZE);
-        let live_offset = self.has_drop(name, &decl.methods).then_some(DISCRIMINANT_SIZE + max_payload_size);
-        let size = align_up(DISCRIMINANT_SIZE + max_payload_size + u64::from(live_offset.is_some()), align);
+        // The payload follows the tag, at the first offset aligned for every variant.
+        let payload_offset = align_up(DISCRIMINANT_SIZE, max_payload_align);
+        for (_, offset) in variants.values_mut().flatten() {
+            *offset += payload_offset;
+        }
+        let align = max_payload_align.max(DISCRIMINANT_SIZE).max(declared_align);
+        let live_offset = self.has_drop(name, &decl.methods).then_some(payload_offset + max_payload_size);
+        let size = align_up(payload_offset + max_payload_size + u64::from(live_offset.is_some()), align);
 
         let info =
             EnumInfo { layout: Layout { size, align, fields: Vec::new() }, variants, variant_index, live_offset };
