@@ -5,7 +5,7 @@ use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use paco_driver::cache::{Cache, Policy, cache_dir};
-use paco_driver::{build_cached, link_count};
+use paco_driver::{BackendChoice, build_cached, build_test_binary, link_count};
 
 fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
     let vars: Vec<(String, String)> = vars.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
@@ -130,6 +130,78 @@ const LIBRARY_MAIN: &str = "use example.com/team/lib;\n\nfn main() {\n    print(
 
 fn library_manifest(path: &str) -> String {
     format!("module = \"app\"\n\n[dependencies]\n\"example.com/team/lib\" = {{ path = \"{path}\" }}\n")
+}
+
+const COUNTER_TEST: &str = "module counter;\n\n#[test]\nfn counts() {\n    if value() != 1 {\n        panic(\"changed\");\n    }\n}\n\n#[test]\nfn other() {}\n\n#[bench]\nfn speed(bencher: &mut Bencher) {\n    bencher.iter(value);\n}\n";
+
+fn counter_project() -> Project {
+    Project::new(&[
+        ("paco.mod", "module = \"app\"\n"),
+        ("counter.paco", "module counter;\n\npub fn value() -> i64 {\n    one()\n}\n"),
+        ("one.paco", "module counter;\n\nfn one() -> i64 {\n    1\n}\n"),
+        ("draft.paco", "module draft;\n\nfn unused() {}\n"),
+        ("counter_test.paco", COUNTER_TEST),
+    ])
+}
+
+fn test_links(project: &Project, cache: &Cache, bench: bool) -> usize {
+    let links = link_count();
+    let file = project.path("counter_test.paco");
+    let (binary, names) = build_test_binary(&file, project.dir.path(), BackendChoice::Cranelift, bench, cache, "test")
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(binary.is_file());
+    assert_eq!(names, if bench { vec!["speed"] } else { vec!["counts", "other"] });
+    link_count() - links
+}
+
+#[test]
+fn an_unchanged_test_file_is_not_compiled_again() {
+    let project = counter_project();
+    let (_dir, cache) = fresh_cache(Policy::default());
+    assert_eq!(test_links(&project, &cache, false), 1);
+    assert_eq!(test_links(&project, &cache, false), 0);
+    assert_eq!(test_links(&project, &cache, true), 1, "benchmarks are another binary");
+    assert_eq!(test_links(&project, &cache, false), 0, "which leaves the one of the tests alone");
+}
+
+#[test]
+fn a_change_to_what_a_test_file_is_built_from_compiles_it_again() {
+    let project = counter_project();
+    let (_dir, cache) = fresh_cache(Policy::default());
+    assert_eq!(test_links(&project, &cache, false), 1);
+    for (name, source) in [
+        ("counter_test.paco", format!("{COUNTER_TEST}\nfn helper() {{}}\n")),
+        ("one.paco", "module counter;\n\nfn one() -> i64 {\n    2\n}\n".to_string()),
+        ("two.paco", "module counter;\n\nfn two() -> i64 {\n    2\n}\n".to_string()),
+        ("draft.paco", "module counter;\n\nfn joined() {}\n".to_string()),
+        ("paco.mod", "module = \"renamed\"\n".to_string()),
+    ] {
+        fs::write(project.path(name), source).unwrap();
+        assert_eq!(test_links(&project, &cache, false), 1, "after a change to {name}");
+        assert_eq!(test_links(&project, &cache, false), 0);
+    }
+}
+
+#[test]
+fn a_cached_test_binary_still_runs_and_reports() {
+    let project = counter_project();
+    let (_dir, cache) = fresh_cache(Policy::default());
+    let paco = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_paco"));
+        let output = command.arg("test").arg(project.dir.path()).args(args).env("PACO_CACHE", cache.root()).output();
+        let output = output.unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
+    };
+    let first = paco(&[]);
+    assert!(first.contains("2 passed; 0 failed"), "{first}");
+    assert_eq!(paco(&[]), first);
+    let filtered = paco(&["other"]);
+    assert!(filtered.contains("::other ... ok") && filtered.contains("1 passed; 0 failed"), "{filtered}");
+    assert_eq!(manifests(&cache).len(), 1, "a filter runs the same binary");
+    fs::write(project.path("one.paco"), "module counter;\n\nfn one() -> i64 {\n    2\n}\n").unwrap();
+    let failed = paco(&[]);
+    assert!(failed.contains("::counts ... FAILED") && failed.contains("1 passed; 1 failed"), "{failed}");
+    assert_eq!(paco(&[]), failed, "a failure isn't remembered, it happens again");
 }
 
 #[test]

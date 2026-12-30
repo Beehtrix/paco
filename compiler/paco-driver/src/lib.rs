@@ -565,7 +565,7 @@ pub fn exec_program(file: &std::path::Path, args: &[String]) -> i32 {
 /// from changed; `None` without running anything otherwise.
 pub fn exec_cached(file: &std::path::Path, args: &[String]) -> Option<i32> {
     let cache = run_cache();
-    let entry = cache.lookup(file, &run_key(&compiler_identity()))?;
+    let entry = cache.lookup(file, &debug_key(&compiler_identity(), BackendChoice::Cranelift))?;
     Some(exec_entry(&cache, entry, args))
 }
 
@@ -1182,7 +1182,7 @@ fn parse_source(
     let heads = qualified_heads(&tokens, &module);
     if module.items.iter().any(|item| matches!(item, Item::Fn(function) if has_attribute(function, "bench"))) {
         let (bencher, _) =
-            parse_source(std::path::Path::new("<paco bench>"), BENCHER_SOURCE.to_string(), sources, reporter)?;
+            parse_source(std::path::Path::new(BENCHER_FILE), BENCHER_SOURCE.to_string(), sources, reporter)?;
         module.items.extend(bencher.items);
     }
     Ok((module, heads))
@@ -1640,12 +1640,13 @@ pub fn compiler_identity() -> String {
     )
 }
 
-/// Everything besides source files that decides what `paco run` builds.
-fn run_key(compiler: &str) -> cache::Key {
+/// Everything besides source files that decides what a debug build for the
+/// host by `backend` makes.
+fn debug_key(compiler: &str, backend: BackendChoice) -> cache::Key {
     let host = paco_link::host_triple();
     let toolchain = paco_link::toolchain::Toolchain::locate();
     let mut settings = vec![
-        "debug cranelift".to_string(),
+        format!("debug {backend:?}"),
         host.to_string(),
         format!("sysroot={:?}", std::env::var_os("PACO_SYSROOT")),
         format!("sanitize={:?}", std::env::var_os("PACO_SANITIZE")),
@@ -1665,23 +1666,37 @@ fn run_key(compiler: &str) -> cache::Key {
 /// The binary `paco run` executes for `file`: from `cache` when nothing it
 /// was built from changed, otherwise built (Cranelift, debug) and cached.
 pub fn build_cached(file: &std::path::Path, cache: &cache::Cache, compiler: &str) -> Result<cache::Entry, String> {
-    let key = run_key(compiler);
-    if let Some(entry) = cache.lookup(file, &key) {
-        return Ok(entry);
-    }
-    let scratch = cache.scratch()?;
-    let output = scratch.join("program").with_extension(std::env::consts::EXE_EXTENSION);
-    let options = BuildOptions {
+    let backend = BackendChoice::Cranelift;
+    cached(file, cache, &debug_key(compiler, backend), |output| compile(file, debug_options(backend), output))
+}
+
+fn debug_options(backend: BackendChoice) -> BuildOptions {
+    BuildOptions {
         release: false,
         target: None,
-        backend: BackendChoice::Cranelift,
+        backend,
         link: None,
         sysroot: std::env::var_os("PACO_SYSROOT").map(PathBuf::from),
         search_dirs: Vec::new(),
         extra_objects: Vec::new(),
-    };
-    let entry = compile(file, options, &output).and_then(|compilation| {
-        cache.publish(file, &key, &output, compilation.inputs, &compilation.stdout, &compilation.stderr)
+    }
+}
+
+/// The binary of `file` under `key`, made by `build` at the path it is
+/// given when `cache` has none that is up to date.
+fn cached(
+    file: &std::path::Path,
+    cache: &cache::Cache,
+    key: &cache::Key,
+    build: impl FnOnce(&std::path::Path) -> Result<Compilation, String>,
+) -> Result<cache::Entry, String> {
+    if let Some(entry) = cache.lookup(file, key) {
+        return Ok(entry);
+    }
+    let scratch = cache.scratch()?;
+    let output = scratch.join("program").with_extension(std::env::consts::EXE_EXTENSION);
+    let entry = build(&output).and_then(|compilation| {
+        cache.publish(file, key, &output, compilation.inputs, &compilation.stdout, &compilation.stderr)
     });
     let _ = fs::remove_dir_all(&scratch);
     entry
@@ -1739,6 +1754,9 @@ fn add_source_inputs(inputs: &mut Vec<cache::Input>, sources: &SourceMap) {
     for index in 0.. {
         let id = paco_span::FileId::new(index);
         let (Some(name), Some(text)) = (sources.file_name(id), sources.source(id)) else { break };
+        if name == TEST_MAIN_FILE || name == BENCHER_FILE {
+            continue;
+        }
         let path = fs::canonicalize(name).unwrap_or_else(|_| PathBuf::from(name));
         // A file added next to it can join its module (spec §13), so its directory's listing is an input too.
         if let Some(dir) = path.parent().filter(|dir| dir.is_dir())
@@ -3190,13 +3208,8 @@ struct TestCaseReport {
 /// compiles and runs each one's `#[test]`-marked functions (name-filtered
 /// by `filter` when given) and reports one aggregate pass/fail summary.
 ///
-/// Architecture (unit-testing design.md's own recommendation, followed as
-/// given): one small compiled binary per discovered `_test.paco` file, not
-/// one unified binary for the whole project — reuses
-/// `check_program_at`/`check_parsed_module`/`merge_test_items` (Section 4)
-/// and `compile_parsed_module` (this task's own analogous split of
-/// `compile`) exactly as built, with no second multi-module-union
-/// mechanism invented here.
+/// Each test file is one binary, kept in the run cache: a file whose inputs
+/// didn't change isn't compiled again, but its functions always run.
 ///
 /// Each function runs in a process of its own, so what it prints is known to
 /// be its own and one that ends the process doesn't take the others with it.
@@ -3215,13 +3228,11 @@ fn test_command(
     test_files.sort();
 
     let cache = run_cache();
+    let compiler = compiler_identity();
     let mut cases: Vec<TestCaseReport> = Vec::new();
     for test_file in &test_files {
-        let scratch = cache.scratch()?;
-        let output = scratch.join("paco_test").with_extension(std::env::consts::EXE_EXTENSION);
-        let outcome = run_one_test_file(test_file, &project_dir, filter.as_deref(), backend, bench, &output);
-        let _ = fs::remove_dir_all(&scratch);
-        cases.extend(outcome?);
+        let (binary, names) = build_test_binary(test_file, &project_dir, backend, bench, &cache, &compiler)?;
+        cases.extend(run_one_test_file(&binary, names, test_file, &project_dir, filter.as_deref(), bench)?);
     }
 
     report_test_cases(cases, bench)
@@ -3290,24 +3301,34 @@ fn parent_dir(file: &std::path::Path) -> &std::path::Path {
 
 /// The files a colocated test is compiled with: `<name>.paco` and, in a
 /// project, every other file of its directory that declares the same module
-/// (spec §13: a directory is a module).
-fn tested_files(test_file: &std::path::Path, test_module: &Module, in_project: bool) -> Result<Vec<PathBuf>, String> {
+/// (spec §13: a directory is a module). The rest of the directory comes
+/// second: a change to one of those files can make it join the module.
+fn tested_files(
+    test_file: &std::path::Path,
+    test_module: &Module,
+    in_project: bool,
+) -> Result<(Vec<PathBuf>, Vec<cache::Input>), String> {
     let sibling = sibling_production_file(test_file);
     let mut files: Vec<PathBuf> = sibling.is_file().then(|| sibling.clone()).into_iter().collect();
-    let Some(declared) = test_module.name.as_ref().filter(|_| in_project) else { return Ok(files) };
+    let Some(declared) = test_module.name.as_ref().filter(|_| in_project) else {
+        return Ok((files, Vec::new()));
+    };
     let dir = parent_dir(test_file);
     let entries = fs::read_dir(dir).map_err(|error| format!("failed to read `{}`: {error}", dir.display()))?;
-    let mut others: Vec<PathBuf> = entries
+    let (mut others, unrelated): (Vec<PathBuf>, Vec<PathBuf>) = entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| path.extension().is_some_and(|ext| ext == "paco") && !is_test_file(path))
         .filter(|path| path.file_name() != sibling.file_name())
-        .filter(|path| {
+        .partition(|path| {
             parse_file_quietly(path).and_then(|module| module.name).is_none_or(|name| name.name == declared.name)
-        })
-        .collect();
+        });
     others.sort();
     files.extend(others);
-    Ok(files)
+    let unrelated = unrelated.into_iter().filter_map(|path| {
+        let contents = fs::read(&path).ok()?;
+        Some(cache::Input::file(fs::canonicalize(&path).unwrap_or(path), &contents))
+    });
+    Ok((files, unrelated.collect()))
 }
 
 /// Every function tagged `#[<attribute>]` (`test` or `bench`) in `module`'s
@@ -3333,6 +3354,10 @@ fn has_attribute(function: &FnDecl, name: &str) -> bool {
 /// (spec §13: the attribute brings it into scope).
 const BENCHER_SOURCE: &str = include_str!("bencher.paco");
 
+/// The names of the sources the compiler itself adds, which are no files.
+const BENCHER_FILE: &str = "<paco bench>";
+const TEST_MAIN_FILE: &str = "<paco test main>";
+
 /// Starts the line in which a test process says how its function ended.
 const TEST_MARKER: &str = "PACO_TEST ";
 
@@ -3341,6 +3366,8 @@ const TEST_MARKER: &str = "PACO_TEST ";
 /// <measurement>` or `PACO_TEST FAIL <ns> <message>` last, for
 /// `run_test_case` to read. A function in `should_panic` passes when its task
 /// panics and fails when it returns. A benchmark is handed a fresh `Bencher`.
+/// Each case is a function of its own because the time to compile a function
+/// grows faster than its size.
 fn synthesize_test_main(names: &[String], should_panic: &[String], bench: bool) -> String {
     let mut source = String::new();
     let mut entry = format!("fn {}() -> i64 {{\n    let paco_case = arg_at(1);\n", lowering::TEST_ENTRY);
@@ -3368,16 +3395,17 @@ fn synthesize_test_main(names: &[String], should_panic: &[String], bench: bool) 
             let returned = if bench { "{}" } else { "paco_report(\"PASS\", paco_start, &\"\")" };
             (returned, "paco_report(\"FAIL\", paco_start, &paco_panic.message())")
         };
-        entry.push_str(&format!(
-            "    if paco_case == \"{index}\" {{\n        \
-                 let paco_start = rt_monotonic_ns();\n        \
-                 let paco_task = spawn {task}();\n        \
-                 match paco_task.join() {{\n            \
-                     Result::Ok(_) => {returned},\n            \
-                     Result::Err(paco_panic) => {panicked},\n        \
-                 }}\n    \
-             }}\n"
+        source.push_str(&format!(
+            "fn paco_case_{index}() {{\n    \
+                 let paco_start = rt_monotonic_ns();\n    \
+                 let paco_task = spawn {task}();\n    \
+                 match paco_task.join() {{\n        \
+                     Result::Ok(_) => {returned},\n        \
+                     Result::Err(paco_panic) => {panicked},\n    \
+                 }}\n\
+             }}\n\n"
         ));
+        entry.push_str(&format!("    if paco_case == \"{index}\" {{\n        paco_case_{index}();\n    }}\n"));
     }
     entry.push_str("    0\n}\n");
     source.push_str(&entry);
@@ -3391,79 +3419,93 @@ fn synthesize_test_main(names: &[String], should_panic: &[String], bench: bool) 
     source
 }
 
-/// One discovered test file's whole `paco test` unit: parses it (and, in
-/// colocated mode, its production sibling), merges/selects per
-/// `is_integration_test_file`, appends `synthesize_test_main`'s `main` for
-/// only the name-filtered subset of `#[test]` functions (task 5.4: an
-/// unmatched function is still compiled, as part of the merged module,
-/// just never spawned or reported), then runs the whole module through
-/// `compile_parsed_module` — the exact same check → lower → codegen →
-/// link pipeline `paco build` uses, through the same `backend` selection
-/// (task 5.5). Returns the selected test names actually built into
-/// `main`, for `execute_test_binary` to look for in the binary's output.
-/// With `bench`, the same holds for `#[bench]` functions and
-/// `synthesize_bench_main`.
-fn compile_test_binary(
+/// The binary of one test file and the functions it can run, by index:
+/// every `#[test]` of the file, or every `#[bench]` with `bench`. It comes
+/// from `cache` when nothing it was built from changed. Which functions to
+/// run is not part of what is built, so a filter doesn't compile again.
+pub fn build_test_binary(
     test_file: &std::path::Path,
     project_dir: &std::path::Path,
-    filter: Option<&str>,
     backend: BackendChoice,
     bench: bool,
-    output: &std::path::Path,
-) -> Result<Vec<String>, String> {
+    cache: &cache::Cache,
+    compiler: &str,
+) -> Result<(PathBuf, Vec<String>), String> {
     let mut sources = SourceMap::new();
     let mut reporter = Reporter::new();
-    let (test_module, mut heads) = parse_file(test_file, &mut sources, &mut reporter)?;
-    let selected: Vec<String> = test_function_names(&test_module, if bench { "bench" } else { "test" })
-        .into_iter()
-        .filter(|name| filter.is_none_or(|substring| name.contains(substring)))
-        .collect();
-    let should_panic = test_function_names(&test_module, "should_panic");
+    let (module, heads) = parse_file(test_file, &mut sources, &mut reporter)?;
+    let names = test_function_names(&module, if bench { "bench" } else { "test" });
 
-    let (mut module, use_resolution_dir) = if is_integration_test_file(test_file, project_dir) {
-        (test_module, project_dir)
-    } else {
-        let dir = parent_dir(test_file);
-        let mut module = Module { name: None, items: Vec::new(), span: test_module.span };
-        for file in tested_files(test_file, &test_module, project_root(dir).is_some())? {
-            let (tested, tested_heads) = parse_file(&file, &mut sources, &mut reporter)?;
-            module.name = module.name.or(tested.name);
-            module.items.extend(tested.items);
-            heads.extend(tested_heads);
+    let colocated = !is_integration_test_file(test_file, project_dir);
+    let uses = if colocated { parent_dir(test_file) } else { project_dir };
+    let project = project_root(uses);
+    let mut key = debug_key(compiler, backend);
+    key.settings.push(format!("{} colocated={colocated}", if bench { "bench" } else { "test" }));
+    key.settings.push(format!("uses={} project={project:?}", uses.display()));
+
+    let entry = cached(test_file, cache, &key, |output| {
+        let tested = colocated.then_some(project.is_some());
+        let test = ParsedTest { module, heads, names: &names, bench };
+        compile_test_binary(test_file, test, tested, sources, reporter, uses, debug_options(backend), output)
+    })?;
+    Ok((entry.binary, names))
+}
+
+/// A parsed test file and the functions of it that its binary runs.
+struct ParsedTest<'a> {
+    module: Module,
+    heads: Vec<(String, Span)>,
+    names: &'a [String],
+    bench: bool,
+}
+
+/// Compiles a test file with `synthesize_test_main`'s entry through the
+/// pipeline `paco build` uses. A colocated test, one with `tested`, is
+/// merged with the files it tests; `tested` says whether it is in a project.
+#[allow(clippy::too_many_arguments)]
+fn compile_test_binary(
+    test_file: &std::path::Path,
+    test: ParsedTest<'_>,
+    tested: Option<bool>,
+    mut sources: SourceMap,
+    mut reporter: Reporter,
+    uses: &std::path::Path,
+    options: BuildOptions,
+    output: &std::path::Path,
+) -> Result<Compilation, String> {
+    let ParsedTest { module: test_module, mut heads, names, bench } = test;
+    let should_panic = test_function_names(&test_module, "should_panic");
+    let mut inputs = Vec::new();
+    let mut module = match tested {
+        None => test_module,
+        Some(in_project) => {
+            let mut module = Module { name: None, items: Vec::new(), span: test_module.span };
+            let (files, others) = tested_files(test_file, &test_module, in_project)?;
+            inputs = others;
+            for file in files {
+                let (tested, tested_heads) = parse_file(&file, &mut sources, &mut reporter)?;
+                module.name = module.name.or(tested.name);
+                module.items.extend(tested.items);
+                heads.extend(tested_heads);
+            }
+            module.name = module.name.or(test_module.name.clone());
+            merge_test_items(module, test_module)
         }
-        module.name = module.name.or(test_module.name.clone());
-        (merge_test_items(module, test_module), dir)
     };
 
     let (main_module, main_heads) = parse_source(
-        std::path::Path::new("<paco test main>"),
-        synthesize_test_main(&selected, &should_panic, bench),
+        std::path::Path::new(TEST_MAIN_FILE),
+        synthesize_test_main(names, &should_panic, bench),
         &mut sources,
         &mut reporter,
     )?;
     heads.extend(main_heads);
     module.items.extend(main_module.items);
 
-    let options = BuildOptions {
-        release: false,
-        target: None,
-        backend,
-        link: None,
-        sysroot: std::env::var_os("PACO_SYSROOT").map(PathBuf::from),
-        search_dirs: Vec::new(),
-        extra_objects: Vec::new(),
-    };
-    compile_parsed_module(
-        module,
-        heads,
-        test_file,
-        sources,
-        reporter,
-        Some(use_resolution_dir.to_path_buf()),
-        options,
-        output,
-    )?;
-    Ok(selected)
+    let mut compilation =
+        compile_parsed_module(module, heads, test_file, sources, reporter, Some(uses.to_path_buf()), options, output)?;
+    compilation.inputs.extend(inputs);
+    Ok(compilation)
 }
 
 /// Runs function `index` of `binary` and reads how it ended. One whose
@@ -3499,46 +3541,46 @@ fn run_test_case(binary: &std::path::Path, index: usize, name: &str) -> Result<T
     })
 }
 
-/// Runs every function of `binary`, `jobs` at a time, in the order of `names`.
-fn run_test_cases(binary: &std::path::Path, names: &[String], jobs: usize) -> Result<Vec<TestCaseReport>, String> {
+/// Runs the functions `cases` of `binary`, each an index and a name, `jobs`
+/// at a time and reports them in the same order.
+fn run_test_cases(
+    binary: &std::path::Path,
+    cases: &[(usize, String)],
+    jobs: usize,
+) -> Result<Vec<TestCaseReport>, String> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let worker = || {
         let mut done = Vec::new();
         loop {
-            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(name) = names.get(index) else { return done };
-            done.push((index, run_test_case(binary, index, name)));
+            let position = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((index, name)) = cases.get(position) else { return done };
+            done.push((position, run_test_case(binary, *index, name)));
         }
     };
     let mut done = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..jobs.min(names.len())).map(|_| scope.spawn(worker)).collect();
+        let workers: Vec<_> = (0..jobs.min(cases.len())).map(|_| scope.spawn(worker)).collect();
         workers.into_iter().flat_map(|worker| worker.join().unwrap_or_default()).collect::<Vec<_>>()
     });
-    done.sort_by_key(|(index, _)| *index);
+    done.sort_by_key(|(position, _)| *position);
     done.into_iter().map(|(_, report)| report).collect()
 }
 
-/// One discovered test file: compiles its binary (still compiling every
-/// `#[test]` function, filtered out or not), then, only when at least one
-/// survived filtering, runs it and collects its reports, each name
-/// qualified by the test file's path relative to the project (so two
-/// files' same-named test cases stay distinguishable in the final
-/// summary).
+/// Runs the functions `names` of a test file's `binary` that `filter`
+/// matches and collects their reports, each name qualified by the file's
+/// path in the project, so that two files can have a test of the same name.
 fn run_one_test_file(
+    binary: &std::path::Path,
+    names: Vec<String>,
     test_file: &std::path::Path,
     project_dir: &std::path::Path,
     filter: Option<&str>,
-    backend: BackendChoice,
     bench: bool,
-    output: &std::path::Path,
 ) -> Result<Vec<TestCaseReport>, String> {
-    let selected = compile_test_binary(test_file, project_dir, filter, backend, bench, output)?;
-    if selected.is_empty() {
-        return Ok(Vec::new());
-    }
+    let selected: Vec<(usize, String)> =
+        names.into_iter().enumerate().filter(|(_, name)| filter.is_none_or(|part| name.contains(part))).collect();
     let relative = test_file.strip_prefix(project_dir).unwrap_or(test_file);
     let jobs = if bench { 1 } else { std::thread::available_parallelism().map_or(1, usize::from) };
-    let mut reports = run_test_cases(output, &selected, jobs)?;
+    let mut reports = run_test_cases(binary, &selected, jobs)?;
     for report in &mut reports {
         report.name = format!("{}::{}", relative.display(), report.name);
     }

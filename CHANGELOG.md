@@ -136,6 +136,10 @@ prints it.
 
 ### Changed
 
+- `paco test` keeps the binary of each test file in the build cache, so a file
+  whose sources didn't change isn't compiled again. Its tests always run. A file
+  with many tests also compiles faster: 200 tests went from 18.9 to 3.6 seconds
+  ([#456](https://github.com/pacolang/paco/issues/456)).
 - `paco fix` declares `tensor`, `math` and `blas` at `v0.1.0-rc.1`: the first tag
   of an official library is a release candidate
   ([#455](https://github.com/pacolang/paco/issues/455)).
