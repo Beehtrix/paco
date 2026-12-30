@@ -267,6 +267,10 @@ prints it.
 
 ### Fixed
 
+- The `comptime` block that initialises a `const` can declare locals with `let`,
+  `for` and `match`, and is checked for moves and borrows like a function body. A
+  `let` in one used to be a name error or crash the compiler
+  ([#474](https://github.com/pacolang/paco/issues/474)).
 - A file in a subdirectory of a project, such as `src/main.paco`, can import the
   dependencies that `paco.mod` declares. `paco check`, `run` and `build` only
   looked for `paco.mod` next to the file

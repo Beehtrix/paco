@@ -2460,29 +2460,17 @@ impl Program {
 
         let declared_ty = self.ty_from_ast(&decl.ty, &HashMap::new(), reporter);
 
-        let mut context = FunctionContext {
-            captured_scopes: 0,
-            frozen_scopes: 0,
-            borrows_self: false,
-            scopes: Vec::new(),
-            expected_return: &Type::Unit,
-            loop_depth: 0,
-            in_unsafe: false,
-            in_iter: false,
-            in_comptime: false,
-            generics: HashMap::new(),
-            const_values: HashMap::new(),
-            item: decl.name.clone(),
-            bounds: HashMap::new(),
-            closure_params: HashMap::new(),
-            unresolved_closure_params: Vec::new(),
-            open_lets: OpenLets::default(),
-            dims: Default::default(),
-        };
-        named::set_hint(&decl.value, declared_ty.clone(), &mut context);
-        let actual_ty = infer_expr(&decl.value, self, &mut context, reporter);
-        if !compatible(&actual_ty, &declared_ty) {
-            reporter.push(mismatch_diagnostic(decl.span, "", &declared_ty, &actual_ty));
+        // Two passes, like a function body: the first solves the open `let`s
+        // and closure parameters that the second one checks.
+        let mut first_pass = Reporter::new();
+        let recorded = self.instantiations.borrow().len();
+        let (closure_params, solved_lets) =
+            self.check_initializer(decl, &declared_ty, HashMap::new(), HashMap::new(), &mut first_pass);
+        if closure_params.is_empty() && solved_lets.is_empty() {
+            first_pass.diagnostics().iter().for_each(|diagnostic| reporter.push(diagnostic.clone()));
+        } else {
+            self.instantiations.borrow_mut().truncate(recorded);
+            self.check_initializer(decl, &declared_ty, closure_params, solved_lets, reporter);
         }
         if !self.is_evaluable_at_compile_time(&decl.value) {
             reporter.push(Diagnostic::error(
@@ -2501,6 +2489,45 @@ impl Program {
                 self.assoc_consts.insert(key, info);
             }
         }
+    }
+
+    fn check_initializer(
+        &self,
+        decl: &ConstDecl,
+        declared_ty: &Type,
+        closure_params: HashMap<*const Expr, Vec<Type>>,
+        solved_lets: HashMap<*const LetStmt, Type>,
+        reporter: &mut Reporter,
+    ) -> (HashMap<*const Expr, Vec<Type>>, HashMap<*const LetStmt, Type>) {
+        let second_pass = !closure_params.is_empty() || !solved_lets.is_empty();
+        take_open_solutions();
+        let mut context = FunctionContext {
+            captured_scopes: 0,
+            frozen_scopes: 0,
+            borrows_self: false,
+            scopes: vec![HashMap::new()],
+            expected_return: &Type::Unit,
+            loop_depth: 0,
+            in_unsafe: false,
+            in_iter: false,
+            in_comptime: false,
+            generics: HashMap::new(),
+            const_values: HashMap::new(),
+            item: decl.name.clone(),
+            bounds: HashMap::new(),
+            closure_params,
+            unresolved_closure_params: Vec::new(),
+            open_lets: OpenLets { open: Vec::new(), solved: solved_lets },
+            dims: Default::default(),
+        };
+        named::set_hint(&decl.value, declared_ty.clone(), &mut context);
+        let actual_ty = infer_expr(&decl.value, self, &mut context, reporter);
+        if !compatible(&actual_ty, declared_ty) {
+            reporter.push(mismatch_diagnostic(decl.span, "", declared_ty, &actual_ty));
+        }
+        report_unresolved_closure_params(&context, reporter);
+        let solved = solve_open_lets(&mut context, second_pass, self, reporter);
+        (context.closure_params, solved)
     }
 
     fn is_evaluable_at_compile_time(&self, expr: &Expr) -> bool {

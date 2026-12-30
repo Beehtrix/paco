@@ -155,21 +155,25 @@ fn run_checks(
         match item {
             Item::Fn(function) => check_function(function, None, &[], reporter),
             Item::Struct(decl) => {
+                check_constants(&decl.consts, &program, reporter);
                 for method in &decl.methods {
                     check_function(method, Some(decl.name.as_str()), &decl.generics, reporter);
                 }
             }
             Item::Enum(decl) => {
+                check_constants(&decl.consts, &program, reporter);
                 for method in &decl.methods {
                     check_function(method, Some(decl.name.as_str()), &decl.generics, reporter);
                 }
             }
             Item::Methods(block) => {
+                check_constants(&block.consts, &program, reporter);
                 for method in &block.methods {
                     check_function(method, type_name(&block.target).as_deref(), &block.generics, reporter);
                 }
             }
-            Item::Trait(_) | Item::Use(_) | Item::Const(_) | Item::Extern(_) => {}
+            Item::Const(decl) => check_constants(std::slice::from_ref(decl), &program, reporter),
+            Item::Trait(_) | Item::Use(_) | Item::Extern(_) => {}
         }
     }
     program
@@ -1168,6 +1172,17 @@ fn check_function(
         consume_block(&function.body, program, &mut state, reporter);
     } else {
         check_block(&function.body, program, &mut state, reporter);
+    }
+}
+
+/// An initializer moves its value into the constant. The bindings of a
+/// `comptime` block in it follow the rules of any other local.
+fn check_constants(constants: &[ast::ConstDecl], program: &Program, reporter: &mut Reporter) {
+    for constant in constants {
+        let copy_names = Rc::new(program.copy_types.clone());
+        let mut state = OwnershipState::new(program.locals.clone(), copy_names, Rc::new(HashMap::new()));
+        state.push_scope(constant.span);
+        consume_expr(&constant.value, program, &mut state, reporter);
     }
 }
 

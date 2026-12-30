@@ -2711,7 +2711,9 @@ Rules:
 - **The type annotation is mandatory.** A constant is API surface; its type is
   part of the module's contract and must not depend on how it was computed.
 - **The initialiser must be evaluable at compile time** — a literal, an operation
-  over constants, or a `comptime` call (§7).
+  over constants, or a `comptime` call or block (§7). A block may declare
+  locals, and they follow the same type, ownership and borrowing rules as those
+  of a function body.
 - **A constant has no address and no runtime initialisation.** It is substituted
   at each use site, so using one costs exactly what writing the literal costs.
 - Constants may be declared at module level, or inside a `struct`, `enum`,
