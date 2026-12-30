@@ -35,7 +35,7 @@ pub struct IoError {
     pub fn display(&self) -> string {
         let message = string_concat(&self.message, &"");
         match &self.path {
-            Option::Some(path) => string_concat(&path, &string_concat(&": ", &message)),
+            Option::Some(path) => string_concat(path, &string_concat(&": ", &message)),
             Option::None => message,
         }
     }

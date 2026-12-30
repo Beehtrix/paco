@@ -94,7 +94,7 @@ pub comptime fn derive_eq(t: type) -> Code {
                     let mut comparisons: Vec<Code> = Vec::new();
                     for f in &v.fields {
                         comparisons.push(quote {
-                            #(Code::ident(string_concat(&"a", &f.name)))
+                            *#(Code::ident(string_concat(&"a", &f.name)))
                                 == #(Code::ident(string_concat(&"b", &f.name)))
                         });
                     }

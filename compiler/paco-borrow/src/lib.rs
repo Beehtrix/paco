@@ -113,6 +113,7 @@ fn run_checks(
     if let Some(typed) = typed {
         program.expr_types = Rc::new(typed.expr_types().clone());
         program.referent_matches = Rc::new(typed.referent_matches().clone());
+        program.borrowed_matches = Rc::new(typed.borrowed_matches().clone());
     }
     for item in &module.items {
         match item {
@@ -170,6 +171,7 @@ struct Program {
     copy_params: HashMap<String, Vec<String>>,
     expr_types: Rc<HashMap<*const Expr, paco_types::Type>>,
     referent_matches: Rc<HashSet<*const Expr>>,
+    borrowed_matches: Rc<HashMap<*const Expr, bool>>,
 }
 
 impl Program {
@@ -1484,6 +1486,8 @@ fn bind_pattern_origins(pattern: &Pat, origins: &[BorrowOrigin], program: &Progr
     let mut ids = HashSet::new();
     collect_pattern_ids(pattern, &program.locals, &mut ids);
     for id in ids {
+        let last_use =
+            state.last_uses.last().and_then(|uses| uses.get(&id).copied()).unwrap_or_else(|| Span::new_root(0, 0));
         if let Some(binding) = state.binding_by_id_mut(Some(id))
             && binding.ty.as_ref().is_none_or(|ty| ty_may_hold_borrow_or_generic(ty, program))
         {
@@ -1493,7 +1497,7 @@ fn bind_pattern_origins(pattern: &Pat, origins: &[BorrowOrigin], program: &Progr
                     owner: origin.owner.clone(),
                     mutable: origin.mutable,
                     created_at: origin.created_at,
-                    last_use: Span::new_root(0, 0),
+                    last_use,
                     local_escape: origin.local_escape,
                     field_path: None,
                 })
@@ -2461,33 +2465,85 @@ fn check_match(
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
-    let scrutinee_origins = borrow_origins_from_expr(scrutinee, program, state);
+    check_match_with(scrutinee, arms, check_expr, program, state, reporter);
+}
+
+/// Checks a `match`, each arm's body with `check_body`: `check_expr` when the
+/// value is read, `consume_expr` when it moves.
+fn check_match_with(
+    scrutinee: &Expr,
+    arms: &[MatchArm],
+    check_body: fn(&Expr, &Program, &mut OwnershipState, &mut Reporter),
+    program: &Program,
+    state: &mut OwnershipState,
+    reporter: &mut Reporter,
+) {
+    let borrowed = program.borrowed_matches.get(&std::ptr::from_ref(scrutinee)).copied();
+    let scrutinee_origins = match_origins(scrutinee, program, state);
     let (subject_ty, scrutinee_copy) = match_subject(scrutinee, program, state);
-    if scrutinee_copy || matches_referent(scrutinee, program) {
+    if scrutinee_copy || borrowed.is_some() || matches_referent(scrutinee, program) {
         check_expr(scrutinee, program, state, reporter);
     } else {
         consume_expr(scrutinee, program, state, reporter);
+    }
+    if let Some(mutable) = borrowed
+        && arms.iter().any(|arm| pattern_names_value(&arm.pattern, program))
+    {
+        let span = expr_span(scrutinee);
+        for borrow in temporary_borrow_bindings(mutable, scrutinee, span, state) {
+            check_borrow_conflict(span, &borrow, state, reporter);
+        }
     }
     let before = state.clone();
     let mut branch_states = Vec::new();
     for arm in arms {
         let mut arm_state = before.clone();
         arm_state.push_scope(expr_span(&arm.body));
+        let mut uses = HashMap::new();
+        if let Some(guard) = &arm.guard {
+            collect_expr_uses(guard, &program.locals, &mut uses);
+        }
+        collect_expr_uses(&arm.body, &program.locals, &mut uses);
+        arm_state.last_uses.push(uses);
         bind_pattern(&arm.pattern, scrutinee_copy, subject_ty.clone(), program, &mut arm_state);
         bind_pattern_origins(&arm.pattern, &scrutinee_origins, program, &mut arm_state);
         if let Some(guard) = &arm.guard {
             check_expr(guard, program, &mut arm_state, reporter);
         }
-        check_expr(&arm.body, program, &mut arm_state, reporter);
+        check_body(&arm.body, program, &mut arm_state, reporter);
         if arm_state.reachable {
             check_scope_end_escapes(expr_span(&arm.body), &arm_state, reporter);
         }
+        arm_state.last_uses.pop();
         arm_state.pop_scope();
         branch_states.push(arm_state);
     }
     if !branch_states.is_empty() {
         merge_many_branch_states(&before, &branch_states, state);
     }
+}
+
+/// What the names a `match` on `scrutinee` binds may borrow.
+fn match_origins(scrutinee: &Expr, program: &Program, state: &OwnershipState) -> Vec<BorrowOrigin> {
+    let Some(&mutable) = program.borrowed_matches.get(&std::ptr::from_ref(scrutinee)) else {
+        return borrow_origins_from_expr(scrutinee, program, state);
+    };
+    borrow_owners_or_temporary(scrutinee, mutable, program, state)
+        .into_iter()
+        .map(|(owner, mutable)| BorrowOrigin {
+            owner,
+            mutable,
+            created_at: expr_span(scrutinee),
+            local_escape: false,
+            field_path: None,
+        })
+        .collect()
+}
+
+fn pattern_names_value(pattern: &Pat, program: &Program) -> bool {
+    let mut ids = HashSet::new();
+    collect_pattern_ids(pattern, &program.locals, &mut ids);
+    !ids.is_empty()
 }
 
 /// Borrow-checks a `quote { .. }` template's splice points only
@@ -2698,33 +2754,7 @@ fn consume_match(
     state: &mut OwnershipState,
     reporter: &mut Reporter,
 ) {
-    let scrutinee_origins = borrow_origins_from_expr(scrutinee, program, state);
-    let (subject_ty, scrutinee_copy) = match_subject(scrutinee, program, state);
-    if scrutinee_copy || matches_referent(scrutinee, program) {
-        check_expr(scrutinee, program, state, reporter);
-    } else {
-        consume_expr(scrutinee, program, state, reporter);
-    }
-    let before = state.clone();
-    let mut branch_states = Vec::new();
-    for arm in arms {
-        let mut arm_state = before.clone();
-        arm_state.push_scope(expr_span(&arm.body));
-        bind_pattern(&arm.pattern, scrutinee_copy, subject_ty.clone(), program, &mut arm_state);
-        bind_pattern_origins(&arm.pattern, &scrutinee_origins, program, &mut arm_state);
-        if let Some(guard) = &arm.guard {
-            check_expr(guard, program, &mut arm_state, reporter);
-        }
-        consume_expr(&arm.body, program, &mut arm_state, reporter);
-        if arm_state.reachable {
-            check_scope_end_escapes(expr_span(&arm.body), &arm_state, reporter);
-        }
-        arm_state.pop_scope();
-        branch_states.push(arm_state);
-    }
-    if !branch_states.is_empty() {
-        merge_many_branch_states(&before, &branch_states, state);
-    }
+    check_match_with(scrutinee, arms, consume_expr, program, state, reporter);
 }
 
 fn check_discarded_expr(expr: &Expr, program: &Program, state: &mut OwnershipState, reporter: &mut Reporter) {
@@ -2849,7 +2879,23 @@ fn merge_branch_states(
     merge_many_branch_states(before, &[left.clone(), right.clone()], target);
 }
 
+/// Defines what `pattern` names in a value of type `ty`. Behind a borrow, each
+/// name is bound to a borrow of its part.
 fn bind_pattern(pattern: &Pat, copy: bool, ty: Option<Ty>, program: &Program, state: &mut OwnershipState) {
+    let whole = ty.clone();
+    let mut ty = ty;
+    let mut borrowed: Option<bool> = None;
+    if matches!(pattern, Pat::Tuple(..) | Pat::Struct { .. } | Pat::Enum { .. }) {
+        while let Some(Ty::Borrow { mutable, ty: referent, .. }) = ty {
+            borrowed = Some(mutable && borrowed.unwrap_or(true));
+            ty = Some(*referent);
+        }
+    }
+    let part = |ty: Option<Ty>| match borrowed {
+        Some(mutable) => ty.map(|ty| borrow_ty(ty, mutable)),
+        None => ty,
+    };
+    let copy = borrowed.map_or(copy, |mutable| !mutable);
     match pattern {
         Pat::Ident(..) => state.define(pattern, copy, ty),
         Pat::Binding { pattern: inner, .. } => {
@@ -2862,7 +2908,7 @@ fn bind_pattern(pattern: &Pat, copy: bool, ty: Option<Ty>, program: &Program, st
                 _ => Vec::new(),
             };
             for (index, field) in fields.iter().enumerate() {
-                let field_ty = field_tys.get(index).cloned().or_else(|| ty.clone());
+                let field_ty = part(field_tys.get(index).cloned()).or_else(|| whole.clone());
                 bind_pattern(
                     field,
                     field_ty.as_ref().map_or(copy, |ty| ty_is_copy(ty, &state.copy_names)),
@@ -2879,7 +2925,8 @@ fn bind_pattern(pattern: &Pat, copy: bool, ty: Option<Ty>, program: &Program, st
         }
         Pat::Struct { fields, .. } => {
             for (name, field) in fields {
-                let field_ty = ty.as_ref().and_then(|ty| field_ty_from_type(ty, name, program)).or_else(|| ty.clone());
+                let field_ty =
+                    part(ty.as_ref().and_then(|ty| field_ty_from_type(ty, name, program))).or_else(|| whole.clone());
                 bind_pattern(
                     field,
                     field_ty.as_ref().map_or(copy, |ty| ty_is_copy(ty, &state.copy_names)),
@@ -2892,7 +2939,7 @@ fn bind_pattern(pattern: &Pat, copy: bool, ty: Option<Ty>, program: &Program, st
         Pat::Enum { path, fields, .. } => {
             let field_tys = variant_tys_from_pattern(path, ty.as_ref(), program);
             for (index, field) in fields.iter().enumerate() {
-                let field_ty = field_tys.get(index).cloned().or_else(|| ty.clone());
+                let field_ty = part(field_tys.get(index).cloned()).or_else(|| whole.clone());
                 bind_pattern(
                     field,
                     field_ty.as_ref().map_or(copy, |ty| ty_is_copy(ty, &state.copy_names)),
@@ -3098,7 +3145,7 @@ fn borrow_origins_from_expr(expr: &Expr, program: &Program, state: &OwnershipSta
             }
         }
         Expr::Match { scrutinee, arms, .. } => {
-            let scrutinee_origins = borrow_origins_from_expr(scrutinee, program, state);
+            let scrutinee_origins = match_origins(scrutinee, program, state);
             let (scrutinee_ty, _) = match_subject(scrutinee, program, state);
             arms.iter()
                 .flat_map(|arm| {
@@ -4017,25 +4064,24 @@ fn match_arm_body_ty(match_expr: &Expr, arm: &MatchArm, program: &Program, state
     expr_ty(&arm.body, program, &arm_state)
 }
 
-/// The type a `match`'s arms bind against, and whether it is `Copy`: the
-/// referent when the type checker matched a borrow's referent (`match e`
-/// read as `match *e`, spec §5), else the scrutinee's own.
+/// The type a `match`'s arms bind against, and whether it is `Copy`: a borrow
+/// of the scrutinee's own when the match goes through one (spec §5).
 fn match_subject(scrutinee: &Expr, program: &Program, state: &OwnershipState) -> (Option<Ty>, bool) {
-    let mut ty = expr_ty(scrutinee, program, state);
-    if !matches_referent(scrutinee, program) {
-        return (ty, expr_is_copy(scrutinee, program, state));
+    let ty = expr_ty(scrutinee, program, state);
+    match program.borrowed_matches.get(&std::ptr::from_ref(scrutinee)) {
+        Some(&mutable) => (ty.map(|ty| borrow_ty(ty, mutable)), !mutable),
+        None => (ty, expr_is_copy(scrutinee, program, state)),
     }
-    while let Some(Ty::Borrow { ty: inner, .. }) = &ty {
-        ty = Some(inner.as_ref().clone());
-    }
-    let copy = ty.as_ref().is_some_and(|ty| ty_is_copy(ty, &state.copy_names));
-    (ty, copy)
 }
 
-/// A match on the referent reads through the borrow, as `match *e` does,
-/// so it never moves the scrutinee.
+/// A match with an arm that looks inside a borrow only reads the borrow, so
+/// it never moves the scrutinee.
 fn matches_referent(scrutinee: &Expr, program: &Program) -> bool {
     program.referent_matches.contains(&(scrutinee as *const Expr))
+}
+
+fn borrow_ty(ty: Ty, mutable: bool) -> Ty {
+    Ty::Borrow { mutable, lifetime: None, ty: Box::new(ty), span: Span::new_root(0, 0) }
 }
 
 fn equality_method(op: paco_syntax::ast::BinaryOp) -> Option<&'static str> {

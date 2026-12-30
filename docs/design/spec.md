@@ -693,9 +693,30 @@ let inc = |&x: &i64| x + 1;
 
 A `match` on a borrow (`&E` or `&mut E`, a parameter or `&value`) whose arms
 look inside it — a variant, struct, tuple, literal or range pattern — matches
-the referent, as `match *e` would: the arms use `E`'s patterns, the payload is
-bound by value, and the borrow is not moved. A `match` whose arms are only
-names, `_` and reference patterns matches the borrow itself.
+the referent: the arms use `E`'s patterns, each name is bound to a borrow of its
+part, `&P` through `&E` and `&mut P` through `&mut E`, and the borrow is not
+moved. Nested patterns see through every borrow on the way. The names keep the
+matched value borrowed while they are used. A `match` whose arms are only names,
+`_` and reference patterns matches the borrow itself.
+
+A `match` on a place its value can't be moved out of (`self.field` in a method
+taking `&self` or `&mut self`, `v[i]`, a captured local) borrows the place in the
+same way unless its type is `Copy`: `&mut` when the place can be changed, `&`
+otherwise. A `match` on an owned local or a temporary moves the parts it binds.
+
+```paco
+enum Shape {
+    Circle(f64),
+    Named(string, i64),
+}
+
+fn grow(shape: &mut Shape) {
+    match shape {
+        Shape::Circle(radius) => *radius = *radius * 2.0, // `radius: &mut f64`
+        Shape::Named(_, size) => *size += 1,
+    }
+}
+```
 
 ---
 
@@ -814,7 +835,8 @@ type is not `Copy`, and borrowed when the parameter is `&Self` (the form above).
 ordering operators `<`, `<=`, `>`, `>=` on a type with `fn cmp(&self, other) -> i64`
 evaluate `a.cmp(b)` against `0`, as `Ord` requires; a type without `cmp` cannot be
 ordered. On a struct or enum, `a == b` is `a.eq(b)` and `a != b` is `!a.eq(b)`, as
-`Eq` requires; a struct or enum without `eq` cannot be compared. Of the primitives,
+`Eq` requires; a struct or enum without `eq` cannot be compared. `==` and `!=` on
+two borrows of a primitive compare the values. Of the primitives,
 the integers, the floats except FP8, `char`, `bool` (`false < true`) and `string`
 (byte by byte) satisfy `Ord`.
 

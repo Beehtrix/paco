@@ -33,6 +33,13 @@ prints it.
   `Vec::get`, `Vec::last` and `Map::get` return a borrow; `first`, `get_mut`,
   `iter_mut`, `into_iter`, `keys`, `values` and `values_mut` are new
   ([#271](https://github.com/pacolang/paco/issues/271)).
+- A `match` that looks inside a borrow binds each payload to a borrow, `&P`
+  through `&E` and `&mut P` through `&mut E`, instead of copying it, and keeps
+  the matched value borrowed while the names are used. A `match` on a place that
+  can't be moved from (`self.field` behind a borrow, `v[i]`, a captured value)
+  borrows it too. Code that used a payload as a value now reads it with `*n` or
+  copies it with `.clone()`. `==` on two borrows of a primitive compares the
+  values ([#271](https://github.com/pacolang/paco/issues/271)).
 - `let b = a;` moves a `&mut` binding; passing it to a call or calling a method
   on it reborrows it. A call that takes a `&mut` to something that can hold a
   borrow keeps the borrows in its other arguments alive with it, so storing a
