@@ -3356,6 +3356,8 @@ const TEST_MARKER: &str = "PACO_TEST ";
 /// <measurement>` or `PACO_TEST FAIL <ns> <message>` last, for
 /// `run_test_case` to read. A function in `should_panic` passes when its task
 /// panics and fails when it returns. A benchmark is handed a fresh `Bencher`.
+/// Each case is a function of its own because the time to compile a function
+/// grows faster than its size.
 fn synthesize_test_main(names: &[String], should_panic: &[String], bench: bool) -> String {
     let mut source = String::new();
     let mut entry = format!("fn {}() -> i64 {{\n    let paco_case = arg_at(1);\n", lowering::TEST_ENTRY);
@@ -3383,16 +3385,17 @@ fn synthesize_test_main(names: &[String], should_panic: &[String], bench: bool) 
             let returned = if bench { "{}" } else { "paco_report(\"PASS\", paco_start, &\"\")" };
             (returned, "paco_report(\"FAIL\", paco_start, &paco_panic.message())")
         };
-        entry.push_str(&format!(
-            "    if paco_case == \"{index}\" {{\n        \
-                 let paco_start = rt_monotonic_ns();\n        \
-                 let paco_task = spawn {task}();\n        \
-                 match paco_task.join() {{\n            \
-                     Result::Ok(_) => {returned},\n            \
-                     Result::Err(paco_panic) => {panicked},\n        \
-                 }}\n    \
-             }}\n"
+        source.push_str(&format!(
+            "fn paco_case_{index}() {{\n    \
+                 let paco_start = rt_monotonic_ns();\n    \
+                 let paco_task = spawn {task}();\n    \
+                 match paco_task.join() {{\n        \
+                     Result::Ok(_) => {returned},\n        \
+                     Result::Err(paco_panic) => {panicked},\n    \
+                 }}\n\
+             }}\n\n"
         ));
+        entry.push_str(&format!("    if paco_case == \"{index}\" {{\n        paco_case_{index}();\n    }}\n"));
     }
     entry.push_str("    0\n}\n");
     source.push_str(&entry);
