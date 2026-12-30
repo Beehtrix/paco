@@ -356,6 +356,11 @@ prints it.
 
 - `paco fmt` keeps the attributes of a constant, which it used to delete
   ([#292](https://github.com/pacolang/paco/issues/292)).
+- The borrow checker follows what an imported function (`text::first(&line)`), a
+  method called through `&dyn Trait` and a value of another module's type borrow. A
+  program could return any of them after the owner was freed. Calling a method of a
+  string literal, as in `"abc".chars()`, borrows for as long as the program runs
+  ([#555](https://github.com/pacolang/paco/issues/555)).
 - A task lets go of everything it holds, its stack included, before `join` returns.
   A program that ended right after could be reported by a leak checker
   ([#520](https://github.com/pacolang/paco/issues/520)).
