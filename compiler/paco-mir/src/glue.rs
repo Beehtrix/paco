@@ -74,7 +74,9 @@ pub fn element_size(elem: &Type, layouts: &TypeLayouts<'_>) -> u64 {
 }
 
 /// Maps each type with a user `fn drop(&mut self)` to that function's symbol.
-pub fn user_drop_fns(bodies: &[(String, Body)]) -> HashMap<Type, String> {
+/// The keys are canonical (`TypeLayouts::canonical`): a type is `Item` in the
+/// body of its `drop` and `a::Item` where another module holds one.
+pub fn user_drop_fns(bodies: &[(String, Body)], layouts: &TypeLayouts<'_>) -> HashMap<Type, String> {
     bodies
         .iter()
         .filter_map(|(name, body)| {
@@ -87,7 +89,7 @@ pub fn user_drop_fns(bodies: &[(String, Body)]) -> HashMap<Type, String> {
             // type's own name in this body may be bare, so accept the
             // qualified form as the same method.
             ((name == &expected || name.ends_with(&format!("::{expected}"))) && body.return_ty == Type::Unit)
-                .then(|| (ty.as_ref().clone(), name.clone()))
+                .then(|| (layouts.canonical(ty), name.clone()))
         })
         .collect()
 }
@@ -120,7 +122,7 @@ impl<V> Analysis<'_, '_, V> {
             _ if unresolved(ty) => false,
             Type::Struct(name, _) if !self.layouts.has_struct(name) => false,
             Type::Struct(..) | Type::Enum(..) | Type::Tuple(_) => {
-                self.user_drops.contains_key(ty)
+                self.user_drops.contains_key(&self.layouts.canonical(ty))
                     || children(ty, self.layouts).iter().any(|child| self.needs_drop(child))
             }
             _ => false,
@@ -204,26 +206,31 @@ pub fn owning_types<V>(
     layouts: &TypeLayouts<'_>,
     user_drops: &HashMap<Type, V>,
 ) -> Vec<Type> {
+    let mut analysis = Analysis { layouts, user_drops, memo: HashMap::new(), visiting: HashSet::new() };
+    let mut types = reachable_types(bodies, layouts, &mut HashSet::new());
+    types.retain(|ty| analysis.needs_drop(ty));
+    types
+}
+
+/// Every concrete type the values of `bodies` hold or reach, less those
+/// already in `seen`.
+pub fn reachable_types(bodies: &[(String, Body)], layouts: &TypeLayouts<'_>, seen: &mut HashSet<Type>) -> Vec<Type> {
     let mut pending = vec![Type::String];
     for (_, body) in bodies {
         body_types(body, &mut pending);
     }
-    let mut seen = HashSet::new();
-    let mut analysis = Analysis { layouts, user_drops, memo: HashMap::new(), visiting: HashSet::new() };
-    let mut owning = Vec::new();
+    let mut reached = Vec::new();
     while let Some(ty) = pending.pop() {
-        if !seen.insert(ty.clone()) || unresolved(&ty) {
+        if unresolved(&ty) || !seen.insert(ty.clone()) {
             continue;
-        }
-        if analysis.needs_drop(&ty) {
-            owning.push(ty.clone());
         }
         match &ty {
             Type::Borrow { ty, .. } | Type::RawPointer { ty, .. } => pending.push(ty.as_ref().clone()),
             _ => pending.extend(children(&ty, layouts)),
         }
+        reached.push(ty);
     }
-    owning
+    reached
 }
 
 /// The fields glue visits for a struct or tuple, with their byte offsets.

@@ -1,0 +1,50 @@
+use a;
+
+struct Mine {
+    item: a::Item,
+
+    fn drop(&mut self) {
+        print("drop mine");
+    }
+}
+
+fn take(item: a::Item) {
+    print("take " + item.n.to_string());
+}
+
+fn structs() {
+    let first = a::item(1);
+    let second = a::Item { n: 2 };
+    take(first);
+    print("end structs");
+}
+
+fn enums() {
+    let full = a::Slot::Full(3);
+    let empty = a::Slot::Empty;
+    print("end enums");
+}
+
+fn generics() {
+    let number = a::hold(4, "number");
+    let boxed = a::hold(a::item(5), "item");
+    let nested = a::hold(a::hold(Mine { item: a::item(6) }, "inner"), "outer");
+    print("end generics");
+}
+
+fn containers() {
+    let pair = a::pair(7);
+    let mut all: Vec<a::Item> = Vec::new();
+    all.push(a::item(8));
+    all.push(a::item(9));
+    let some = Option::Some(a::item(10));
+    print("end containers");
+}
+
+fn main() {
+    a::own(0);
+    structs();
+    enums();
+    generics();
+    containers();
+}

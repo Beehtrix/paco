@@ -20,6 +20,8 @@ pub(crate) struct Session<'s, 'm> {
     profile: Profile,
     pub(crate) instantiations: InstantiationRegistry,
     pub(crate) done: RefCell<HashSet<(String, Vec<Type>)>>,
+    /// The generic types whose `drop` is already recorded, by canonical type.
+    dropped: RefCell<HashSet<Type>>,
     /// Raw source text for a `stdlib::test` assertion call's own argument
     /// sub-expressions (`unit-testing`'s design.md); empty wherever a
     /// caller has no `SourceMap` in hand (task 3.2's `Lowerer::source_text`
@@ -58,6 +60,7 @@ impl<'s, 'm> Session<'s, 'm> {
             profile,
             instantiations: InstantiationRegistry::new(),
             done: RefCell::new(HashSet::new()),
+            dropped: RefCell::new(HashSet::new()),
             source_text,
             layouts,
         }
@@ -126,7 +129,37 @@ impl<'s, 'm> Session<'s, 'm> {
             }
         }
         bodies.extend(self.drain());
+        let mut seen = HashSet::new();
+        let mut from = 0;
+        while from < bodies.len() {
+            let types = paco_mir::glue::reachable_types(&bodies[from..], self.layouts, &mut seen);
+            from = bodies.len();
+            self.record_drops(&types);
+            bodies.extend(self.drain());
+        }
         Lowered { bodies, differentiated: false }
+    }
+
+    /// Records the `drop` of each instance of a generic type in `types`. Only
+    /// generated code calls it, so no call in the program does.
+    fn record_drops(&self, types: &[Type]) {
+        for ty in types {
+            let (Type::Struct(name, args) | Type::Enum(name, args)) = ty else { continue };
+            if args.is_empty() || self.layouts.live_offset(ty).is_none() {
+                continue;
+            }
+            let owner = self.contexts.iter().find_map(|context| {
+                let local = self.layouts.declared_in(name, context.module)?;
+                module_owns_method(context.module, local, "drop")?;
+                let prefix = if context.qualifier.is_empty() { &context.symbol_prefix } else { &context.qualifier };
+                Some(resolve_key(prefix, local))
+            });
+            if let Some(owner) = owner
+                && self.dropped.borrow_mut().insert(self.layouts.canonical(ty))
+            {
+                self.instantiations.record(&format!("{owner}::drop"), args);
+            }
+        }
     }
 
     /// Lowers every generic instance recorded so far, and the instances

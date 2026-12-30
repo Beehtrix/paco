@@ -205,6 +205,10 @@ prints it.
   `geo::make().inner.ok()` works when `geo` declares both types. It crashed the
   compiler, and passing the field where `&geo::Inner` is expected was
   `PACO-E0302` ([#428](https://github.com/pacolang/paco/issues/428)).
+- The `drop` of a struct or enum runs in every module, not only in the one that
+  declares the type, and the `drop` of a generic type runs at all: neither ran
+  before, and nothing said so
+  ([#396](https://github.com/pacolang/paco/issues/396)).
 - A range pattern accepts `char` bounds (`'a'..='z'`). A range pattern that no
   value matches, such as `'z'..='a'` or `5..5`, is `PACO-E0402`; on integers it
   compiled to an arm that never ran
